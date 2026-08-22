@@ -1,0 +1,193 @@
+# 手机最近媒体
+
+通过 USB 读取真实 iPhone、Android 或 HarmonyOS 设备中最近的图片和视频。程序不使用演示数据，也不会上传媒体文件；只有用户主动通过“传输文字”发送的内容及当前手机 ID 会请求指定后端。
+
+- iPhone：通过 `libimobiledevice` 的 AFC/DCIM 通道读取，无需安装手机 App。
+- Android：通过 ADB 查询系统 MediaStore 并读取共享媒体，无需安装手机 App。
+- HarmonyOS：通过官方 HDC 与 Media Library/`mediatool` 只读访问媒体，无需安装手机 App；当前不做鸿蒙投屏。
+
+## 当前功能
+
+- 自动识别同时连接的多台 iPhone、Android 和 HarmonyOS 设备，并可在左侧切换当前设备；
+- 每台设备独立保存媒体列表、选中项、滚动位置、会话和磁盘缓存；
+- 当前设备断开时保留 15 秒重试窗口，确认断开后释放卡片、预览、镜像和设备会话内存；
+- 只返回最近 100 个图片和视频；iPhone/Android 常规状态每 3 秒刷新一次，HarmonyOS 和打开 Android 镜像时完整媒体列表每 9 秒刷新，减少媒体库扫描造成的周期性卡顿；
+- 列表没有变化时不重新绘制页面；
+- 显示真实文件名、时间、大小、图片尺寸和视频时长；
+- 当前屏及下一屏的缩略图在后台按批加载；只有当前屏和预加载区保留已解码的 Tk 图片，滚出范围后及时释放；
+- 视频使用约 0.5 秒处的真实画面作为封面；
+- 视频封面优先由短生命周期的 FFmpeg 子进程生成，避免主界面常驻 OpenCV；
+- 单击卡片单选，双击打开高清预览；
+- 卡片列表默认选中第一项，可用左右方向键切换选中项；
+- “最近项目”上方提供“传输文字”输入框和“发送”“获取”按钮，请求按当前手机 ID 隔离，获取成功后自动复制文字到系统剪贴板；
+- 预览支持左右切换，自动刷新出新媒体后可继续切换；
+- 快速切换预览时只保留最后一次请求，避免并发解码多张高清图片；
+- 图片支持双击/滚轮放大和放大后拖动；
+- `Command+C` / `Ctrl+C` 复制列表选中的高清媒体；
+- macOS 复制方向正常的 JPEG/PNG 时直接写入原始编码数据，避免重复解码和 PNG 重编码；带 EXIF 旋转或其他格式仍走兼容解码路径；
+- Android 未选中媒体时，`Command+C` / `Ctrl+C` 直接复制当前手机屏幕截图；
+- 视频复制完整原文件并保留文件名，超过 150 MB 时拒绝复制；
+- 视频支持播放/暂停、进度拖动、静音和 0.5×–2× 倍速；
+- Android 支持在主页面右侧打开高分辨率低延迟镜像，媒体列表保持可用，并可通过点击、滑动控制手机；
+- 当前选中 Android 设备时，可将单个 `.apk` 安装包拖入主窗口，通过 ADB 自动安装；安装开始时会固定目标设备，切换设备不会把 APK 装到另一台手机；
+- HarmonyOS 支持最近媒体、缩略图、高清预览、复制和导出，不显示投屏按钮；
+- HarmonyOS 会区分“真实空相册”和 HDC/`mediatool` 查询失败，读取失败不会伪装成空列表；
+- 点击 Android 镜像后，普通字符以及回车、退格、Tab、方向键、Delete、Home/End 和翻页键会直接输入手机；
+- 点击 Android 镜像后，可按 `Command+V` / `Ctrl+V` 将电脑剪贴板文本输入手机当前文本框；
+- 本机安装 FFmpeg 时同步播放视频声音；
+- 高清预览与缩略图缓存有容量和文件数上限，启动及运行中自动淘汰旧文件；鸿蒙缓存额外校验来源大小和修改时间，同路径媒体更新后不会继续展示旧内容；
+- 默认每 5 秒记录一次进程、子进程和界面状态内存，日志自动轮转；
+- Android 复用同一轮设备发现结果，并缓存机型与系统版本等静态属性，减少周期刷新中的重复 ADB 子进程；
+- 全部媒体处理均在电脑本地完成；“传输文字”功能只发送用户输入的文字和当前手机 ID。
+
+## 传输文字接口
+
+选择任意已连接手机后，可在“最近项目”上方输入文字并点击“发送”，或点击“获取”读取该手机对应的后端文字。获取成功后文字会自动复制到系统剪贴板；输入框内按键盘 `↑` 可把文字光标移到最前面。输入草稿按设备分别保留，网络请求进行时切换设备不会把响应写入另一台手机的输入框。
+
+接口说明见 [`docs/device-message-api.md`](docs/device-message-api.md)。
+
+当前前端约定如下，后端完成时需与此契约保持一致：
+
+- 获取：`GET http://hanshousang-charles_goods_data.test.net/msg/{device_id}`；
+- 发送：`POST http://hanshousang-charles_goods_data.test.net/msg/{device_id}`；
+- 发送请求体：`{"message":"用户输入的文案"}`，编码为 UTF-8 JSON；
+- 获取响应可为 UTF-8 纯文本，或包含 `message`、`msg`、`text`、`data` 字符串字段的 JSON；
+- 单次发送文案上限为 64 KB，响应上限为 256 KB，请求超时为 15 秒。
+
+当前域名使用明文 HTTP，不具备 TLS 传输加密；后端切换到 HTTPS 前，不应发送敏感文案。媒体文件、媒体文件名和媒体内容不会通过此接口上传。
+
+## 内存诊断日志
+
+程序默认写入 JSON Lines 格式的滚动日志，单个文件最多 5 MB，保留 4 个历史文件：
+
+- macOS：`~/Library/Logs/PhoneMediaDesktop/memory.jsonl`
+- Windows：`%LOCALAPPDATA%\PhoneMediaDesktop\Logs\memory.jsonl`
+- Linux：`~/.local/state/phone-media-desktop/memory.jsonl`
+
+日志每 5 秒记录主进程当前/峰值 RSS、镜像和音频子进程 RSS，以及媒体数量、卡片数量、当前驻留的缩略图 PhotoImage 数量、预览尺寸、镜像尺寸、线程数和 UI 队列长度。主进程或子进程达到 512 MB，或者一次增长超过 256 MB 时，会记录为 `memory_warning`。日志不记录图片文件名或媒体内容。
+
+可通过环境变量 `PHONE_MEDIA_LOG_DIR` 指定其他日志目录。
+ADB 不在系统 PATH 或标准 Android SDK 目录时，可通过 `PHONE_MEDIA_ADB` 指定 `adb` 可执行文件的完整路径。
+HDC 不在系统 PATH 或 DevEco Studio 标准 SDK 目录时，可通过 `PHONE_MEDIA_HDC` 指定 `hdc`/`hdc.exe` 的完整路径。
+
+## 运行
+
+安装 Python 依赖：
+
+```bash
+cd /Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop
+python3 -m pip install -r requirements.txt
+```
+
+### 连接 Android
+
+1. 在手机“开发者选项”中打开“USB 调试”。
+2. 使用数据线连接电脑并保持手机解锁。
+3. 在手机上点击“允许 USB 调试”。
+4. 安装 Android Platform Tools，确保终端能执行 `adb devices`。
+5. 启动程序：
+
+```bash
+python3 app.py
+```
+
+程序会通过 MediaStore 精确读取最近 100 个图片和视频。首次显示某个缩略图或打开预览时，才会通过 ADB 将对应文件缓存到电脑；体积较大的视频不会为了生成卡片封面而自动下载。
+
+连接 Android 后，页面右上角会出现“打开安卓镜像”。程序会扩宽当前窗口，以最高 30 FPS、1440 长边采集和 16 Mbps 码率将高清镜像显示在媒体列表右侧，不会覆盖文件模块或新建系统窗口。镜像子进程按右侧画布实际尺寸生成无损 RGB 帧，避免本地 JPEG 编解码和主进程重复缩放；只处理解码器的最新画面，来不及显示的旧帧会直接丢弃，避免操作回显排队。这项优化不减少最终显示像素。点击或滑动画面可以控制手机，点击画面后也可直接使用电脑键盘输入；常用英文、数字和符号使用 Android 原生按键事件以降低输入延迟。有选中媒体时，`Command+C` 或 `Ctrl+C` 复制该媒体；没有选中媒体时，则通过 ADB 获取此刻的完整手机屏幕并复制。
+
+需要安装 Android 应用时，先在左侧选择目标 Android 设备，再把一个 `.apk` 文件拖入应用主窗口。程序会使用 `adb install -r` 在后台自动安装并保留已有应用数据；一次只接受一个 APK。拖入时选中的设备会被固定为本次安装目标，即使安装过程中切换到其他设备，也不会改变目标。安装失败时界面会显示 ADB 返回的失败原因。
+
+需要把电脑上的文字粘贴到手机时，先点击手机中的目标输入框，再按 `Command+V`（macOS）或 `Ctrl+V`（Windows/Linux）。应用会通过镜像控制通道发送文本，支持中文、空格和换行；单次文本上限为 256 KB。`Command+C` / `Ctrl+C` 仍保留为应用的媒体或镜像截图复制快捷键。
+
+### 连接 HarmonyOS
+
+1. 安装 DevEco Studio 或 HarmonyOS SDK，确认终端可以执行 `hdc -v`。
+2. 在设备“开发者选项”中开启 USB 调试。
+3. 使用数据线连接并解锁设备，在设备上允许当前电脑的 USB 调试授权。
+4. 执行 `hdc list targets -v`，状态应为 `Connected`/`Ready`，不能是 `Unauthorized`。
+5. 启动 `python3 app.py`；设备会与 iPhone、Android 一起显示在左侧设备模块中。
+
+程序优先使用 HarmonyOS API 21 起开放的 `/mnt/data/<uid>/media_fuse/Photo/` 只读媒体通道；系统不支持该通道时，会尝试通过设备内置 `mediatool` 导出单个媒体到临时目录，再由 HDC 拉取并立即清理临时文件。两条路径都只读取图片和视频，不删除或修改手机相册。鸿蒙媒体列表每 9 秒刷新一次，只保留最近 100 项；缩略图和高清文件仍按需写入有上限的电脑磁盘缓存。缓存路径以稳定媒体 ID 隔离，同时用旁路元数据校验来源大小和修改时间，首次导出补齐大小时不会重复下载，同路径内容变化时会自动失效。缩略图遇到临时断连或超时后会退避重试。
+
+当前鸿蒙适配不包含投屏、鼠标控制、键盘注入或屏幕截图。
+
+相关官方说明：[HarmonyOS HDC](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/hdc)、[OpenHarmony mediatool](https://gitee.com/openharmony/docs/blob/master/en/application-dev/tools/mediatool.md)。
+
+### 连接 iPhone
+
+1. 安装 `libimobiledevice`。macOS 可执行 `brew install libimobiledevice`。
+2. 使用数据线连接并解锁 iPhone。
+3. 在手机上点击“信任此电脑”。
+4. 执行 `python3 app.py`。
+
+同时连接多台设备时，左侧会显示统一的设备列表。点击目标设备后，程序只高频刷新当前设备；切回之前的设备时会恢复其列表、选中项和滚动位置。Android 镜像、截图以及各平台的预览、复制和导入始终绑定当前选择的设备。
+
+## 自动检查
+
+检查 Python 页面：
+
+```bash
+python3 app.py --smoke-test
+```
+
+检查 Android 连接：
+
+```bash
+adb devices -l
+```
+
+检查 iPhone 连接：
+
+```bash
+idevice_id -l
+```
+
+检查 HarmonyOS 连接：
+
+```bash
+hdc list targets -v
+```
+
+## Windows x64 便携测试包
+
+在 macOS/Linux 上可生成包含 Windows Python 运行时和官方 ADB 的便携 ZIP：
+
+```bash
+./scripts/build_windows_portable.sh
+```
+
+输出位于 `dist/windows/`。测试包内置 Android Platform Tools、libimobiledevice 运行库和 FFmpeg/ffplay，但当前未内置 HDC。Windows 使用 HarmonyOS 功能前需安装 DevEco Studio/HarmonyOS SDK，或通过 `PHONE_MEDIA_HDC` 指向 `hdc.exe`；使用 iPhone 功能前仍需安装 Apple Devices 或 Apple 官方 iTunes 提供的 Apple Mobile Device Support 系统驱动。
+
+## 项目结构
+
+```text
+iphone-media-desktop/
+├── app.py                 # 桌面 UI、Android/HarmonyOS/自动设备适配器
+├── mirror_worker.py       # Android 镜像解码与控制工作进程
+├── afc_backend.py         # iPhone AFC 适配器
+└── requirements.txt
+```
+
+## 无法读取时
+
+Android：
+
+- 确认 USB 调试已打开；
+- 在手机上撤销 USB 调试授权后重新连接并再次允许；
+- 执行 `adb devices -l`，状态应为 `device`，不能是 `unauthorized`；
+- 某些 USB 线只能充电，请更换支持数据传输的线。
+
+iPhone：
+
+- 确认手机已解锁并点击了“信任此电脑”；
+- 拔出数据线后重新连接；
+- 执行 `idevice_id -l` 检查设备是否可见。
+
+HarmonyOS：
+
+- 确认设备已开启开发者选项和 USB 调试；
+- 执行 `hdc list targets -v`，若为 `Unauthorized`，请解锁设备并重新确认授权；
+- 若提示未开放媒体库读取，请升级 HarmonyOS SDK/HDC，并确认系统具备 API 21 媒体库 HDC 通道或内置 `mediatool`；
+- HDC 不在默认位置时设置 `PHONE_MEDIA_HDC` 为其完整路径。
+
+Windows 发布版需要一并提供 ADB；iPhone 支持还需要对应的 `libimobiledevice` DLL 和 Apple USB 驱动。

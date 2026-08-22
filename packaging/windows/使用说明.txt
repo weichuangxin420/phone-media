@@ -1,0 +1,33 @@
+手机最近媒体 · Windows x64 测试版
+
+使用方法：
+1. 完整解压 ZIP，不能只从压缩包内直接运行。
+2. 双击“启动应用.cmd”。
+3. Android 手机打开开发者选项和 USB 调试。
+4. 使用数据线连接并解锁手机，在手机上允许 USB 调试。
+5. 安装 APK 时，先在左侧选择目标 Android，再把一个 .apk 文件拖入应用窗口。
+6. “最近项目”上方可通过“传输文字”按当前选中手机 ID 发送或获取文字；后端未上线前该功能会提示请求失败。
+
+HarmonyOS 使用前：
+1. 安装 DevEco Studio 或 HarmonyOS SDK。
+2. 在设备开发者选项中打开 USB 调试并允许电脑授权。
+3. 确认 hdc list targets -v 显示 Connected/Ready，不能是 Unauthorized。
+4. 本测试包暂未内置 HDC；如果程序找不到它，请设置 PHONE_MEDIA_HDC 为 hdc.exe 的完整路径。
+5. 当前支持最近图片/视频、缩略图、高清预览、复制和导出，不支持鸿蒙投屏。
+
+iPhone 使用前：
+1. 从 Microsoft Store 安装 Apple Devices，或安装 Apple 官方 iTunes。
+2. 连接并解锁 iPhone，在手机上点击“信任”。
+3. Apple Mobile Device Support 属于系统 USB 驱动，无法放入便携 ZIP；其余 iPhone 读取组件已内置。
+
+如果双击后没有界面，请运行“诊断启动.cmd”，并把窗口中的错误信息发给开发者。
+
+当前测试包：
+- 已内置 Windows Python、图形界面和全部 Python 依赖；
+- 已内置 Android Platform Tools，无需安装 Android Studio；
+- 支持 Android 最近图片/视频、预览、复制和屏幕镜像；
+- 支持把单个 APK 拖入窗口并自动安装到当前选中的 Android；
+- 支持通过“传输文字”按当前选中手机 ID 发送和获取文字（当前接口为明文 HTTP，请勿填写敏感内容）；
+- 支持 HarmonyOS 最近图片/视频、预览、复制和导出（需外部 HDC）；
+- 已内置 Windows 版 libimobiledevice、idevice 工具及运行库；
+- 已内置 FFmpeg/ffplay，视频支持声音。

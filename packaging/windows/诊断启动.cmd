@@ -1,0 +1,6 @@
+@echo off
+cd /d "%~dp0"
+"%~dp0runtime\python.exe" "%~dp0app.py"
+echo.
+echo 应用已退出，按任意键关闭此窗口。
+pause >nul

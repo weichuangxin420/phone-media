@@ -46,7 +46,7 @@ from memory_diagnostics import MemoryDiagnostics
 
 
 APP_NAME = "手机最近媒体"
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.5.2"
 
 BG = "#F4F6F8"
 PANEL = "#FFFFFF"
@@ -155,6 +155,17 @@ def find_media_tool(name: str) -> str | None:
         candidates.append(Path(bundle_directory) / "ffmpeg" / "bin" / executable)
     bundled = next((candidate for candidate in candidates if candidate.is_file()), None)
     return str(bundled) if bundled else shutil.which(executable)
+
+
+def find_app_icon() -> Path | None:
+    candidates = [
+        Path(__file__).resolve().parent / "assets" / "app-icon.png",
+        Path(sys.executable).resolve().parent.parent / "assets" / "app-icon.png",
+    ]
+    bundle_directory = getattr(sys, "_MEIPASS", None)
+    if bundle_directory:
+        candidates.append(Path(bundle_directory) / "assets" / "app-icon.png")
+    return next((candidate for candidate in candidates if candidate.is_file()), None)
 
 
 def release_unused_process_memory() -> None:
@@ -5028,6 +5039,7 @@ class IPhoneMediaApp:
         self.apk_drop_highlighted = False
         self.toast_job: str | None = None
         self.toast_label: tk.Label | None = None
+        self.app_icon_photo: ImageTk.PhotoImage | None = None
         self.mirror_button_visible = False
         self.mirror_view_active = False
         self.mirror_source_image: Image.Image | None = None
@@ -5057,6 +5069,7 @@ class IPhoneMediaApp:
         root.geometry("1240x800")
         root.minsize(980, 680)
         root.configure(bg=BG)
+        self._configure_window_icon()
 
         self._configure_styles()
         self._build_layout()
@@ -5089,6 +5102,26 @@ class IPhoneMediaApp:
         except Exception as exc:
             self.memory_diagnostics = None
             print(f"无法启动内存诊断日志：{exc}", file=sys.stderr)
+
+    def _configure_window_icon(self) -> None:
+        icon_path = find_app_icon()
+        if icon_path is None:
+            return
+        try:
+            with Image.open(icon_path) as source:
+                icon_image = source.convert("RGBA")
+            try:
+                icon_image.thumbnail((256, 256), Image.Resampling.LANCZOS)
+                self.app_icon_photo = ImageTk.PhotoImage(
+                    icon_image,
+                    master=self.root,
+                )
+            finally:
+                icon_image.close()
+            self.root.iconphoto(True, self.app_icon_photo)
+        except (OSError, RuntimeError, tk.TclError, ValueError) as exc:
+            self.app_icon_photo = None
+            print(f"无法加载项目图标：{exc}", file=sys.stderr)
 
     def _post_to_ui(self, callback: Callable[[], None]) -> bool:
         if self.closed:
@@ -7473,6 +7506,7 @@ class IPhoneMediaApp:
         self.memory_diagnostics = None
         if diagnostics is not None:
             diagnostics.close()
+        self.app_icon_photo = None
         self.root.destroy()
 
 

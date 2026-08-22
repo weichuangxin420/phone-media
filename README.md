@@ -9,6 +9,7 @@
 ## 当前功能
 
 - 自动识别同时连接的多台 iPhone、Android 和 HarmonyOS 设备，并可在左侧切换当前设备；
+- 主窗口使用项目自带的 PNG 图标，Windows 便携包会一并包含该图标；
 - 每台设备独立保存媒体列表、选中项、滚动位置、会话和磁盘缓存；
 - 当前设备断开时保留 15 秒重试窗口，确认断开后释放卡片、预览、镜像和设备会话内存；
 - 只返回最近 100 个图片和视频；iPhone/Android 常规状态每 3 秒刷新一次，HarmonyOS 和打开 Android 镜像时完整媒体列表每 9 秒刷新，减少媒体库扫描造成的周期性卡顿；
@@ -162,6 +163,7 @@ hdc list targets -v
 
 ```text
 iphone-media-desktop/
+├── assets/app-icon.png    # 应用窗口图标
 ├── app.py                 # 桌面 UI、Android/HarmonyOS/自动设备适配器
 ├── mirror_worker.py       # Android 镜像解码与控制工作进程
 ├── afc_backend.py         # iPhone AFC 适配器

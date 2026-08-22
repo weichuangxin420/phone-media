@@ -34,6 +34,13 @@ from urllib.parse import quote, unquote, urlparse
 from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageTk
 
 try:
+    from pi_heif import register_heif_opener
+except ImportError:
+    register_heif_opener = None
+else:
+    register_heif_opener(thumbnails=False)
+
+try:
     from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 except ImportError:
     COPY = "copy"
@@ -47,6 +54,11 @@ from memory_diagnostics import MemoryDiagnostics
 
 APP_NAME = "手机最近媒体"
 APP_VERSION = "0.5.2"
+_SUBPROCESS_CREATION_FLAGS = (
+    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if platform.system() == "Windows"
+    else 0
+)
 
 BG = "#F4F6F8"
 PANEL = "#FFFFFF"
@@ -943,6 +955,7 @@ class AfcMediaProvider(BoundedDiskCacheMediaProvider):
                         capture_output=True,
                         timeout=90,
                         check=False,
+                        creationflags=_SUBPROCESS_CREATION_FLAGS,
                     )
                 except (OSError, subprocess.SubprocessError):
                     result = None
@@ -1290,6 +1303,7 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
                 errors="replace",
                 timeout=timeout,
                 check=False,
+                creationflags=_SUBPROCESS_CREATION_FLAGS,
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("ADB 操作超时，请重新连接 Android 手机。") from exc
@@ -1707,6 +1721,7 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
                 capture_output=True,
                 timeout=20,
                 check=False,
+                creationflags=_SUBPROCESS_CREATION_FLAGS,
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("获取 Android 当前屏幕超时。") from exc
@@ -2132,6 +2147,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
                 errors="replace",
                 timeout=timeout,
                 check=False,
+                creationflags=_SUBPROCESS_CREATION_FLAGS,
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("HDC 操作超时，请保持鸿蒙设备解锁并重新连接。") from exc
@@ -4783,6 +4799,65 @@ class ImagePreviewWindow:
             raise RuntimeError("图片数据写入剪贴板不完整。")
 
     @staticmethod
+    def _copy_payload_to_windows_clipboard(
+        clipboard_format: int,
+        payload: bytes,
+        failure_message: str,
+    ) -> None:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        # ctypes defaults undeclared return values to 32-bit c_int. On 64-bit
+        # Windows that truncates the HGLOBAL/pointer returned by GlobalAlloc
+        # and GlobalLock, so memmove can write to an address such as 0x20.
+        kernel32.GlobalAlloc.argtypes = (ctypes.c_uint, ctypes.c_size_t)
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = (ctypes.c_void_p,)
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = (ctypes.c_void_p,)
+        kernel32.GlobalUnlock.restype = ctypes.c_bool
+        kernel32.GlobalFree.argtypes = (ctypes.c_void_p,)
+        kernel32.GlobalFree.restype = ctypes.c_void_p
+        user32.OpenClipboard.argtypes = (ctypes.c_void_p,)
+        user32.OpenClipboard.restype = ctypes.c_bool
+        user32.EmptyClipboard.argtypes = ()
+        user32.EmptyClipboard.restype = ctypes.c_bool
+        user32.SetClipboardData.argtypes = (ctypes.c_uint, ctypes.c_void_p)
+        user32.SetClipboardData.restype = ctypes.c_void_p
+        user32.CloseClipboard.argtypes = ()
+        user32.CloseClipboard.restype = ctypes.c_bool
+
+        handle = kernel32.GlobalAlloc(0x0002, len(payload))
+        if not handle:
+            raise OSError(ctypes.get_last_error(), "Windows 剪贴板内存分配失败。")
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            error_code = ctypes.get_last_error()
+            kernel32.GlobalFree(handle)
+            raise OSError(error_code, "Windows 剪贴板内存锁定失败。")
+        try:
+            ctypes.memmove(pointer, payload, len(payload))
+        finally:
+            kernel32.GlobalUnlock(handle)
+
+        if not user32.OpenClipboard(None):
+            kernel32.GlobalFree(handle)
+            raise RuntimeError("Windows 剪贴板正被其他程序占用。")
+        transferred = False
+        try:
+            if not user32.EmptyClipboard():
+                raise RuntimeError("Windows 剪贴板清理失败。")
+            if not user32.SetClipboardData(clipboard_format, handle):
+                raise RuntimeError(failure_message)
+            transferred = True
+        finally:
+            user32.CloseClipboard()
+            if not transferred:
+                kernel32.GlobalFree(handle)
+
+    @staticmethod
     def _copy_image_to_system_clipboard_unlocked(image: Image.Image) -> None:
         system = platform.system()
 
@@ -4819,28 +4894,15 @@ class ImagePreviewWindow:
             return
 
         if system == "Windows":
-            import ctypes
-
             bmp = io.BytesIO()
             rgb_image = image if image.mode == "RGB" else image.convert("RGB")
             rgb_image.save(bmp, "BMP")
             dib = bmp.getvalue()[14:]
-            kernel32 = ctypes.windll.kernel32
-            user32 = ctypes.windll.user32
-            handle = kernel32.GlobalAlloc(0x0002, len(dib))
-            pointer = kernel32.GlobalLock(handle)
-            ctypes.memmove(pointer, dib, len(dib))
-            kernel32.GlobalUnlock(handle)
-            if not user32.OpenClipboard(None):
-                kernel32.GlobalFree(handle)
-                raise RuntimeError("Windows 剪贴板正被其他程序占用。")
-            try:
-                user32.EmptyClipboard()
-                if not user32.SetClipboardData(8, handle):
-                    kernel32.GlobalFree(handle)
-                    raise RuntimeError("Windows 图片复制失败。")
-            finally:
-                user32.CloseClipboard()
+            ImagePreviewWindow._copy_payload_to_windows_clipboard(
+                8,
+                dib,
+                "Windows 图片复制失败。",
+            )
             return
 
         output = io.BytesIO()
@@ -4957,22 +5019,11 @@ class ImagePreviewWindow:
             names = (str(path.resolve()) + "\0\0").encode("utf-16le")
             header = DropFiles(ctypes.sizeof(DropFiles), Point(0, 0), 0, 1)
             payload = bytes(header) + names
-            kernel32 = ctypes.windll.kernel32
-            user32 = ctypes.windll.user32
-            handle = kernel32.GlobalAlloc(0x0002, len(payload))
-            pointer = kernel32.GlobalLock(handle)
-            ctypes.memmove(pointer, payload, len(payload))
-            kernel32.GlobalUnlock(handle)
-            if not user32.OpenClipboard(None):
-                kernel32.GlobalFree(handle)
-                raise RuntimeError("Windows 剪贴板正被其他程序占用。")
-            try:
-                user32.EmptyClipboard()
-                if not user32.SetClipboardData(15, handle):
-                    kernel32.GlobalFree(handle)
-                    raise RuntimeError("Windows 视频文件复制失败。")
-            finally:
-                user32.CloseClipboard()
+            ImagePreviewWindow._copy_payload_to_windows_clipboard(
+                15,
+                payload,
+                "Windows 视频文件复制失败。",
+            )
             return
 
         uri_data = f"{path.resolve().as_uri()}\r\n".encode("utf-8")

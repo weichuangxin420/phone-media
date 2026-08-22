@@ -10,6 +10,13 @@ import sys
 from pathlib import Path
 
 
+_SUBPROCESS_CREATION_FLAGS = (
+    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if platform.system() == "Windows"
+    else 0
+)
+
+
 class AfcError(RuntimeError):
     pass
 
@@ -263,6 +270,7 @@ def read_device_name(device_id: str | None = None) -> str:
             encoding="utf-8",
             timeout=10,
             check=False,
+            creationflags=_SUBPROCESS_CREATION_FLAGS,
         )
         return result.stdout.strip() or "iPhone"
     except (OSError, subprocess.SubprocessError):
@@ -281,6 +289,7 @@ def connected_device_ids() -> list[str]:
             encoding="utf-8",
             timeout=10,
             check=False,
+            creationflags=_SUBPROCESS_CREATION_FLAGS,
         )
         if result.returncode != 0:
             return []

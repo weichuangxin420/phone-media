@@ -14,7 +14,6 @@ import re
 import shlex
 import signal
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -46,7 +45,7 @@ from memory_diagnostics import MemoryDiagnostics
 
 
 APP_NAME = "手机最近媒体"
-APP_VERSION = "0.5.2"
+APP_VERSION = "0.6.8"
 
 BG = "#F4F6F8"
 PANEL = "#FFFFFF"
@@ -59,12 +58,12 @@ PRIMARY_DARK = "#1D4ED8"
 PRIMARY_SOFT = "#EFF6FF"
 SUCCESS = "#16A34A"
 VIDEO = "#7C3AED"
+HEADER_ICON_SIZE = 60
+HEADER_ICON_CONTENT_SIZE = 56
 FILE_SCROLL_INCREMENT = 24
-MAX_ANDROID_PASTE_BYTES = 256 * 1024
-MIRROR_SWIPE_SENSITIVITY = 1.0
-MIRROR_RENDER_INTERVAL = 1 / 30
+SCROLL_FRAME_INTERVAL_MS = 16
+MAC_SCROLL_PIXELS_PER_DELTA = 12
 DEVICE_POLL_INTERVAL_MS = 3000
-MIRROR_MEDIA_REFRESH_INTERVAL_SECONDS = 9.0
 HARMONY_MEDIA_REFRESH_INTERVAL_SECONDS = 9.0
 DEVICE_DISCONNECT_GRACE_SECONDS = 15.0
 RECENT_IMAGE_CACHE_COUNT = 5
@@ -75,64 +74,6 @@ DEVICE_MESSAGE_API_BASE_URL = (
 DEVICE_MESSAGE_TIMEOUT_SECONDS = 15
 MAX_DEVICE_MESSAGE_BYTES = 64 * 1024
 MAX_DEVICE_MESSAGE_RESPONSE_BYTES = 256 * 1024
-
-ANDROID_KEYCODES = {
-    "Return": 66,
-    "KP_Enter": 66,
-    "BackSpace": 67,
-    "Tab": 61,
-    "Escape": 111,
-    "Delete": 112,
-    "Left": 21,
-    "Right": 22,
-    "Up": 19,
-    "Down": 20,
-    "Home": 122,
-    "End": 123,
-    "Prior": 92,
-    "Next": 93,
-}
-
-ANDROID_SHIFT_META_STATE = 1
-ANDROID_ASCII_KEYCODES = {
-    " ": (62, 0),
-    ",": (55, 0),
-    ".": (56, 0),
-    "`": (68, 0),
-    "-": (69, 0),
-    "=": (70, 0),
-    "[": (71, 0),
-    "]": (72, 0),
-    "\\": (73, 0),
-    ";": (74, 0),
-    "'": (75, 0),
-    "/": (76, 0),
-    "<": (55, ANDROID_SHIFT_META_STATE),
-    ">": (56, ANDROID_SHIFT_META_STATE),
-    "~": (68, ANDROID_SHIFT_META_STATE),
-    "_": (69, ANDROID_SHIFT_META_STATE),
-    "+": (70, ANDROID_SHIFT_META_STATE),
-    "{": (71, ANDROID_SHIFT_META_STATE),
-    "}": (72, ANDROID_SHIFT_META_STATE),
-    "|": (73, ANDROID_SHIFT_META_STATE),
-    ":": (74, ANDROID_SHIFT_META_STATE),
-    '"': (75, ANDROID_SHIFT_META_STATE),
-    "?": (76, ANDROID_SHIFT_META_STATE),
-}
-for _digit_index, _digit_symbol in enumerate("0123456789"):
-    ANDROID_ASCII_KEYCODES[_digit_symbol] = (7 + _digit_index, 0)
-for _digit_symbol, _shifted_symbol in zip("1234567890", "!@#$%^&*()"):
-    ANDROID_ASCII_KEYCODES[_shifted_symbol] = (
-        7 + int(_digit_symbol),
-        ANDROID_SHIFT_META_STATE,
-    )
-for _letter_index, _letter in enumerate("abcdefghijklmnopqrstuvwxyz"):
-    ANDROID_ASCII_KEYCODES[_letter] = (29 + _letter_index, 0)
-    ANDROID_ASCII_KEYCODES[_letter.upper()] = (
-        29 + _letter_index,
-        ANDROID_SHIFT_META_STATE,
-    )
-
 
 def find_media_tool(name: str) -> str | None:
     executable = f"{name}.exe" if platform.system() == "Windows" else name
@@ -393,7 +334,6 @@ class ConnectedDevice:
 class DeviceViewState:
     items: list[MediaItem]
     selected_id: str | None
-    filter_kind: str
     scroll_position: float
     message_text: str
     thumbnail_ready_ids: set[str]
@@ -448,24 +388,8 @@ class MediaProvider:
     def media_refresh_interval_seconds(self) -> float:
         return DEVICE_POLL_INTERVAL_MS / 1000
 
-    def supports_mirroring(self) -> bool:
+    def supports_screen_capture(self) -> bool:
         return False
-
-    def mirror_running(self) -> bool:
-        return False
-
-    def launch_mirror(
-        self,
-        frame_callback: Callable[[Image.Image], None] | None = None,
-        error_callback: Callable[[str], None] | None = None,
-    ) -> bool:
-        raise RuntimeError("当前设备不支持屏幕镜像。")
-
-    def send_mirror_command(self, command: dict) -> None:
-        raise RuntimeError("当前设备不支持镜像控制。")
-
-    def close_mirror(self) -> None:
-        pass
 
     def capture_screen(self) -> Image.Image:
         raise RuntimeError("当前设备不支持屏幕截图。")
@@ -1183,9 +1107,6 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
         self.android_version = ""
         self.name = device_name or "Android 手机"
         self.detail = "USB 调试已连接" if target_serial else "请连接手机并允许 USB 调试"
-        self.mirror_process: subprocess.Popen | None = None
-        self.mirror_reader_thread: threading.Thread | None = None
-        self.mirror_closing = False
         self.apk_install_process: subprocess.Popen | None = None
         self.apk_install_process_lock = threading.Lock()
 
@@ -1536,159 +1457,12 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
             self.release_preview_file(destination)
             raise
 
-    def supports_mirroring(self) -> bool:
+    def supports_screen_capture(self) -> bool:
         return bool(
             self.adb_path is not None
             and self.target_serial
             and self.connection_state == "device"
         )
-
-    def mirror_running(self) -> bool:
-        if self.mirror_process is None:
-            return False
-        if self.mirror_process.poll() is not None:
-            self.mirror_process = None
-            return False
-        return True
-
-    @staticmethod
-    def _read_exact(stream, length: int) -> bytes:
-        data = bytearray()
-        while len(data) < length:
-            chunk = stream.read(length - len(data))
-            if not chunk:
-                break
-            data.extend(chunk)
-        return bytes(data)
-
-    def launch_mirror(
-        self,
-        frame_callback: Callable[[Image.Image], None] | None = None,
-        error_callback: Callable[[str], None] | None = None,
-    ) -> bool:
-        if self.mirror_running():
-            return False
-        device = self._authorized_device()
-        if self.adb_path is None:
-            raise RuntimeError("未找到 ADB，无法打开 Android 镜像。")
-        worker_path = Path(__file__).with_name("mirror_worker.py")
-        if not worker_path.exists():
-            raise RuntimeError("镜像工作组件不存在。")
-        worker_python = Path(sys.executable)
-        if platform.system() == "Windows" and worker_python.name.lower() == "pythonw.exe":
-            console_python = worker_python.with_name("python.exe")
-            if console_python.exists():
-                worker_python = console_python
-        creation_flags = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            if platform.system() == "Windows"
-            else 0
-        )
-        self.mirror_closing = False
-        self.mirror_process = subprocess.Popen(
-            [
-                str(worker_python),
-                str(worker_path),
-                "--serial",
-                device.serial,
-                "--adb",
-                str(self.adb_path),
-                "--max-size",
-                "1440",
-                "--max-fps",
-                "30",
-                "--bit-rate",
-                "16000000",
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-            creationflags=creation_flags,
-        )
-        process = self.mirror_process
-
-        def reader() -> None:
-            failure: str | None = None
-            try:
-                assert process.stdout is not None
-                while not self.mirror_closing and process.poll() is None:
-                    header = self._read_exact(process.stdout, 4)
-                    if len(header) != 4:
-                        break
-                    size = struct.unpack(">I", header)[0]
-                    if size == 0:
-                        error_size_data = self._read_exact(process.stdout, 4)
-                        if len(error_size_data) != 4:
-                            failure = "Android 镜像启动失败。"
-                            break
-                        error_size = struct.unpack(">I", error_size_data)[0]
-                        failure = self._read_exact(process.stdout, error_size).decode(
-                            "utf-8", "replace"
-                        )
-                        break
-                    if size < 16 or size > 64 * 1024 * 1024:
-                        failure = "Android 镜像返回了无效画面数据。"
-                        break
-                    frame_info = self._read_exact(process.stdout, 16)
-                    if len(frame_info) != 16:
-                        break
-                    (
-                        source_width,
-                        source_height,
-                        frame_width,
-                        frame_height,
-                    ) = struct.unpack(">IIII", frame_info)
-                    payload_size = size - 16
-                    if (
-                        not 0 < source_width <= 8192
-                        or not 0 < source_height <= 8192
-                        or not 0 < frame_width <= 4096
-                        or not 0 < frame_height <= 4096
-                        or payload_size != frame_width * frame_height * 3
-                    ):
-                        failure = "Android 镜像返回了无效画面尺寸。"
-                        break
-                    payload = self._read_exact(process.stdout, payload_size)
-                    if len(payload) != payload_size:
-                        break
-                    frame = Image.frombytes(
-                        "RGB",
-                        (frame_width, frame_height),
-                        payload,
-                    )
-                    frame.info["mirror_control_size"] = (
-                        source_width,
-                        source_height,
-                    )
-                    if frame_callback:
-                        frame_callback(frame)
-            except Exception as exc:
-                failure = str(exc)
-            finally:
-                unexpected = not self.mirror_closing
-                if self.mirror_process is process:
-                    self.mirror_process = None
-                if unexpected and error_callback:
-                    error_callback(failure or "Android 镜像连接已断开。")
-
-        self.mirror_reader_thread = threading.Thread(
-            target=reader,
-            daemon=True,
-            name="android-mirror-reader",
-        )
-        self.mirror_reader_thread.start()
-        return True
-
-    def send_mirror_command(self, command: dict) -> None:
-        process = self.mirror_process
-        if process is None or process.poll() is not None or process.stdin is None:
-            return
-        try:
-            process.stdin.write((json.dumps(command, separators=(",", ":")) + "\n").encode("utf-8"))
-            process.stdin.flush()
-        except (BrokenPipeError, OSError):
-            pass
 
     def capture_screen(self) -> Image.Image:
         device = self._authorized_device()
@@ -1813,43 +1587,12 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
             except subprocess.TimeoutExpired:
                 pass
 
-    def close_mirror(self) -> None:
-        self.mirror_closing = True
-        process = self.mirror_process
-        self.mirror_process = None
-        reader_thread = self.mirror_reader_thread
-        self.mirror_reader_thread = None
-        if process is not None:
-            if process.stdin is not None:
-                try:
-                    process.stdin.close()
-                except OSError:
-                    pass
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    try:
-                        process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        pass
-        if (
-            reader_thread is not None
-            and reader_thread is not threading.current_thread()
-            and reader_thread.is_alive()
-        ):
-            reader_thread.join(timeout=2)
-
     def close(self) -> None:
         self._stop_apk_install()
-        self.close_mirror()
         self._prune_caches()
 
     def reset_device_state(self) -> None:
         self._stop_apk_install()
-        self.close_mirror()
         self.records.clear()
         self.thumbnail_attempted_ids.clear()
         self.device_identity = self.target_serial
@@ -1962,7 +1705,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
     """Read HarmonyOS media through the official HDC/Media Library tools.
 
     Device discovery and every remote operation below use HDC. Only the common
-    bounded disk-cache abstraction is shared with Android; ADB/scrcpy methods
+    bounded disk-cache abstraction is shared with Android; ADB methods
     are not part of this provider's type or capability surface.
     """
 
@@ -2973,25 +2716,6 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         )
         return loaded
 
-    def supports_mirroring(self) -> bool:
-        return False
-
-    def mirror_running(self) -> bool:
-        return False
-
-    def launch_mirror(
-        self,
-        frame_callback: Callable[[Image.Image], None] | None = None,
-        error_callback: Callable[[str], None] | None = None,
-    ) -> bool:
-        raise RuntimeError("鸿蒙适配当前只读取媒体，不支持投屏。")
-
-    def send_mirror_command(self, command: dict) -> None:
-        raise RuntimeError("鸿蒙适配当前只读取媒体，不支持镜像控制。")
-
-    def close_mirror(self) -> None:
-        pass
-
     def close(self) -> None:
         self._prune_caches()
 
@@ -3071,7 +2795,7 @@ class AutoMediaProvider(MediaProvider):
 
             # Clear the cached Android descriptor before each discovery pass.
             # Providers found below receive the fresh descriptor; a missing
-            # device therefore cannot keep stale mirror/APK capabilities.
+            # device therefore cannot keep stale screenshot/APK capabilities.
             for provider in self.providers.values():
                 if isinstance(provider, AndroidMediaProvider):
                     provider.connection_state = "unknown"
@@ -3249,28 +2973,11 @@ class AutoMediaProvider(MediaProvider):
             return 0, []
         return self._provider_for_item(items[0]).download(items, destination)
 
-    def supports_mirroring(self) -> bool:
-        return isinstance(self.active, AndroidMediaProvider) and self.active.supports_mirroring()
-
-    def mirror_running(self) -> bool:
-        return isinstance(self.active, AndroidMediaProvider) and self.active.mirror_running()
-
-    def launch_mirror(
-        self,
-        frame_callback: Callable[[Image.Image], None] | None = None,
-        error_callback: Callable[[str], None] | None = None,
-    ) -> bool:
-        if not isinstance(self.active, AndroidMediaProvider):
-            raise RuntimeError("请先连接 Android 手机。")
-        return self.active.launch_mirror(frame_callback, error_callback)
-
-    def send_mirror_command(self, command: dict) -> None:
-        if isinstance(self.active, AndroidMediaProvider):
-            self.active.send_mirror_command(command)
-
-    def close_mirror(self) -> None:
-        if isinstance(self.active, AndroidMediaProvider):
-            self.active.close_mirror()
+    def supports_screen_capture(self) -> bool:
+        return (
+            isinstance(self.active, AndroidMediaProvider)
+            and self.active.supports_screen_capture()
+        )
 
     def reset_device_state(self) -> None:
         if self.active is not None:
@@ -5007,8 +4714,10 @@ class IPhoneMediaApp:
         self.filtered_items: list[MediaItem] = []
         self.selected_id: str | None = None
         self.cards: list[MediaCard] = []
-        self.filter_kind = "all"
         self.layout_job: str | None = None
+        self.scroll_update_job: str | None = None
+        self.pending_scroll_fraction: float | None = None
+        self.pending_scroll_pixels = 0.0
         self.thumbnail_job: str | None = None
         self.thumbnail_loading = False
         self.thumbnail_ready_ids: set[str] = set()
@@ -5030,6 +4739,11 @@ class IPhoneMediaApp:
         self.loading = False
         self.copying = False
         self.device_message_var = tk.StringVar(master=root, value="")
+        self.message_down_at_end_armed = False
+        self.message_text_trace = self.device_message_var.trace_add(
+            "write",
+            self._on_message_text_changed,
+        )
         self.message_request_running = False
         self.message_request_target_key: str | None = None
         self.installing_apk = False
@@ -5040,29 +4754,7 @@ class IPhoneMediaApp:
         self.toast_job: str | None = None
         self.toast_label: tk.Label | None = None
         self.app_icon_photo: ImageTk.PhotoImage | None = None
-        self.mirror_button_visible = False
-        self.mirror_view_active = False
-        self.mirror_source_image: Image.Image | None = None
-        self.mirror_photo: ImageTk.PhotoImage | None = None
-        self.mirror_canvas_image_id: int | None = None
-        self.mirror_control_size: tuple[int, int] | None = None
-        self.mirror_requested_size: tuple[int, int] | None = None
-        self.mirror_pending_frame: Image.Image | None = None
-        self.mirror_frame_lock = threading.Lock()
-        self.mirror_render_scheduled = False
-        self.mirror_last_scheduled_at = 0.0
-        self.mirror_fps_window_started_at = time.monotonic()
-        self.mirror_rendered_frames = 0
-        self.mirror_measured_fps = 0.0
-        self.mirror_rect = (0, 0, 0, 0)
-        self.mirror_drag_start: tuple[int, int, float] | None = None
-        self.mirror_wheel_delta = 0.0
-        self.mirror_wheel_job: str | None = None
-        self.mirror_panel_width = 420
-        self.mirror_aspect: float | None = None
-        self.window_geometry_before_mirror: str | None = None
-        self.window_state_before_mirror: str | None = None
-        self.window_size_before_mirror: tuple[int, int] | None = None
+        self.header_icon_photo: ImageTk.PhotoImage | None = None
         self.empty_message = "请通过 USB 连接并解锁手机，程序会在 3 秒内自动读取。"
 
         root.title(f"{APP_NAME} · {APP_VERSION}")
@@ -5088,6 +4780,7 @@ class IPhoneMediaApp:
             "<Right>",
             lambda event: self._handle_card_selection_key(event, 1),
         )
+        self.root.bind("<Up>", self._handle_media_focus_up)
         self.ui_queue_job = self.root.after(16, self._drain_ui_callbacks)
         if auto_refresh:
             self.device_poll_job = self.root.after(150, self._poll_device)
@@ -5111,6 +4804,39 @@ class IPhoneMediaApp:
             with Image.open(icon_path) as source:
                 icon_image = source.convert("RGBA")
             try:
+                alpha_bounds = icon_image.getchannel("A").getbbox()
+                header_source = icon_image.crop(alpha_bounds) if alpha_bounds else icon_image.copy()
+                try:
+                    header_source.thumbnail(
+                        (HEADER_ICON_CONTENT_SIZE, HEADER_ICON_CONTENT_SIZE),
+                        Image.Resampling.LANCZOS,
+                    )
+                    header_canvas = Image.new(
+                        "RGB",
+                        (HEADER_ICON_SIZE, HEADER_ICON_SIZE),
+                        (255, 255, 255),
+                    )
+                    try:
+                        offset = (
+                            (HEADER_ICON_SIZE - header_source.width) // 2,
+                            (HEADER_ICON_SIZE - header_source.height) // 2,
+                        )
+                        header_canvas.paste(header_source, offset, header_source)
+                        sharpened_header = header_canvas.filter(
+                            ImageFilter.UnsharpMask(radius=0.6, percent=160, threshold=2)
+                        )
+                        try:
+                            self.header_icon_photo = ImageTk.PhotoImage(
+                                sharpened_header,
+                                master=self.root,
+                            )
+                        finally:
+                            sharpened_header.close()
+                    finally:
+                        header_canvas.close()
+                finally:
+                    header_source.close()
+
                 icon_image.thumbnail((256, 256), Image.Resampling.LANCZOS)
                 self.app_icon_photo = ImageTk.PhotoImage(
                     icon_image,
@@ -5121,6 +4847,7 @@ class IPhoneMediaApp:
             self.root.iconphoto(True, self.app_icon_photo)
         except (OSError, RuntimeError, tk.TclError, ValueError) as exc:
             self.app_icon_photo = None
+            self.header_icon_photo = None
             print(f"无法加载项目图标：{exc}", file=sys.stderr)
 
     def _post_to_ui(self, callback: Callable[[], None]) -> bool:
@@ -5136,15 +4863,7 @@ class IPhoneMediaApp:
             if preview is not None and not preview.closed
             else None
         )
-        mirror_source = self.mirror_source_image
         child_pids: dict[str, int] = {}
-
-        provider_with_mirror = getattr(self.provider, "active", self.provider)
-        if provider_with_mirror is None:
-            provider_with_mirror = self.provider
-        mirror_process = getattr(provider_with_mirror, "mirror_process", None)
-        if mirror_process is not None and mirror_process.poll() is None:
-            child_pids["mirror"] = mirror_process.pid
         audio_process = preview.audio_process if preview is not None else None
         if audio_process is not None and audio_process.poll() is None:
             child_pids["audio"] = audio_process.pid
@@ -5192,11 +4911,6 @@ class IPhoneMediaApp:
                 if preview is not None and not preview.closed
                 else False
             ),
-            "mirror_active": self.mirror_view_active,
-            "mirror_dimensions": mirror_source.size if mirror_source is not None else None,
-            "mirror_control_dimensions": self.mirror_control_size,
-            "mirror_requested_dimensions": self.mirror_requested_size,
-            "mirror_render_fps": round(self.mirror_measured_fps, 1),
             "thread_count": len(threading.enumerate()),
             "child_pids": child_pids,
         }
@@ -5238,6 +4952,90 @@ class IPhoneMediaApp:
             style.theme_use("clam")
         style.configure("Vertical.TScrollbar", background="#CDD5DF", troughcolor=BG, bordercolor=BG, arrowcolor=MUTED)
         style.configure("TProgressbar", background=PRIMARY, troughcolor="#E5E7EB", borderwidth=0)
+        style.layout(
+            "Media.Vertical.TScrollbar",
+            [
+                (
+                    "Vertical.Scrollbar.trough",
+                    {
+                        "sticky": "ns",
+                        "children": [
+                            (
+                                "Vertical.Scrollbar.thumb",
+                                {"expand": "1", "sticky": "nswe"},
+                            ),
+                        ],
+                    },
+                ),
+            ],
+        )
+        style.configure(
+            "Media.Vertical.TScrollbar",
+            width=10,
+            background="#CBD5E1",
+            troughcolor=BG,
+            bordercolor=BG,
+            lightcolor="#CBD5E1",
+            darkcolor="#CBD5E1",
+            relief="flat",
+            borderwidth=0,
+        )
+        style.map(
+            "Media.Vertical.TScrollbar",
+            background=[("pressed", "#64748B"), ("active", "#94A3B8")],
+            lightcolor=[("pressed", "#64748B"), ("active", "#94A3B8")],
+            darkcolor=[("pressed", "#64748B"), ("active", "#94A3B8")],
+        )
+        style.layout(
+            "Message.TButton",
+            [
+                (
+                    "Button.border",
+                    {
+                        "sticky": "nswe",
+                        "border": "1",
+                        "children": [
+                            (
+                                "Button.padding",
+                                {
+                                    "sticky": "nswe",
+                                    "children": [
+                                        ("Button.label", {"sticky": "nswe"}),
+                                    ],
+                                },
+                            ),
+                        ],
+                    },
+                ),
+            ],
+        )
+        style.configure(
+            "Message.TButton",
+            background=PANEL,
+            foreground=TEXT,
+            bordercolor="#D1D5DB",
+            lightcolor="#D1D5DB",
+            darkcolor="#D1D5DB",
+            relief="flat",
+            borderwidth=1,
+            padding=(12, 5),
+            anchor="center",
+            font=ui_font(9, "bold"),
+        )
+        style.map(
+            "Message.TButton",
+            background=[
+                ("disabled", "#F9FAFB"),
+                ("pressed", "#EEF2F7"),
+                ("active", "#F8FAFC"),
+            ],
+            foreground=[("disabled", SUBTLE), ("!disabled", TEXT)],
+            bordercolor=[
+                ("disabled", BORDER),
+                ("pressed", "#BFC7D1"),
+                ("active", "#CBD5E1"),
+            ],
+        )
 
     def _build_layout(self) -> None:
         self._build_topbar()
@@ -5253,7 +5051,6 @@ class IPhoneMediaApp:
         self.main = tk.Frame(self.body, bg=BG)
         self.main.pack(side="left", fill="both", expand=True)
         self._build_main()
-        self._build_mirror_panel()
 
         self.status = tk.Label(
             self.root,
@@ -5273,17 +5070,27 @@ class IPhoneMediaApp:
         top.pack(fill="x")
         top.pack_propagate(False)
 
-        logo = tk.Canvas(top, bg=PANEL, width=38, height=38, highlightthickness=0)
-        logo.pack(side="left", padx=(18, 10))
-        logo.create_round_rectangle = lambda x1, y1, x2, y2, radius, **kwargs: logo.create_polygon(
-            x1 + radius, y1, x2 - radius, y1, x2, y1 + radius, x2, y2 - radius,
-            x2 - radius, y2, x1 + radius, y2, x1, y2 - radius, x1, y1 + radius,
-            smooth=True, **kwargs
-        )
-        logo.create_round_rectangle(2, 2, 36, 36, 9, fill=PRIMARY, outline="")
-        logo.create_rectangle(12, 8, 26, 30, fill="white", outline="")
-        logo.create_rectangle(14, 11, 24, 26, fill=PRIMARY_SOFT, outline="")
-        logo.create_oval(17, 27, 21, 31, fill=PRIMARY, outline="")
+        if self.header_icon_photo is not None:
+            logo = tk.Label(
+                top,
+                image=self.header_icon_photo,
+                bg=PANEL,
+                borderwidth=0,
+                highlightthickness=0,
+            )
+            logo.pack(side="left", padx=(6, 0))
+        else:
+            logo = tk.Canvas(top, bg=PANEL, width=38, height=38, highlightthickness=0)
+            logo.pack(side="left", padx=(18, 10))
+            logo.create_round_rectangle = lambda x1, y1, x2, y2, radius, **kwargs: logo.create_polygon(
+                x1 + radius, y1, x2 - radius, y1, x2, y1 + radius, x2, y2 - radius,
+                x2 - radius, y2, x1 + radius, y2, x1, y2 - radius, x1, y1 + radius,
+                smooth=True, **kwargs
+            )
+            logo.create_round_rectangle(2, 2, 36, 36, 9, fill=PRIMARY, outline="")
+            logo.create_rectangle(12, 8, 26, 30, fill="white", outline="")
+            logo.create_rectangle(14, 11, 24, 26, fill=PRIMARY_SOFT, outline="")
+            logo.create_oval(17, 27, 21, 31, fill=PRIMARY, outline="")
 
         title_box = tk.Frame(top, bg=PANEL)
         title_box.pack(side="left", pady=9)
@@ -5292,13 +5099,6 @@ class IPhoneMediaApp:
 
         badge = tk.Label(top, text="USB 真机 · iPhone / Android / HarmonyOS", bg="#ECFDF5", fg="#047857", font=ui_font(9, "bold"), padx=10, pady=4)
         badge.pack(side="left", padx=14)
-
-        self.mirror_button = self._button(
-            top,
-            "打开安卓镜像",
-            self.open_android_mirror,
-            width=112,
-        )
 
     def _build_sidebar(self) -> None:
         self.device_section_label = tk.Label(
@@ -5352,37 +5152,6 @@ class IPhoneMediaApp:
 
         self.device_switch_frame = tk.Frame(self.device_list_frame, bg=PANEL)
 
-        self.media_section_label = tk.Label(
-            self.sidebar,
-            text="媒体",
-            bg=PANEL,
-            fg=SUBTLE,
-            font=ui_font(9, "bold"),
-            anchor="w",
-        )
-        self.media_section_label.pack(fill="x", padx=18, pady=(24, 6))
-        self.nav_buttons: dict[str, tk.Label] = {}
-        for key, label in (("all", "▣   最近项目"), ("image", "▧   照片"), ("video", "▶   视频")):
-            button = tk.Label(
-                self.sidebar,
-                text=label,
-                bg=PANEL,
-                fg=TEXT,
-                anchor="w",
-                padx=18,
-                font=ui_font(10, "bold" if key == "all" else "normal"),
-            )
-            button.pack(fill="x", padx=4, ipady=9)
-            button.bind("<Button-1>", lambda _event, value=key: self.set_filter(value))
-            self.nav_buttons[key] = button
-
-        note = (
-            "支持通过 USB 连接真实 iPhone、Android 或鸿蒙设备。\n"
-            "分别使用 AFC/DCIM 与 ADB/MediaStore，\n"
-            "媒体文件不会上传到网络。"
-        )
-        tk.Label(self.sidebar, text=note, bg=PANEL, fg=SUBTLE, font=ui_font(8), justify="left", anchor="w", wraplength=200).pack(side="bottom", fill="x", padx=18, pady=18)
-
     def _build_main(self) -> None:
         message_panel = tk.Frame(
             self.main,
@@ -5398,28 +5167,16 @@ class IPhoneMediaApp:
             fg=TEXT,
             font=ui_font(9, "bold"),
         ).pack(side="left", padx=(12, 8), pady=10)
-        self.message_send_button = self._button(
+        self.message_send_button = self._message_button(
             message_panel,
             "发送",
             self.send_device_message,
-            width=62,
-        )
-        self.message_send_button.configure(
-            takefocus=False,
-            highlightcolor=BORDER,
-            activebackground="#F3F4F6",
-            activeforeground=TEXT,
         )
         self.message_send_button.pack(side="right", padx=(6, 10), pady=7)
-        self.message_fetch_button = self._button(
+        self.message_fetch_button = self._message_button(
             message_panel,
             "获取",
             self.fetch_device_message,
-            width=62,
-        )
-        self.message_fetch_button.configure(
-            takefocus=False,
-            highlightcolor=BORDER,
         )
         self.message_fetch_button.pack(side="right", padx=(6, 0), pady=7)
         self.message_entry = tk.Entry(
@@ -5446,6 +5203,18 @@ class IPhoneMediaApp:
         )
         self.message_entry.bind("<Return>", self.send_device_message)
         self.message_entry.bind("<Up>", self._move_message_cursor_to_start)
+        self.message_entry.bind("<Down>", self._move_message_cursor_to_end_or_media)
+        self.message_entry.bind("<FocusIn>", self._on_message_entry_focus)
+        self.message_entry.bind(
+            "<Button-1>",
+            self._reset_message_down_navigation,
+            add="+",
+        )
+        self.message_entry.bind(
+            "<KeyPress>",
+            self._on_message_entry_keypress,
+            add="+",
+        )
 
         heading = tk.Frame(self.main, bg=BG)
         heading.pack(fill="x", padx=28, pady=(0, 14))
@@ -5472,9 +5241,15 @@ class IPhoneMediaApp:
             takefocus=True,
             yscrollincrement=FILE_SCROLL_INCREMENT,
         )
-        scrollbar = ttk.Scrollbar(grid_panel, orient="vertical", command=self._scroll_canvas)
-        self.canvas.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
+        self.media_scrollbar = ttk.Scrollbar(
+            grid_panel,
+            orient="vertical",
+            command=self._scroll_canvas,
+            style="Media.Vertical.TScrollbar",
+            takefocus=False,
+        )
+        self.canvas.configure(yscrollcommand=self.media_scrollbar.set)
+        self.media_scrollbar.pack(side="right", fill="y", padx=(8, 0))
         self.canvas.pack(side="left", fill="both", expand=True)
 
         self.grid_frame = tk.Frame(self.canvas, bg=BG)
@@ -5491,37 +5266,6 @@ class IPhoneMediaApp:
         self.empty_detail = tk.Label(self.empty_state, text=self.empty_message, bg=PANEL, fg=MUTED, font=ui_font(10))
         self.empty_detail.pack(pady=(0, 50))
 
-    def _build_mirror_panel(self) -> None:
-        self.mirror_panel = tk.Frame(
-            self.body,
-            bg="#090B0F",
-            width=self.mirror_panel_width,
-            highlightbackground="#263244",
-            highlightthickness=1,
-        )
-        self.mirror_panel.pack_propagate(False)
-        self.mirror_canvas = tk.Canvas(
-            self.mirror_panel,
-            bg="#090B0F",
-            highlightthickness=0,
-            bd=0,
-        )
-        self.mirror_canvas.pack(fill="both", expand=True)
-        self.mirror_canvas.bind("<Configure>", self._on_mirror_canvas_configure)
-        self.mirror_canvas.bind("<ButtonPress-1>", self._mirror_press)
-        self.mirror_canvas.bind("<ButtonRelease-1>", self._mirror_release)
-        self.mirror_canvas.bind("<MouseWheel>", self._on_mirror_wheel)
-        self.mirror_canvas.bind("<Button-4>", self._on_mirror_wheel)
-        self.mirror_canvas.bind("<Button-5>", self._on_mirror_wheel)
-        self.mirror_canvas.bind("<Command-v>", self.paste_clipboard_to_android)
-        self.mirror_canvas.bind("<Command-V>", self.paste_clipboard_to_android)
-        self.mirror_canvas.bind("<Control-v>", self.paste_clipboard_to_android)
-        self.mirror_canvas.bind("<Control-V>", self.paste_clipboard_to_android)
-        self.mirror_canvas.bind("<KeyPress>", self._on_mirror_key_press)
-        self.mirror_panel.bind("<MouseWheel>", self._block_mirror_wheel)
-        self.mirror_panel.bind("<Button-4>", self._block_mirror_wheel)
-        self.mirror_panel.bind("<Button-5>", self._block_mirror_wheel)
-
     def _handle_root_copy(self, event) -> str | None:
         if getattr(event, "widget", None) is self.message_entry:
             return None
@@ -5532,6 +5276,17 @@ class IPhoneMediaApp:
             return None
         return self.move_card_selection(direction)
 
+    def _handle_media_focus_up(self, event) -> str | None:
+        if getattr(event, "widget", None) is self.message_entry:
+            return None
+        if self.root.focus_get() is not self.canvas or not self.filtered_items:
+            return None
+        if self.selected_id != self.filtered_items[0].id:
+            return None
+        if self._focus_message_entry_at_end():
+            return "break"
+        return None
+
     def focus_media_grid(self) -> None:
         if self.closed or not self.canvas.winfo_exists():
             return
@@ -5541,10 +5296,58 @@ class IPhoneMediaApp:
             pass
 
     def _move_message_cursor_to_start(self, _event=None) -> str:
+        self.message_down_at_end_armed = False
         self.message_entry.selection_clear()
         self.message_entry.icursor(0)
         self.message_entry.xview_moveto(0.0)
         return "break"
+
+    def _move_message_cursor_to_end_or_media(self, _event=None) -> str:
+        self.message_entry.selection_clear()
+        end_index = self.message_entry.index(tk.END)
+        insert_index = self.message_entry.index(tk.INSERT)
+        if insert_index != end_index or not self.message_down_at_end_armed:
+            self.message_entry.icursor(tk.END)
+            self.message_entry.xview_moveto(1.0)
+            self.message_down_at_end_armed = True
+            return "break"
+        if self._focus_first_media_from_message():
+            self.message_down_at_end_armed = False
+        return "break"
+
+    def _focus_first_media_from_message(self) -> bool:
+        if not self.filtered_items or not self.cards:
+            return False
+        first_id = self.filtered_items[0].id
+        self.focus_media_grid()
+        self.set_selected(first_id, True)
+        self._scroll_card_into_view(first_id)
+        return True
+
+    def _focus_message_entry_at_end(self) -> bool:
+        if str(self.message_entry.cget("state")) != "normal":
+            return False
+        self.message_entry.focus_set()
+        self.message_entry.selection_clear()
+        self.message_entry.icursor(tk.END)
+        self.message_entry.xview_moveto(1.0)
+        self.message_down_at_end_armed = False
+        return True
+
+    def _on_message_entry_focus(self, _event=None) -> None:
+        self.message_down_at_end_armed = False
+        if self.selected_id is not None:
+            self.clear_selection()
+
+    def _reset_message_down_navigation(self, _event=None) -> None:
+        self.message_down_at_end_armed = False
+
+    def _on_message_entry_keypress(self, event) -> None:
+        if getattr(event, "keysym", "") != "Down":
+            self.message_down_at_end_armed = False
+
+    def _on_message_text_changed(self, *_args) -> None:
+        self.message_down_at_end_armed = False
 
     def _current_message_target(self) -> tuple[str, str, str] | None:
         device_key = self.current_device_key
@@ -5879,34 +5682,20 @@ class IPhoneMediaApp:
         self.set_status(f"APK 已安装到 {target_device_name}")
         self._show_toast(f"APK 已安装到 {target_device_name}")
 
-    def _button(
+    def _message_button(
         self,
         master: tk.Misc,
         text: str,
         command,
-        *,
-        primary: bool = False,
-        width: int = 90,
-    ) -> tk.Button:
-        bg = PRIMARY if primary else PANEL
-        fg = "white" if primary else TEXT
-        active_bg = PRIMARY_DARK if primary else PRIMARY_SOFT
-        return tk.Button(
+    ) -> ttk.Button:
+        return ttk.Button(
             master,
             text=text,
             command=command,
-            bg=bg,
-            fg=fg,
-            activebackground=active_bg,
-            activeforeground="white" if primary else PRIMARY,
-            relief="flat",
-            bd=0,
-            highlightbackground=PRIMARY if primary else BORDER,
-            highlightthickness=1,
-            font=ui_font(9, "bold"),
-            width=max(1, width // 10),
-            padx=8,
-            pady=8,
+            style="Message.TButton",
+            takefocus=False,
+            width=6,
+            cursor="pointinghand",
         )
 
     def _render_device_selector(self) -> None:
@@ -5965,7 +5754,6 @@ class IPhoneMediaApp:
         self.device_view_states[self.current_device_key] = DeviceViewState(
             items=list(self.items),
             selected_id=self.selected_id,
-            filter_kind=self.filter_kind,
             scroll_position=scroll_position,
             message_text=self.device_message_var.get(),
             thumbnail_ready_ids=set(self.thumbnail_ready_ids),
@@ -5976,8 +5764,6 @@ class IPhoneMediaApp:
     def select_connected_device(self, device_key: str) -> None:
         if device_key == self.current_device_key:
             return
-        if self.mirror_view_active or self.provider.mirror_running():
-            self.close_android_mirror()
         if not self.provider.select_device(device_key):
             self._show_toast("设备已断开，请重新连接")
             return
@@ -5993,10 +5779,13 @@ class IPhoneMediaApp:
             if not self.preview_window.closed:
                 self.preview_window.close()
             self.preview_window = None
-        if self.mirror_view_active or self.provider.mirror_running():
-            self.close_android_mirror()
 
-        for attribute in ("layout_job", "thumbnail_job", "recent_image_cache_job"):
+        for attribute in (
+            "layout_job",
+            "scroll_update_job",
+            "thumbnail_job",
+            "recent_image_cache_job",
+        ):
             job = getattr(self, attribute)
             if job:
                 try:
@@ -6004,6 +5793,8 @@ class IPhoneMediaApp:
                 except (tk.TclError, RuntimeError):
                     pass
                 setattr(self, attribute, None)
+        self.pending_scroll_fraction = None
+        self.pending_scroll_pixels = 0.0
         self.recent_image_cache_queue.clear()
         self.device_generation += 1
         self.loading = False
@@ -6017,7 +5808,6 @@ class IPhoneMediaApp:
         if state is None:
             self.items = []
             self.selected_id = None
-            self.filter_kind = "all"
             self.device_message_var.set("")
             self.thumbnail_ready_ids.clear()
             self.thumbnail_failed_ids.clear()
@@ -6026,27 +5816,18 @@ class IPhoneMediaApp:
         else:
             self.items = list(state.items)
             self.selected_id = state.selected_id
-            self.filter_kind = state.filter_kind
             self.device_message_var.set(state.message_text)
             self.thumbnail_ready_ids = set(state.thumbnail_ready_ids)
             self.thumbnail_failed_ids = set(state.thumbnail_failed_ids)
             self.thumbnail_retry_after = dict(state.thumbnail_retry_after)
             scroll_position = state.scroll_position
 
-        titles = {"all": "最近项目", "image": "最近照片", "video": "最近视频"}
-        self.heading_title.configure(text=titles[self.filter_kind])
-        for key, button in self.nav_buttons.items():
-            active = key == self.filter_kind
-            button.configure(
-                bg=PRIMARY_SOFT if active else PANEL,
-                fg=PRIMARY if active else TEXT,
-                font=ui_font(10, "bold" if active else "normal"),
-            )
         self.device_name.configure(text=self.provider.name)
         self.device_detail.configure(text=self.provider.detail)
-        self.apply_filters()
+        self._refresh_visible_items()
         self.canvas.yview_moveto(scroll_position)
-        self._update_mirror_button()
+        self._update_message_controls()
+        self._update_apk_drop_hint()
         self.device_selector_signature = None
         self._render_device_selector()
         self._log_memory_event(
@@ -6108,7 +5889,8 @@ class IPhoneMediaApp:
             self.device_detection_misses = 0
             self.device_last_seen_at = now
             self.last_device_connected = True
-            self._update_mirror_button()
+            self._update_message_controls()
+            self._update_apk_drop_hint()
             if previous is not True:
                 self.device_generation += 1
                 self._log_memory_event("device_connected")
@@ -6118,11 +5900,6 @@ class IPhoneMediaApp:
                     missed_polls=recovered_misses,
                 )
             refresh_interval = self.provider.media_refresh_interval_seconds()
-            if self.mirror_view_active:
-                refresh_interval = max(
-                    refresh_interval,
-                    MIRROR_MEDIA_REFRESH_INTERVAL_SECONDS,
-                )
             media_refresh_due = (
                 self.last_media_refresh_started_at is None
                 or now - self.last_media_refresh_started_at >= refresh_interval
@@ -6134,7 +5911,6 @@ class IPhoneMediaApp:
                 self.items
                 or self.cards
                 or self.preview_window is not None
-                or self.mirror_view_active
             )
             if previous is True:
                 self.device_detection_misses += 1
@@ -6155,7 +5931,8 @@ class IPhoneMediaApp:
                 else:
                     self.last_device_connected = False
                     self.device_detection_misses = 0
-                    self._update_mirror_button()
+                    self._update_message_controls()
+                    self._update_apk_drop_hint()
                     self._log_memory_event(
                         "device_disconnect_confirmed",
                         seconds_since_last_seen=round(missing_seconds, 1),
@@ -6164,7 +5941,8 @@ class IPhoneMediaApp:
             else:
                 self.last_device_connected = False
                 self.device_detection_misses = 0
-                self._update_mirror_button()
+                self._update_message_controls()
+                self._update_apk_drop_hint()
                 if previous is not False or has_device_state:
                     self._handle_device_disconnected()
         if not self.closed:
@@ -6185,13 +5963,17 @@ class IPhoneMediaApp:
             preview_open=(
                 self.preview_window is not None and not self.preview_window.closed
             ),
-            mirror_active=self.mirror_view_active,
         )
         self.device_generation += 1
         self.loading = False
         self.thumbnail_loading = False
 
-        for attribute in ("layout_job", "thumbnail_job", "recent_image_cache_job"):
+        for attribute in (
+            "layout_job",
+            "scroll_update_job",
+            "thumbnail_job",
+            "recent_image_cache_job",
+        ):
             job = getattr(self, attribute)
             if job:
                 try:
@@ -6199,14 +5981,14 @@ class IPhoneMediaApp:
                 except (tk.TclError, RuntimeError):
                     pass
                 setattr(self, attribute, None)
+        self.pending_scroll_fraction = None
+        self.pending_scroll_pixels = 0.0
         self.recent_image_cache_queue.clear()
 
         if self.preview_window is not None:
             if not self.preview_window.closed:
                 self.preview_window.close()
             self.preview_window = None
-        if self.mirror_view_active or self.provider.mirror_running():
-            self.close_android_mirror()
 
         self.provider.reset_device_state()
         if disconnected_key:
@@ -6228,7 +6010,8 @@ class IPhoneMediaApp:
         self.device_status.configure(text="等待手机连接", fg=MUTED)
         self.heading_meta.configure(text="未连接设备 · 媒体仅在电脑本地处理")
         self._update_message_controls()
-        self.apply_filters()
+        self._update_apk_drop_hint()
+        self._refresh_visible_items()
         self._render_device_selector()
         self.set_status("未检测到通过 USB 连接的 iPhone、Android 或鸿蒙设备")
 
@@ -6323,7 +6106,8 @@ class IPhoneMediaApp:
             self.selected_id = None
         self.device_name.configure(text=self.provider.name)
         self.device_detail.configure(text=self.provider.detail)
-        self._update_mirror_button()
+        self._update_message_controls()
+        self._update_apk_drop_hint()
         if error:
             self.empty_message = error
             self.empty_title.configure(text="无法读取手机")
@@ -6336,509 +6120,23 @@ class IPhoneMediaApp:
             self.empty_detail.configure(text=self.empty_message)
             self.device_status.configure(text=f"已读取 {len(items)} 个最近项目", fg=SUCCESS)
             self.set_status(f"已从真实手机读取 {len(items)} 个媒体项目")
-        self.apply_filters()
+        self._refresh_visible_items()
         self._save_current_device_view()
         self._schedule_recent_image_cache()
 
-    def _update_mirror_button(self) -> None:
-        supported = self.provider.supports_mirroring()
-        if not supported and self.mirror_view_active:
-            self.close_android_mirror()
-        if supported and not self.mirror_button_visible:
-            self.mirror_button.pack(side="right", padx=(8, 18), pady=14)
-            self.mirror_button_visible = True
-        elif not supported and self.mirror_button_visible:
-            self.mirror_button.pack_forget()
-            self.mirror_button_visible = False
-        if supported:
-            self.mirror_button.configure(
-                text="关闭安卓镜像" if self.mirror_view_active else "打开安卓镜像"
-            )
-        self._update_message_controls()
-        self._update_apk_drop_hint()
-
-    def open_android_mirror(self) -> None:
-        if self.mirror_view_active:
-            self.close_android_mirror()
-            return
-        self._expand_window_for_mirror()
-        self._log_memory_event("mirror_open_requested")
-        self.mirror_view_active = True
-        self.mirror_source_image = None
-        self.mirror_photo = None
-        self.mirror_canvas_image_id = None
-        self.mirror_control_size = None
-        self.mirror_requested_size = None
-        self.mirror_fps_window_started_at = time.monotonic()
-        self.mirror_rendered_frames = 0
-        self.mirror_measured_fps = 0.0
-        self.mirror_panel.pack(
-            side="right",
-            fill="y",
-            before=self.main,
+    def _refresh_visible_items(self) -> None:
+        self.filtered_items = sorted(
+            self.items,
+            key=lambda item: item.created_at,
+            reverse=True,
         )
-        self.mirror_canvas.delete("all")
-        self.mirror_canvas.create_text(
-            max(1, self.mirror_canvas.winfo_width()) / 2,
-            max(1, self.mirror_canvas.winfo_height()) / 2,
-            text="正在连接 Android 镜像…",
-            fill="#CBD5E1",
-            font=ui_font(11),
-            tags=("mirror_loading",),
-        )
-        self._update_mirror_button()
-        try:
-            started = self.provider.launch_mirror(
-                self._queue_mirror_frame,
-                self._queue_mirror_error,
-            )
-        except Exception as exc:
-            self.close_android_mirror()
-            messagebox.showerror("无法打开镜像", str(exc), parent=self.root)
-            return
-        if started:
-            self.root.after_idle(self._send_mirror_render_size)
-            self._show_toast("正在打开 Android 镜像…", duration=1800)
-            self.set_status("正在启动应用内 Android 镜像…")
-        else:
-            self.set_status("Android 镜像已经运行")
-
-    def _expand_window_for_mirror(self) -> None:
-        self.root.update_idletasks()
-        self.window_geometry_before_mirror = self.root.geometry()
-        self.window_state_before_mirror = self.root.state()
-        current_width = max(1, self.root.winfo_width())
-        current_height = max(1, self.root.winfo_height())
-        self.window_size_before_mirror = (current_width, current_height)
-        if self.window_state_before_mirror != "normal":
-            return
-
-        screen_width = self.root.winfo_screenwidth()
-        screen_height = self.root.winfo_screenheight()
-        margin = 16
-        target_height = min(
-            max(current_height, 1040),
-            max(current_height, screen_height - margin * 2),
-        )
-        estimated_body_height = max(
-            1,
-            self.body.winfo_height() + target_height - current_height - 2,
-        )
-        self.mirror_panel_width = max(
-            240,
-            round(estimated_body_height * 1200 / 2670) + 2,
-        )
-        self.mirror_panel.configure(width=self.mirror_panel_width)
-        target_width = min(
-            current_width + self.mirror_panel_width,
-            max(current_width, screen_width - margin * 2),
-        )
-        left = min(
-            max(margin, self.root.winfo_x()),
-            max(margin, screen_width - target_width - margin),
-        )
-        top = min(
-            max(margin, self.root.winfo_y()),
-            max(margin, screen_height - target_height - margin),
-        )
-        self.root.geometry(
-            f"{target_width}x{target_height}+{left}+{top}"
-        )
-
-    def _fit_mirror_panel_to_frame(self, frame: Image.Image) -> None:
-        source_width, source_height = frame.size
-        if source_width <= 0 or source_height <= 0:
-            return
-        aspect = source_width / source_height
-        if self.mirror_aspect is not None and abs(self.mirror_aspect - aspect) < 0.01:
-            return
-        self.mirror_aspect = aspect
-        self.root.update_idletasks()
-        desired_width = max(
-            240,
-            round(max(1, self.body.winfo_height() - 2) * aspect) + 2,
-        )
-        base_size = self.window_size_before_mirror
-        if self.window_state_before_mirror == "normal" and base_size:
-            base_width, _base_height = base_size
-            margin = 16
-            maximum_width = max(base_width, self.root.winfo_screenwidth() - margin * 2)
-            target_width = min(base_width + desired_width, maximum_width)
-            desired_width = max(240, target_width - base_width)
-            left = min(
-                max(margin, self.root.winfo_x()),
-                max(margin, self.root.winfo_screenwidth() - target_width - margin),
-            )
-            self.root.geometry(
-                f"{target_width}x{self.root.winfo_height()}+{left}+{self.root.winfo_y()}"
-            )
-        self.mirror_panel_width = desired_width
-        self.mirror_panel.configure(width=desired_width)
-        self.root.update_idletasks()
-
-    def close_android_mirror(self) -> None:
-        if not self.mirror_view_active and not self.provider.mirror_running():
-            return
-        self._log_memory_event("mirror_close_requested")
-        self.mirror_view_active = False
-        self.provider.close_mirror()
-        self.mirror_panel.pack_forget()
-        self.mirror_canvas.delete("all")
-        with self.mirror_frame_lock:
-            self.mirror_pending_frame = None
-            self.mirror_render_scheduled = False
-            self.mirror_last_scheduled_at = 0.0
-        self.mirror_source_image = None
-        self.mirror_photo = None
-        self.mirror_canvas_image_id = None
-        self.mirror_control_size = None
-        self.mirror_requested_size = None
-        self.mirror_rendered_frames = 0
-        self.mirror_measured_fps = 0.0
-        self.mirror_rect = (0, 0, 0, 0)
-        self.mirror_aspect = None
-        self.mirror_wheel_delta = 0.0
-        if self.mirror_wheel_job:
-            try:
-                self.root.after_cancel(self.mirror_wheel_job)
-            except (tk.TclError, RuntimeError):
-                pass
-            self.mirror_wheel_job = None
-        self._update_mirror_button()
-        if self.window_geometry_before_mirror:
-            self.root.geometry(self.window_geometry_before_mirror)
-        if self.window_state_before_mirror not in {None, "normal"}:
-            try:
-                self.root.state(self.window_state_before_mirror)
-            except tk.TclError:
-                pass
-        self.window_geometry_before_mirror = None
-        self.window_state_before_mirror = None
-        self.window_size_before_mirror = None
-        self.set_status("已关闭 Android 镜像")
-
-    def _queue_mirror_frame(self, frame: Image.Image) -> None:
-        now = time.monotonic()
-        with self.mirror_frame_lock:
-            self.mirror_pending_frame = frame
-            if self.mirror_render_scheduled:
-                return
-            if now - self.mirror_last_scheduled_at < MIRROR_RENDER_INTERVAL:
-                return
-            self.mirror_render_scheduled = True
-            self.mirror_last_scheduled_at = now
-        if not self._post_to_ui(self._display_pending_mirror_frame):
-            with self.mirror_frame_lock:
-                self.mirror_pending_frame = None
-                self.mirror_render_scheduled = False
-
-    def _display_pending_mirror_frame(self) -> None:
-        with self.mirror_frame_lock:
-            frame = self.mirror_pending_frame
-            self.mirror_pending_frame = None
-            self.mirror_render_scheduled = False
-        if not self.mirror_view_active or frame is None:
-            return
-        first_frame = self.mirror_source_image is None
-        self.mirror_source_image = frame
-        self.mirror_rendered_frames += 1
-        now = time.monotonic()
-        fps_elapsed = now - self.mirror_fps_window_started_at
-        if fps_elapsed >= 1.0:
-            self.mirror_measured_fps = self.mirror_rendered_frames / fps_elapsed
-            self.mirror_rendered_frames = 0
-            self.mirror_fps_window_started_at = now
-        control_size = frame.info.get("mirror_control_size")
-        if (
-            isinstance(control_size, tuple)
-            and len(control_size) == 2
-            and all(isinstance(value, int) and value > 0 for value in control_size)
-        ):
-            self.mirror_control_size = control_size
-        self._fit_mirror_panel_to_frame(frame)
-        self._render_mirror_frame()
-        if first_frame:
-            self.set_status("Android 镜像已连接 · 点击画面后可使用鼠标和键盘控制")
-
-    def _on_mirror_canvas_configure(self, event) -> None:
-        self._render_mirror_frame()
-        if self.mirror_view_active:
-            self._send_mirror_render_size(event.width, event.height)
-
-    def _send_mirror_render_size(
-        self,
-        width: int | None = None,
-        height: int | None = None,
-    ) -> None:
-        if not self.mirror_view_active or not self.provider.mirror_running():
-            return
-        target = (
-            max(1, int(width or self.mirror_canvas.winfo_width())),
-            max(1, int(height or self.mirror_canvas.winfo_height())),
-        )
-        if min(target) < 4 or target == self.mirror_requested_size:
-            return
-        self.mirror_requested_size = target
-        self.provider.send_mirror_command(
-            {
-                "type": "set_render_size",
-                "width": target[0],
-                "height": target[1],
-            }
-        )
-
-    def _render_mirror_frame(self) -> None:
-        if not self.mirror_view_active or self.mirror_source_image is None:
-            return
-        canvas_width = max(1, self.mirror_canvas.winfo_width())
-        canvas_height = max(1, self.mirror_canvas.winfo_height())
-        if canvas_width < 4 or canvas_height < 4:
-            return
-        source_width, source_height = self.mirror_source_image.size
-        scale = min(
-            canvas_width / max(1, source_width),
-            canvas_height / max(1, source_height),
-        )
-        target_size = (
-            max(1, round(source_width * scale)),
-            max(1, round(source_height * scale)),
-        )
-        rendered = (
-            self.mirror_source_image
-            if self.mirror_source_image.size == target_size
-            else self.mirror_source_image.resize(
-                target_size,
-                Image.Resampling.BILINEAR,
-            )
-        )
-        left = (canvas_width - rendered.width) // 2
-        top = (canvas_height - rendered.height) // 2
-        self.mirror_rect = (left, top, left + rendered.width, top + rendered.height)
-        reusable_photo = (
-            self.mirror_photo is not None
-            and self.mirror_photo.width() == rendered.width
-            and self.mirror_photo.height() == rendered.height
-        )
-        if reusable_photo:
-            self.mirror_photo.paste(rendered)
-        else:
-            self.mirror_photo = ImageTk.PhotoImage(rendered)
-        if self.mirror_canvas_image_id is None:
-            self.mirror_canvas.delete("all")
-            self.mirror_canvas_image_id = self.mirror_canvas.create_image(
-                canvas_width / 2,
-                canvas_height / 2,
-                image=self.mirror_photo,
-            )
-        else:
-            self.mirror_canvas.coords(
-                self.mirror_canvas_image_id,
-                canvas_width / 2,
-                canvas_height / 2,
-            )
-            self.mirror_canvas.itemconfigure(
-                self.mirror_canvas_image_id,
-                image=self.mirror_photo,
-            )
-
-    def _mirror_device_point(self, x: int, y: int) -> tuple[int, int] | None:
-        if self.mirror_source_image is None:
-            return None
-        left, top, right, bottom = self.mirror_rect
-        if right <= left or bottom <= top or not (left <= x <= right and top <= y <= bottom):
-            return None
-        source_width, source_height = (
-            self.mirror_control_size or self.mirror_source_image.size
-        )
-        source_x = round((x - left) / (right - left) * source_width)
-        source_y = round((y - top) / (bottom - top) * source_height)
-        return (
-            max(0, min(source_width - 1, source_x)),
-            max(0, min(source_height - 1, source_y)),
-        )
-
-    def _mirror_press(self, event) -> str:
-        self.mirror_canvas.focus_set()
-        point = self._mirror_device_point(event.x, event.y)
-        self.mirror_drag_start = (*point, time.monotonic()) if point else None
-        return "break"
-
-    def _on_mirror_key_press(self, event) -> str | None:
-        if not self.mirror_view_active or not self.provider.mirror_running():
-            return None
-        keysym = str(getattr(event, "keysym", ""))
-        if keysym in {
-            "Shift_L",
-            "Shift_R",
-            "Control_L",
-            "Control_R",
-            "Alt_L",
-            "Alt_R",
-            "Meta_L",
-            "Meta_R",
-            "Command",
-            "Caps_Lock",
-        }:
-            return "break"
-        # 保留应用层的 Command/Ctrl 快捷键，例如复制和粘贴。
-        if int(getattr(event, "state", 0)) & 0x0C:
-            return None
-        keycode = ANDROID_KEYCODES.get(keysym)
-        if keycode is not None:
-            self.provider.send_mirror_command(
-                {
-                    "type": "keycode",
-                    "keycode": keycode,
-                }
-            )
-            return "break"
-        text = str(getattr(event, "char", "") or "")
-        if text and text.isprintable():
-            direct_key = ANDROID_ASCII_KEYCODES.get(text)
-            if direct_key is not None:
-                keycode, metastate = direct_key
-                self.provider.send_mirror_command(
-                    {
-                        "type": "keycode",
-                        "keycode": keycode,
-                        "metastate": metastate,
-                    }
-                )
-            else:
-                self.provider.send_mirror_command(
-                    {
-                        "type": "input_text",
-                        "text": text,
-                    }
-                )
-        return "break"
-
-    def paste_clipboard_to_android(self, _event=None) -> str:
-        if not self.mirror_view_active or not self.provider.mirror_running():
-            self._show_toast("请先打开 Android 镜像")
-            return "break"
-        try:
-            text = self.root.clipboard_get()
-        except tk.TclError:
-            self._show_toast("剪贴板中没有可输入的文本")
-            return "break"
-        if not isinstance(text, str) or not text:
-            self._show_toast("剪贴板中没有可输入的文本")
-            return "break"
-        encoded_size = len(text.encode("utf-8"))
-        if encoded_size > MAX_ANDROID_PASTE_BYTES:
-            self._show_toast("剪贴板文本超过 256 KB，未发送", duration=2600)
-            return "break"
-        self.provider.send_mirror_command(
-            {
-                "type": "paste_text",
-                "text": text,
-            }
-        )
-        self.set_status("已将电脑剪贴板文本发送到 Android")
-        self._show_toast("剪贴板文本已输入手机")
-        return "break"
-
-    def _mirror_release(self, event) -> str:
-        if self.mirror_drag_start is None:
-            return "break"
-        end = self._mirror_device_point(event.x, event.y)
-        start_x, start_y, started_at = self.mirror_drag_start
-        self.mirror_drag_start = None
-        if end is None:
-            return "break"
-        end_x, end_y = end
-        distance = abs(end_x - start_x) + abs(end_y - start_y)
-        elapsed_ms = max(80, round((time.monotonic() - started_at) * 1000))
-        if distance < 16:
-            command = {"type": "tap", "x": end_x, "y": end_y}
-        else:
-            end_x = round(
-                start_x + (end_x - start_x) * MIRROR_SWIPE_SENSITIVITY
-            )
-            end_y = round(
-                start_y + (end_y - start_y) * MIRROR_SWIPE_SENSITIVITY
-            )
-            command = {
-                "type": "swipe",
-                "x1": start_x,
-                "y1": start_y,
-                "x2": end_x,
-                "y2": end_y,
-                "duration_ms": min(1200, elapsed_ms),
-            }
-        self.provider.send_mirror_command(command)
-        return "break"
-
-    def _on_mirror_wheel(self, event) -> str:
-        button = getattr(event, "num", None)
-        if button == 4:
-            delta = 1.0
-        elif button == 5:
-            delta = -1.0
-        else:
-            raw_delta = float(getattr(event, "delta", 0))
-            if raw_delta == 0:
-                return "break"
-            delta = raw_delta if platform.system() == "Darwin" else raw_delta / 120
-        self.mirror_wheel_delta += delta
-        if self.mirror_wheel_job is None:
-            self.mirror_wheel_job = self.root.after(35, self._flush_mirror_wheel)
-        return "break"
-
-    def _flush_mirror_wheel(self) -> None:
-        delta = self.mirror_wheel_delta
-        self.mirror_wheel_delta = 0.0
-        self.mirror_wheel_job = None
-        if not self.mirror_view_active or self.mirror_source_image is None or delta == 0:
-            return
-        source_width, source_height = (
-            self.mirror_control_size or self.mirror_source_image.size
-        )
-        distance = round(
-            min(
-                source_height * 0.38,
-                max(source_height * 0.11, abs(delta) * source_height * 0.02),
-            )
-            * MIRROR_SWIPE_SENSITIVITY
-        )
-        center_x = source_width // 2
-        start_y = source_height // 2
-        end_y = round(start_y + (distance if delta > 0 else -distance))
-        self.provider.send_mirror_command(
-            {
-                "type": "swipe",
-                "x1": center_x,
-                "y1": start_y,
-                "x2": center_x,
-                "y2": max(0, min(source_height - 1, end_y)),
-                "duration_ms": 120,
-            }
-        )
-
-    @staticmethod
-    def _block_mirror_wheel(_event) -> str:
-        return "break"
-
-    def _queue_mirror_error(self, message: str) -> None:
-        self._post_to_ui(lambda: self._finish_mirror_error(message))
-
-    def _finish_mirror_error(self, message: str) -> None:
-        if not self.mirror_view_active:
-            return
-        self.close_android_mirror()
-        messagebox.showerror("Android 镜像已断开", message, parent=self.root)
-
-    def apply_filters(self) -> None:
-        self.filtered_items = [
-            item
-            for item in self.items
-            if (self.filter_kind == "all" or item.kind == self.filter_kind)
-        ]
-        self.filtered_items.sort(key=lambda item: item.created_at, reverse=True)
         visible_ids = {item.id for item in self.filtered_items}
         if self.filtered_items and self.selected_id not in visible_ids:
-            self.selected_id = self.filtered_items[0].id
+            entry_focused = (
+                hasattr(self, "message_entry")
+                and self.root.focus_get() is self.message_entry
+            )
+            self.selected_id = None if entry_focused else self.filtered_items[0].id
         elif not self.filtered_items:
             self.selected_id = None
         self.heading_meta.configure(
@@ -6918,7 +6216,64 @@ class IPhoneMediaApp:
         self.layout_job = self.root.after(80, self._layout_cards)
 
     def _scroll_canvas(self, *arguments) -> None:
+        if len(arguments) >= 2 and arguments[0] == "moveto":
+            try:
+                fraction = float(arguments[1])
+            except (TypeError, ValueError):
+                return
+            self.pending_scroll_fraction = max(0.0, min(1.0, fraction))
+            self.pending_scroll_pixels = 0.0
+            self._schedule_scroll_update()
+            return
+        self._cancel_pending_scroll_update()
         self.canvas.yview(*arguments)
+        self._schedule_thumbnail_load()
+
+    def _schedule_scroll_update(self) -> None:
+        if self.closed or self.scroll_update_job is not None:
+            return
+        self.scroll_update_job = self.root.after(
+            SCROLL_FRAME_INTERVAL_MS,
+            self._flush_scroll_update,
+        )
+
+    def _cancel_pending_scroll_update(self) -> None:
+        if self.scroll_update_job is not None:
+            try:
+                self.root.after_cancel(self.scroll_update_job)
+            except (tk.TclError, RuntimeError):
+                pass
+        self.scroll_update_job = None
+        self.pending_scroll_fraction = None
+        self.pending_scroll_pixels = 0.0
+
+    def _queue_pixel_scroll(self, pixels: float) -> None:
+        self.pending_scroll_fraction = None
+        self.pending_scroll_pixels += pixels
+        self._schedule_scroll_update()
+
+    def _flush_scroll_update(self) -> None:
+        self.scroll_update_job = None
+        if self.closed or not self.canvas.winfo_exists():
+            self.pending_scroll_fraction = None
+            self.pending_scroll_pixels = 0.0
+            return
+
+        fraction = self.pending_scroll_fraction
+        pixels = self.pending_scroll_pixels
+        self.pending_scroll_fraction = None
+        self.pending_scroll_pixels = 0.0
+        if fraction is not None:
+            self.canvas.yview_moveto(fraction)
+        elif pixels:
+            scrollregion = self.canvas.bbox("all")
+            if scrollregion is None:
+                return
+            region_height = max(1, scrollregion[3] - scrollregion[1])
+            current_top = self.canvas.yview()[0]
+            self.canvas.yview_moveto(current_top + pixels / region_height)
+        else:
+            return
         self._schedule_thumbnail_load()
 
     def _on_grid_configure(self, _event) -> None:
@@ -7141,11 +6496,6 @@ class IPhoneMediaApp:
     def _on_mousewheel(self, event) -> str | None:
         if not self.canvas.winfo_exists():
             return None
-        if self.mirror_view_active and getattr(event, "widget", None) in {
-            self.mirror_canvas,
-            self.mirror_panel,
-        }:
-            return "break"
 
         button = getattr(event, "num", None)
         if button == 4:
@@ -7157,8 +6507,13 @@ class IPhoneMediaApp:
             if delta == 0:
                 return None
             if platform.system() == "Darwin":
-                # Tk on macOS reports small trackpad deltas such as ±1, not ±120.
-                units = -max(-8, min(8, delta))
+                # Merge high-frequency trackpad events into one pixel-based
+                # update per display frame instead of stepping 24 px/event.
+                clamped_delta = max(-8, min(8, delta))
+                self._queue_pixel_scroll(
+                    -clamped_delta * MAC_SCROLL_PIXELS_PER_DELTA
+                )
+                return "break"
             else:
                 units = -int(delta / 120)
                 if units == 0:
@@ -7167,20 +6522,6 @@ class IPhoneMediaApp:
         self.canvas.yview_scroll(units, "units")
         self._schedule_thumbnail_load()
         return "break"
-
-    def set_filter(self, kind: str) -> None:
-        self.filter_kind = kind
-        titles = {"all": "最近项目", "image": "最近照片", "video": "最近视频"}
-        self.heading_title.configure(text=titles[kind])
-        for key, button in self.nav_buttons.items():
-            active = key == kind
-            button.configure(
-                bg=PRIMARY_SOFT if active else PANEL,
-                fg=PRIMARY if active else TEXT,
-                font=ui_font(10, "bold" if active else "normal"),
-            )
-        self.apply_filters()
-        self._save_current_device_view()
 
     def toggle_item(self, item_id: str) -> None:
         self.set_selected(item_id, item_id != self.selected_id)
@@ -7240,6 +6581,7 @@ class IPhoneMediaApp:
         for card in self.cards:
             card.set_checked(False)
         self._update_selection_ui()
+        self._save_current_device_view()
 
     def _update_selection_ui(self) -> None:
         item = next((item for item in self.items if item.id == self.selected_id), None)
@@ -7249,7 +6591,7 @@ class IPhoneMediaApp:
                 fg=PRIMARY,
             )
             return
-        if self.provider.supports_mirroring():
+        if self.provider.supports_screen_capture():
             self.selection_label.configure(
                 text="未选择媒体 · 按 ⌘C / Ctrl+C 复制当前 Android 屏幕",
                 fg=MUTED,
@@ -7299,7 +6641,7 @@ class IPhoneMediaApp:
             return "break"
         item = next((item for item in self.items if item.id == self.selected_id), None)
         if item is None:
-            if self.provider.supports_mirroring():
+            if self.provider.supports_screen_capture():
                 return self.copy_current_android_screen()
             self._show_toast("请先单击选择一个项目")
             return "break"
@@ -7354,7 +6696,7 @@ class IPhoneMediaApp:
             return "break"
         self.copying = True
         self._show_toast("正在获取 Android 当前屏幕…", duration=4000)
-        self.set_status("正在复制 Android 当前镜像画面…")
+        self.set_status("正在复制 Android 当前屏幕…")
 
         def worker() -> None:
             with ImagePreviewWindow.MEMORY_TASK_SEMAPHORE:
@@ -7465,10 +6807,10 @@ class IPhoneMediaApp:
             self.ui_queue_job,
             self.device_poll_job,
             self.layout_job,
+            self.scroll_update_job,
             self.thumbnail_job,
             self.recent_image_cache_job,
             self.toast_job,
-            self.mirror_wheel_job,
         ):
             if job:
                 try:
@@ -7478,28 +6820,27 @@ class IPhoneMediaApp:
         self.device_poll_job = None
         self.ui_queue_job = None
         self.layout_job = None
+        self.scroll_update_job = None
+        self.pending_scroll_fraction = None
+        self.pending_scroll_pixels = 0.0
         self.thumbnail_job = None
         self.recent_image_cache_job = None
         self.recent_image_cache_queue.clear()
         self.toast_job = None
-        self.mirror_wheel_job = None
         if self.preview_window and not self.preview_window.closed:
             self.preview_window.close()
-        with self.mirror_frame_lock:
-            self.mirror_pending_frame = None
-            self.mirror_render_scheduled = False
-            self.mirror_last_scheduled_at = 0.0
-        self.mirror_source_image = None
-        self.mirror_photo = None
-        self.mirror_canvas_image_id = None
-        self.mirror_control_size = None
-        self.mirror_requested_size = None
         if self.apk_drop_available and hasattr(self.root, "drop_target_unregister"):
             try:
                 self.root.drop_target_unregister()
             except (tk.TclError, RuntimeError):
                 pass
         self.apk_drop_available = False
+        if self.message_text_trace is not None:
+            try:
+                self.device_message_var.trace_remove("write", self.message_text_trace)
+            except tk.TclError:
+                pass
+            self.message_text_trace = None
         self._clear_ui_callbacks()
         self.provider.close()
         diagnostics = self.memory_diagnostics
@@ -7507,6 +6848,7 @@ class IPhoneMediaApp:
         if diagnostics is not None:
             diagnostics.close()
         self.app_icon_photo = None
+        self.header_icon_photo = None
         self.root.destroy()
 
 
@@ -7539,6 +6881,47 @@ def main() -> None:
     if args.smoke_test:
         root.update_idletasks()
         assert app.provider is not None
+        assert not hasattr(app, "mirror_button")
+        assert not hasattr(app, "mirror_panel")
+        assert not hasattr(app.provider, "launch_mirror")
+        assert not hasattr(app, "media_section_label")
+        assert not hasattr(app, "nav_buttons")
+        assert isinstance(app.message_send_button, ttk.Button)
+        assert "Button.focus" not in repr(ttk.Style().layout("Message.TButton"))
+        scrollbar_layout = repr(ttk.Style().layout("Media.Vertical.TScrollbar"))
+        assert "uparrow" not in scrollbar_layout
+        assert "downarrow" not in scrollbar_layout
+        assert str(app.media_scrollbar.cget("style")) == "Media.Vertical.TScrollbar"
+        assert app.message_entry.bind("<FocusIn>")
+        assert app.message_entry.bind("<Down>")
+        assert app.root.bind("<Up>")
+        app.device_message_var.set("焦点测试文字")
+        app.message_entry.icursor(2)
+        app._move_message_cursor_to_start()
+        assert app.message_entry.index(tk.INSERT) == 0
+        app.message_entry.icursor(2)
+        app._move_message_cursor_to_end_or_media()
+        assert app.message_entry.index(tk.INSERT) == app.message_entry.index(tk.END)
+        assert app.message_down_at_end_armed
+        app.canvas.configure(scrollregion=(0, 0, 100, 10_000))
+        first_scroll_job = None
+        for step in range(121):
+            app._scroll_canvas("moveto", str(step / 120))
+            if first_scroll_job is None:
+                first_scroll_job = app.scroll_update_job
+            else:
+                assert app.scroll_update_job == first_scroll_job
+        assert app.pending_scroll_fraction == 1.0
+        assert app.scroll_update_job is not None
+        app.root.after_cancel(app.scroll_update_job)
+        app.scroll_update_job = None
+        app._flush_scroll_update()
+        assert app.pending_scroll_fraction is None
+        assert app.pending_scroll_pixels == 0.0
+        print("SCROLL_OK 121 drag callbacks coalesced into one frame")
+        assert app.header_icon_photo is not None
+        assert app.header_icon_photo.width() == HEADER_ICON_SIZE
+        assert app.header_icon_photo.height() == HEADER_ICON_SIZE
         print("SMOKE_OK real-device UI constructed")
         app.close()
         return

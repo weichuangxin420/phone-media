@@ -2,7 +2,7 @@
 set -euo pipefail
 
 project_dir="$(cd "$(dirname "$0")/.." && pwd)"
-version="0.5.2"
+version="0.6.8"
 python_release="3.12.13+20260804"
 python_asset="cpython-${python_release}-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 python_url="https://github.com/astral-sh/python-build-standalone/releases/download/20260804/${python_asset/+/%2B}"
@@ -100,7 +100,6 @@ done
 cp "$project_dir/app.py" "$package_dir/app.py"
 cp "$project_dir/afc_backend.py" "$package_dir/afc_backend.py"
 cp "$project_dir/memory_diagnostics.py" "$package_dir/memory_diagnostics.py"
-cp "$project_dir/mirror_worker.py" "$package_dir/mirror_worker.py"
 cp -R "$project_dir/assets" "$package_dir/assets"
 cp "$project_dir/packaging/windows/启动应用.cmd" "$package_dir/启动应用.cmd"
 cp "$project_dir/packaging/windows/诊断启动.cmd" "$package_dir/诊断启动.cmd"

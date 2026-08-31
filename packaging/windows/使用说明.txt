@@ -25,7 +25,7 @@ iPhone 使用前：
 当前测试包：
 - 已内置 Windows Python、图形界面和全部 Python 依赖；
 - 已内置 Android Platform Tools，无需安装 Android Studio；
-- 支持 Android 最近图片/视频、预览、复制和屏幕镜像；
+- 支持 Android 最近图片/视频、预览、复制和当前屏幕截图；
 - 支持把单个 APK 拖入窗口并自动安装到当前选中的 Android；
 - 支持通过“传输文字”按当前选中手机 ID 发送和获取文字（当前接口为明文 HTTP，请勿填写敏感内容）；
 - 支持 HarmonyOS 最近图片/视频、预览、复制和导出（需外部 HDC）；

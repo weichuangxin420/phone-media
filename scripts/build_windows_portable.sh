@@ -2,6 +2,15 @@
 set -euo pipefail
 
 project_dir="$(cd "$(dirname "$0")/.." && pwd)"
+include_apple_installer=0
+if test "${1:-}" = "--include-apple-installer"; then
+  include_apple_installer=1
+  shift
+fi
+if test "$#" -ne 0; then
+  echo "用法：$0 [--include-apple-installer]" >&2
+  exit 2
+fi
 version="$(sed -n 's/^APP_VERSION = "\([0-9.]*\)".*$/\1/p' "$project_dir/app.py")"
 test -n "$version" || { echo "无法读取 APP_VERSION" >&2; exit 1; }
 python_release="3.12.13+20260804"
@@ -10,7 +19,11 @@ python_url="https://github.com/astral-sh/python-build-standalone/releases/downlo
 adb_url="https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
 ffmpeg_url="https://github.com/GyanD/codexffmpeg/releases/download/9.0.1/ffmpeg-9.0.1-essentials_build.zip"
 work_dir="$(mktemp -d /tmp/phone-media-windows-build.XXXXXX)"
-package_name="phone-media-desktop-windows-x64-${version}"
+package_suffix=""
+if test "$include_apple_installer" -eq 1; then
+  package_suffix="-iphone-full"
+fi
+package_name="phone-media-desktop-windows-x64-${version}${package_suffix}"
 package_dir="$work_dir/$package_name"
 dist_dir="$project_dir/dist/windows"
 
@@ -104,11 +117,46 @@ done
 cp "$project_dir/app.py" "$package_dir/app.py"
 cp "$project_dir/afc_backend.py" "$package_dir/afc_backend.py"
 cp "$project_dir/memory_diagnostics.py" "$package_dir/memory_diagnostics.py"
+cp "$project_dir/requirements.txt" "$package_dir/requirements.txt"
 cp -R "$project_dir/assets" "$package_dir/assets"
-cp -R "$project_dir/packaging/windows/." "$package_dir/"
+for filename in \
+  "启动应用.cmd" \
+  "诊断启动.cmd" \
+  "检查依赖.cmd" \
+  "首次使用.cmd" \
+  "使用说明.txt" \
+  "setup_windows.ps1" \
+  "check_windows.py"; do
+  cp "$project_dir/packaging/windows/$filename" "$package_dir/$filename"
+done
+
+if test "$include_apple_installer" -eq 1; then
+  apple_url="https://www.apple.com/itunes/download/win64"
+  apple_sha256="cea2a74cae3f061eadc11358eeaae9b40cfdea9ec1ee037b47da54a64219e182"
+  installer_dir="$package_dir/installers"
+  apple_installer="$installer_dir/iTunes64Setup.exe"
+  mkdir -p "$installer_dir"
+  curl -L --fail --retry 3 --proto '=https' --proto-redir '=https' \
+    -o "$apple_installer" "$apple_url"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_apple_sha256="$(sha256sum "$apple_installer" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual_apple_sha256="$(shasum -a 256 "$apple_installer" | awk '{print $1}')"
+  else
+    echo "缺少 sha256sum 或 shasum，无法校验 Apple 安装包" >&2
+    exit 1
+  fi
+  if test "$actual_apple_sha256" != "$apple_sha256"; then
+    echo "Apple 安装包 SHA-256 不匹配；官方文件可能已更新，请先在 Windows 验证数字签名" >&2
+    exit 1
+  fi
+  printf '%s  %s\n' "$apple_sha256" "iTunes64Setup.exe" \
+    > "$installer_dir/iTunes64Setup.exe.sha256"
+fi
 
 archive="$dist_dir/$package_name.zip"
-(cd "$work_dir" && zip -q -r "$archive" "$package_name")
+python3 "$project_dir/scripts/windows_build_helpers.py" \
+  zip "$package_dir" "$archive"
 
 echo "WINDOWS_PORTABLE_OK"
 echo "$archive"

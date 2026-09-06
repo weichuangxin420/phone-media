@@ -151,7 +151,7 @@ hdc list targets -v
 2. 使用 iPhone 时，双击“首次使用.cmd”，选择安装 Apple Devices；已经装过 Apple Devices 或 iTunes 的电脑可直接复用。打开一次 Apple Devices，接上并解锁 iPhone，在手机上确认“信任此电脑”。
 3. 双击“启动应用.cmd”。不用安装 Python、pip、HEIC 插件、ADB 或 FFmpeg。
 
-没有 Microsoft Store 的电脑，可在“首次使用.cmd”选择下载 **Apple 官方 iTunes x64 完整离线安装包**；下载后校验 Apple 数字签名并记录 SHA-256，不会自动安装。也可以使用提前准备在 `dist/windows/apple-dependencies/` 的安装包。Apple 的系统 USB 支持需要安装到 Windows；便携目录已包含其余 iPhone 读取库。已有 Apple Devices 时无需再安装 iTunes。
+没有 Microsoft Store 的电脑，可在“首次使用.cmd”选择准备 **Apple 官方 iTunes x64 完整离线安装包**；标准包会按需下载，文件名含 `-iphone-full` 的完整包已经放在 `installers/`，会先校验 Apple 数字签名再复用。安装仍由用户确认，不会静默执行。Apple 的系统 USB 支持需要安装到 Windows；便携目录已包含其余 iPhone 读取库。已有 Apple Devices 时无需再安装 iTunes。
 
 Android 只需开启 USB 调试并授权当前电脑；个别品牌还需要厂商 USB 驱动。HarmonyOS 仍需另装 HDC。遇到问题先双击“检查依赖.cmd”，界面打不开时运行“诊断启动.cmd”。完整操作、依赖边界与构建步骤见 [Windows 部署说明](docs/windows-deployment.md)。
 
@@ -161,13 +161,25 @@ Android 只需开启 USB 调试并授权当前电脑；个别品牌还需要厂�
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portable.ps1
 ```
 
+需要同时生成内置 Apple 官方 iTunes 安装包的 iPhone 完整版时运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portable.ps1 -IncludeAppleInstaller
+```
+
 macOS/Linux 也可构建：
 
 ```bash
 ./scripts/build_windows_portable.sh
 ```
 
-输出位于 `dist/windows/`。版本从 `app.py` 读取，Windows 构建完成后会检查 Python/Tk、Python 依赖、iPhone DLL、FFmpeg 和界面启动。构建不会安装或更改系统 Apple 驱动。
+macOS/Linux 构建 iPhone 完整版：
+
+```bash
+./scripts/build_windows_portable.sh --include-apple-installer
+```
+
+输出位于 `dist/windows/`。标准包名为 `phone-media-desktop-windows-x64-<版本>.zip`，iPhone 完整包增加 `-iphone-full` 后缀。版本从 `app.py` 读取，Windows 构建完成后会检查 Python/Tk、Python 依赖、iPhone DLL、FFmpeg 和界面启动。构建不会自动安装或更改系统 Apple 驱动。
 
 ## 项目结构
 

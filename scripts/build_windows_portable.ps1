@@ -6,7 +6,9 @@ Downloads and failed build work are retained in dist/windows/.build-cache.
 Only the generated runtime receives Python dependencies; no system installation.
 #>
 [CmdletBinding()]
-param()
+param(
+    [switch]$IncludeAppleInstaller
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -25,7 +27,8 @@ $source = [IO.File]::ReadAllText((Join-Path $projectDir 'app.py'), [Text.Encodin
 $versionMatch = [regex]::Match($source, '(?m)^APP_VERSION\s*=\s*"([0-9.]+)"')
 if (-not $versionMatch.Success) { throw 'Cannot read APP_VERSION from app.py.' }
 $version = $versionMatch.Groups[1].Value
-$packageName = "phone-media-desktop-windows-x64-$version"
+$packageSuffix = if ($IncludeAppleInstaller) { '-iphone-full' } else { '' }
+$packageName = "phone-media-desktop-windows-x64-$version$packageSuffix"
 $packageDir = Join-Path $workDir $packageName
 $helper = Join-Path $PSScriptRoot 'windows_build_helpers.py'
 $utf8 = New-Object Text.UTF8Encoding($false)
@@ -167,7 +170,19 @@ foreach ($filename in @('app.py', 'afc_backend.py', 'memory_diagnostics.py', 're
     Copy-Item -LiteralPath (Join-Path $projectDir $filename) -Destination (Join-Path $packageDir $filename)
 }
 Copy-DirectoryContents (Join-Path $projectDir 'assets') (Join-Path $packageDir 'assets')
-Copy-DirectoryContents (Join-Path $projectDir 'packaging\windows') $packageDir
+foreach ($filename in @('启动应用.cmd', '诊断启动.cmd', '检查依赖.cmd', '首次使用.cmd', '使用说明.txt', 'setup_windows.ps1', 'check_windows.py')) {
+    Copy-Item -LiteralPath (Join-Path $projectDir "packaging\windows\$filename") -Destination (Join-Path $packageDir $filename)
+}
+if ($IncludeAppleInstaller) {
+    $appleInstallerDir = Join-Path $workDir 'apple-installer'
+    Invoke-Native 'powershell.exe' @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', (Join-Path $projectDir 'packaging\windows\setup_windows.ps1'),
+        '-Action', 'DownloadAppleInstaller',
+        '-InstallerDirectory', $appleInstallerDir
+    )
+    Copy-DirectoryContents $appleInstallerDir (Join-Path $packageDir 'installers')
+}
 Invoke-Native $python @('-I', $helper, 'verify', $packageDir)
 Invoke-Native $python @('-m', 'py_compile', (Join-Path $packageDir 'app.py'), (Join-Path $packageDir 'afc_backend.py'), (Join-Path $packageDir 'memory_diagnostics.py'))
 Invoke-Native $python @((Join-Path $packageDir 'app.py'), '--smoke-test')

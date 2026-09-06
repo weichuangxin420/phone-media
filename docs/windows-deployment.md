@@ -15,7 +15,7 @@
 
 ## 无商店或需要提前准备安装包
 
-在“首次使用.cmd”选择 3，会从 [Apple 官方 iTunes x64 下载入口](https://www.apple.com/itunes/download/win64)取得完整 `iTunes64Setup.exe`，保存到包内 `installers/`。下载仅准备文件，不安装、不拆包、不重打包驱动。
+在“首次使用.cmd”选择 3，会准备完整的 `iTunes64Setup.exe`：标准包从 [Apple 官方 iTunes x64 下载入口](https://www.apple.com/itunes/download/win64)获取，文件名带 `-iphone-full` 的完整包直接复用 `installers/` 内置文件。两种方式都会在 Windows 校验 Apple Inc. 数字签名；只准备文件，不静默安装、不拆包、不重打包驱动。
 
 开发者可在项目根目录提前准备：
 
@@ -64,15 +64,22 @@ Get-AuthenticodeSignature .\iTunes64Setup.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portable.ps1
 ```
 
+默认生成不含 Apple 安装程序的标准包。需要生成 iPhone 完整版时增加开关：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portable.ps1 -IncludeAppleInstaller
+```
+
 脚本下载可搬移的 Python/Tk 运行时、Windows Python 依赖、官方 Android Platform Tools、FFmpeg 和 MSYS2 的 libimobiledevice 运行库，并保留相关许可证。无需预先安装 Python、Git Bash、MSYS2 或 Visual Studio。下载需要联网；运行应用与读取媒体无需联网。只有主动使用“传输文字”会访问后端。
 
-构建产物和下载缓存放在 `dist/windows/`，不提交 Git。最终便携包版本读取 `app.py` 的 `APP_VERSION`，在 Windows 上完成模块、DLL 和 smoke 检查后再生成 ZIP。不要仅凭构建成功就宣称真机验证成功。
+构建产物和下载缓存放在 `dist/windows/`，不提交 Git。标准包名为 `phone-media-desktop-windows-x64-<版本>.zip`，iPhone 完整版增加 `-iphone-full` 后缀并包含未经改写的 Apple 官方完整安装程序。最终便携包版本读取 `app.py` 的 `APP_VERSION`，在 Windows 上完成模块、DLL 和 smoke 检查后再生成 ZIP。不要仅凭构建成功就宣称真机验证成功。
 
 当前 Windows 修复保留了 HEIC 解码注册、64 位剪贴板指针声明和隐藏后台命令窗口，并修复新版“传输文字”按钮使用 macOS 光标导致的 Windows 启动异常。具体本轮验证结果见 `AGENTS.md` 的 Windows 交接记录。
 
 ## 本次交付验证（2026-09-06）
 
 - 应用 ZIP：`dist/windows/phone-media-desktop-windows-x64-0.6.9.zip`，约 166.2 MiB；旁边的同名目录可直接运行，`.zip.sha256` 保存校验值。
+- iPhone 完整 ZIP：`dist/windows/phone-media-desktop-windows-x64-0.6.9-iphone-full.zip`，约 364.5 MiB，内置 Apple 官方完整 `iTunes64Setup.exe`；ZIP SHA-256 为 `0eeb078eba20ba0b113995b6f05b86a88a1a01545dd82080f2dcaff23d15ba50`。
 - Apple 离线安装包：`dist/windows/apple-dependencies/iTunes64Setup.exe`，版本 12.13.10.3，约 198.4 MiB；已验证有效 Apple Inc. 签名，旁边的 JSON 保存来源和 SHA-256。
 - 已通过实际 Windows PowerShell 5.1 构建、包内模块和 DLL 检查、迁移后的 Smoke、ZIP 完整性检查，以及中文/空格路径解压后的依赖诊断与 `pythonw.exe` 短时运行退出。无设备状态下三次 RSS 采样约 56.6 MiB，退出后无应用进程残留。
 - 本机已有 Apple Devices，因此未重复安装 iTunes；当前未发现 USB 手机，真机媒体读取、预览和复制仍需接上并信任手机后验证。

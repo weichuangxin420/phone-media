@@ -20,8 +20,9 @@ HarmonyOS 使用前：
 iPhone 使用前：
 1. 推荐从 Microsoft Store 安装 Apple Devices，并先打开一次。
    “首次使用.cmd”选择 2 可直接打开官方商店安装页。
-   无商店电脑可选择 3 下载 Apple 官方完整 iTunes x64 离线安装包。
-   下载会验证 Apple 数字签名，保存到 installers 文件夹，不会自动安装。
+   无商店电脑可选择 3 准备 Apple 官方完整 iTunes x64 离线安装包。
+   标准包会下载；文件名含 -iphone-full 的完整包会复用 installers 内置文件。
+   两种方式都会验证 Apple 数字签名，不会自动安装。
    在目标电脑双击安装包，按 Apple 向导完成安装，可能需要管理员权限或重启。
 2. 连接并解锁 iPhone，在手机上点击“信任”。
 3. Apple 的 USB 支持必须安装到系统；其余 iPhone 读取组件已内置。

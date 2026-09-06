@@ -44,6 +44,7 @@ launchctl submit \
 ### Windows 部署与依赖
 
 - 普通用户完整解压便携 ZIP 后双击“启动应用.cmd”，无需安装 Python/pip、HEIC、ADB 或 FFmpeg；这些运行时随包提供。
+- 构建脚本默认生成不含 Apple 安装程序的标准包；使用 PowerShell 的 `-IncludeAppleInstaller` 或 shell 的 `--include-apple-installer` 可生成带 `-iphone-full` 后缀的完整包，将未经改写的 Apple 官方 iTunes x64 安装程序放入 `installers/`。Windows 原生构建必须验证 Apple Inc. Authenticode 签名；macOS/Linux 交叉构建必须匹配已在 Windows 验签版本的固定 SHA-256。
 - “首次使用.cmd”调用 UTF-8 BOM 编码的 `setup_windows.ps1`，兼容 Windows PowerShell 5.1。支持只读依赖检查、打开 Apple Devices 官方商店页、下载 Apple 官方完整 iTunes x64 离线安装包；下载不会自动安装。
 - 已安装 Apple Devices / iTunes 时优先复用，不自动卸载或安装另一套。商店 Apple Devices 可用独立进程托管，禁止仅凭缺少传统 `Apple Mobile Device Service` 就判定 Apple 依赖缺失。
 - Apple 离线下载入口为 `https://www.apple.com/itunes/download/win64`，下载后必须校验有效 Apple Inc. Authenticode 签名，并保存来源、版本、大小、SHA-256。安装包存放 `dist/windows/apple-dependencies/` 或便携包 `installers/`，不提交 Git；不剥离 MSI 制作第三方驱动包。
@@ -51,6 +52,7 @@ launchctl submit \
 - `0.6.9` 在 Windows 修复了“传输文字”按钮 `pointinghand` 光标启动异常，以及空设备刷新时 `ctypes.CDLL(None)` 不兼容异常。平台内存整理只在 macOS/Linux 调用对应分配器。
 - 源码语法、Smoke、8.5 秒真实 Tk 无设备自动刷新与退出检查通过：无 UI 回调错误，媒体/缩略图/子进程为 0，RSS 约 51 MiB，关闭后无应用线程和 Python/FFmpeg/ffplay 残留。
 - 2026-09-06 已在 Windows PowerShell 5.1 实际构建 `phone-media-desktop-windows-x64-0.6.9.zip`，大小 174,261,364 字节（约 166.2 MiB），SHA-256 为 `34bc740fa0448a1873ec486e057fbbba2d213b0e23ac74a6ac7b776ad503e674`。包内 Python 为 3.12.13，包含 Pillow 12.3.0、pi-heif 1.4.0、OpenCV 5.0.0.93、numpy 2.5.2、tkinterdnd2 0.6.2；具体版本与下载来源也保存在包内 JSON。
+- 2026-09-06 又在 macOS 交叉构建 `phone-media-desktop-windows-x64-0.6.9-iphone-full.zip`，大小 382,244,418 字节（约 364.5 MiB），SHA-256 为 `0eeb078eba20ba0b113995b6f05b86a88a1a01545dd82080f2dcaff23d15ba50`。ZIP CRC、20 个关键文件、中文文件名 UTF-8 标记均通过；内置 `iTunes64Setup.exe` 为 208,064,480 字节，SHA-256 与此前 Windows 验证 Apple Inc. 有效签名的 12.13.10.3 安装包一致。由于本轮构建主机是 macOS，完整 ZIP 仍需在 Windows 上再次运行依赖检查、验签和真机验证。
 - 便携包通过隔离 Python / 最小 PATH 的 Tk/DnD、全部 iPhone DLL、ADB/FFmpeg/ffplay/idevice 工具检查，迁移后二次 Smoke 和 ZIP 全量 CRC 检查。最终从 ZIP 解压到中文、带空格路径，使用包内 `pythonw.exe` 完成 8.5 秒真实空设备自动刷新和退出，RSS 三次采样约 56.6 MiB，UI 队列为 0，退出后无应用线程、Python/FFmpeg/ffplay 子进程；“检查依赖.cmd”中文输出和退出码正常。
 - 已准备官方 iTunes 12.13.10.3 x64 离线安装包，大小 208,064,480 字节；Apple Inc. 数字签名为 `Valid`，SHA-256 为 `cea2a74cae3f061eadc11358eeaae9b40cfdea9ec1ee037b47da54a64219e182`。重复下载复用、无效签名拒绝、缺少便携运行时返回失败均通过检查。本机已安装 Apple Devices 1.1540.23042.0，因此没有再安装 iTunes 或更改现有 Apple 驱动。
 - 本轮 USB 检查未发现 iPhone 或 Android，本机没有可用 HDC；真机媒体读取、预览、复制、APK 安装及设备拔插未验证，不得把无设备检查描述为真机通过。

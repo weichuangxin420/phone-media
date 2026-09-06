@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 Windows 10/11 x64 native builder. Run from any working directory:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_windows_portable.ps1
@@ -29,7 +29,8 @@ if (-not $versionMatch.Success) { throw 'Cannot read APP_VERSION from app.py.' }
 $version = $versionMatch.Groups[1].Value
 $packageSuffix = if ($IncludeAppleInstaller) { '-iphone-full' } else { '' }
 $packageName = "phone-media-desktop-windows-x64-$version$packageSuffix"
-$packageDir = Join-Path $workDir $packageName
+# Keep staging paths below legacy PowerShell 5.1 Copy-Item path limits.
+$packageDir = Join-Path $workDir 'package'
 $helper = Join-Path $PSScriptRoot 'windows_build_helpers.py'
 $utf8 = New-Object Text.UTF8Encoding($false)
 $downloads = New-Object 'System.Collections.Generic.List[object]'
@@ -166,15 +167,15 @@ foreach ($license in $licenseDownloads) {
 Copy-Item -LiteralPath (Join-Path $msysDir 'ucrt64\share\licenses\openssl\LICENSE') -Destination (Join-Path $licensesDir 'OpenSSL-LICENSE.txt')
 [IO.File]::WriteAllText((Join-Path $licensesDir 'upstream-downloads.json'), ($downloads | ConvertTo-Json -Depth 4), $utf8)
 
-foreach ($filename in @('app.py', 'afc_backend.py', 'memory_diagnostics.py', 'requirements.txt')) {
+foreach ($filename in @('app.py', 'launch_app.py', 'afc_backend.py', 'memory_diagnostics.py', 'requirements.txt')) {
     Copy-Item -LiteralPath (Join-Path $projectDir $filename) -Destination (Join-Path $packageDir $filename)
 }
 Copy-DirectoryContents (Join-Path $projectDir 'assets') (Join-Path $packageDir 'assets')
-foreach ($filename in @('启动应用.cmd', '诊断启动.cmd', '检查依赖.cmd', '首次使用.cmd', '使用说明.txt', 'setup_windows.ps1', 'check_windows.py')) {
+foreach ($filename in @('启动应用.cmd', '诊断启动.cmd', '检查依赖.cmd', '首次使用.cmd', '使用说明.txt', 'launch_windows.ps1', 'setup_windows.ps1', 'check_windows.py')) {
     Copy-Item -LiteralPath (Join-Path $projectDir "packaging\windows\$filename") -Destination (Join-Path $packageDir $filename)
 }
 if ($IncludeAppleInstaller) {
-    $appleInstallerDir = Join-Path $workDir 'apple-installer'
+    $appleInstallerDir = Join-Path $distDir 'apple-dependencies'
     Invoke-Native 'powershell.exe' @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass',
         '-File', (Join-Path $projectDir 'packaging\windows\setup_windows.ps1'),
@@ -183,6 +184,7 @@ if ($IncludeAppleInstaller) {
     )
     Copy-DirectoryContents $appleInstallerDir (Join-Path $packageDir 'installers')
 }
+Invoke-Native $python @($helper, 'normalize', $packageDir)
 Invoke-Native $python @('-I', $helper, 'verify', $packageDir)
 Invoke-Native $python @('-m', 'py_compile', (Join-Path $packageDir 'app.py'), (Join-Path $packageDir 'afc_backend.py'), (Join-Path $packageDir 'memory_diagnostics.py'))
 Invoke-Native $python @((Join-Path $packageDir 'app.py'), '--smoke-test')
@@ -205,6 +207,7 @@ $python = Join-Path $finalPackage 'runtime\python.exe'
 # Running after relocation detects hidden absolute runtime paths.
 Invoke-Native $python @('-I', $helper, 'verify', $finalPackage)
 Invoke-Native $python @((Join-Path $finalPackage 'app.py'), '--smoke-test')
+Invoke-Native 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $finalPackage 'launch_windows.ps1'), '-SmokeTest', '-NoErrorDialog', '-Diagnostic')
 $archive = Join-Path $distDir "$packageName.zip"
 $stagingArchive = Join-Path $workDir "$packageName.zip"
 Invoke-Native $python @($helper, 'zip', $finalPackage, $stagingArchive)

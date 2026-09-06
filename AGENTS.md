@@ -17,12 +17,12 @@
 - 所有媒体处理均在本机完成，不上传媒体或文件名；只有用户主动使用“传输文字”功能时，才把输入文字和当前手机 ID 发送到指定后端。
 - 当前重点是稳定读取、低内存、快速预览和多设备切换，不要为了视觉效果牺牲这些目标。
 
-## 当前交接快照（2026-09-06）
+## 当前交接快照（2026-09-07）
 
 ### 代码与运行状态
 
 - Windows 项目路径：`D:\Develop\CodeHome\iphone-media-desktop`；macOS 项目路径：`/Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop`。
-- 当前代码版本：`0.6.9`，定义在 `app.py` 的 `APP_VERSION`；已合并远程 `0.6.8` 与本地 Windows 兼容修复，保留 HEIC、64 位剪贴板与隐藏子进程支持，并修复 Windows 光标和空设备刷新异常。Android 镜像、`py-scrcpy-sdk` 和镜像工作进程继续保持删除。
+- 当前代码版本：`0.6.10`，定义在 `app.py` 的 `APP_VERSION`；增加 Windows 分阶段启动日志、隔离外部 Python/Tcl 环境，并修复 PowerShell 5.1 中文编码与完整包构建路径过长问题。此前 HEIC、64 位剪贴板、隐藏子进程等兼容修复继续保留；Android 镜像和工作进程继续保持删除。
 - 此目录已初始化 Git，远程仓库为 `weichuangxin420/iphone-media-desktop`，默认分支为 `main`；修改时仍需保留用户已有改动，并保持改动小而可验证。
 - 上次 macOS 交接中的实例由用户图形会话中的临时 LaunchAgent 后台托管，任务标签为 `com.phone-media-desktop`；当前 Windows 调试未检查远端 macOS 运行状态。它没有配置 KeepAlive，关闭应用后不应自动重启。
 - 检查后台实例：`launchctl print gui/$(id -u)/com.phone-media-desktop`。
@@ -43,6 +43,13 @@ launchctl submit \
 
 ### Windows 部署与依赖
 
+- 启动入口通过 `launch_windows.ps1` 运行包内 `python.exe -I` 和 `launch_app.py`，在原生依赖导入前建立日志。禁止恢复无日志的直接 `pythonw.exe app.py` 启动。用户入口与构建验证必须走同一启动链路。
+- 启动日志使用内存日志同目录：`launcher.log`（1 MiB + 1 份历史）、`startup.log`（1 MiB + 2 份历史）、启动前标准输出/错误（每次启动保留上一份）、`startup-native.log`（每次启动重建）。不可写时回退到系统 TEMP。只记录环境版本、状态、代码栈和启动错误；运行时异常消息可能包含媒体名或设备 ID，不能直接记录该消息，不自动上传日志。
+- 所有含中文的 PowerShell 脚本必须保存为 UTF-8 BOM，以支持 Windows PowerShell 5.1；两种构建脚本均归一化包内 `.ps1` BOM 与 `.cmd` CRLF，Git 行尾规则写在 `.gitattributes`。构建暂存目录使用短名称，避免带 `-iphone-full` 的深层路径触发旧 PowerShell Copy-Item 限制。
+- `launch_windows.ps1` 只等待 Python 主进程，不使用 `Start-Process -Wait` 等待其整个后代树，避免共享 ADB 服务使启动器永久不退出；PS 5.1 保留 Process.Handle 后读取真实退出码。
+- Windows 完整构建复用 `dist/windows/apple-dependencies` 的有效签名安装包，不为每次构建重复下载约 200 MB。
+- 回归测试 `tests/test_windows_startup.py` 覆盖日志滚动、运行时日志隐私、日志失败防递归、缺少/损坏运行时、依赖导入错误、中文 PowerShell 路径、双击启动入口和外部 Python/Tcl 环境污染。当前宿主为 Windows 11；故障 Win10 机器尚无日志，不能把本机回归写成该 Win10 机器已验证成功。
+- `0.6.10` 完整包已通过 Windows PowerShell 5.1 原生构建、隔离依赖检查、迁移后启动检查和 ZIP CRC 校验；最终 ZIP 解压到中文带空格路径后，8 项启动回归全部通过，包内依赖诊断正常。ZIP SHA-256：`e95afa2f98c7159c720ae8c7fafdc49a220d2e9892eadd87b315e5765f379a9e`。检查时 iPhone/Android 均为 0 台，未进行真机媒体验证。
 - 普通用户完整解压便携 ZIP 后双击“启动应用.cmd”，无需安装 Python/pip、HEIC、ADB 或 FFmpeg；这些运行时随包提供。
 - 构建脚本默认生成不含 Apple 安装程序的标准包；使用 PowerShell 的 `-IncludeAppleInstaller` 或 shell 的 `--include-apple-installer` 可生成带 `-iphone-full` 后缀的完整包，将未经改写的 Apple 官方 iTunes x64 安装程序放入 `installers/`。Windows 原生构建必须验证 Apple Inc. Authenticode 签名；macOS/Linux 交叉构建必须匹配已在 Windows 验签版本的固定 SHA-256。
 - “首次使用.cmd”调用 UTF-8 BOM 编码的 `setup_windows.ps1`，兼容 Windows PowerShell 5.1。支持只读依赖检查、打开 Apple Devices 官方商店页、下载 Apple 官方完整 iTunes x64 离线安装包；下载不会自动安装。

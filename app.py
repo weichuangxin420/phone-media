@@ -6,6 +6,7 @@ import gc
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import platform
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import tkinter as tk
 import urllib.error
 import urllib.request
@@ -52,7 +54,7 @@ from memory_diagnostics import MemoryDiagnostics
 
 
 APP_NAME = "手机最近媒体"
-APP_VERSION = "0.6.9"
+APP_VERSION = "0.6.10"
 _SUBPROCESS_CREATION_FLAGS = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if platform.system() == "Windows"
@@ -4989,7 +4991,10 @@ class IPhoneMediaApp:
             except tk.TclError:
                 pass
             except Exception as exc:
-                print(f"UI 回调执行失败：{exc}", file=sys.stderr)
+                logging.getLogger("phone_media.startup").error(
+                    "UI callback failed: %s\n%s", type(exc).__name__,
+                    "".join(traceback.format_tb(exc.__traceback__)),
+                )
         if not self.closed:
             self.ui_queue_job = self.root.after(16, self._drain_ui_callbacks)
 
@@ -6926,12 +6931,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
+def main(*, on_ready: Callable[[], None] | None = None) -> None:
     args = parse_args()
     root = build_root()
     if args.smoke_test:
         root.withdraw()
     app = IPhoneMediaApp(root, build_provider(), auto_refresh=not args.smoke_test)
+    if on_ready is not None:
+        on_ready()
     if args.smoke_test:
         root.update_idletasks()
         assert app.provider is not None

@@ -30,6 +30,10 @@ iPhone 使用前：
 
 遇到连接问题先运行“检查依赖.cmd”；未插手机时显示 0 台是正常现象。
 如果双击后没有界面，请运行“诊断启动.cmd”，查看具体错误。
+启动失败会提示日志位置，默认在 %LOCALAPPDATA%\PhoneMediaDesktop\Logs\。
+请保留 launcher.log、startup.log、bootstrap-stderr.log；原生崩溃另看 startup-native.log。
+日志目录不可写时回退到 %TEMP%\PhoneMediaDesktop\Logs\。
+无需从网上另行下载 Python DLL；请完整解压新版 ZIP 到较短目录，例如 D:\Apps\PhoneMedia。
 
 当前测试包：
 - 已内置 Windows Python、图形界面和全部 Python 依赖；

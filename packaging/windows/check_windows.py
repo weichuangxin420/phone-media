@@ -64,11 +64,13 @@ def main() -> int:
             print(f"[失败] {label}：{type(exc).__name__}")
     try:
         result = subprocess.run(
-            [sys.executable, "-X", "utf8", str(root / "app.py"), "--smoke-test"],
+            [str(Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+             "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(root / "launch_windows.ps1"),
+             "-SmokeTest", "-NoErrorDialog", "-Diagnostic"],
             capture_output=True, timeout=30, encoding="utf-8", errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
-        if result.returncode or "SMOKE_OK" not in result.stdout:
+        if result.returncode or "PYTHON_EXIT code=0" not in result.stdout:
             failures += 1
             print("[失败] 界面启动检查，请运行“诊断启动.cmd”查看错误。")
         else:

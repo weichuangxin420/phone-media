@@ -71,6 +71,17 @@ def verify(package: Path) -> None:
     print("PYTHON_DEPENDENCIES_OK", json.dumps(versions))
 
 
+def normalize_launchers(package: Path) -> None:
+    """Cross builds must retain Windows batch line endings and PS 5.1 Unicode."""
+    for path in package.iterdir():
+        if path.suffix.lower() not in {".cmd", ".ps1"}:
+            continue
+        text = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+        encoding = "utf-8-sig" if path.suffix.lower() == ".ps1" else "utf-8"
+        path.write_bytes(text.replace("\n", "\r\n").encode(encoding))
+    print("WINDOWS_LAUNCHER_ENCODING_OK")
+
+
 def archive_package(package: Path, destination: Path) -> None:
     with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         for path in sorted(package.rglob("*")):
@@ -86,10 +97,11 @@ def archive_package(package: Path, destination: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("extract-zstd", "verify", "zip"))
+    parser.add_argument("action", choices=("extract-zstd", "verify", "zip", "normalize"))
     parser.add_argument("paths", nargs="+", type=Path)
     args = parser.parse_args()
-    {"extract-zstd": extract_zstd, "verify": verify, "zip": archive_package}[args.action](*args.paths)
+    {"extract-zstd": extract_zstd, "verify": verify, "zip": archive_package,
+     "normalize": normalize_launchers}[args.action](*args.paths)
 
 
 if __name__ == "__main__":

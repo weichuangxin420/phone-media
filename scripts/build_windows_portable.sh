@@ -115,6 +115,7 @@ for wheel in "$work_dir"/wheels/*.whl; do
 done
 
 cp "$project_dir/app.py" "$package_dir/app.py"
+cp "$project_dir/launch_app.py" "$package_dir/launch_app.py"
 cp "$project_dir/afc_backend.py" "$package_dir/afc_backend.py"
 cp "$project_dir/memory_diagnostics.py" "$package_dir/memory_diagnostics.py"
 cp "$project_dir/requirements.txt" "$package_dir/requirements.txt"
@@ -125,6 +126,7 @@ for filename in \
   "检查依赖.cmd" \
   "首次使用.cmd" \
   "使用说明.txt" \
+  "launch_windows.ps1" \
   "setup_windows.ps1" \
   "check_windows.py"; do
   cp "$project_dir/packaging/windows/$filename" "$package_dir/$filename"
@@ -155,6 +157,8 @@ if test "$include_apple_installer" -eq 1; then
 fi
 
 archive="$dist_dir/$package_name.zip"
+python3 "$project_dir/scripts/windows_build_helpers.py" \
+  normalize "$package_dir"
 python3 "$project_dir/scripts/windows_build_helpers.py" \
   zip "$package_dir" "$archive"
 

@@ -1,6 +1,6 @@
 # Windows 部署与依赖
 
-目标为 Windows 10/11 x64 桌面环境。最简交付是一个便携 ZIP，iPhone 用户再安装一次 Apple 官方设备支持；应用不要求手机安装 App。当前版本为 0.6.9。
+目标为 Windows 10/11 x64 桌面环境。最简交付是一个便携 ZIP，iPhone 用户再安装一次 Apple 官方设备支持；应用不要求手机安装 App。当前版本为 0.6.10。
 
 ## 普通用户
 
@@ -12,6 +12,30 @@
 推荐用 [Apple Devices 官方商店页面](https://apps.microsoft.com/detail/9np83lwlpz9k)。这是 [Apple 官方安装文档](https://support.apple.com/zh-cn/guide/devices-windows/mchl5ded2763/windows)提供的渠道。只读管理本地媒体无需 Apple Music、Apple TV 或手机端 App。
 
 “检查依赖.cmd”会检查包内依赖和界面能否启动，并报告 USB 设备数量、ADB 授权状态；不会输出完整手机 ID，也不会请求文字后端。未插入手机时显示 0 台是正常情况。真正可用还需手机信任授权及 AFC/DCIM 媒体读取成功。
+
+## 启动失败与日志（0.6.10 起）
+
+双击启动经 `launch_windows.ps1` 调用包内 Python，再由 `launch_app.py` 在导入 Tk/Pillow 等组件前初始化日志。Python、Tk 的外部环境变量不会覆盖包内运行时。诊断入口使用同一条启动链路，保留真实退出码；启动失败会显示日志目录。
+
+默认日志目录为 `%LOCALAPPDATA%\PhoneMediaDesktop\Logs\`，也可设置 `PHONE_MEDIA_LOG_DIR`；不可写时回退到 `%TEMP%\PhoneMediaDesktop\Logs\`。
+
+- `launcher.log`：缺少包文件、Windows 版本、Python 启动失败和退出码，达到 1 MiB 时保留上一份。
+- `startup.log`：Python/应用/Tk 版本、`APP_IMPORTED`、`UI_READY`、`EXIT_OK`，以及启动异常堆栈。单文件最多约 1 MiB，保留两份历史日志，单次输出最多 8 KiB。
+- `bootstrap-stderr.log` / `bootstrap-stdout.log`：Python 启动前的输出，每次启动保留上一份；Python 启动后常规输出进入有界的 `startup.log`。
+- `startup-native.log`：原生崩溃时的 Python 调用栈，每次启动重建。
+
+运行期间的未捕获异常只记异常类型、错误码和代码栈，不附带可能包含手机 ID、媒体名或文字内容的异常消息。日志只保存在电脑本地，不自动上传。报告启动失败时优先提供 `launcher.log`、`startup.log`、`bootstrap-stderr.log`；它们也能区分“Python 没运行起来”和“界面初始化失败”。
+
+本轮审查已复现并修复 PowerShell 5.1 对无 BOM 中文构建脚本的误读，以及完整包长临时目录引发的 Copy-Item 失败。跨平台构建统一生成 CRLF 批处理和 UTF-8 BOM PowerShell 文件。构建会实际调用用户启动链路做 smoke 检查，避免只验证 `python app.py` 而遗漏启动器。
+
+回归测试可运行：
+
+```powershell
+$env:PHONE_MEDIA_TEST_PACKAGE = (Resolve-Path dist/windows/phone-media-desktop-windows-x64-0.6.10-iphone-full).Path
+python -m unittest discover -s tests -p test_windows_startup.py -v
+```
+
+当前开发机是 Windows 11，已使用系统 Windows PowerShell 5.1 验证兼容路径；故障 Windows 10 电脑尚未提供异常日志，不能据此认定其具体失败原因已经确认。
 
 ## 无商店或需要提前准备安装包
 
@@ -76,7 +100,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portab
 
 当前 Windows 修复保留了 HEIC 解码注册、64 位剪贴板指针声明和隐藏后台命令窗口，并修复新版“传输文字”按钮使用 macOS 光标导致的 Windows 启动异常。具体本轮验证结果见 `AGENTS.md` 的 Windows 交接记录。
 
-## 本次交付验证（2026-09-06）
+## 本次交付验证（2026-09-07）
+
+- `0.6.10` 完整包：`dist/windows/phone-media-desktop-windows-x64-0.6.10-iphone-full.zip`，约 364.7 MiB，内置 Apple 官方 iTunes 安装程序。
+- ZIP SHA-256：`e95afa2f98c7159c720ae8c7fafdc49a220d2e9892eadd87b315e5765f379a9e`。
+- Windows PowerShell 5.1 原生构建、包内模块/DLL 检查、迁移后的实际启动入口检查、ZIP CRC 校验均通过。最终 ZIP 解压到中文带空格路径后，8 项启动回归和依赖诊断通过。
+- 验证宿主为 Windows 11，当前无 USB 手机；故障 Windows 10 机器尚未提供日志，因此尚不能确认该机器的具体失败原因或宣称 Win10 实机验证通过。
+
+## 上次交付验证（2026-09-06）
 
 - 应用 ZIP：`dist/windows/phone-media-desktop-windows-x64-0.6.9.zip`，约 166.2 MiB；旁边的同名目录可直接运行，`.zip.sha256` 保存校验值。
 - iPhone 完整 ZIP：`dist/windows/phone-media-desktop-windows-x64-0.6.9-iphone-full.zip`，约 364.5 MiB，内置 Apple 官方完整 `iTunes64Setup.exe`；ZIP SHA-256 为 `0eeb078eba20ba0b113995b6f05b86a88a1a01545dd82080f2dcaff23d15ba50`。

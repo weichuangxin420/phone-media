@@ -147,13 +147,15 @@ hdc list targets -v
 
 ## Windows 最简部署
 
-1. 完整解压 `phone-media-desktop-windows-x64-0.6.9.zip`。
+1. 完整解压 `phone-media-desktop-windows-x64-0.6.10.zip`（或带 `-iphone-full` 后缀的完整版）。
 2. 使用 iPhone 时，双击“首次使用.cmd”，选择安装 Apple Devices；已经装过 Apple Devices 或 iTunes 的电脑可直接复用。打开一次 Apple Devices，接上并解锁 iPhone，在手机上确认“信任此电脑”。
 3. 双击“启动应用.cmd”。不用安装 Python、pip、HEIC 插件、ADB 或 FFmpeg。
 
 没有 Microsoft Store 的电脑，可在“首次使用.cmd”选择准备 **Apple 官方 iTunes x64 完整离线安装包**；标准包会按需下载，文件名含 `-iphone-full` 的完整包已经放在 `installers/`，会先校验 Apple 数字签名再复用。安装仍由用户确认，不会静默执行。Apple 的系统 USB 支持需要安装到 Windows；便携目录已包含其余 iPhone 读取库。已有 Apple Devices 时无需再安装 iTunes。
 
 Android 只需开启 USB 调试并授权当前电脑；个别品牌还需要厂商 USB 驱动。HarmonyOS 仍需另装 HDC。遇到问题先双击“检查依赖.cmd”，界面打不开时运行“诊断启动.cmd”。完整操作、依赖边界与构建步骤见 [Windows 部署说明](docs/windows-deployment.md)。
+
+启动日志默认保存在 `%LOCALAPPDATA%\PhoneMediaDesktop\Logs\`：`launcher.log` 记录文件检查与进程退出码，`startup.log` 记录 Python/应用版本、导入错误、界面就绪与退出，`bootstrap-stderr.log` 捕获 Python 本身无法启动的错误。日志滚动保留；日志目录不可写时回退到 `%TEMP%\PhoneMediaDesktop\Logs\`。启动失败会提示日志位置；可把这三个日志提供给开发者定位问题。
 
 开发者在 Windows PowerShell 5.1 或更高版本构建：
 

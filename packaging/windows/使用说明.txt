@@ -1,12 +1,14 @@
-手机最近媒体 · Windows x64 测试版
+手机最近媒体 · Windows 10/11 x64 便携版
 
 使用方法：
 1. 完整解压 ZIP，不能只从压缩包内直接运行。
-2. 双击“启动应用.cmd”。
-3. Android 手机打开开发者选项和 USB 调试。
-4. 使用数据线连接并解锁手机，在手机上允许 USB 调试。
-5. 安装 APK 时，先在左侧选择目标 Android，再把一个 .apk 文件拖入应用窗口。
-6. “最近项目”上方可通过“传输文字”按当前选中手机 ID 发送或获取文字；后端未上线前该功能会提示请求失败。
+2. iPhone 首次使用请双击“首次使用.cmd”，安装或检查 Apple Devices。
+   已经安装 Apple Devices / iTunes 的电脑可复用，无需重复安装。
+3. 双击“启动应用.cmd”；无需安装 Python、pip、HEIC 插件、ADB 或 FFmpeg。
+4. Android 手机打开开发者选项和 USB 调试。
+5. 使用数据线连接并解锁手机，在手机上允许 USB 调试。
+6. 安装 APK 时，先在左侧选择目标 Android，再把一个 .apk 文件拖入应用窗口。
+7. “最近项目”上方可通过“传输文字”按当前选中手机 ID 发送或获取文字；后端未上线前该功能会提示请求失败。
 
 HarmonyOS 使用前：
 1. 安装 DevEco Studio 或 HarmonyOS SDK。
@@ -16,11 +18,17 @@ HarmonyOS 使用前：
 5. 当前支持最近图片/视频、缩略图、高清预览、复制和导出，不支持鸿蒙投屏。
 
 iPhone 使用前：
-1. 从 Microsoft Store 安装 Apple Devices，或安装 Apple 官方 iTunes。
+1. 推荐从 Microsoft Store 安装 Apple Devices，并先打开一次。
+   “首次使用.cmd”选择 2 可直接打开官方商店安装页。
+   无商店电脑可选择 3 下载 Apple 官方完整 iTunes x64 离线安装包。
+   下载会验证 Apple 数字签名，保存到 installers 文件夹，不会自动安装。
+   在目标电脑双击安装包，按 Apple 向导完成安装，可能需要管理员权限或重启。
 2. 连接并解锁 iPhone，在手机上点击“信任”。
-3. Apple Mobile Device Support 属于系统 USB 驱动，无法放入便携 ZIP；其余 iPhone 读取组件已内置。
+3. Apple 的 USB 支持必须安装到系统；其余 iPhone 读取组件已内置。
+   已有 Apple Devices 时不需要再安装 iTunes。
 
-如果双击后没有界面，请运行“诊断启动.cmd”，并把窗口中的错误信息发给开发者。
+遇到连接问题先运行“检查依赖.cmd”；未插手机时显示 0 台是正常现象。
+如果双击后没有界面，请运行“诊断启动.cmd”，查看具体错误。
 
 当前测试包：
 - 已内置 Windows Python、图形界面和全部 Python 依赖；

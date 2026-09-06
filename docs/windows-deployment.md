@@ -1,0 +1,78 @@
+# Windows 部署与依赖
+
+目标为 Windows 10/11 x64 桌面环境。最简交付是一个便携 ZIP，iPhone 用户再安装一次 Apple 官方设备支持；应用不要求手机安装 App。当前版本为 0.6.9。
+
+## 普通用户
+
+1. 把 ZIP 完整解压到可写文件夹，例如 `D:\Apps\PhoneMediaDesktop`，不要在压缩软件里直接运行。
+2. iPhone 用户双击“首次使用.cmd”：已有 Apple Devices 或 iTunes 时直接复用；否则选择 2 打开 Microsoft Store，安装 Apple Devices。
+3. 打开一次 Apple Devices，插入并解锁 iPhone，在手机上确认“信任此电脑”。
+4. 双击“启动应用.cmd”。不必配置环境变量或安装 Python。
+
+推荐用 [Apple Devices 官方商店页面](https://apps.microsoft.com/detail/9np83lwlpz9k)。这是 [Apple 官方安装文档](https://support.apple.com/zh-cn/guide/devices-windows/mchl5ded2763/windows)提供的渠道。只读管理本地媒体无需 Apple Music、Apple TV 或手机端 App。
+
+“检查依赖.cmd”会检查包内依赖和界面能否启动，并报告 USB 设备数量、ADB 授权状态；不会输出完整手机 ID，也不会请求文字后端。未插入手机时显示 0 台是正常情况。真正可用还需手机信任授权及 AFC/DCIM 媒体读取成功。
+
+## 无商店或需要提前准备安装包
+
+在“首次使用.cmd”选择 3，会从 [Apple 官方 iTunes x64 下载入口](https://www.apple.com/itunes/download/win64)取得完整 `iTunes64Setup.exe`，保存到包内 `installers/`。下载仅准备文件，不安装、不拆包、不重打包驱动。
+
+开发者可在项目根目录提前准备：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/setup_windows.ps1 -Action DownloadAppleInstaller -InstallerDirectory dist/windows/apple-dependencies
+```
+
+准备好的 EXE 可以拷贝到目标电脑，双击后按 Apple 安装向导操作；系统可能要求管理员权限或重启。Apple 安装包单独存放，避免所有 Android 用户都额外下载约 200 MB。已安装 Apple Devices 的电脑不需要再安装 iTunes。
+
+下载助手要求 Authenticode 状态为 `Valid`、签名发布者为 Apple Inc.，并生成 `apple-installer.json`，记录版本、大小、SHA-256、官方来源和验证时间。下载失败或签名无效时不会生成最终 EXE；已有文件会重新验证签名。官方入口会随 Apple 发布更新变化，不把旧版哈希永久固定为最新版本。离线复制后可对照该 JSON 校验文件：
+
+```powershell
+Get-FileHash .\iTunes64Setup.exe -Algorithm SHA256
+Get-AuthenticodeSignature .\iTunes64Setup.exe
+```
+
+不把 Apple 安装程序提交到 Git，也不将独立剥离的 Apple MSI/DLL 当作自制驱动包分发。Apple Devices 的商店安装和完整官方 iTunes 安装都是系统依赖路径；便携 ZIP 不能完成系统驱动注册。
+
+## 哪些依赖已经包含
+
+| 组件 | 便携包 | 用户需要做什么 |
+| --- | --- | --- |
+| Python、Tk、拖放组件 | 内置 | 无需系统 Python/pip |
+| Pillow、HEIC 解码、OpenCV | 内置 | 无需另装图片/视频插件 |
+| FFmpeg、ffplay | 内置 | 支持视频封面与音频 |
+| Android ADB | 内置 | 开启 USB 调试并授权；必要时安装手机厂商 USB 驱动 |
+| libimobiledevice 与关联 DLL | 内置 | 无需自行查找 DLL |
+| Apple 系统 USB 支持 | 系统安装 | 首选 Apple Devices；无商店时完整官方 iTunes |
+| HarmonyOS HDC | 未内置 | 安装 DevEco Studio/HarmonyOS SDK，或设置 `PHONE_MEDIA_HDC` |
+
+旧版 `py-scrcpy-sdk` 和镜像工作进程已随远程 0.6.8 移除；Android 保留最近媒体、按需截图与 APK 安装。
+
+## Apple 连接排错
+
+先确认 Apple Devices 能看到手机，再启动本应用。手机解锁和信任授权、数据线、USB 端口都可能影响发现结果，参见 [Apple 官方连接排错](https://support.apple.com/zh-cn/108643)。
+
+传统 iTunes 使用 `Apple Mobile Device Service`，可按 [Apple 官方 AMDS 排错](https://support.apple.com/zh-cn/102347)检查服务。商店 Apple Devices 可使用独立进程托管，未发现这个传统服务名不等于缺少驱动；本应用的助手会识别商店应用，不会因此提示重复安装。
+
+包内 `bin\idevice_id.exe -l` 可检查 USB 可见设备。它能运行但输出为空只说明目前没有可见设备，不能单独证明驱动有问题；能列出设备也不等于已获得 AFC 相册读取权限。
+
+## 开发者构建
+
+在项目根目录运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portable.ps1
+```
+
+脚本下载可搬移的 Python/Tk 运行时、Windows Python 依赖、官方 Android Platform Tools、FFmpeg 和 MSYS2 的 libimobiledevice 运行库，并保留相关许可证。无需预先安装 Python、Git Bash、MSYS2 或 Visual Studio。下载需要联网；运行应用与读取媒体无需联网。只有主动使用“传输文字”会访问后端。
+
+构建产物和下载缓存放在 `dist/windows/`，不提交 Git。最终便携包版本读取 `app.py` 的 `APP_VERSION`，在 Windows 上完成模块、DLL 和 smoke 检查后再生成 ZIP。不要仅凭构建成功就宣称真机验证成功。
+
+当前 Windows 修复保留了 HEIC 解码注册、64 位剪贴板指针声明和隐藏后台命令窗口，并修复新版“传输文字”按钮使用 macOS 光标导致的 Windows 启动异常。具体本轮验证结果见 `AGENTS.md` 的 Windows 交接记录。
+
+## 本次交付验证（2026-09-06）
+
+- 应用 ZIP：`dist/windows/phone-media-desktop-windows-x64-0.6.9.zip`，约 166.2 MiB；旁边的同名目录可直接运行，`.zip.sha256` 保存校验值。
+- Apple 离线安装包：`dist/windows/apple-dependencies/iTunes64Setup.exe`，版本 12.13.10.3，约 198.4 MiB；已验证有效 Apple Inc. 签名，旁边的 JSON 保存来源和 SHA-256。
+- 已通过实际 Windows PowerShell 5.1 构建、包内模块和 DLL 检查、迁移后的 Smoke、ZIP 完整性检查，以及中文/空格路径解压后的依赖诊断与 `pythonw.exe` 短时运行退出。无设备状态下三次 RSS 采样约 56.6 MiB，退出后无应用进程残留。
+- 本机已有 Apple Devices，因此未重复安装 iTunes；当前未发现 USB 手机，真机媒体读取、预览和复制仍需接上并信任手机后验证。

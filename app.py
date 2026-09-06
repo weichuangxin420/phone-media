@@ -52,7 +52,7 @@ from memory_diagnostics import MemoryDiagnostics
 
 
 APP_NAME = "手机最近媒体"
-APP_VERSION = "0.6.8"
+APP_VERSION = "0.6.9"
 _SUBPROCESS_CREATION_FLAGS = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if platform.system() == "Windows"
@@ -124,16 +124,19 @@ def find_app_icon() -> Path | None:
 def release_unused_process_memory() -> None:
     """Ask the native allocator to return free pages after a device session."""
     gc.collect()
+    system = platform.system()
+    if system not in {"Darwin", "Linux"}:
+        return
     try:
         import ctypes
 
         allocator = ctypes.CDLL(None)
-        if platform.system() == "Darwin":
+        if system == "Darwin":
             pressure_relief = allocator.malloc_zone_pressure_relief
             pressure_relief.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
             pressure_relief.restype = ctypes.c_size_t
             pressure_relief(None, 0)
-        elif platform.system() == "Linux":
+        elif system == "Linux":
             malloc_trim = allocator.malloc_trim
             malloc_trim.argtypes = [ctypes.c_size_t]
             malloc_trim.restype = ctypes.c_int
@@ -5746,7 +5749,7 @@ class IPhoneMediaApp:
             style="Message.TButton",
             takefocus=False,
             width=6,
-            cursor="pointinghand",
+            cursor="pointinghand" if platform.system() == "Darwin" else "hand2",
         )
 
     def _render_device_selector(self) -> None:

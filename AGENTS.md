@@ -17,14 +17,14 @@
 - 所有媒体处理均在本机完成，不上传媒体或文件名；只有用户主动使用“传输文字”功能时，才把输入文字和当前手机 ID 发送到指定后端。
 - 当前重点是稳定读取、低内存、快速预览和多设备切换，不要为了视觉效果牺牲这些目标。
 
-## 当前交接快照（2026-08-26）
+## 当前交接快照（2026-09-06）
 
 ### 代码与运行状态
 
-- 项目绝对路径：`/Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop`。
-- 当前代码版本：`0.6.8`，定义在 `app.py` 的 `APP_VERSION`；该版本移除 Android 屏幕镜像和控制，同时保留 ADB 截图、媒体读取与 APK 安装，在应用页头清晰显示项目图标，精简左侧栏为设备区域，并优化传输文字、媒体焦点和滚动体验；`py-scrcpy-sdk`、镜像子进程和对应 UI 已删除。
+- Windows 项目路径：`D:\Develop\CodeHome\iphone-media-desktop`；macOS 项目路径：`/Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop`。
+- 当前代码版本：`0.6.9`，定义在 `app.py` 的 `APP_VERSION`；已合并远程 `0.6.8` 与本地 Windows 兼容修复，保留 HEIC、64 位剪贴板与隐藏子进程支持，并修复 Windows 光标和空设备刷新异常。Android 镜像、`py-scrcpy-sdk` 和镜像工作进程继续保持删除。
 - 此目录已初始化 Git，远程仓库为 `weichuangxin420/iphone-media-desktop`，默认分支为 `main`；修改时仍需保留用户已有改动，并保持改动小而可验证。
-- 当前 macOS 实例由用户图形会话中的临时 LaunchAgent 后台托管，任务标签为 `com.phone-media-desktop`。它没有配置 KeepAlive，关闭应用后不应自动重启。
+- 上次 macOS 交接中的实例由用户图形会话中的临时 LaunchAgent 后台托管，任务标签为 `com.phone-media-desktop`；当前 Windows 调试未检查远端 macOS 运行状态。它没有配置 KeepAlive，关闭应用后不应自动重启。
 - 检查后台实例：`launchctl print gui/$(id -u)/com.phone-media-desktop`。
 - 停止后台实例：`launchctl remove com.phone-media-desktop`。重新提交前先检查并移除旧标签，禁止同时启动两个实例争抢 AFC/ADB 连接。
 - 当前后台启动方式为：
@@ -39,7 +39,21 @@ launchctl submit \
 ```
 
 - 应用输出日志：`~/Library/Logs/PhoneMediaDesktop/app.log`；结构化内存日志：`~/Library/Logs/PhoneMediaDesktop/memory.jsonl`。
-- Windows 便携包目录里仍是旧的 `0.2.0`、`0.2.1` 测试包，不包含当前 `0.6.8` 的全部修复；再次交付 Windows 包前必须重新构建和真机验证。
+- Windows 便携包通过 `scripts/build_windows_portable.ps1` 在 Windows 原生构建，版本从 `app.py` 读取，输出到 `dist/windows/`。仅构建成功不代表已通过真机验证，交付时必须列出实际覆盖情况。
+
+### Windows 部署与依赖
+
+- 普通用户完整解压便携 ZIP 后双击“启动应用.cmd”，无需安装 Python/pip、HEIC、ADB 或 FFmpeg；这些运行时随包提供。
+- “首次使用.cmd”调用 UTF-8 BOM 编码的 `setup_windows.ps1`，兼容 Windows PowerShell 5.1。支持只读依赖检查、打开 Apple Devices 官方商店页、下载 Apple 官方完整 iTunes x64 离线安装包；下载不会自动安装。
+- 已安装 Apple Devices / iTunes 时优先复用，不自动卸载或安装另一套。商店 Apple Devices 可用独立进程托管，禁止仅凭缺少传统 `Apple Mobile Device Service` 就判定 Apple 依赖缺失。
+- Apple 离线下载入口为 `https://www.apple.com/itunes/download/win64`，下载后必须校验有效 Apple Inc. Authenticode 签名，并保存来源、版本、大小、SHA-256。安装包存放 `dist/windows/apple-dependencies/` 或便携包 `installers/`，不提交 Git；不剥离 MSI 制作第三方驱动包。
+- Apple 系统 USB 支持仍需安装到 Windows；本应用的 DLL 不代替系统驱动。HarmonyOS HDC 和个别 Android 厂商 USB 驱动仍需外部提供。
+- `0.6.9` 在 Windows 修复了“传输文字”按钮 `pointinghand` 光标启动异常，以及空设备刷新时 `ctypes.CDLL(None)` 不兼容异常。平台内存整理只在 macOS/Linux 调用对应分配器。
+- 源码语法、Smoke、8.5 秒真实 Tk 无设备自动刷新与退出检查通过：无 UI 回调错误，媒体/缩略图/子进程为 0，RSS 约 51 MiB，关闭后无应用线程和 Python/FFmpeg/ffplay 残留。
+- 2026-09-06 已在 Windows PowerShell 5.1 实际构建 `phone-media-desktop-windows-x64-0.6.9.zip`，大小 174,261,364 字节（约 166.2 MiB），SHA-256 为 `34bc740fa0448a1873ec486e057fbbba2d213b0e23ac74a6ac7b776ad503e674`。包内 Python 为 3.12.13，包含 Pillow 12.3.0、pi-heif 1.4.0、OpenCV 5.0.0.93、numpy 2.5.2、tkinterdnd2 0.6.2；具体版本与下载来源也保存在包内 JSON。
+- 便携包通过隔离 Python / 最小 PATH 的 Tk/DnD、全部 iPhone DLL、ADB/FFmpeg/ffplay/idevice 工具检查，迁移后二次 Smoke 和 ZIP 全量 CRC 检查。最终从 ZIP 解压到中文、带空格路径，使用包内 `pythonw.exe` 完成 8.5 秒真实空设备自动刷新和退出，RSS 三次采样约 56.6 MiB，UI 队列为 0，退出后无应用线程、Python/FFmpeg/ffplay 子进程；“检查依赖.cmd”中文输出和退出码正常。
+- 已准备官方 iTunes 12.13.10.3 x64 离线安装包，大小 208,064,480 字节；Apple Inc. 数字签名为 `Valid`，SHA-256 为 `cea2a74cae3f061eadc11358eeaae9b40cfdea9ec1ee037b47da54a64219e182`。重复下载复用、无效签名拒绝、缺少便携运行时返回失败均通过检查。本机已安装 Apple Devices 1.1540.23042.0，因此没有再安装 iTunes 或更改现有 Apple 驱动。
+- 本轮 USB 检查未发现 iPhone 或 Android，本机没有可用 HDC；真机媒体读取、预览、复制、APK 安装及设备拔插未验证，不得把无设备检查描述为真机通过。
 
 ### Android 媒体与截图
 
@@ -198,6 +212,7 @@ python3 app.py --smoke-test
 - `memory_diagnostics.py`：跨平台主/子进程内存采样、告警与日志轮转。
 - `requirements.txt`：Python 依赖。
 - `scripts/build_windows_portable.sh`：构建 Windows x64 便携测试包并集成运行时、ADB、FFmpeg 和 libimobiledevice 运行库。
+- `scripts/build_windows_portable.ps1`：Windows 原生构建与运行时检查；`packaging/windows/` 提供启动、诊断和 Apple 依赖准备入口。
 - `scripts/build_macos_helper.sh`：构建 macOS 相关辅助组件。
 
 Provider 与 UI 之间保持抽象边界。设备相关操作通过 `MediaProvider`/具体 Provider 完成，不要在卡片或预览控件里直接拼 ADB、AFC 命令。跨线程结果统一投递回 Tk 主线程，后台线程不得直接操作 Tk 控件。
@@ -256,7 +271,13 @@ hdc list targets -v
 
 不要用长时间启动应用代替静态审查。内存问题优先通过代码生命周期、日志和短时间可控真机验证排查；若启动程序进行测试，结束后确认 Python、FFmpeg 和 ffplay 子进程均已退出。
 
-Windows 包可以通过以下脚本构建：
+Windows 本机使用 PowerShell 构建：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portable.ps1
+```
+
+macOS/Linux 可通过以下脚本构建：
 
 ```bash
 ./scripts/build_windows_portable.sh

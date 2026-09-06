@@ -145,15 +145,29 @@ idevice_id -l
 hdc list targets -v
 ```
 
-## Windows x64 便携测试包
+## Windows 最简部署
 
-在 macOS/Linux 上可生成包含 Windows Python 运行时和官方 ADB 的便携 ZIP：
+1. 完整解压 `phone-media-desktop-windows-x64-0.6.9.zip`。
+2. 使用 iPhone 时，双击“首次使用.cmd”，选择安装 Apple Devices；已经装过 Apple Devices 或 iTunes 的电脑可直接复用。打开一次 Apple Devices，接上并解锁 iPhone，在手机上确认“信任此电脑”。
+3. 双击“启动应用.cmd”。不用安装 Python、pip、HEIC 插件、ADB 或 FFmpeg。
+
+没有 Microsoft Store 的电脑，可在“首次使用.cmd”选择下载 **Apple 官方 iTunes x64 完整离线安装包**；下载后校验 Apple 数字签名并记录 SHA-256，不会自动安装。也可以使用提前准备在 `dist/windows/apple-dependencies/` 的安装包。Apple 的系统 USB 支持需要安装到 Windows；便携目录已包含其余 iPhone 读取库。已有 Apple Devices 时无需再安装 iTunes。
+
+Android 只需开启 USB 调试并授权当前电脑；个别品牌还需要厂商 USB 驱动。HarmonyOS 仍需另装 HDC。遇到问题先双击“检查依赖.cmd”，界面打不开时运行“诊断启动.cmd”。完整操作、依赖边界与构建步骤见 [Windows 部署说明](docs/windows-deployment.md)。
+
+开发者在 Windows PowerShell 5.1 或更高版本构建：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portable.ps1
+```
+
+macOS/Linux 也可构建：
 
 ```bash
 ./scripts/build_windows_portable.sh
 ```
 
-输出位于 `dist/windows/`。测试包内置 Android Platform Tools、libimobiledevice 运行库和 FFmpeg/ffplay，但当前未内置 HDC。Windows 使用 HarmonyOS 功能前需安装 DevEco Studio/HarmonyOS SDK，或通过 `PHONE_MEDIA_HDC` 指向 `hdc.exe`；使用 iPhone 功能前仍需安装 Apple Devices 或 Apple 官方 iTunes 提供的 Apple Mobile Device Support 系统驱动。
+输出位于 `dist/windows/`。版本从 `app.py` 读取，Windows 构建完成后会检查 Python/Tk、Python 依赖、iPhone DLL、FFmpeg 和界面启动。构建不会安装或更改系统 Apple 驱动。
 
 ## 项目结构
 

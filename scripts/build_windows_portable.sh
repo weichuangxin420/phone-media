@@ -2,12 +2,13 @@
 set -euo pipefail
 
 project_dir="$(cd "$(dirname "$0")/.." && pwd)"
-version="0.6.8"
+version="$(sed -n 's/^APP_VERSION = "\([0-9.]*\)".*$/\1/p' "$project_dir/app.py")"
+test -n "$version" || { echo "无法读取 APP_VERSION" >&2; exit 1; }
 python_release="3.12.13+20260804"
 python_asset="cpython-${python_release}-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 python_url="https://github.com/astral-sh/python-build-standalone/releases/download/20260804/${python_asset/+/%2B}"
 adb_url="https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
-ffmpeg_url="https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+ffmpeg_url="https://github.com/GyanD/codexffmpeg/releases/download/9.0.1/ffmpeg-9.0.1-essentials_build.zip"
 work_dir="$(mktemp -d /tmp/phone-media-windows-build.XXXXXX)"
 package_name="phone-media-desktop-windows-x64-${version}"
 package_dir="$work_dir/$package_name"
@@ -58,7 +59,7 @@ limd_urls=(
   "https://mirror.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libusbmuxd-2.1.1-1-any.pkg.tar.zst"
   "https://mirror.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libimobiledevice-glue-1.3.2-1-any.pkg.tar.zst"
   "https://mirror.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-libplist-2.7.0-4-any.pkg.tar.zst"
-  "https://mirror.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-openssl-3.6.3-1-any.pkg.tar.zst"
+  "https://mirror.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-openssl-3.6.4-1-any.pkg.tar.zst"
 )
 for url in "${limd_urls[@]}"; do
   archive_path="$work_dir/${url##*/}"
@@ -82,7 +83,10 @@ curl -L --fail --retry 3 \
   -o "$package_dir/licenses/libimobiledevice-LGPL-2.1.txt" \
   "https://raw.githubusercontent.com/libimobiledevice/libimobiledevice/1.3.0/COPYING.LESSER"
 curl -L --fail --retry 3 \
-  -o "$package_dir/licenses/libusbmuxd-GPL-2.0.txt" \
+  -o "$package_dir/licenses/libimobiledevice-GPL-2.0.txt" \
+  "https://raw.githubusercontent.com/libimobiledevice/libimobiledevice/1.3.0/COPYING"
+curl -L --fail --retry 3 \
+  -o "$package_dir/licenses/libusbmuxd-LGPL-2.1.txt" \
   "https://raw.githubusercontent.com/libimobiledevice/libusbmuxd/2.1.1/COPYING"
 curl -L --fail --retry 3 \
   -o "$package_dir/licenses/libimobiledevice-glue-LGPL-2.1.txt" \
@@ -101,9 +105,7 @@ cp "$project_dir/app.py" "$package_dir/app.py"
 cp "$project_dir/afc_backend.py" "$package_dir/afc_backend.py"
 cp "$project_dir/memory_diagnostics.py" "$package_dir/memory_diagnostics.py"
 cp -R "$project_dir/assets" "$package_dir/assets"
-cp "$project_dir/packaging/windows/启动应用.cmd" "$package_dir/启动应用.cmd"
-cp "$project_dir/packaging/windows/诊断启动.cmd" "$package_dir/诊断启动.cmd"
-cp "$project_dir/packaging/windows/使用说明.txt" "$package_dir/使用说明.txt"
+cp -R "$project_dir/packaging/windows/." "$package_dir/"
 
 archive="$dist_dir/$package_name.zip"
 (cd "$work_dir" && zip -q -r "$archive" "$package_name")

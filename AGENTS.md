@@ -43,6 +43,8 @@ launchctl submit \
 
 ### Windows 部署与依赖
 
+- `docs/windows-itunes-validation.md` 的“组件失效时的恢复方案”包含设备支持缺失、服务失效、USB 驱动异常/回退、信任失效、应用读取失败和安装失败七类排查。它们是按需人工恢复步骤，不代表已制造并通过全部故障测试；普通启动和依赖检查不得自动卸载组件、重装驱动、重置授权或重启电脑。
+
 - 2026-09-09 用户明确要求卸载本机 Apple Devices 验证 iTunes 路径：已卸载当前用户的 Apple Devices；从已验签官方 iTunes 本地解压并安装 Apple Mobile Device Support 19.4.0.10，MSI 退出码 0，服务 Running/Automatic，27015 成功响应 usbmux ListDevices。未安装 iTunes 主程序，未恢复商店 Apple Devices。既有 USB 驱动 538.0.0.0 保留，不能将本次验证写成无驱动的新系统测试。
 - 参考 NelloKudo/Apple-Mobile-Drivers-Installer 下载的微软目录 Apple USB 486.0.0.0 CAT 签名有效，但未覆盖较新驱动；没有重装无关的网络共享驱动。随后接入真实 iPhone，USB 绑定 538.0.0.0，AFC 连续读取最近 100 项（80 图/20 视频）；新磁盘缓存中的真实缩略图与 438,601 字节高清图片下载、大小校验和解码通过。0.6.10 正常窗口自动刷新为 100 项、30 个驻留缩略图、RSS 约 70.6 MiB、UI 队列 0–1、2 个线程，无文字请求。验证窗口正常退出；没有测试剪贴板写入、视频播放或热拔插。详情见 `docs/windows-itunes-validation.md`，安装日志在忽略的 `dist/windows/validation/apple-itunes-20260909/`。
 

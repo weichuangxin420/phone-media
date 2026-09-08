@@ -74,11 +74,13 @@ Get-AuthenticodeSignature .\iTunes64Setup.exe
 
 ## Apple 连接排错
 
-先确认 Apple Devices 能看到手机，再启动本应用。手机解锁和信任授权、数据线、USB 端口都可能影响发现结果，参见 [Apple 官方连接排错](https://support.apple.com/zh-cn/108643)。
+使用 Apple Devices 或 iTunes 的电脑，可先检查对应应用能否看到手机；仅安装 AMDS 的电脑可通过本应用继续检查，不要求安装商店应用。手机解锁和信任授权、数据线、USB 端口都可能影响发现结果，参见 [Apple 官方连接排错](https://support.apple.com/zh-cn/108643)。
 
 传统 iTunes 使用 `Apple Mobile Device Service`，可按 [Apple 官方 AMDS 排错](https://support.apple.com/zh-cn/102347)检查服务。商店 Apple Devices 可使用独立进程托管，未发现这个传统服务名不等于缺少驱动；本应用的助手会识别商店应用，不会因此提示重复安装。
 
 包内 `bin\idevice_id.exe -l` 可检查 USB 可见设备。它能运行但输出为空只说明目前没有可见设备，不能单独证明驱动有问题；能列出设备也不等于已获得 AFC 相册读取权限。
+
+设备支持组件缺失、AMDS 反复停止、USB 驱动绑定异常、更新后失效、信任授权失效以及安装失败的处理步骤，见 [组件失效恢复方案](windows-itunes-validation.md#组件失效时的恢复方案)。每种方案均列出检查方法、恢复步骤与验收条件，按实际故障执行。
 
 ## 开发者构建
 

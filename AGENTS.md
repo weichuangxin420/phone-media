@@ -17,7 +17,7 @@
 - 所有媒体处理均在本机完成，不上传媒体或文件名；只有用户主动使用“传输文字”功能时，才把输入文字和当前手机 ID 发送到指定后端。
 - 当前重点是稳定读取、低内存、快速预览和多设备切换，不要为了视觉效果牺牲这些目标。
 
-## 当前交接快照（2026-09-07）
+## 当前交接快照（2026-09-09）
 
 ### 代码与运行状态
 
@@ -42,6 +42,9 @@ launchctl submit \
 - Windows 便携包通过 `scripts/build_windows_portable.ps1` 在 Windows 原生构建，版本从 `app.py` 读取，输出到 `dist/windows/`。仅构建成功不代表已通过真机验证，交付时必须列出实际覆盖情况。
 
 ### Windows 部署与依赖
+
+- 2026-09-09 用户明确要求卸载本机 Apple Devices 验证 iTunes 路径：已卸载当前用户的 Apple Devices；从已验签官方 iTunes 本地解压并安装 Apple Mobile Device Support 19.4.0.10，MSI 退出码 0，服务 Running/Automatic，27015 成功响应 usbmux ListDevices。未安装 iTunes 主程序，未恢复商店 Apple Devices。既有 USB 驱动 538.0.0.0 保留，不能将本次验证写成无驱动的新系统测试。
+- 参考 NelloKudo/Apple-Mobile-Drivers-Installer 下载的微软目录 Apple USB 486.0.0.0 CAT 签名有效，但未覆盖较新驱动；没有重装无关的网络共享驱动。随后接入真实 iPhone，USB 绑定 538.0.0.0，AFC 连续读取最近 100 项（80 图/20 视频）；新磁盘缓存中的真实缩略图与 438,601 字节高清图片下载、大小校验和解码通过。0.6.10 正常窗口自动刷新为 100 项、30 个驻留缩略图、RSS 约 70.6 MiB、UI 队列 0–1、2 个线程，无文字请求。验证窗口正常退出；没有测试剪贴板写入、视频播放或热拔插。详情见 `docs/windows-itunes-validation.md`，安装日志在忽略的 `dist/windows/validation/apple-itunes-20260909/`。
 
 - 启动入口通过 `launch_windows.ps1` 运行包内 `python.exe -I` 和 `launch_app.py`，在原生依赖导入前建立日志。禁止恢复无日志的直接 `pythonw.exe app.py` 启动。用户入口与构建验证必须走同一启动链路。
 - 启动日志使用内存日志同目录：`launcher.log`（1 MiB + 1 份历史）、`startup.log`（1 MiB + 2 份历史）、启动前标准输出/错误（每次启动保留上一份）、`startup-native.log`（每次启动重建）。不可写时回退到系统 TEMP。只记录环境版本、状态、代码栈和启动错误；运行时异常消息可能包含媒体名或设备 ID，不能直接记录该消息，不自动上传日志。

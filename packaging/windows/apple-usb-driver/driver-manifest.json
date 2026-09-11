@@ -1,0 +1,40 @@
+{
+  "driver": "Apple Mobile Device USB",
+  "version": "538.0.0.0",
+  "driver_date": "2023-06-14",
+  "architecture": "x64",
+  "exported_date": "2026-09-11",
+  "source": "Windows DriverStore",
+  "export_method": "pnputil /export-driver oem42.inf",
+  "original_inf": "appleusb.inf",
+  "catalog": "driver/AppleUSB.cat",
+  "catalog_signature_status": "Valid",
+  "catalog_signer": "CN=Microsoft Windows Hardware Compatibility Publisher, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+  "files": [
+    {
+      "file": "driver/AppleKmdfFilter.sys",
+      "bytes": 39272,
+      "sha256": "72fe475d8ada0cc2e26a4e659ca7d03bdb8d3061b4a689016a54eb52b18773a3"
+    },
+    {
+      "file": "driver/AppleLowerFilter.sys",
+      "bytes": 55608,
+      "sha256": "ac3469ac659287626b05cda0da457b63ed78241d4f20c60778f6292d6e158346"
+    },
+    {
+      "file": "driver/AppleUSB.cat",
+      "bytes": 23286,
+      "sha256": "775e43292702903d1f3991b655dde23ccb378052d28f7e0e8f89e2f4580a7387"
+    },
+    {
+      "file": "driver/appleusb.inf",
+      "bytes": 17266,
+      "sha256": "71ef7dbef3e7b2c1bdc32c1a4400aa5f92c5c7eee9ef6261385c54cd9d0e26a6"
+    },
+    {
+      "file": "driver/AppleUsbFilter.dll",
+      "bytes": 134464,
+      "sha256": "17fa26ea576e98f40eb2a353123d27232335e3a20c8d91465ec83710bc1a8eae"
+    }
+  ]
+}

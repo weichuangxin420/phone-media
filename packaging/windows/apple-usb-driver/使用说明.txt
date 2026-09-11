@@ -1,0 +1,41 @@
+Apple iPhone USB 驱动 538.0.0.0（x64）
+
+来源与内容
+2026-09-11 用 Windows 自带 PnPUtil /export-driver 从开发机驱动库导出 oem42.inf 对应的完整原始包。
+原始名称 appleusb.inf，提供者 Apple, Inc.，DriverVer=06/14/2023,538.0.0.0，NTamd64。
+driver/ 下的 INF、CAT、两个 SYS 和一个 DLL 均保持原样，与 DriverStore 原件 SHA-256 完全一致。
+AppleUSB.cat 的 Microsoft Windows Hardware Compatibility Publisher 数字签名有效。
+不包含手机配对记录、设备序列号、媒体、Windows 系统文件、iTunes MSI 或网络共享驱动。
+
+用途
+用于 Windows 10/11 x64 的 Apple USB 驱动缺失或异常排查；安装入口要求 Windows 10 1607（14393）或更新版本。
+这只是 USB 驱动，仍需要 Apple Devices 或 iTunes/Apple Mobile Device Support 提供设备通信服务。
+Apple Devices 离线应用包另有 Windows 10 22H2（19045）的最低要求，不能混淆两者。
+Windows 自带 WinUSB、USB Composite、UMDF 框架由目标系统提供；不要从别的电脑复制 Windows 系统 DLL。
+
+使用方法
+1. 完整解压 ZIP，不要在压缩软件内运行。
+2. 双击“检查USB驱动包.cmd”，校验五个文件哈希和 CAT 签名，不修改驱动。
+3. 只有确实需要恢复驱动时，右键“安装USB驱动.cmd”，选择“以管理员身份运行”。
+4. 脚本执行 pnputil /add-driver driver\appleusb.inf /install，由 Windows 选择匹配设备及驱动排名。
+5. 接入并解锁 iPhone，确认信任；先检查 Apple Devices/iTunes，再用媒体应用验证列表、缩略图和高清照片。
+
+安装不会卸载现有驱动、强制降级、重置手机信任或自动重启。Windows 可能保留排名更高的现有驱动，这不代表命令失败。
+若报告需要重启，请保存工作后自行重启。PnPUtil 成功不等于手机已完成授权或真实媒体读取成功。
+如果已有正常连接，不必重复安装。本机本轮只导出和校验，没有卸载/重新安装当前驱动。
+
+验证范围
+此前本机 Windows 11 使用该 538.0.0.0 驱动，分别配合 iTunes 的 AMDS 和 Apple Devices，均已通过真实 iPhone 最近 100 项媒体、缩略图与高清照片读取。
+本次导出时手机未连接；已验证导出文件完整性、源文件哈希和 CAT 签名、中文路径校验入口。
+未在缺驱动的新 Windows 10 上安装该导出包，不保证所有系统版本、USB 控制器和手机组合可用。
+这是原始驱动的备份集合，不是 Apple 官方发布的新安装产品；原有许可条款仍适用。
+
+日志与失败处理
+%LOCALAPPDATA%\PhoneMediaDesktop\Logs\apple-usb-driver-check.log
+%LOCALAPPDATA%\PhoneMediaDesktop\Logs\apple-usb-driver-install.log
+各保留上一份 .1，默认目录不可写时回退 TEMP；本助手不上传日志，不记录手机实例 ID。
+哈希或签名失败：重新下载并完整解压，检查系统时间、证书和来源，不关闭签名验证。
+安装失败：查看退出码及系统 %WINDIR%\INF\setupapi.dev.log；系统日志可能包含设备标识，分享前应脱敏。
+连接故障：参考仓库 docs/windows-itunes-validation.md 的设备支持、USB 驱动、服务及信任恢复方案。
+
+微软 PnPUtil 文档：https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-command-syntax

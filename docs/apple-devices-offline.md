@@ -68,6 +68,7 @@ python -m unittest discover -s tests -p test_apple_devices_offline.py -v
 - 哈希不符或缺文件：重新下载或复制、完整解压；签名失败则检查系统时间、证书和文件来源。
 - AppX 安装失败：保留安装日志中的 HRESULT / Activity ID，按 [微软 AppX 部署排错](https://learn.microsoft.com/en-us/windows/win32/appxpkg/troubleshooting) 查看详细原因；已有包状态异常时先在 Windows 应用设置中修复。
 - 应用能装但无法连接：检查 USB 驱动绑定、解锁与信任；只有看到设备并成功读取真实媒体才完成连接验收。
+- 缺少 Apple USB 驱动时，可按需使用 [538.0.0.0 x64 原始驱动备份](apple-usb-driver-export.md)，它与 Apple Devices 应用包分开下载；目标 Win10 的首次驱动安装仍需实机验证。
 - 需要许可证、联网授权或组织策略许可：此集合未附带组织离线许可证，按系统/组织的正常流程处理。微软 [WinGet download](https://learn.microsoft.com/en-us/windows/package-manager/winget/download) 的 Store 离线分发支持许可证获取，本机该流程要求 Microsoft Entra 工作账号；不删除或绕过授权检查。
 
 官方产品入口：[Apple Devices](https://apps.microsoft.com/detail/9NP83LWLPZ9K)；本地安装机制：[Add-AppxPackage](https://learn.microsoft.com/en-us/powershell/module/appx/add-appxpackage)。

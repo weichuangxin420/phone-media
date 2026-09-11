@@ -43,6 +43,8 @@ launchctl submit \
 
 ### Windows 部署与依赖
 
+- 2026-09-11 按用户要求通过 `pnputil /export-driver oem42.inf` 导出本机 Apple USB 538.0.0.0 x64 的完整原始包，五个文件与 DriverStore 哈希一致、微软硬件兼容性 CAT 签名 Valid。原始二进制仅放 `dist/windows/` 和独立 Release，辅助入口与固定清单位于 `packaging/windows/apple-usb-driver/`，详情见 `docs/apple-usb-driver-export.md`。导出时无连接手机，本轮只验证备份、签名、CRC 和缺文件/篡改拒绝；未重新安装驱动或做全新 Win10 驱动安装测试。此驱动此前配合 AMDS 和 Apple Devices 均已通过真机读取。只读校验不修改系统；显式安装入口用 PnPUtil，由 Windows 排名决定绑定，不强制降级、不自动重启；不分发无关 Ethernet 驱动、系统文件或配对记录。
+
 - 2026-09-11 已从本地原始 MSIXBundle 安装并保留 Apple Devices 1.1540.24087.0，包状态 Ok，正常启动并识别真实 iPhone。随后传统 AMDS 服务不再注册，27015 由 Apple Devices 内的 AppleMobileDeviceProcess 托管。AFC 连续三次返回 100 项（80 图/20 视频），新临时缓存中的缩略图和 1,622,561 字节高清照片下载、大小校验、解码通过。0.6.10 普通启动链路显示 100 项、30 个驻留缩略图，RSS 约 82 MiB、2 个线程、UI 队列 0，退出码 0，无文字请求。未做剪贴板、视频播放或热拔插测试。
 - Apple Devices 离线助手和固定清单位于 `packaging/windows/apple-devices-offline/`，构建为 `scripts/build_apple_devices_offline.ps1`；二进制放忽略的 `dist/windows/`，通过独立预发布 Release 交付。主包要求 Windows 10 22H2 / 19045 或更新 x64 系统；本机 Windows 11 / 26200 已有 VCLibs、USB 驱动和配对记录且保持联网，不能宣称全新或完全断网 Win10 首装通过。详情见 `docs/apple-devices-offline.md`。
 - 离线助手只从本地安装并逐文件验证 SHA-256 和原始签名，检查与安装日志分开；回归覆盖缺文件、错误哈希、无效签名、未知文件名及继承 PowerShell 7 模块路径的中文路径环境。助手不卸载组件，但 Apple 官方首次设置可能调整旧 iTunes 组件，不保证传统 AMDS 与 Apple Devices 始终共存。

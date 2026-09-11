@@ -39,6 +39,8 @@ python -m unittest discover -s tests -p test_windows_startup.py -v
 
 ## 无商店或需要提前准备安装包
 
+若希望使用 Apple Devices，可下载 [Apple Devices 离线安装验证包](apple-devices-offline.md)，包含原始应用和两个微软运行库，要求 Windows 10 22H2 / 19045 或更新的 x64 系统。本机 Windows 11 已通过实际安装、启动与真实 iPhone 媒体读取；全新、完全断网的 Windows 10 首次安装尚未验证。
+
 在“首次使用.cmd”选择 3，会准备完整的 `iTunes64Setup.exe`：标准包从 [Apple 官方 iTunes x64 下载入口](https://www.apple.com/itunes/download/win64)获取，文件名带 `-iphone-full` 的完整包直接复用 `installers/` 内置文件。两种方式都会在 Windows 校验 Apple Inc. 数字签名；只准备文件，不静默安装、不拆包、不重打包驱动。
 
 开发者可在项目根目录提前准备：

@@ -17,7 +17,7 @@
 - 所有媒体处理均在本机完成，不上传媒体或文件名；只有用户主动使用“传输文字”功能时，才把输入文字和当前手机 ID 发送到指定后端。
 - 当前重点是稳定读取、低内存、快速预览和多设备切换，不要为了视觉效果牺牲这些目标。
 
-## 当前交接快照（2026-09-09）
+## 当前交接快照（2026-09-11）
 
 ### 代码与运行状态
 
@@ -42,6 +42,10 @@ launchctl submit \
 - Windows 便携包通过 `scripts/build_windows_portable.ps1` 在 Windows 原生构建，版本从 `app.py` 读取，输出到 `dist/windows/`。仅构建成功不代表已通过真机验证，交付时必须列出实际覆盖情况。
 
 ### Windows 部署与依赖
+
+- 2026-09-11 已从本地原始 MSIXBundle 安装并保留 Apple Devices 1.1540.24087.0，包状态 Ok，正常启动并识别真实 iPhone。随后传统 AMDS 服务不再注册，27015 由 Apple Devices 内的 AppleMobileDeviceProcess 托管。AFC 连续三次返回 100 项（80 图/20 视频），新临时缓存中的缩略图和 1,622,561 字节高清照片下载、大小校验、解码通过。0.6.10 普通启动链路显示 100 项、30 个驻留缩略图，RSS 约 82 MiB、2 个线程、UI 队列 0，退出码 0，无文字请求。未做剪贴板、视频播放或热拔插测试。
+- Apple Devices 离线助手和固定清单位于 `packaging/windows/apple-devices-offline/`，构建为 `scripts/build_apple_devices_offline.ps1`；二进制放忽略的 `dist/windows/`，通过独立预发布 Release 交付。主包要求 Windows 10 22H2 / 19045 或更新 x64 系统；本机 Windows 11 / 26200 已有 VCLibs、USB 驱动和配对记录且保持联网，不能宣称全新或完全断网 Win10 首装通过。详情见 `docs/apple-devices-offline.md`。
+- 离线助手只从本地安装并逐文件验证 SHA-256 和原始签名，检查与安装日志分开；回归覆盖缺文件、错误哈希、无效签名、未知文件名及继承 PowerShell 7 模块路径的中文路径环境。助手不卸载组件，但 Apple 官方首次设置可能调整旧 iTunes 组件，不保证传统 AMDS 与 Apple Devices 始终共存。
 
 - `docs/windows-itunes-validation.md` 的“组件失效时的恢复方案”包含设备支持缺失、服务失效、USB 驱动异常/回退、信任失效、应用读取失败和安装失败七类排查。它们是按需人工恢复步骤，不代表已制造并通过全部故障测试；普通启动和依赖检查不得自动卸载组件、重装驱动、重置授权或重启电脑。
 

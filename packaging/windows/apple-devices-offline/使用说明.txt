@@ -1,0 +1,52 @@
+Apple Devices 离线安装文件（x64）
+准备日期：2026-09-11
+
+系统要求
+Windows 10 22H2（内部版本 19045）或更新版本，以及 x64 处理器。
+Windows 11 x64 满足该最低版本要求。
+Windows 10 LTSC 2021（19044）、更早的 Windows 10、32 位及 ARM64 不适用这个包。
+最低版本来自原始 AppxManifest.xml；不修改清单或破坏签名绕过版本检查。
+
+安装方法
+1. 将整个 ZIP 复制到目标电脑并完整解压。
+2. 可先双击“检查离线包.cmd”，检查系统版本、文件哈希及数字签名。
+3. 双击“安装AppleDevices.cmd”，为当前 Windows 用户安装应用和依赖。
+4. 从开始菜单打开 Apple Devices，按系统提示完成必要的设备支持设置。
+5. 用 USB 接入、解锁 iPhone，并确认“信任此电脑”。
+
+包含的原始安装文件
+Apple Devices：1.1540.24087.0（适用于 Windows 10 的分支）
+Microsoft.VCLibs.140.00.UWPDesktop：14.0.33728.0 x64
+Microsoft.VCLibs.140.00：14.0.33519.0 x64
+主包及两个依赖均从微软 Delivery CDN 获取，下载后数字签名为 Valid。
+主包由 Microsoft Store 使用发布者标识 CN=5BD5593D-A41B-4F89-884E-B4F3E0FBAA75 签名，产品身份为 AppleInc.AppleDevices；不能按 iTunes EXE 的 Apple Inc. 证书名称判断它。
+package-manifest.json 记录每个文件的 SHA-256、大小、签名者和微软更新 ID。
+
+离线能力与本轮验证
+三个安装文件已齐备，安装脚本不下载依赖，也不要求安装 Python 或 WinGet。
+已核对主包/依赖的身份、版本、最低系统版本和原始签名，检查入口在 Windows PowerShell 5.1 下通过。
+2026-09-11 在 Windows 11 x64（26200）、PowerShell 5.1 上，已从中文带空格路径实际安装成功，Apple Devices 正常启动并识别真实 iPhone。
+媒体应用通过 Apple Devices 自带的 AppleMobileDeviceProcess 连续读取 100 项（80 图、20 视频），新缓存中的缩略图、1,622,561 字节高清照片下载和解码通过。
+0.6.10 普通启动入口实际显示 100 项、30 个驻留缩略图，约 82 MiB 内存，窗口正常退出；未执行文字传输、备份、同步、手机系统更新、剪贴板写入或视频播放。
+本机已有 VCLibs、Apple USB 驱动和配对记录，且系统保持联网；未验证全新 Windows 10、完全断网的首次授权或驱动初始化。此包先作为预发布验证包提供。
+没有附带 Microsoft Store 的组织离线许可证；WinGet 的完整离线分发接口在本机要求 Microsoft Entra 工作账号。目标电脑若提示需要许可证、联网授权或组织策略许可，应按系统提示处理，不能通过删除许可检查解决。
+这是本地安装文件集合，不是重新打包或重新签名的 Apple 应用；请遵守 Apple/Microsoft 许可条款。
+
+已有组件
+实际启动 Apple Devices 后，本机传统 AMDS 服务已不再注册，连接由 Apple Devices 自带进程托管。Apple 官方首次设置可能调整既有 iTunes 组件。
+目标电脑已有可正常工作的设备支持时，按实际需要选择是否安装 Apple Devices。
+脚本不自动删除 iTunes、Apple 驱动、手机配对记录或用户数据，也不重启电脑。
+
+故障日志
+%LOCALAPPDATA%\PhoneMediaDesktop\Logs\apple-devices-offline-install.log
+只读检查另存 apple-devices-offline-check.log，避免覆盖安装日志；每种日志保留上一份 .1，默认目录不可写时回退到系统 TEMP。
+文件不全或哈希不符：重新复制、完整解压 ZIP。
+最低系统版本不符：此包无法安装；可以继续使用已验证的 iTunes/AMDS 相册访问路径。
+签名验证失败：检查系统时间、受信任证书和文件来源，不关闭签名验证。
+安装器报告许可证或组织策略错误：交由对应账号或管理员处理。
+
+来源
+Microsoft Store 产品：https://apps.microsoft.com/detail/9NP83LWLPZ9K
+Microsoft 产品目录：https://displaycatalog.mp.microsoft.com/v7.0/products/9NP83LWLPZ9K?market=US&languages=en-US,en,neutral
+下载文件服务器：tlu.dl.delivery.mp.microsoft.com
+WinGet 下载说明：https://learn.microsoft.com/en-us/windows/package-manager/winget/download

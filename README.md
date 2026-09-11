@@ -155,6 +155,8 @@ hdc list targets -v
 
 Android 只需开启 USB 调试并授权当前电脑；个别品牌还需要厂商 USB 驱动。HarmonyOS 仍需另装 HDC。遇到问题先双击“检查依赖.cmd”，界面打不开时运行“诊断启动.cmd”。完整操作、依赖边界与构建步骤见 [Windows 部署说明](docs/windows-deployment.md)。
 
+另提供 [Apple Devices x64 离线安装验证包](docs/apple-devices-offline.md)，包含原始 MSIXBundle 和两个微软运行库。最低要求 Windows 10 22H2 / 19045；已在 Windows 11 完成本地文件安装与真实 iPhone 读取，尚未覆盖全新、完全断网的 Windows 10 首次安装。
+
 已安装 iTunes 但找不到 iPhone 时，还需检查 Apple Mobile Device Support 服务、USB 驱动绑定和手机信任；iTunes 安装成功不等于相册通道已经可用。见 [无 Apple Devices 的连接验证与排查](docs/windows-itunes-validation.md)，文末提供设备支持失效、USB 驱动失效/回退、信任失效和安装失败的分项恢复方案。
 
 启动日志默认保存在 `%LOCALAPPDATA%\PhoneMediaDesktop\Logs\`：`launcher.log` 记录文件检查与进程退出码，`startup.log` 记录 Python/应用版本、导入错误、界面就绪与退出，`bootstrap-stderr.log` 捕获 Python 本身无法启动的错误。日志滚动保留；日志目录不可写时回退到 `%TEMP%\PhoneMediaDesktop\Logs\`。启动失败会提示日志位置；可把这三个日志提供给开发者定位问题。

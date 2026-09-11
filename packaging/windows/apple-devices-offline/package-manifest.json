@@ -1,0 +1,33 @@
+{
+  "product_id": "9NP83LWLPZ9K",
+  "retrieved_utc": "2026-09-10T17:18:59.9075827Z",
+  "packages": [
+    {
+      "file": "AppleInc.AppleDevices_1.1540.24087.0_neutral_~_nzyj5cx40ttqa.Msixbundle",
+      "bytes": 251368737,
+      "sha256": "a62af14ce4d9f9f491188561be03ed9332afe11dc9477a8ea9dfe98dcdc82f46",
+      "signer": "CN=5BD5593D-A41B-4F89-884E-B4F3E0FBAA75",
+      "signature_status": "Valid",
+      "source_host": "tlu.dl.delivery.mp.microsoft.com",
+      "update_id": "eecb625f-c19d-4a40-8be2-6d4176a4eb53"
+    },
+    {
+      "file": "Microsoft.VCLibs.140.00.UWPDesktop_14.0.33728.0_x64__8wekyb3d8bbwe.Appx",
+      "bytes": 6757465,
+      "sha256": "077a3d1a5d0622bd3004dca85f5e192d6e98ec79b83d4aa06766759ea6c09c3d",
+      "signer": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+      "signature_status": "Valid",
+      "source_host": "tlu.dl.delivery.mp.microsoft.com",
+      "update_id": "b419d27c-e0ba-473d-943d-84983f5402d0"
+    },
+    {
+      "file": "Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe.Appx",
+      "bytes": 896581,
+      "sha256": "9c17b521f9d690a1f504da5108ed6eec5669eb3a8fd1331eef43e40d84e74283",
+      "signer": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+      "signature_status": "Valid",
+      "source_host": "tlu.dl.delivery.mp.microsoft.com",
+      "update_id": "9e6286e9-c493-45c7-b12a-1bd1cce93d72"
+    }
+  ]
+}

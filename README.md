@@ -147,11 +147,11 @@ hdc list targets -v
 
 ## Windows 最简部署
 
-1. 完整解压 `phone-media-desktop-windows-x64-0.6.10.zip`（或带 `-iphone-full` 后缀的完整版）。
-2. 使用 iPhone 时，双击“首次使用.cmd”，选择安装 Apple Devices；已经装过 Apple Devices 或 iTunes 的电脑可直接复用。打开一次 Apple Devices，接上并解锁 iPhone，在手机上确认“信任此电脑”。
+1. 完整解压 `phone-media-desktop-windows-x64-0.6.13.zip`；iPhone 离线完整包使用 `-apple-devices-full` 后缀。
+2. 使用 iPhone 时，双击“首次使用.cmd”，先选 **2** 检查包内 Apple Devices 文件，再选 **3** 安装 Apple Devices。它为当前用户安装 Apple Devices 和所需微软运行库，不安装 iTunes。
 3. 双击“启动应用.cmd”。不用安装 Python、pip、HEIC 插件、ADB 或 FFmpeg。
 
-没有 Microsoft Store 的电脑，可在“首次使用.cmd”选择准备 **Apple 官方 iTunes x64 完整离线安装包**；标准包会按需下载，文件名含 `-iphone-full` 的完整包已经放在 `installers/`，会先校验 Apple 数字签名再复用。安装仍由用户确认，不会静默执行。Apple 的系统 USB 支持需要安装到 Windows；便携目录已包含其余 iPhone 读取库。已有 Apple Devices 时无需再安装 iTunes。
+完整包根目录还提供“检查AppleDevices离线包.cmd”“安装AppleDevices.cmd”“检查USB驱动包.cmd”“安装USB驱动.cmd”，可不经菜单直接使用。Apple USB 驱动仅在缺失或异常时再选 **4** 检查、**5** 安装/修复；安装需要管理员权限。驱动安装不会卸载、强制降级或重置信任，Windows 会按驱动排名决定实际绑定版本；`259` 仅表示未立即匹配当前设备，不表示驱动包损坏。若 PnPUtil 返回 `87`，但同时确认已有设备绑定或为最新版，助手会标记为“部分完成”而非失败；菜单 **6** 是只读连接诊断。
 
 Android 只需开启 USB 调试并授权当前电脑；个别品牌还需要厂商 USB 驱动。HarmonyOS 仍需另装 HDC。遇到问题先双击“检查依赖.cmd”，界面打不开时运行“诊断启动.cmd”。完整操作、依赖边界与构建步骤见 [Windows 部署说明](docs/windows-deployment.md)。
 
@@ -159,9 +159,13 @@ Android 只需开启 USB 调试并授权当前电脑；个别品牌还需要厂�
 
 USB 驱动缺失或异常时，可使用 [本机导出的 Apple USB 538.0.0.0 x64 驱动备份](docs/apple-usb-driver-export.md)，包含完整原始驱动及校验/安装入口；仍需 Apple Devices 或 iTunes/AMDS 提供设备通信服务。
 
-已安装 iTunes 但找不到 iPhone 时，还需检查 Apple Mobile Device Support 服务、USB 驱动绑定和手机信任；iTunes 安装成功不等于相册通道已经可用。见 [无 Apple Devices 的连接验证与排查](docs/windows-itunes-validation.md)，文末提供设备支持失效、USB 驱动失效/回退、信任失效和安装失败的分项恢复方案。
+仍找不到 iPhone 时，还需检查 Apple Mobile Device Support 服务、USB 驱动绑定和手机信任；系统组件安装成功不等于相册通道已经可用。见 [iPhone 连接验证与排查](docs/windows-itunes-validation.md)，文末提供设备支持失效、USB 驱动失效/回退、信任失效和安装失败的分项恢复方案。
+
+便携包的“首次使用.cmd”选项 **6** 可执行只读 iPhone 连接诊断：检查传统 AMDS 服务、其本地 usbmux 端口、当前 Apple/iPhone USB 设备的状态与驱动版本，以及包内工具枚举到的设备数量。诊断不显示设备 ID，不会自动安装/卸载组件、重装驱动、重置信任或重启；构建包会附带同一份排查文档 `iPhone连接排查.md`。
 
 启动日志默认保存在 `%LOCALAPPDATA%\PhoneMediaDesktop\Logs\`：`launcher.log` 记录文件检查与进程退出码，`startup.log` 记录 Python/应用版本、导入错误、界面就绪与退出，`bootstrap-stderr.log` 捕获 Python 本身无法启动的错误。日志滚动保留；日志目录不可写时回退到 `%TEMP%\PhoneMediaDesktop\Logs\`。启动失败会提示日志位置；可把这三个日志提供给开发者定位问题。
+
+`0.6.11` 修复 macOS/Linux 构建包中 HEIC 依赖 DLL 安装位置错误导致的 `_pi_heif` 启动失败。遇到该问题请将新版 ZIP 完整解压到新目录，不要覆盖旧目录；无需为此另装 HEIC 插件或重装 Apple 驱动。
 
 开发者在 Windows PowerShell 5.1 或更高版本构建：
 
@@ -169,10 +173,10 @@ USB 驱动缺失或异常时，可使用 [本机导出的 Apple USB 538.0.0.0 x6
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portable.ps1
 ```
 
-需要同时生成内置 Apple 官方 iTunes 安装包的 iPhone 完整版时运行：
+需要同时生成内置 Apple Devices 离线包和 USB 驱动的 iPhone 完整版时运行：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portable.ps1 -IncludeAppleInstaller
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portable.ps1 -IncludeAppleSupport
 ```
 
 macOS/Linux 也可构建：
@@ -184,10 +188,10 @@ macOS/Linux 也可构建：
 macOS/Linux 构建 iPhone 完整版：
 
 ```bash
-./scripts/build_windows_portable.sh --include-apple-installer
+./scripts/build_windows_portable.sh --include-apple-support
 ```
 
-输出位于 `dist/windows/`。标准包名为 `phone-media-desktop-windows-x64-<版本>.zip`，iPhone 完整包增加 `-iphone-full` 后缀。版本从 `app.py` 读取，Windows 构建完成后会检查 Python/Tk、Python 依赖、iPhone DLL、FFmpeg 和界面启动。构建不会自动安装或更改系统 Apple 驱动。
+输出位于 `dist/windows/`。标准包名为 `phone-media-desktop-windows-x64-<版本>.zip`，Apple Devices 完整包增加 `-apple-devices-full` 后缀，内置经固定 SHA-256 校验的 Apple Devices 原始 MSIX、两个微软依赖以及 Apple USB 538 驱动；不再包含 iTunes。版本从 `app.py` 读取，Windows 原生构建会检查 Python/Tk、HEIC 原生解码库、iPhone DLL、FFmpeg 和界面启动。macOS/Linux 构建通过 pip 安装 Windows wheel，并逐文件校验安装位置与内容；不能在该宿主执行 Windows DLL，交付前仍需 Windows 启动验证。构建不会自动安装或更改系统 Apple 驱动。
 
 ## 项目结构
 

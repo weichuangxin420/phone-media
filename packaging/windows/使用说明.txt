@@ -2,8 +2,8 @@
 
 使用方法：
 1. 完整解压 ZIP，不能只从压缩包内直接运行。
-2. iPhone 首次使用请双击“首次使用.cmd”，安装或检查 Apple Devices。
-   已经安装 Apple Devices / iTunes 的电脑可复用，无需重复安装。
+2. iPhone 首次使用请双击“首次使用.cmd”，先选 2 检查、再选 3 安装包内 Apple Devices。
+   安装为当前 Windows 用户完成，不安装 iTunes；完成后从开始菜单打开一次 Apple Devices。
 3. 双击“启动应用.cmd”；无需安装 Python、pip、HEIC 插件、ADB 或 FFmpeg。
 4. Android 手机打开开发者选项和 USB 调试。
 5. 使用数据线连接并解锁手机，在手机上允许 USB 调试。
@@ -17,18 +17,17 @@ HarmonyOS 使用前：
 4. 本测试包暂未内置 HDC；如果程序找不到它，请设置 PHONE_MEDIA_HDC 为 hdc.exe 的完整路径。
 5. 当前支持最近图片/视频、缩略图、高清预览、复制和导出，不支持鸿蒙投屏。
 
-iPhone 使用前：
-1. 推荐从 Microsoft Store 安装 Apple Devices，并先打开一次。
-   “首次使用.cmd”选择 2 可直接打开官方商店安装页。
-   无商店电脑可选择 3 准备 Apple 官方完整 iTunes x64 离线安装包。
-   标准包会下载；文件名含 -iphone-full 的完整包会复用 installers 内置文件。
-   两种方式都会验证 Apple 数字签名，不会自动安装。
-   在目标电脑双击安装包，按 Apple 向导完成安装，可能需要管理员权限或重启。
+完整包的 iPhone 使用前：
+1. 根目录有“检查AppleDevices离线包.cmd”“安装AppleDevices.cmd”“检查USB驱动包.cmd”“安装USB驱动.cmd”。
+   也可在“首次使用.cmd”依次选择 2/3 检查和安装 Apple Devices，选择 4/5 检查和按需安装 USB 驱动。
+   Apple Devices 安装不会安装 iTunes；USB 驱动安装需要管理员权限，且不会卸载、强制降级或安装网络共享驱动。
+   若 PnPUtil 返回 259，表示未立即匹配设备或已有更合适的驱动，不是驱动包损坏。若返回 87 但同时确认设备已绑定或为最新版，助手会提示“部分完成”；重新插拔、解锁并信任后选择 6 诊断。
 2. 连接并解锁 iPhone，在手机上点击“信任”。
 3. Apple 的 USB 支持必须安装到系统；其余 iPhone 读取组件已内置。
-   已有 Apple Devices 时不需要再安装 iTunes。
+   Apple Devices 也可从 Microsoft Store 安装，但完整包已提供离线文件。
 
 遇到连接问题先运行“检查依赖.cmd”；未插手机时显示 0 台是正常现象。
+需要人工恢复服务、USB 驱动或信任授权时，查看根目录“iPhone连接排查.md”，每完成一项再重新验证。
 如果双击后没有界面，请运行“诊断启动.cmd”，查看具体错误。
 启动失败会提示日志位置，默认在 %LOCALAPPDATA%\PhoneMediaDesktop\Logs\。
 请保留 launcher.log、startup.log、bootstrap-stderr.log；原生崩溃另看 startup-native.log。

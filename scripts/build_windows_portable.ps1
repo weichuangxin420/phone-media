@@ -7,7 +7,8 @@ Only the generated runtime receives Python dependencies; no system installation.
 #>
 [CmdletBinding()]
 param(
-    [switch]$IncludeAppleInstaller
+    [Alias('IncludeAppleInstaller')]
+    [switch]$IncludeAppleSupport
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,7 +28,7 @@ $source = [IO.File]::ReadAllText((Join-Path $projectDir 'app.py'), [Text.Encodin
 $versionMatch = [regex]::Match($source, '(?m)^APP_VERSION\s*=\s*"([0-9.]+)"')
 if (-not $versionMatch.Success) { throw 'Cannot read APP_VERSION from app.py.' }
 $version = $versionMatch.Groups[1].Value
-$packageSuffix = if ($IncludeAppleInstaller) { '-iphone-full' } else { '' }
+$packageSuffix = if ($IncludeAppleSupport) { '-apple-devices-full' } else { '' }
 $packageName = "phone-media-desktop-windows-x64-$version$packageSuffix"
 # Keep staging paths below legacy PowerShell 5.1 Copy-Item path limits.
 $packageDir = Join-Path $workDir 'package'
@@ -174,15 +175,11 @@ Copy-DirectoryContents (Join-Path $projectDir 'assets') (Join-Path $packageDir '
 foreach ($filename in @('启动应用.cmd', '诊断启动.cmd', '检查依赖.cmd', '首次使用.cmd', '使用说明.txt', 'launch_windows.ps1', 'setup_windows.ps1', 'check_windows.py')) {
     Copy-Item -LiteralPath (Join-Path $projectDir "packaging\windows\$filename") -Destination (Join-Path $packageDir $filename)
 }
-if ($IncludeAppleInstaller) {
-    $appleInstallerDir = Join-Path $distDir 'apple-dependencies'
-    Invoke-Native 'powershell.exe' @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', (Join-Path $projectDir 'packaging\windows\setup_windows.ps1'),
-        '-Action', 'DownloadAppleInstaller',
-        '-InstallerDirectory', $appleInstallerDir
-    )
-    Copy-DirectoryContents $appleInstallerDir (Join-Path $packageDir 'installers')
+Copy-Item -LiteralPath (Join-Path $projectDir 'docs\windows-itunes-validation.md') -Destination (Join-Path $packageDir 'iPhone连接排查.md')
+if ($IncludeAppleSupport) {
+    $appleDevicesSource = Join-Path $distDir 'apple-devices-offline-x64'
+    $appleUsbDriverSource = Join-Path $distDir 'apple-usb-driver-x64-538.0.0.0\driver'
+    Invoke-Native $python @($helper, 'stage-apple-offline', $projectDir, $appleDevicesSource, $appleUsbDriverSource, $packageDir)
 }
 Invoke-Native $python @($helper, 'normalize', $packageDir)
 Invoke-Native $python @('-I', $helper, 'verify', $packageDir)

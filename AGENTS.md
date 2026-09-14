@@ -22,7 +22,7 @@
 ### 代码与运行状态
 
 - Windows 项目路径：`D:\Develop\CodeHome\iphone-media-desktop`；macOS 项目路径：`/Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop`。
-- 当前代码版本：`0.6.10`，定义在 `app.py` 的 `APP_VERSION`；增加 Windows 分阶段启动日志、隔离外部 Python/Tcl 环境，并修复 PowerShell 5.1 中文编码与完整包构建路径过长问题。此前 HEIC、64 位剪贴板、隐藏子进程等兼容修复继续保留；Android 镜像和工作进程继续保持删除。
+- 当前代码版本：`0.6.13`，定义在 `app.py` 的 `APP_VERSION`；修复跨平台构建的 wheel 安装方式，避免 HEIC DLL 留在 `.data/platlib` 导致启动失败，并校验安装路径和内容。此前 Windows 分阶段启动日志、Python/Tcl 环境隔离、PowerShell 5.1 编码、64 位剪贴板等兼容修复继续保留；Android 镜像和工作进程继续保持删除。
 - 此目录已初始化 Git，远程仓库为 `weichuangxin420/iphone-media-desktop`，默认分支为 `main`；修改时仍需保留用户已有改动，并保持改动小而可验证。
 - 上次 macOS 交接中的实例由用户图形会话中的临时 LaunchAgent 后台托管，任务标签为 `com.phone-media-desktop`；当前 Windows 调试未检查远端 macOS 运行状态。它没有配置 KeepAlive，关闭应用后不应自动重启。
 - 检查后台实例：`launchctl print gui/$(id -u)/com.phone-media-desktop`。
@@ -46,7 +46,7 @@ launchctl submit \
 - 2026-09-11 按用户要求通过 `pnputil /export-driver oem42.inf` 导出本机 Apple USB 538.0.0.0 x64 的完整原始包，五个文件与 DriverStore 哈希一致、微软硬件兼容性 CAT 签名 Valid。原始二进制仅放 `dist/windows/` 和独立 Release，辅助入口与固定清单位于 `packaging/windows/apple-usb-driver/`，详情见 `docs/apple-usb-driver-export.md`。导出时无连接手机，本轮只验证备份、签名、CRC 和缺文件/篡改拒绝；未重新安装驱动或做全新 Win10 驱动安装测试。此驱动此前配合 AMDS 和 Apple Devices 均已通过真机读取。只读校验不修改系统；显式安装入口用 PnPUtil，由 Windows 排名决定绑定，不强制降级、不自动重启；不分发无关 Ethernet 驱动、系统文件或配对记录。
 
 - 2026-09-11 已从本地原始 MSIXBundle 安装并保留 Apple Devices 1.1540.24087.0，包状态 Ok，正常启动并识别真实 iPhone。随后传统 AMDS 服务不再注册，27015 由 Apple Devices 内的 AppleMobileDeviceProcess 托管。AFC 连续三次返回 100 项（80 图/20 视频），新临时缓存中的缩略图和 1,622,561 字节高清照片下载、大小校验、解码通过。0.6.10 普通启动链路显示 100 项、30 个驻留缩略图，RSS 约 82 MiB、2 个线程、UI 队列 0，退出码 0，无文字请求。未做剪贴板、视频播放或热拔插测试。
-- Apple Devices 离线助手和固定清单位于 `packaging/windows/apple-devices-offline/`，构建为 `scripts/build_apple_devices_offline.ps1`；二进制放忽略的 `dist/windows/`，通过独立预发布 Release 交付。主包要求 Windows 10 22H2 / 19045 或更新 x64 系统；本机 Windows 11 / 26200 已有 VCLibs、USB 驱动和配对记录且保持联网，不能宣称全新或完全断网 Win10 首装通过。详情见 `docs/apple-devices-offline.md`。
+- Apple Devices 离线助手和固定清单位于 `packaging/windows/apple-devices-offline/`，构建为 `scripts/build_apple_devices_offline.ps1`；二进制放忽略的 `dist/windows/`，通过独立预发布 Release 交付。`0.6.13` 的 `-apple-devices-full` 主包也会从该目录复制经固定 SHA-256 校验的原始 MSIX 和微软依赖，并同时放入 Apple USB 538 驱动与四个根目录快捷入口；不再内置 iTunes。主包要求 Windows 10 22H2 / 19045 或更新 x64 系统；本机 Windows 11 / 26200 已有 VCLibs、USB 驱动和配对记录且保持联网，不能宣称全新或完全断网 Win10 首装通过。详情见 `docs/apple-devices-offline.md`。
 - 离线助手只从本地安装并逐文件验证 SHA-256 和原始签名，检查与安装日志分开；回归覆盖缺文件、错误哈希、无效签名、未知文件名及继承 PowerShell 7 模块路径的中文路径环境。助手不卸载组件，但 Apple 官方首次设置可能调整旧 iTunes 组件，不保证传统 AMDS 与 Apple Devices 始终共存。
 
 - `docs/windows-itunes-validation.md` 的“组件失效时的恢复方案”包含设备支持缺失、服务失效、USB 驱动异常/回退、信任失效、应用读取失败和安装失败七类排查。它们是按需人工恢复步骤，不代表已制造并通过全部故障测试；普通启动和依赖检查不得自动卸载组件、重装驱动、重置授权或重启电脑。
@@ -56,16 +56,24 @@ launchctl submit \
 
 - 启动入口通过 `launch_windows.ps1` 运行包内 `python.exe -I` 和 `launch_app.py`，在原生依赖导入前建立日志。禁止恢复无日志的直接 `pythonw.exe app.py` 启动。用户入口与构建验证必须走同一启动链路。
 - 启动日志使用内存日志同目录：`launcher.log`（1 MiB + 1 份历史）、`startup.log`（1 MiB + 2 份历史）、启动前标准输出/错误（每次启动保留上一份）、`startup-native.log`（每次启动重建）。不可写时回退到系统 TEMP。只记录环境版本、状态、代码栈和启动错误；运行时异常消息可能包含媒体名或设备 ID，不能直接记录该消息，不自动上传日志。
-- 所有含中文的 PowerShell 脚本必须保存为 UTF-8 BOM，以支持 Windows PowerShell 5.1；两种构建脚本均归一化包内 `.ps1` BOM 与 `.cmd` CRLF，Git 行尾规则写在 `.gitattributes`。构建暂存目录使用短名称，避免带 `-iphone-full` 的深层路径触发旧 PowerShell Copy-Item 限制。
+- 所有含中文的 PowerShell 脚本必须保存为 UTF-8 BOM，以支持 Windows PowerShell 5.1；两种构建脚本均递归归一化包内 `.ps1` BOM 与 `.cmd` CRLF，Git 行尾规则写在 `.gitattributes`。构建暂存目录使用短名称，避免完整包深层路径触发旧 PowerShell Copy-Item 限制。
 - `launch_windows.ps1` 只等待 Python 主进程，不使用 `Start-Process -Wait` 等待其整个后代树，避免共享 ADB 服务使启动器永久不退出；PS 5.1 保留 Process.Handle 后读取真实退出码。
-- Windows 完整构建复用 `dist/windows/apple-dependencies` 的有效签名安装包，不为每次构建重复下载约 200 MB。
-- 回归测试 `tests/test_windows_startup.py` 覆盖日志滚动、运行时日志隐私、日志失败防递归、缺少/损坏运行时、依赖导入错误、中文 PowerShell 路径、双击启动入口和外部 Python/Tcl 环境污染。当前宿主为 Windows 11；故障 Win10 机器尚无日志，不能把本机回归写成该 Win10 机器已验证成功。
+- Apple Devices 原始 MSIX/依赖与 Apple USB 驱动二进制均放在忽略的 `dist/windows/`，完整构建前按固定清单逐文件校验 SHA-256；Windows 目标机仍需运行包内只读检查以验证 Authenticode 签名。
+- 回归测试 `tests/test_windows_startup.py` 覆盖日志滚动、运行时日志隐私、日志失败防递归、缺少/损坏运行时、依赖导入错误、中文 PowerShell 路径、双击启动入口和外部 Python/Tcl 环境污染。此前原生验证宿主为 Windows 11，不能把其他宿主回归写成用户故障机器已验证成功。
+- macOS/Linux 跨平台构建必须使用 pip 的 Windows CPython 3.12 x64 目标安装规则，禁止直接把 wheel 解压到 site-packages；`.data/platlib` 和 `.data/purelib` 必须重定位到实际导入目录。打包前按 wheel 校验每个可导入文件的位置和 SHA-256，文件缺失或不一致时中止构建。
+- HEIC 依赖诊断与 Windows 原生构建验证必须调用 `pi_heif.register_heif_opener(thumbnails=False)`，不能只检查 `import pi_heif`，因为它会延迟抛出原生 DLL 加载错误。不要吞掉该错误或移除 HEIC 支持来绕过启动故障。
+- 2026-09-07 用户提供的日志显示 Python 已启动，但 `app.py` 注册 HEIC 时 `_pi_heif` DLL 加载失败；对照本机跨平台构建的 `0.6.10` 包，确认 5 个 HEIC 依赖 DLL 错留在 wheel 的 `.data/platlib`。这不同于此前通过验证的 Windows 原生 `0.6.10` 包，不能混用两个同版本包的验证结论。
+- `0.6.11` 在拉取 Apple Devices 离线助手与 Apple USB 538 驱动备份提交后，于 macOS 重新完整构建，ZIP 为 382,378,361 字节，SHA-256 为 `072c77ab451eb3cfc9ac7c3aaefec38aed66575e2dcf3f1534dc78b8acfb9986`。6 项 wheel 回归、2 项日志测试、语法、Smoke、shell 静态检查通过；6 项 Windows 启动测试因宿主非 Windows 跳过。最终 ZIP 的 1,251 个 wheel 文件按安装位置逐一校验内容，5 个 HEIC DLL 正确重定位，ZIP CRC、源码一致性、中文启动器编码及 Apple 安装包 SHA-256 均通过；PnPUtil `259` 已改为无立即匹配的非致命提示。新检查可拦截旧跨平台 `0.6.10` 包；新包仍待目标 Windows 实际启动与真机验证。
+- 用户在 Windows 11 26200 的原始 PnPUtil 输出确认：Apple USB 538 包已存在为 `oem1.inf`，并显示两台设备已安装、一台已是最新版，但命令仍以 `87` 结束。`0.6.13` 据此将“`87` 且至少一项已绑定/最新版”改为不泄露设备实例 ID 的“部分完成”提示；没有任何已确认设备状态时 `87` 仍失败。该分支仅基于用户提供的真实输出和源码静态回归，尚待目标 Windows 运行新包确认。
+- `0.6.13` 的 Apple Devices 完整包为 `phone-media-desktop-windows-x64-0.6.13-apple-devices-full.zip`，大小 431,856,781 字节，SHA-256 为 `28bab7c9dc486a897e8620bd6c00fdac5987451aed64e1c417a483ecdfd5eb54`。它复用逐目录字节比对的 0.6.11 Windows 运行时、iPhone DLL、ADB 和 FFmpeg，再替换 0.6.13 源码、启动/部署脚本、Apple Devices 三个原始文件及 Apple USB 538 驱动；包内 8 个 Apple 原始文件均与固定大小/SHA-256 清单一致，四个根目录入口、BOM/CRLF、ZIP CRC 和“无 iTunes 文件”检查通过；尚待目标 Windows 实际运行“检查依赖.cmd”、离线签名检查、安装和真机读取验证。
+- `0.6.12` 的 Apple Devices 完整包为 `phone-media-desktop-windows-x64-0.6.12-apple-devices-full.zip`，大小 431,856,099 字节，SHA-256 为 `3be86c6edf8552929b9e3254d6f26c7cfffcd89ae61b620223090d533c0649eb`。因交叉构建下载 MSYS2 的 TLS 连接中断，本次复用并逐目录字节比对此前已校验的 0.6.11 Windows 运行时、iPhone DLL、ADB 和 FFmpeg，再替换 0.6.12 源码、启动/部署脚本、Apple Devices 三个原始文件及 Apple USB 538 驱动。包内 8 个 Apple 原始文件均与固定大小/SHA-256 清单一致，四个根目录入口、BOM/CRLF、ZIP CRC 和“无 iTunes 文件”检查通过；尚待目标 Windows 实际运行“检查依赖.cmd”、离线签名检查、安装和真机读取验证。
 - `0.6.10` 完整包已通过 Windows PowerShell 5.1 原生构建、隔离依赖检查、迁移后启动检查和 ZIP CRC 校验；最终 ZIP 解压到中文带空格路径后，8 项启动回归全部通过，包内依赖诊断正常。ZIP SHA-256：`e95afa2f98c7159c720ae8c7fafdc49a220d2e9892eadd87b315e5765f379a9e`。检查时 iPhone/Android 均为 0 台，未进行真机媒体验证。
 - 普通用户完整解压便携 ZIP 后双击“启动应用.cmd”，无需安装 Python/pip、HEIC、ADB 或 FFmpeg；这些运行时随包提供。
-- 构建脚本默认生成不含 Apple 安装程序的标准包；使用 PowerShell 的 `-IncludeAppleInstaller` 或 shell 的 `--include-apple-installer` 可生成带 `-iphone-full` 后缀的完整包，将未经改写的 Apple 官方 iTunes x64 安装程序放入 `installers/`。Windows 原生构建必须验证 Apple Inc. Authenticode 签名；macOS/Linux 交叉构建必须匹配已在 Windows 验签版本的固定 SHA-256。
-- “首次使用.cmd”调用 UTF-8 BOM 编码的 `setup_windows.ps1`，兼容 Windows PowerShell 5.1。支持只读依赖检查、打开 Apple Devices 官方商店页、下载 Apple 官方完整 iTunes x64 离线安装包；下载不会自动安装。
+- 构建脚本默认生成不含 Apple 系统组件的标准包；使用 PowerShell 的 `-IncludeAppleSupport` 或 shell 的 `--include-apple-support` 可生成带 `-apple-devices-full` 后缀的完整包。旧的 `IncludeAppleInstaller` / `--include-apple-installer` 仅作为命令别名兼容，新包不再携带 iTunes。构建把 3 个 Apple Devices 原始文件、538 USB 驱动 5 个原件以及根目录检查/安装快捷入口放入包内；缺文件、大小或 SHA-256 不匹配必须中止。
+- “首次使用.cmd”调用 UTF-8 BOM 编码的 `setup_windows.ps1`，兼容 Windows PowerShell 5.1。完整包菜单 2/3 分别只读检查和安装 Apple Devices，菜单 4/5 分别只读检查和以 UAC 安装 Apple USB 驱动，菜单 6 只读诊断 AMDS、usbmux、Apple USB 设备与枚举数量。菜单 3/5 都需用户输入 Y；子脚本会验证清单哈希和原始签名。驱动安装不卸载、强制降级或安装网络共享驱动；`259` 是无立即匹配的非致命提示。若 `87` 同时有至少一项设备已绑定或为最新版，助手仅记录无设备 ID 的计数，并标为“部分完成”；其他 `87` 仍失败。构建包根目录附带 `iPhone连接排查.md`，诊断不输出设备 ID，也不自动修改系统。
+- 新离线菜单包含 6 个无副作用 PowerShell 分支用例（两种检查、两种安装确认/取消和三种诊断状态），当前 macOS 宿主未安装 PowerShell，动态用例仍待 Windows/PowerShell 执行。UTF-8 BOM/CRLF、菜单绑定、Python 语法已通过；未在 Windows 实际执行 `0.6.13` 的 UAC 或离线安装，新完整 ZIP 待目标 Windows 验证。
 - 已安装 Apple Devices / iTunes 时优先复用，不自动卸载或安装另一套。商店 Apple Devices 可用独立进程托管，禁止仅凭缺少传统 `Apple Mobile Device Service` 就判定 Apple 依赖缺失。
-- Apple 离线下载入口为 `https://www.apple.com/itunes/download/win64`，下载后必须校验有效 Apple Inc. Authenticode 签名，并保存来源、版本、大小、SHA-256。安装包存放 `dist/windows/apple-dependencies/` 或便携包 `installers/`，不提交 Git；不剥离 MSI 制作第三方驱动包。
+- Apple Devices 原始离线文件与 Apple USB 驱动包只能放入忽略的 `dist/windows/` 或发布附件，不提交 Git；不得剥离 iTunes MSI 或混用不同版本的 INF/SYS/DLL 制作第三方驱动包。
 - Apple 系统 USB 支持仍需安装到 Windows；本应用的 DLL 不代替系统驱动。HarmonyOS HDC 和个别 Android 厂商 USB 驱动仍需外部提供。
 - `0.6.9` 在 Windows 修复了“传输文字”按钮 `pointinghand` 光标启动异常，以及空设备刷新时 `ctypes.CDLL(None)` 不兼容异常。平台内存整理只在 macOS/Linux 调用对应分配器。
 - 源码语法、Smoke、8.5 秒真实 Tk 无设备自动刷新与退出检查通过：无 UI 回调错误，媒体/缩略图/子进程为 0，RSS 约 51 MiB，关闭后无应用线程和 Python/FFmpeg/ffplay 残留。

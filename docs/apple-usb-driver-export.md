@@ -39,7 +39,7 @@ fa2979268fbb5963aa77938fe88767c9c5ecefc55a95f50b2abd697727897e01
 
 仍需 **Apple Devices 或 iTunes/Apple Mobile Device Support** 提供设备通信服务。包中不含手机配对记录、设备序列号、媒体及 Windows 系统文件；Apple 的 Ethernet 网络共享驱动与相册读取无关，本次未分发。驱动引用的 `usb.inf`、`winusb.inf`、UMDF 框架由目标 Windows 提供。
 
-日志默认位于 `%LOCALAPPDATA%\PhoneMediaDesktop\Logs\` 的 `apple-usb-driver-check.log` / `apple-usb-driver-install.log`，各保留 `.1`，目录不可写时回退 TEMP。助手只记录检查结果和退出码，不记录 PnPUtil 可能输出的手机实例 ID。安装失败查看系统 `%WINDIR%\INF\setupapi.dev.log`；系统日志可能含设备标识，分享前需脱敏。其他问题参见 [组件失效恢复方案](windows-itunes-validation.md#组件失效时的恢复方案)。
+日志默认位于 `%LOCALAPPDATA%\PhoneMediaDesktop\Logs\` 的 `apple-usb-driver-check.log` / `apple-usb-driver-install.log`，各保留 `.1`，目录不可写时回退 TEMP。助手只记录检查结果、退出码以及“已绑定/最新版”的计数，不记录 PnPUtil 可能输出的手机实例 ID。安装失败查看系统 `%WINDIR%\INF\setupapi.dev.log`；系统日志可能含设备标识，分享前需脱敏。其他问题参见 [组件失效恢复方案](windows-itunes-validation.md#组件失效时的恢复方案)。
 
 ## 再次导出
 

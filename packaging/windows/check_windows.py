@@ -19,7 +19,9 @@ def main() -> int:
     print(f"Python {sys.version.split()[0]} / {ctypes.sizeof(ctypes.c_void_p) * 8} 位")
     for name in ("tkinter", "PIL", "pi_heif", "cv2", "tkinterdnd2"):
         try:
-            importlib.import_module(name)
+            module = importlib.import_module(name)
+            if name == "pi_heif":
+                module.register_heif_opener(thumbnails=False)
             print(f"[正常] {name}")
         except Exception as exc:
             failures += 1

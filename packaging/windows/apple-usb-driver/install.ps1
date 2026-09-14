@@ -49,19 +49,37 @@ try {
     }
     Write-Host '原始驱动 538.0.0.0 的五个文件哈希及微软硬件兼容性目录签名通过。'
     if ($Install) {
+        $noImmediateMatch = $false
+        $partialDeviceResult = $false
         $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
         if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
             throw '请右键“安装USB驱动.cmd”，选择“以管理员身份运行”。'
         }
         $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
         if ($env:PROCESSOR_ARCHITEW6432) { $pnputil = Join-Path $env:SystemRoot 'Sysnative\pnputil.exe' }
-        # 不把可能包含手机实例 ID 的 PnPUtil 输出写入本助手日志。
-        $null = & $pnputil /add-driver (Join-Path $driver 'appleusb.inf') /install 2>&1
+        # PnPUtil 原始输出可能包含手机实例 ID，日志只保留是否已绑定设备的计数。
+        $pnputilOutput = @(& $pnputil /add-driver (Join-Path $driver 'appleusb.inf') /install 2>&1)
         $exitCode = $LASTEXITCODE
+        $deviceResultCount = @($pnputilOutput | Where-Object {
+            [string]$_ -match '(?i)驱动程序包已安装在设备上|设备上的驱动程序包是最新的|Driver package (?:installed on device|is up-to-date on device)'
+        }).Count
+        if ($exitCode -eq 87 -and $deviceResultCount -gt 0) {
+            # 新版 Windows 会在部分设备实际绑定/确认最新版后，仍对另一设备返回 87。
+            # 这不是完整成功，但也不能把已完成的驱动登记误报为整体安装失败。
+            Write-Host "PnPUtil 对部分设备返回参数错误（87），但已确认 $deviceResultCount 项设备绑定或最新版状态。"
+            Write-Host '驱动文件已登记；请重新插拔、解锁并信任 iPhone，再通过诊断和真实媒体读取确认。'
+            $partialDeviceResult = $true
+            $exitCode = 0
+        } elseif ($exitCode -eq 259) {
+            Write-Host 'PnPUtil 未立即匹配当前设备（退出码 259）。这不代表驱动文件损坏。'
+            Write-Host '当前可能没有匹配的已连接设备，或 Windows 已选择更合适的驱动；请重新插拔、解锁并信任 iPhone 后再检查。'
+            $noImmediateMatch = $true
+            $exitCode = 0
+        }
         if ($exitCode -notin 0, 3010) { throw "PnPUtil 安装失败，退出码 $exitCode。详细系统日志：%WINDIR%\INF\setupapi.dev.log" }
         if ($exitCode -eq 3010) {
             Write-Host 'Windows 报告需要重启。请保存工作后自行重启，脚本不会自动重启。'
-        } else {
+        } elseif (-not $noImmediateMatch -and -not $partialDeviceResult) {
             Write-Host 'PnPUtil 执行成功。是否绑定此版本由 Windows 驱动排名决定；请连接并信任 iPhone 后验证真实媒体读取。'
         }
     } else {

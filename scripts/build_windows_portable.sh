@@ -2,13 +2,15 @@
 set -euo pipefail
 
 project_dir="$(cd "$(dirname "$0")/.." && pwd)"
-include_apple_installer=0
-if test "${1:-}" = "--include-apple-installer"; then
-  include_apple_installer=1
-  shift
-fi
+include_apple_support=0
+case "${1:-}" in
+  --include-apple-support|--include-apple-installer)
+    include_apple_support=1
+    shift
+    ;;
+esac
 if test "$#" -ne 0; then
-  echo "用法：$0 [--include-apple-installer]" >&2
+  echo "用法：$0 [--include-apple-support]" >&2
   exit 2
 fi
 version="$(sed -n 's/^APP_VERSION = "\([0-9.]*\)".*$/\1/p' "$project_dir/app.py")"
@@ -20,8 +22,8 @@ adb_url="https://dl.google.com/android/repository/platform-tools-latest-windows.
 ffmpeg_url="https://github.com/GyanD/codexffmpeg/releases/download/9.0.1/ffmpeg-9.0.1-essentials_build.zip"
 work_dir="$(mktemp -d /tmp/phone-media-windows-build.XXXXXX)"
 package_suffix=""
-if test "$include_apple_installer" -eq 1; then
-  package_suffix="-iphone-full"
+if test "$include_apple_support" -eq 1; then
+  package_suffix="-apple-devices-full"
 fi
 package_name="phone-media-desktop-windows-x64-${version}${package_suffix}"
 package_dir="$work_dir/$package_name"
@@ -110,9 +112,9 @@ curl -L --fail --retry 3 \
 cp "$work_dir/msys2/ucrt64/share/licenses/openssl/LICENSE" \
   "$package_dir/licenses/OpenSSL-LICENSE.txt"
 
-for wheel in "$work_dir"/wheels/*.whl; do
-  unzip -q "$wheel" -d "$package_dir/runtime/Lib/site-packages"
-done
+# Wheel .data/platlib files must be installed, not left in the ZIP layout.
+python3 "$project_dir/scripts/windows_build_helpers.py" \
+  install-wheels "$work_dir/wheels" "$package_dir"
 
 cp "$project_dir/app.py" "$package_dir/app.py"
 cp "$project_dir/launch_app.py" "$package_dir/launch_app.py"
@@ -131,29 +133,15 @@ for filename in \
   "check_windows.py"; do
   cp "$project_dir/packaging/windows/$filename" "$package_dir/$filename"
 done
+cp "$project_dir/docs/windows-itunes-validation.md" "$package_dir/iPhone连接排查.md"
 
-if test "$include_apple_installer" -eq 1; then
-  apple_url="https://www.apple.com/itunes/download/win64"
-  apple_sha256="cea2a74cae3f061eadc11358eeaae9b40cfdea9ec1ee037b47da54a64219e182"
-  installer_dir="$package_dir/installers"
-  apple_installer="$installer_dir/iTunes64Setup.exe"
-  mkdir -p "$installer_dir"
-  curl -L --fail --retry 3 --proto '=https' --proto-redir '=https' \
-    -o "$apple_installer" "$apple_url"
-  if command -v sha256sum >/dev/null 2>&1; then
-    actual_apple_sha256="$(sha256sum "$apple_installer" | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    actual_apple_sha256="$(shasum -a 256 "$apple_installer" | awk '{print $1}')"
-  else
-    echo "缺少 sha256sum 或 shasum，无法校验 Apple 安装包" >&2
-    exit 1
-  fi
-  if test "$actual_apple_sha256" != "$apple_sha256"; then
-    echo "Apple 安装包 SHA-256 不匹配；官方文件可能已更新，请先在 Windows 验证数字签名" >&2
-    exit 1
-  fi
-  printf '%s  %s\n' "$apple_sha256" "iTunes64Setup.exe" \
-    > "$installer_dir/iTunes64Setup.exe.sha256"
+if test "$include_apple_support" -eq 1; then
+  python3 "$project_dir/scripts/windows_build_helpers.py" \
+    stage-apple-offline \
+    "$project_dir" \
+    "$dist_dir/apple-devices-offline-x64" \
+    "$dist_dir/apple-usb-driver-x64-538.0.0.0/driver" \
+    "$package_dir"
 fi
 
 archive="$dist_dir/$package_name.zip"

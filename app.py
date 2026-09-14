@@ -54,7 +54,7 @@ from memory_diagnostics import MemoryDiagnostics
 
 
 APP_NAME = "手机最近媒体"
-APP_VERSION = "0.6.10"
+APP_VERSION = "0.6.13"
 _SUBPROCESS_CREATION_FLAGS = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if platform.system() == "Windows"

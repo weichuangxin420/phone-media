@@ -10,6 +10,15 @@ ROOT = Path(__file__).resolve().parents[1]
 PAYLOAD = Path(os.environ.get("APPLE_USB_TEST_PAYLOAD", ROOT / "dist/windows/apple-usb-driver-x64-538.0.0.0/driver"))
 
 
+class DriverInstallerSourceTests(unittest.TestCase):
+    def test_partial_pnputil_result_is_summarized_without_instance_ids(self):
+        source = (ROOT / "packaging/windows/apple-usb-driver/install.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("$pnputilOutput = @(& $pnputil", source)
+        self.assertIn("$exitCode -eq 87 -and $deviceResultCount -gt 0", source)
+        self.assertIn("项设备绑定或最新版状态", source)
+        self.assertNotIn("Write-Host $pnputilOutput", source)
+
+
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell validation")
 class DriverVerifierTests(unittest.TestCase):
     def setUp(self):

@@ -51,6 +51,7 @@ except ImportError:
 
 from afc_backend import AfcClient, AfcError, connected_device_ids, read_device_name
 from memory_diagnostics import MemoryDiagnostics
+from wpd_backend import WpdError, WpdHelper
 
 
 APP_NAME = "手机最近媒体"
@@ -1050,6 +1051,311 @@ class AfcMediaProvider(BoundedDiskCacheMediaProvider):
             candidate = destination / f"{Path(safe_name).stem} ({counter}){Path(safe_name).suffix}"
             counter += 1
         return candidate
+
+
+class WpdMediaProvider(BoundedDiskCacheMediaProvider):
+    """iPhone 媒体适配器：Windows Portable Devices (WPD/PTP) 通道。
+
+    与 AfcMediaProvider 的区别只在传输层：底层是 wpd-helper.exe 子进程，而不是
+    libimobiledevice。缓存、缩略图、预览的约定与 AFC 完全一致，所以上层界面不
+    需要区分这两条通道。
+
+    实测约束（详见 native/windows/WpdHelper.cs）：设备枚举在任何身份下都能成功，
+    但读取媒体需要 SYSTEM 上下文。因此权限不足时这里不会静默返回空列表，而是
+    抛出带说明的错误——"没有照片"和"读不到照片"是两件必须分清的事。
+
+    WPD 相对 AFC 的两点优势：设备直接提供 JPEG 缩略图资源，不需要像 AFC 那样
+    下载整个视频再解码取封面；另外能提供设备上报的宽高和时长，AFC 通道拿不到。
+    """
+
+    MEDIA_LIMIT = 300
+    VIDEO_RESERVE = 20
+    IMAGE_EXTENSIONS = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".dng"}
+    VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v"}
+    # 缩略图由设备直接提供，首屏可以比 AFC 多取一些：AFC 每张都要下载原图解码。
+    THUMBNAIL_BATCH = 48
+
+    def __init__(
+        self,
+        pnp_id: str,
+        device_index: int = 0,
+        device_name: str | None = None,
+    ) -> None:
+        self.identifier = pnp_id
+        self.target_device_id = pnp_id
+        self.device_index = device_index
+        namespace = hashlib.sha256(str(pnp_id).encode("utf-8")).hexdigest()[:16]
+        cache_root = Path(tempfile.gettempdir()) / "iphone-media-desktop"
+        self.thumbnail_directory = cache_root / "wpd-thumbnails" / namespace
+        self.preview_directory = cache_root / "previews" / namespace
+        self.cache_lock = threading.Lock()
+        self.retained_preview_paths: dict[Path, int] = {}
+        prune_cache_directory(
+            self.thumbnail_directory,
+            max_bytes=self.THUMBNAIL_CACHE_MAX_BYTES,
+            max_files=self.CACHE_MAX_FILES,
+        )
+        prune_cache_directory(
+            self.preview_directory,
+            max_bytes=self.PREVIEW_CACHE_MAX_BYTES,
+            max_files=160,
+        )
+        self.thumbnail_attempted_ids: set[str] = set()
+        self.wpd_lock = threading.RLock()
+        self.helper = WpdHelper(device_index=device_index)
+        self.media_cache: dict[str, MediaItem] = {}
+        # item.id → (会话内 object_id, persistent_id)。WPD 的 object_id 只在
+        # 一次设备会话里有效，每次枚举后必须重新登记。
+        self.object_index: dict[str, tuple[str, str | None]] = {}
+        self.name = device_name or "iPhone"
+        self.detail = "USB · WPD 媒体通道"
+
+    # ---- 标识 -------------------------------------------------------------
+
+    def _item_id(self, obj) -> str:
+        """缓存指纹用的稳定 id。
+
+        WPD 的 object_id 是会话级的，重新插拔就会变。如果拿它当 item.id，
+        缓存指纹会跟着变，每次重连都白白重算。所以优先用持久唯一 id。
+        """
+        stable = obj.persistent_id or obj.object_id
+        return f"wpd:{self.identifier}:{stable}"
+
+    @staticmethod
+    def _kind_of(obj) -> str:
+        suffix = PurePosixPath(obj.name or "").suffix.lower()
+        return "video" if suffix in WpdMediaProvider.VIDEO_EXTENSIONS else "image"
+
+    # ---- 设备状态 ---------------------------------------------------------
+
+    def device_connected(self) -> bool:
+        with self.wpd_lock:
+            try:
+                devices = self.helper.devices()
+            except WpdError:
+                return False
+        if not devices:
+            return False
+        if self.target_device_id:
+            return any(device.pnp_id == self.target_device_id for device in devices)
+        return self.device_index < len(devices)
+
+    def active_device_key(self) -> str | None:
+        return f"wpd:{self.identifier}"
+
+    def active_device_identifier(self) -> str | None:
+        return self.identifier
+
+    # ---- 枚举 -------------------------------------------------------------
+
+    def list_media(self) -> list[MediaItem]:
+        self.thumbnail_attempted_ids.clear()
+        with self.wpd_lock:
+            self.thumbnail_directory.mkdir(parents=True, exist_ok=True)
+            objects, meta = self.helper.list_media(
+                limit=self.MEDIA_LIMIT,
+                thumbnail_directory=self.thumbnail_directory,
+                thumbnail_count=self.THUMBNAIL_BATCH,
+            )
+        if meta.get("device_name"):
+            self.name = str(meta["device_name"])
+
+        # 与 AFC 相同的取舍：先给视频留出固定名额，再按时间补齐，避免整个
+        # 列表被照片占满。助手已经按拍摄时间倒序返回。
+        videos = [obj for obj in objects if self._kind_of(obj) == "video"]
+        images = [obj for obj in objects if self._kind_of(obj) != "video"]
+        selected_videos = videos[: self.VIDEO_RESERVE]
+        remaining_slots = self.MEDIA_LIMIT - len(selected_videos)
+        selected = selected_videos + images[:remaining_slots]
+        if len(selected) < self.MEDIA_LIMIT:
+            chosen = {obj.object_id for obj in selected}
+            selected.extend(obj for obj in objects if obj.object_id not in chosen)
+            selected = selected[: self.MEDIA_LIMIT]
+        selected.sort(
+            key=lambda obj: obj.created or obj.modified or datetime.fromtimestamp(0),
+            reverse=True,
+        )
+
+        items: list[MediaItem] = []
+        active_cache: dict[str, MediaItem] = {}
+        object_index: dict[str, tuple[str, str | None]] = {}
+        for obj in selected:
+            item_id = self._item_id(obj)
+            object_index[item_id] = (obj.object_id, obj.persistent_id)
+            cached = self.media_cache.get(item_id)
+            if cached is not None:
+                items.append(cached)
+                active_cache[item_id] = cached
+                continue
+            created_at = obj.created or obj.modified or datetime.fromtimestamp(0)
+            modified_at = obj.modified or obj.created
+            media_item = MediaItem(
+                id=item_id,
+                filename=obj.name or "未命名",
+                kind=self._kind_of(obj),
+                created_at=created_at,
+                size=obj.size,
+                modified_at=modified_at.timestamp() if modified_at else None,
+            )
+            adopted = self._adopt_thumbnail(media_item, obj)
+            if adopted is not None:
+                media_item = replace(media_item, thumbnail_path=adopted)
+            items.append(media_item)
+            active_cache[item_id] = media_item
+
+        self.media_cache = active_cache
+        self.object_index = object_index
+        self.detail = "USB · WPD 媒体通道"
+        return items
+
+    def _adopt_thumbnail(self, item: MediaItem, obj) -> Path | None:
+        """把助手顺手取回的缩略图挪到缓存指纹路径上。
+
+        挪过去之后它就归 _prune_caches 统一管理，不必再单独维护一套清理逻辑。
+        """
+        source = obj.thumbnail_path
+        if source is None or obj.thumbnail_is_original:
+            # 设备没有单独的缩略图资源时拿到的是原图，不能当缩略图放进缓存。
+            return None
+        target = self._thumbnail_cache_path(item)
+        try:
+            if not source.exists():
+                return None
+            if target.exists():
+                source.unlink(missing_ok=True)
+            else:
+                source.replace(target)
+        except OSError:
+            return None
+        return target
+
+    def ensure_thumbnails(self, items: list[MediaItem]) -> set[str]:
+        candidates = [
+            item
+            for item in items
+            if item.kind in {"image", "video"}
+            and item.id not in self.thumbnail_attempted_ids
+            and item.id in self.object_index
+        ][: self.THUMBNAIL_BATCH]
+        if not candidates:
+            return set()
+        self.thumbnail_directory.mkdir(parents=True, exist_ok=True)
+        loaded: set[str] = set()
+        loaded_paths: set[Path] = set()
+        for item in candidates:
+            self.thumbnail_attempted_ids.add(item.id)
+            destination = self._thumbnail_cache_path(item)
+            if destination.exists():
+                loaded.add(item.id)
+                loaded_paths.add(destination)
+                continue
+            object_id, persistent_id = self.object_index[item.id]
+            try:
+                with self.wpd_lock:
+                    transfer = self.helper.thumbnail(
+                        destination,
+                        object_id=object_id,
+                        persistent_id=persistent_id,
+                    )
+            except WpdError:
+                continue
+            if transfer.is_original or (item.size and transfer.bytes_written == item.size):
+                # 设备没提供缩略图，这一项交给兜底图，不要为它留下原图副本。
+                destination.unlink(missing_ok=True)
+                continue
+            loaded.add(item.id)
+            loaded_paths.add(destination)
+        if loaded_paths:
+            self._prune_caches(protected_thumbnails=loaded_paths)
+        return loaded
+
+    # ---- 读取 -------------------------------------------------------------
+
+    def _read_object(self, item: MediaItem, destination: Path) -> None:
+        reference = self.object_index.get(item.id)
+        if reference is None:
+            raise RuntimeError("媒体标识已失效，请刷新设备后重试。")
+        object_id, persistent_id = reference
+        with self.wpd_lock:
+            self.helper.read(
+                destination,
+                object_id=object_id,
+                persistent_id=persistent_id,
+            )
+
+    def preview_file(self, item: MediaItem) -> Path:
+        self.preview_directory.mkdir(parents=True, exist_ok=True)
+        destination = self._preview_cache_path(item)
+        # 先占位再检查，堵住"另一个缩略图任务在返回和持有之间把文件清掉"的空隙。
+        self.retain_preview_file(destination)
+        try:
+            if destination.exists() and destination.stat().st_size == item.size:
+                try:
+                    destination.touch()
+                except OSError:
+                    pass
+                self._prune_caches(protected_previews={destination})
+                return destination
+
+            partial = destination.with_name(f"{destination.name}.part")
+            retry_delays = (0.75, 1.5, 3.0, 3.0, 3.0)
+            last_error: Exception | None = None
+            for attempt in range(len(retry_delays) + 1):
+                partial.unlink(missing_ok=True)
+                try:
+                    self._read_object(item, partial)
+                    if item.size and partial.stat().st_size != item.size:
+                        raise RuntimeError(
+                            "高清媒体下载不完整，请保持 iPhone 解锁后重试。"
+                        )
+                    last_error = None
+                    break
+                except (WpdError, OSError, RuntimeError) as exc:
+                    last_error = exc
+                    partial.unlink(missing_ok=True)
+                    if attempt < len(retry_delays):
+                        time.sleep(retry_delays[attempt])
+            if last_error is not None:
+                raise last_error
+            partial.replace(destination)
+            self._prune_caches(protected_previews={destination})
+            return destination
+        except Exception:
+            self.release_preview_file(destination)
+            raise
+
+    def download(self, items: list[MediaItem], destination: Path) -> tuple[int, list[str]]:
+        destination.mkdir(parents=True, exist_ok=True)
+        copied = 0
+        errors: list[str] = []
+        for item in items:
+            target = AfcMediaProvider._available_target(destination, item.filename)
+            try:
+                self._read_object(item, target)
+                if item.size and target.stat().st_size != item.size:
+                    target.unlink(missing_ok=True)
+                    errors.append(f"{item.filename}: 设备返回的大小与预期不符")
+                    continue
+                copied += 1
+            except (WpdError, OSError, RuntimeError) as exc:
+                target.unlink(missing_ok=True)
+                errors.append(f"{item.filename}: {exc}")
+        return copied, errors
+
+    # ---- 生命周期 ---------------------------------------------------------
+
+    def close(self) -> None:
+        with self.wpd_lock:
+            self.media_cache.clear()
+            self.object_index.clear()
+        self._prune_caches()
+
+    def reset_device_state(self) -> None:
+        with self.wpd_lock:
+            self.media_cache.clear()
+            self.object_index.clear()
+            self.thumbnail_attempted_ids.clear()
+        self.detail = "请通过 USB 连接并解锁手机"
 
 
 @dataclass(frozen=True)
@@ -2763,6 +3069,9 @@ class AutoMediaProvider(MediaProvider):
         self.providers: dict[str, MediaProvider] = {}
         self.android_scanner = AndroidMediaProvider()
         self.harmony_scanner = HarmonyMediaProvider()
+        # 仅在 Windows 上作为 AFC 的后备通道使用；在 macOS 上构造它没有代价
+        # （WpdHelper 不发子进程，直到真的被调用）。
+        self.wpd_scanner = WpdHelper()
         self.active: MediaProvider | None = None
         self._active_key: str | None = None
         self._connected_devices: list[ConnectedDevice] = []
@@ -2782,7 +3091,7 @@ class AutoMediaProvider(MediaProvider):
 
     def _provider_for_item(self, item: MediaItem) -> MediaProvider:
         parts = item.id.split(":", 2)
-        if len(parts) >= 2 and parts[0] in {"iphone", "android", "harmony"}:
+        if len(parts) >= 2 and parts[0] in {"iphone", "android", "harmony", "wpd"}:
             provider = self.providers.get(f"{parts[0]}:{parts[1]}")
             if provider is not None:
                 return provider
@@ -2813,6 +3122,12 @@ class AutoMediaProvider(MediaProvider):
                         detail="iPhone · USB 已信任",
                     )
                 )
+
+            # Windows 后备通道：libimobiledevice 一个设备都没看到时才试 WPD。
+            # AFC 能看到设备时仍然优先走 AFC，那条通道已通过真机验证。
+            # macOS 不进入这个分支，发现路径完全不变。
+            if platform.system() == "Windows" and not iphone_ids:
+                descriptors.extend(self._discover_wpd_devices())
 
             # Clear the cached Android descriptor before each discovery pass.
             # Providers found below receive the fresh descriptor; a missing
@@ -2918,6 +3233,37 @@ class AutoMediaProvider(MediaProvider):
             elif self._active_key in connected_keys:
                 self.active = self.providers.get(self._active_key)
             return list(descriptors)
+
+    def _discover_wpd_devices(self) -> list[ConnectedDevice]:
+        """通过 Windows WPD 枚举 iPhone，作为 AFC 看不到设备时的后备。
+
+        只枚举，不读媒体：设备枚举在任何身份下都能成功，读取媒体才需要
+        SYSTEM。所以这里能发现设备却仍然在刷新照片时报权限错误，是本机的
+        真实状况，不是这条通道坏了。
+        """
+        try:
+            devices = self.wpd_scanner.devices()
+        except WpdError:
+            return []
+        descriptors: list[ConnectedDevice] = []
+        for index, device in enumerate(devices):
+            key = f"wpd:{device.pnp_id}"
+            provider = self.providers.get(key)
+            if not isinstance(provider, WpdMediaProvider):
+                provider = WpdMediaProvider(
+                    device.pnp_id, index, device.name or None
+                )
+                self.providers[key] = provider
+            descriptors.append(
+                ConnectedDevice(
+                    key=key,
+                    kind="wpd",
+                    identifier=device.pnp_id,
+                    name=provider.name,
+                    detail=provider.detail,
+                )
+            )
+        return descriptors
 
     def connected_devices(self) -> list[ConnectedDevice]:
         with self.discovery_lock:
@@ -3039,11 +3385,23 @@ class AutoMediaProvider(MediaProvider):
 
 
 class UnsupportedProvider(MediaProvider):
+    """兜底适配器：这条通道上没有任何可用设备时使用。
+
+    Windows 侧的 WPD 通道已经接入（见 WpdMediaProvider），所以这个类现在只
+    在"确实没发现设备"或"设备不支持"时出现，原因会写在 detail 里。
+    """
+
     name = "未找到可用适配器"
-    detail = "当前真机版本先支持 macOS"
+    detail = "当前平台未发现可用真机"
 
     def list_media(self) -> list[MediaItem]:
-        raise RuntimeError("当前真机适配器仅支持 macOS；Windows WPD 适配器尚未接入。")
+        if platform.system() == "Windows":
+            raise RuntimeError(
+                "未发现可用真机。Windows 上走 WPD 通道读取媒体需要以 SYSTEM 身份"
+                "运行助手（设置环境变量 WPD_SYSTEM_HELPER=1 启用，需要管理员权限）；"
+                "仅以当前身份只能枚举到设备、读不到相册。"
+            )
+        raise RuntimeError("未发现可用真机；当前平台的真机适配器仅支持 macOS。")
 
     def thumbnail(self, item: MediaItem, size: tuple[int, int]) -> Image.Image:
         return make_fallback_thumbnail(item, size)

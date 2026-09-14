@@ -154,6 +154,12 @@ New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 foreach ($filename in @('idevice_id.exe', 'ideviceinfo.exe', 'libimobiledevice-1.0.dll', 'libimobiledevice-glue-1.0.dll', 'libplist-2.0.dll', 'libusbmuxd-2.0.dll', 'libcrypto-3-x64.dll', 'libssl-3-x64.dll')) {
     Copy-Item -LiteralPath (Join-Path $msysDir "ucrt64\bin\$filename") -Destination (Join-Path $binDir $filename)
 }
+
+# Windows WPD 助手。特意放 bin\wpd\ 子目录：verify() 会 glob bin\*.dll 并逐个
+# 用 ctypes.CDLL 加载，而助手依赖的互操作程序集是托管程序集，放在 bin\ 下会
+# 让构建校验失败。详见该构建脚本头部的说明。
+& (Join-Path $PSScriptRoot 'build_windows_wpd_helper.ps1') -OutputDirectory (Join-Path $binDir 'wpd')
+if (-not (Test-Path -LiteralPath (Join-Path $binDir 'wpd\wpd-helper.exe'))) { throw 'WPD 助手未生成。' }
 $licenseDownloads = @(
     @('libimobiledevice-LGPL-2.1.txt', 'https://raw.githubusercontent.com/libimobiledevice/libimobiledevice/1.3.0/COPYING.LESSER'),
     @('libimobiledevice-GPL-2.0.txt', 'https://raw.githubusercontent.com/libimobiledevice/libimobiledevice/1.3.0/COPYING'),

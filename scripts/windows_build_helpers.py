@@ -107,6 +107,9 @@ def verify(package: Path) -> None:
         ("ffmpeg/bin/ffplay.exe", "-version"),
         ("bin/idevice_id.exe", "--version"),
         ("bin/ideviceinfo.exe", "--version"),
+        # The WPD helper lives in a subdirectory because its Interop.*.dll is a
+        # managed assembly and the bin/*.dll sweep above would fail on it.
+        ("bin/wpd/wpd-helper.exe", "version"),
     ):
         result = subprocess.run(
             [str(package / binary), argument], capture_output=True, timeout=30,

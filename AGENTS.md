@@ -144,6 +144,8 @@ python3 app.py --smoke-test
 - `0.6.7` 针对媒体列表滚动卡顿，将滚动条高频 `moveto` 合并为每 16 ms 最多一次画布更新，只保留最新目标位置；macOS 触控板改为合并后的像素级移动，不再把每个微小 delta 强制换成 24 像素阶梯。切换设备、断开和退出时必须取消待处理滚动回调。语法、121 次拖动合并断言、Smoke 和 Windows 构建脚本静态检查均通过；真实 iPhone 100 卡片、30 个驻留缩略图的 240 次自动往返拖动压力测试实际应用 61 帧，画布更新耗时平均 0.042 ms、P95 0.072 ms、最大 0.144 ms，测试回调间隔 P95 14.249 ms、最大 22.536 ms。最终 macOS 单实例 PID 为 `59097`，真实 iPhone 刷新成功返回 100 项（80 张图片、20 个视频），`error=false`。
 - `0.6.8` 统一“传输文字”和媒体卡片焦点：输入框聚焦时不保留媒体单选，输入框 `↑` 到开头、`↓` 先到末尾再进入第一张媒体，第一张媒体 `↑` 回到输入框末尾；空文本或光标本来位于末尾时也必须连续按两次 `↓` 才能进入媒体。语法、绑定/光标 Smoke、滚动回归和 Windows 构建脚本静态检查均通过；不读取媒体内容的单卡片真实 Tk 事件测试覆盖并通过“输入框清选、`↑` 到开头、第一次 `↓` 到末尾、第二次 `↓` 选首项、首项 `↑` 回输入框末尾”五条路径。测试时 `idevice_id -l` 为空，无法执行真实 iPhone 媒体回归；最终 macOS 空设备单实例 PID 为 `70422`，版本 `0.6.8`。
 - 2026-08-17 的结构化日志显示：连接一台 Android、加载最近 100 项、未打开预览时，主进程 RSS 约 59–60 MB，线程数 2–3、UI 队列为 0–1；本次运行记录的峰值 RSS 约 347 MB，未出现此前 7–12 GB 的无界增长。
+- 2026-09-14 接入 Windows WPD 后备媒体通道（`native/windows/WpdHelper.cs`、`scripts/build_windows_wpd_helper.ps1`、`wpd_backend.py`、`app.py` 的 `WpdMediaProvider`）。实测确认：设备节点未被 DACL 阻止，被拒的是 `IPortableDevice::Open`；`GetDevices` 在任何身份下都成功，而枚举和读取媒体**只有 SYSTEM 能做到**（`DESIRED_ACCESS = 0` 的句柄第一次 `EnumObjects` 也失败，对 SYSTEM 同样失败）。在真实 iPhone 上验证：当前身份 `list` 以 `access_denied`（rc=4）在约 90 ms 内失败；SYSTEM 身份返回 12 个相册 / 5236 项，20/20 带 `persistent_id`，缩略图全部为有效 JPEG；`read` 图片（513,830 B，PNG）与视频（48,653,277 B，MP4）字节数均与 `WPD_OBJECT_SIZE` 一致、`is_original=true`；`resources` 返回 2 个资源且 `read` 选中 index 0（原图）；Python 客户端的异常映射、ISO 日期解析、SYSTEM 计划任务路径与真实退出码均通过；清理后计划任务残留 0、暂存文件 0。`list --limit 300` 约 1.4 s，单次 SYSTEM 调用整体约 5.5 s（其中计划任务开销约 1.6 s）。**尚未验证**：Windows 便携包端到端启动后的真机读取、多设备同时连接、真实 GUI 交互与配对/信任弹窗场景；本机 `EnableLUA = 0`，"非提权管理员"这一档从未被实际测量。交付前必须解决已知的本地提权面——暂存目录在用户可写的 TEMP 下而 SYSTEM 会执行其中文件，正式方案应改为常驻服务或安装时注册的固定路径任务。详见 [Windows WPD 媒体通道](docs/windows-wpd-channel.md)。
+- 2026-09-14 同步修正两处与实现矛盾的表述：`UnsupportedProvider` 原先称"Windows WPD 适配器尚未接入"（已接入），改为按平台区分并说明 WPD 需要 `WPD_SYSTEM_HELPER=1`；`WpdTransfer.is_original` 原先只在 `thumbnail` 路径发出，`read` 的 JSON 里缺该字段导致调用方恒读到 `false`，现两条路径统一用"字节数与对象声明大小一致"这一个判据。
 
 ### 已知观察与后续注意事项
 
@@ -235,8 +237,10 @@ python3 app.py --smoke-test
 
 ## 代码结构
 
-- `app.py`：Tkinter UI、媒体模型、iPhone/Android/HarmonyOS Provider、多设备状态、预览、复制和缓存调度。
+- `app.py`：Tkinter UI、媒体模型、iPhone/Android/HarmonyOS/WPD Provider、多设备状态、预览、复制和缓存调度。
 - `afc_backend.py`：只读的 iPhone AFC 封装、设备发现和设备名称读取。
+- `native/windows/WpdHelper.cs` + `scripts/build_windows_wpd_helper.ps1`：Windows WPD 后备通道的 C# 助手与其构建脚本，只用系统自带 .NET 工具链现场生成互操作程序集，输出到忽略的 `bin/wpd/`。
+- `wpd_backend.py`：WPD 助手的 Python 客户端，含 `SystemTaskRunner`（一次性 SYSTEM 计划任务提权，默认关闭）。
 - `memory_diagnostics.py`：跨平台主/子进程内存采样、告警与日志轮转。
 - `requirements.txt`：Python 依赖。
 - `scripts/build_windows_portable.sh`：构建 Windows x64 便携测试包并集成运行时、ADB、FFmpeg 和 libimobiledevice 运行库。

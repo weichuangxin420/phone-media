@@ -1,5 +1,15 @@
 # Windows WPD 媒体通道
 
+> **状态：已实现并真机验证，但刻意未启用——这是验证产物，不是已交付的功能。**
+>
+> 默认情况下这条通道不会生效：读取媒体需要 SYSTEM 身份，而 `WPD_SYSTEM_HELPER`
+> 默认关闭。只有显式设置该环境变量并具备管理员权限时才会启用。之所以停在
+> "验证通过但不开启"，是因为启用它意味着要在用户机器上注册系统级组件，而当前
+> 实现的提权方式还有未解决的本地提权面（见下文"交付前必须解决的已知限制"）。
+>
+> 换句话说：**Windows 用户当前拿到的仍然是 AFC 一条通道**。这份文档记录的是
+> "这条路走得通、代价是多少"的确定结论，供将来决定是否启用时参考。
+
 Windows 上读取 iPhone 相册的第二条通道，作为 `libimobiledevice`/AFC 之外的后备。
 macOS 完全不受影响，仍走 `afc_backend.py`。
 
@@ -123,7 +133,7 @@ scripts\build_windows_wpd_helper.ps1 -OutputDirectory bin\wpd
 
 ## 提权：`WPD_SYSTEM_HELPER`
 
-默认**关闭**。设置 `WPD_SYSTEM_HELPER=1` 后，`SystemTaskRunner` 会用一次性 SYSTEM
+**默认关闭，且经确认暂时保持关闭。** 设置 `WPD_SYSTEM_HELPER=1` 后，`SystemTaskRunner` 会用一次性 SYSTEM
 计划任务运行助手：写入暂存 `.cmd` → `schtasks /create ... /ru SYSTEM` → `/run` →
 轮询结果 → `/delete`。每次调用都注册并注销，不在系统里留下常驻任务。
 

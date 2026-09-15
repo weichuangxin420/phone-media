@@ -2,7 +2,7 @@
 
 通过 USB 读取真实 iPhone、Android 或 HarmonyOS 设备中最近的图片和视频。程序不使用演示数据，也不会上传媒体文件；只有用户主动通过“传输文字”发送的内容及当前手机 ID 会请求指定后端。
 
-- iPhone：通过 `libimobiledevice` 的 AFC/DCIM 通道读取，无需安装手机 App。macOS 走这条通道；Windows 上 AFC 枚举不到设备时，会改用系统自带的 WPD 接口作为后备通道（详见 [Windows WPD 媒体通道](docs/windows-wpd-channel.md)）。该后备通道读取媒体需要以 SYSTEM 身份运行助手，默认关闭。
+- iPhone：通过 `libimobiledevice` 的 AFC/DCIM 通道读取，无需安装手机 App。macOS 走这条通道。Windows 上还有一条基于系统自带 WPD 接口的后备通道，已实现并真机验证，但**默认关闭、不会生效**：读取媒体需要以 SYSTEM 身份运行助手（设置 `WPD_SYSTEM_HELPER=1` 且需管理员权限），未经设置时只能发现设备、读不到相册。详见 [Windows WPD 媒体通道](docs/windows-wpd-channel.md)。
 - Android：通过 ADB 查询系统 MediaStore 并读取共享媒体，无需安装手机 App。
 - HarmonyOS：通过官方 HDC 与 Media Library/`mediatool` 只读访问媒体，无需安装手机 App；当前不做鸿蒙投屏。
 

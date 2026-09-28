@@ -1069,6 +1069,7 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
     """
 
     MEDIA_LIMIT = 300
+    FAST_SCAN_CAP = 600
     VIDEO_RESERVE = 20
     IMAGE_EXTENSIONS = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".dng"}
     VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v"}
@@ -1088,6 +1089,7 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         cache_root = Path(tempfile.gettempdir()) / "iphone-media-desktop"
         self.thumbnail_directory = cache_root / "wpd-thumbnails" / namespace
         self.preview_directory = cache_root / "previews" / namespace
+        self.listing_cache_path = cache_root / "wpd-listings" / f"{namespace}.json"
         self.cache_lock = threading.Lock()
         self.retained_preview_paths: dict[Path, int] = {}
         prune_cache_directory(
@@ -1137,6 +1139,66 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         suffix = PurePosixPath(obj.name or "").suffix.lower()
         return "video" if suffix in WpdMediaProvider.VIDEO_EXTENSIONS else "image"
 
+    def load_cached_media(self) -> list[MediaItem]:
+        """Return the last successful listing for an instant first render.
+
+        This is display-only until the current WPD session completes enumeration;
+        session object ids are deliberately never persisted.
+        """
+        try:
+            payload = json.loads(self.listing_cache_path.read_text(encoding="utf-8"))
+            if payload.get("version") != 1 or payload.get("device") != self.identifier:
+                return []
+            items: list[MediaItem] = []
+            for record in payload.get("items", []):
+                try:
+                    created = datetime.fromisoformat(record["created_at"])
+                    thumb = Path(record["thumbnail_path"]) if record.get("thumbnail_path") else None
+                    if thumb is not None and not thumb.is_file():
+                        thumb = None
+                    items.append(MediaItem(
+                        id=str(record["id"]),
+                        filename=str(record["filename"]),
+                        kind=str(record["kind"]),
+                        created_at=created,
+                        size=max(0, int(record.get("size", 0))),
+                        thumbnail_path=thumb,
+                        modified_at=record.get("modified_at"),
+                    ))
+                except (KeyError, TypeError, ValueError, OSError):
+                    continue
+            return items[: self.MEDIA_LIMIT]
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def _save_listing_cache(self, items: list[MediaItem]) -> None:
+        """Keep one bounded, metadata-only snapshot per connected iPhone."""
+        try:
+            self.listing_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 1,
+                "device": self.identifier,
+                "saved_at": datetime.now().isoformat(timespec="seconds"),
+                "items": [
+                    {
+                        "id": item.id,
+                        "filename": item.filename,
+                        "kind": item.kind,
+                        "created_at": item.created_at.isoformat(),
+                        "size": item.size,
+                        "thumbnail_path": str(item.thumbnail_path) if item.thumbnail_path else None,
+                        "modified_at": item.modified_at,
+                    }
+                    for item in items[: self.MEDIA_LIMIT]
+                ],
+            }
+            temporary = self.listing_cache_path.with_suffix(".json.tmp")
+            temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            temporary.replace(self.listing_cache_path)
+        except (OSError, TypeError, ValueError):
+            # A cache write must never turn a successful phone read into a failure.
+            pass
+
     # ---- 设备状态 ---------------------------------------------------------
 
     def device_connected(self) -> bool:
@@ -1160,13 +1222,21 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
     # ---- 枚举 -------------------------------------------------------------
 
     def list_media(self) -> list[MediaItem]:
+        return self._list_media(scan_cap=0)[0]
+
+    def list_media_fast(self) -> tuple[list[MediaItem], bool]:
+        """Build a quick first page; the app follows it with an exact full scan."""
+        return self._list_media(scan_cap=self.FAST_SCAN_CAP)
+
+    def _list_media(self, *, scan_cap: int) -> tuple[list[MediaItem], bool]:
         self.thumbnail_attempted_ids.clear()
         with self.wpd_lock:
             self.thumbnail_directory.mkdir(parents=True, exist_ok=True)
             objects, meta = self.helper.list_media(
                 limit=self.MEDIA_LIMIT,
                 thumbnail_directory=self.thumbnail_directory,
-                thumbnail_count=self.THUMBNAIL_BATCH,
+                thumbnail_count=0,
+                scan_cap=scan_cap,
             )
         if meta.get("device_name"):
             self.name = str(meta["device_name"])
@@ -1217,7 +1287,8 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         self.media_cache = active_cache
         self.object_index = object_index
         self.detail = self._channel_detail()
-        return items
+        self._save_listing_cache(items)
+        return items, bool(meta.get("partial"))
 
     def _adopt_thumbnail(self, item: MediaItem, obj) -> Path | None:
         """把助手顺手取回的缩略图挪到缓存指纹路径上。
@@ -3322,6 +3393,12 @@ class AutoMediaProvider(MediaProvider):
             )
         return provider.list_media()
 
+    def list_media_fast(self) -> tuple[list[MediaItem], bool] | None:
+        provider = self.active
+        if isinstance(provider, WpdMediaProvider):
+            return provider.list_media_fast()
+        return None
+
     def media_refresh_interval_seconds(self) -> float:
         if self.active is None:
             return super().media_refresh_interval_seconds()
@@ -5128,6 +5205,7 @@ class IPhoneMediaApp:
     def __init__(self, root: tk.Tk, provider: MediaProvider | None = None, *, auto_refresh: bool = True) -> None:
         self.root = root
         self.provider: MediaProvider = provider or build_provider()
+        self.force_progressive_refresh = False
         self.current_device_key: str | None = None
         self.device_view_states: dict[str, DeviceViewState] = {}
         self.device_selector_buttons: dict[str, tk.Button] = {}
@@ -6229,6 +6307,9 @@ class IPhoneMediaApp:
         self.loading = False
         self.thumbnail_loading = False
         self.current_device_key = device_key
+        self.force_progressive_refresh = isinstance(
+            getattr(self.provider, "active", None), WpdMediaProvider
+        )
 
         for card in self.cards:
             card.destroy()
@@ -6242,6 +6323,15 @@ class IPhoneMediaApp:
             self.thumbnail_failed_ids.clear()
             self.thumbnail_retry_after.clear()
             scroll_position = 0.0
+            device_provider = getattr(self.provider, "providers", {}).get(device_key)
+            if isinstance(device_provider, WpdMediaProvider):
+                self.items = device_provider.load_cached_media()
+                if self.items:
+                    self.selected_id = self.items[0].id
+                    self.thumbnail_ready_ids = {
+                        item.id for item in self.items
+                        if item.thumbnail_path and item.thumbnail_path.is_file()
+                    }
         else:
             self.items = list(state.items)
             self.selected_id = state.selected_id
@@ -6267,8 +6357,10 @@ class IPhoneMediaApp:
         )
         if self.items:
             self.device_status.configure(
-                text=f"已读取 {len(self.items)} 个最近项目",
-                fg=SUCCESS,
+                text=(f"显示 {len(self.items)} 个本地缓存，正在后台刷新…"
+                      if state is None and self.force_progressive_refresh
+                      else f"已读取 {len(self.items)} 个最近项目"),
+                fg=PRIMARY if state is None and self.force_progressive_refresh else SUCCESS,
             )
         else:
             self.device_status.configure(text="正在读取真实媒体…", fg=PRIMARY)
@@ -6450,7 +6542,7 @@ class IPhoneMediaApp:
         if diagnostics is not None:
             diagnostics.sample_once("after_device_disconnect")
 
-    def refresh_media(self, automatic: bool = False) -> None:
+    def refresh_media(self, automatic: bool = False, *, full_scan: bool = False) -> None:
         if self.closed or self.loading:
             return
         self.loading = True
@@ -6458,14 +6550,24 @@ class IPhoneMediaApp:
         generation = self.device_generation
         if not automatic or not self.items:
             self.empty_title.configure(text="正在读取手机…")
-            self.empty_detail.configure(text="正在读取最近 100 个媒体，请保持手机解锁。")
-            self.device_status.configure(text="正在读取真实媒体…", fg=PRIMARY)
-            self.heading_meta.configure(text="正在通过 USB 读取最近 100 个媒体…")
+            self.empty_detail.configure(text="正在优先读取相册，请保持手机解锁。")
+            self.device_status.configure(text="正在快速读取相册…", fg=PRIMARY)
+            self.heading_meta.configure(text="正在通过 USB 快速读取相册…")
             self.set_status("正在连接手机，请保持设备解锁…")
 
         def worker() -> None:
+            partial = False
             try:
-                items = self.provider.list_media()
+                quick_loader = getattr(self.provider, "list_media_fast", None)
+                quick_result = None
+                if quick_loader and not full_scan and (
+                    not automatic or self.force_progressive_refresh
+                ):
+                    quick_result = quick_loader()
+                if quick_result is None:
+                    items = self.provider.list_media()
+                else:
+                    items, partial = quick_result
                 error = None
             except Exception as exc:
                 items = []
@@ -6476,6 +6578,7 @@ class IPhoneMediaApp:
                     items,
                     error,
                     automatic,
+                    partial,
                 )
             ):
                 if generation == self.device_generation:
@@ -6489,6 +6592,7 @@ class IPhoneMediaApp:
         items: list[MediaItem],
         error: str | None,
         automatic: bool = False,
+        partial: bool = False,
     ) -> None:
         if generation != self.device_generation:
             return
@@ -6517,6 +6621,10 @@ class IPhoneMediaApp:
             self.device_status.configure(text=f"已读取 {len(items)} 个最近项目", fg=SUCCESS)
             self.set_status("设备已连接 · 最近 100 个媒体没有变化")
             self._schedule_thumbnail_load()
+            if partial:
+                self._schedule_full_media_refresh(generation, len(items))
+            elif not error:
+                self.force_progressive_refresh = False
             return
         self.items = items
         self._log_memory_event(
@@ -6547,11 +6655,33 @@ class IPhoneMediaApp:
             self.empty_message = "手机中没有找到可通过 USB 读取的本地媒体。"
             self.empty_title.configure(text="没有找到媒体")
             self.empty_detail.configure(text=self.empty_message)
-            self.device_status.configure(text=f"已读取 {len(items)} 个最近项目", fg=SUCCESS)
-            self.set_status(f"已从真实手机读取 {len(items)} 个媒体项目")
+            if partial:
+                self.device_status.configure(text=f"已快速显示 {len(items)} 项，正在后台补齐…", fg=PRIMARY)
+                self.set_status("相册已先行显示，正在后台完整核对手机媒体…")
+            else:
+                self.device_status.configure(text=f"已读取 {len(items)} 个最近项目", fg=SUCCESS)
+                self.set_status(f"已从真实手机读取 {len(items)} 个媒体项目")
         self._refresh_visible_items()
         self._save_current_device_view()
         self._schedule_recent_image_cache()
+        if partial:
+            self._schedule_full_media_refresh(generation, len(items))
+        elif not error:
+            self.force_progressive_refresh = False
+
+    def _schedule_full_media_refresh(self, generation: int, visible_count: int) -> None:
+        self.force_progressive_refresh = False
+        self.device_status.configure(
+            text=f"已快速显示 {visible_count} 项，正在后台补齐…",
+            fg=PRIMARY,
+        )
+        self.set_status("相册已先行显示，后台正在完整扫描并校正列表…")
+
+        def start_full_scan() -> None:
+            if not self.closed and generation == self.device_generation:
+                self.refresh_media(automatic=True, full_scan=True)
+
+        self.root.after(150, start_full_scan)
 
     def _refresh_visible_items(self) -> None:
         self.filtered_items = sorted(

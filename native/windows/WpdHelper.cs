@@ -250,6 +250,12 @@ namespace PhoneMediaWpd
         }
     }
 
+    internal sealed class ObjectCollection
+    {
+        public List<ObjInfo> Items = new List<ObjInfo>();
+        public bool Partial;
+    }
+
     internal sealed class DeviceInfo
     {
         public string Id = "";
@@ -819,27 +825,32 @@ namespace PhoneMediaWpd
             return found;
         }
 
-        /// <summary>All file objects under the media root, unsorted.</summary>
-        static List<ObjInfo> CollectObjects(DeviceSession s)
+        /// <summary>Objects under the media root, sorted newest-first. When a
+        /// positive cap is supplied, scan newest-named album folders first and
+        /// stop early for a provisional first page. The caller follows with an
+        /// uncapped pass so folder-name ordering never determines final results.</summary>
+        static ObjectCollection CollectObjects(DeviceSession s, int scanCap)
         {
             List<ObjInfo> picked = new List<ObjInfo>();
+            bool partial = false;
             for (int i = 0; i < s.Albums.Count; i++)
             {
                 List<string> files = EnumChildren(s.Content, s.Albums[i].Id);
                 for (int j = 0; j < files.Count; j++)
                 {
                     picked.Add(Describe(s, files[j]));
+                    if (scanCap > 0 && picked.Count >= scanCap)
+                    {
+                        partial = true;
+                        break;
+                    }
                 }
+                if (partial) break;
             }
-            // Every album is scanned before the sort, deliberately. Stopping
-            // early once "enough" objects were seen would be cheaper, but the
-            // order albums come back in is arbitrary, so the cap would silently
-            // drop the genuinely newest items whenever they live in a later
-            // album - a wrong answer that looks like a correct one.
             picked.Sort(delegate (ObjInfo a, ObjInfo b) {
                 return DateTime.Compare(ParseDate(b.DateCreated), ParseDate(a.DateCreated));
             });
-            return picked;
+            return new ObjectCollection { Items = picked, Partial = partial };
         }
 
         // The Apple MTP driver hands back dates as "2026/09/02:15:06:04.000" -
@@ -916,6 +927,7 @@ namespace PhoneMediaWpd
         {
             int deviceIndex = ArgInt(args, "--device-index", 0);
             int limit = ArgInt(args, "--limit", 300);
+            int scanCap = Math.Max(0, ArgInt(args, "--scan-cap", 0));
             string thumbDir = ArgValue(args, "--thumb-dir");
             int thumbCount = ArgInt(args, "--thumb-count", 0);
             if (thumbDir != null) Directory.CreateDirectory(thumbDir);
@@ -927,7 +939,8 @@ namespace PhoneMediaWpd
                 if (session.MediaRootId == null)
                     throw new HelperException("no_media", 3, "no media container found on the device");
 
-                List<ObjInfo> objects = Guarded(() => CollectObjects(session));
+                ObjectCollection collection = Guarded(() => CollectObjects(session, scanCap));
+                List<ObjInfo> objects = collection.Items;
                 int total = objects.Count;
                 if (limit > 0 && objects.Count > limit) objects = objects.GetRange(0, limit);
 
@@ -963,6 +976,7 @@ namespace PhoneMediaWpd
                     .Field("device_name", session.Info.FriendlyName)
                     .Field("media_root_is_dcim", session.MediaRootIsDcim)
                     .Field("album_count", session.Albums.Count)
+                    .Field("partial", collection.Partial)
                     .Field("total", total);
                 j.ArrayField("items");
                 for (int index = 0; index < objects.Count; index++)

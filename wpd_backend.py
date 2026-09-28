@@ -336,6 +336,7 @@ class WpdHelper:
         limit: int = 300,
         thumbnail_directory: Path | None = None,
         thumbnail_count: int = 0,
+        scan_cap: int = 0,
     ) -> tuple[list[WpdObject], dict]:
         """枚举媒体，并可顺带取回前若干项的缩略图。
 
@@ -343,6 +344,8 @@ class WpdHelper:
         启动都要重新枚举设备并重新打开，那个开销远大于读一张小图。
         """
         arguments = ["list", "--limit", str(max(0, int(limit)))]
+        if scan_cap > 0:
+            arguments += ["--scan-cap", str(int(scan_cap))]
         if thumbnail_directory is not None and thumbnail_count > 0:
             thumbnail_directory.mkdir(parents=True, exist_ok=True)
             arguments += [
@@ -378,6 +381,7 @@ class WpdHelper:
             "media_root_is_dcim": bool(payload.get("media_root_is_dcim")),
             "album_count": int(payload.get("album_count") or 0),
             "total": int(payload.get("total") or len(items)),
+            "partial": bool(payload.get("partial")),
         }
         return items, meta
 

@@ -146,6 +146,25 @@ def normalize_launchers(package: Path) -> None:
     print("WINDOWS_LAUNCHER_ENCODING_OK")
 
 
+def verify_package_layout(package: Path) -> None:
+    """Reject a portable package that cannot import its WPD backend at startup."""
+    required = (
+        "app.py",
+        "wpd_backend.py",
+        "bin/wpd/wpd-helper.exe",
+        "bin/wpd/wpd-bridge.exe",
+        "bin/wpd/Interop.PortableDeviceApiLib.dll",
+    )
+    missing = [
+        name
+        for name in required
+        if not (package / name).is_file() or not (package / name).stat().st_size
+    ]
+    if missing:
+        raise RuntimeError("Windows 便携包缺少必需文件: " + ", ".join(missing))
+    print("WINDOWS_PACKAGE_LAYOUT_OK", len(required))
+
+
 def _sha256(path: Path) -> str:
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
@@ -252,10 +271,10 @@ def archive_package(package: Path, destination: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("extract-zstd", "verify", "zip", "normalize", "install-wheels", "verify-wheels", "stage-apple-offline"))
+    parser.add_argument("action", choices=("extract-zstd", "verify", "verify-layout", "zip", "normalize", "install-wheels", "verify-wheels", "stage-apple-offline"))
     parser.add_argument("paths", nargs="+", type=Path)
     args = parser.parse_args()
-    {"extract-zstd": extract_zstd, "verify": verify, "zip": archive_package,
+    {"extract-zstd": extract_zstd, "verify": verify, "verify-layout": verify_package_layout, "zip": archive_package,
      "normalize": normalize_launchers, "install-wheels": install_windows_wheels,
      "verify-wheels": verify_wheel_layout, "stage-apple-offline": stage_apple_offline}[args.action](*args.paths)
 

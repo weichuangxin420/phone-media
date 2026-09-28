@@ -22,7 +22,7 @@
 ### 代码与运行状态
 
 - Windows 项目路径：`D:\Develop\CodeHome\iphone-media-desktop`；macOS 项目路径：`/Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop`。
-- 当前代码版本：`0.6.13`，定义在 `app.py` 的 `APP_VERSION`；修复跨平台构建的 wheel 安装方式，避免 HEIC DLL 留在 `.data/platlib` 导致启动失败，并校验安装路径和内容。此前 Windows 分阶段启动日志、Python/Tcl 环境隔离、PowerShell 5.1 编码、64 位剪贴板等兼容修复继续保留；Android 镜像和工作进程继续保持删除。
+- 当前代码版本：`0.6.14`，定义在 `app.py` 的 `APP_VERSION`；Windows 便携包现包含启动必需的 `wpd_backend.py`，构建前检查 WPD 助手文件；WPD 列表缓存仅保存持久 ID 并设定容量上限，快速/完整扫描恢复批量缩略图，长扫描完成后至少间隔 15 秒再刷新。未接入应用的旧 macOS ImageCaptureCore 助手已删除。此前 Windows 分阶段启动日志、Python/Tcl 环境隔离、PowerShell 5.1 编码、64 位剪贴板及 HEIC wheel 重定位修复继续保留；Android 镜像和工作进程继续保持删除。
 - 此目录已初始化 Git，远程仓库为 `weichuangxin420/iphone-media-desktop`，默认分支为 `main`；修改时仍需保留用户已有改动，并保持改动小而可验证。
 - 上次 macOS 交接中的实例由用户图形会话中的临时 LaunchAgent 后台托管，任务标签为 `com.phone-media-desktop`；当前 Windows 调试未检查远端 macOS 运行状态。它没有配置 KeepAlive，关闭应用后不应自动重启。
 - 检查后台实例：`launchctl print gui/$(id -u)/com.phone-media-desktop`。
@@ -159,7 +159,7 @@ python3 app.py --smoke-test
 - 支持同时连接多台 iPhone、Android 和 HarmonyOS 设备，并在左侧同一个“设备”模块内展示和切换；不要再拆出独立的“切换设备”模块。
 - 左侧栏只保留设备区域，不显示“媒体 / 最近项目 / 照片 / 视频”筛选导航或底部重复说明。
 - 每台设备独立保留媒体列表、单选项、滚动位置、磁盘缓存和连接会话。
-- 只高频刷新当前设备：iPhone/Android 每 3 秒读取一次按时间倒序排列的最近 100 个图片和视频；HarmonyOS 完整媒体列表每 9 秒读取一次以避免周期性卡顿。
+- 只刷新当前设备：macOS iPhone/Android 每 3 秒读取最近 100 项，HarmonyOS 每 9 秒读取最近 100 项；Windows WPD 最多返回 300 项，按上次扫描完成时间再间隔至少 15 秒，避免耗时扫描连续不断执行。
 - 列表内容未变化时不得重建全部卡片或重解码缩略图。
 - 当前设备短暂探测不到时保留约 15 秒重试窗口，避免 iPhone AFC/lockdown 瞬时抖动导致自动断开。
 - 确认设备断开后及时停止预览及子进程，并释放卡片、图片、线程和设备会话。
@@ -244,9 +244,8 @@ python3 app.py --smoke-test
 - `wpd_backend.py`：WPD 助手的 Python 客户端，含 `WpdHelper`（普通身份调用）与 `BridgeTaskRunner`（经固定路径 SYSTEM 计划任务提权，默认开启）。
 - `memory_diagnostics.py`：跨平台主/子进程内存采样、告警与日志轮转。
 - `requirements.txt`：Python 依赖。
-- `scripts/build_windows_portable.sh`：构建 Windows x64 便携测试包并集成运行时、ADB、FFmpeg 和 libimobiledevice 运行库。
+- `scripts/build_windows_portable.sh`：在 macOS/Linux 构建 Windows x64 便携包；须先从 Windows 构建机取得 `bin/wpd/` 的助手、提权启动器及互操作程序集，缺失时提前失败。
 - `scripts/build_windows_portable.ps1`：Windows 原生构建与运行时检查；`packaging/windows/` 提供启动、诊断和 Apple 依赖准备入口。
-- `scripts/build_macos_helper.sh`：构建 macOS 相关辅助组件。
 
 Provider 与 UI 之间保持抽象边界。设备相关操作通过 `MediaProvider`/具体 Provider 完成，不要在卡片或预览控件里直接拼 ADB、AFC 命令。跨线程结果统一投递回 Tk 主线程，后台线程不得直接操作 Tk 控件。
 
@@ -310,7 +309,7 @@ Windows 本机使用 PowerShell 构建：
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portable.ps1
 ```
 
-macOS/Linux 可通过以下脚本构建：
+macOS/Linux 可通过以下脚本构建；先从 Windows 机器运行 `scripts/build_windows_wpd_helper.ps1`，将生成的 `bin/wpd/` 三个运行文件复制到本项目，脚本会在下载运行时之前检查它们：
 
 ```bash
 ./scripts/build_windows_portable.sh

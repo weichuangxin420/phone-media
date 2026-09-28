@@ -159,7 +159,11 @@ foreach ($filename in @('idevice_id.exe', 'ideviceinfo.exe', 'libimobiledevice-1
 # 用 ctypes.CDLL 加载，而助手依赖的互操作程序集是托管程序集，放在 bin\ 下会
 # 让构建校验失败。详见该构建脚本头部的说明。
 & (Join-Path $PSScriptRoot 'build_windows_wpd_helper.ps1') -OutputDirectory (Join-Path $binDir 'wpd')
-if (-not (Test-Path -LiteralPath (Join-Path $binDir 'wpd\wpd-helper.exe'))) { throw 'WPD 助手未生成。' }
+foreach ($filename in @('wpd-helper.exe', 'wpd-bridge.exe', 'Interop.PortableDeviceApiLib.dll')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $binDir "wpd\$filename"))) {
+        throw "WPD 助手文件未生成：$filename"
+    }
+}
 $licenseDownloads = @(
     @('libimobiledevice-LGPL-2.1.txt', 'https://raw.githubusercontent.com/libimobiledevice/libimobiledevice/1.3.0/COPYING.LESSER'),
     @('libimobiledevice-GPL-2.0.txt', 'https://raw.githubusercontent.com/libimobiledevice/libimobiledevice/1.3.0/COPYING'),
@@ -174,7 +178,7 @@ foreach ($license in $licenseDownloads) {
 Copy-Item -LiteralPath (Join-Path $msysDir 'ucrt64\share\licenses\openssl\LICENSE') -Destination (Join-Path $licensesDir 'OpenSSL-LICENSE.txt')
 [IO.File]::WriteAllText((Join-Path $licensesDir 'upstream-downloads.json'), ($downloads | ConvertTo-Json -Depth 4), $utf8)
 
-foreach ($filename in @('app.py', 'launch_app.py', 'afc_backend.py', 'memory_diagnostics.py', 'requirements.txt')) {
+foreach ($filename in @('app.py', 'launch_app.py', 'afc_backend.py', 'wpd_backend.py', 'memory_diagnostics.py', 'requirements.txt')) {
     Copy-Item -LiteralPath (Join-Path $projectDir $filename) -Destination (Join-Path $packageDir $filename)
 }
 Copy-DirectoryContents (Join-Path $projectDir 'assets') (Join-Path $packageDir 'assets')
@@ -187,9 +191,10 @@ if ($IncludeAppleSupport) {
     $appleUsbDriverSource = Join-Path $distDir 'apple-usb-driver-x64-538.0.0.0\driver'
     Invoke-Native $python @($helper, 'stage-apple-offline', $projectDir, $appleDevicesSource, $appleUsbDriverSource, $packageDir)
 }
+Invoke-Native $python @($helper, 'verify-layout', $packageDir)
 Invoke-Native $python @($helper, 'normalize', $packageDir)
 Invoke-Native $python @('-I', $helper, 'verify', $packageDir)
-Invoke-Native $python @('-m', 'py_compile', (Join-Path $packageDir 'app.py'), (Join-Path $packageDir 'afc_backend.py'), (Join-Path $packageDir 'memory_diagnostics.py'))
+Invoke-Native $python @('-m', 'py_compile', (Join-Path $packageDir 'app.py'), (Join-Path $packageDir 'afc_backend.py'), (Join-Path $packageDir 'wpd_backend.py'), (Join-Path $packageDir 'memory_diagnostics.py'))
 Invoke-Native $python @((Join-Path $packageDir 'app.py'), '--smoke-test')
 
 # Publish only after validation. Previous generated packages are preserved.

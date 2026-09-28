@@ -13,7 +13,7 @@
 - 每台设备独立保存媒体列表、选中项、滚动位置、会话和磁盘缓存；
 - Windows WPD 相册会先显示电脑上的最近列表缓存，再从优先相册快速读取首屏，并在后台完成全量扫描和校正；
 - 当前设备断开时保留 15 秒重试窗口，确认断开后释放卡片、预览和设备会话内存；
-- 只返回最近 100 个图片和视频；iPhone/Android 每 3 秒刷新一次，HarmonyOS 每 9 秒刷新一次，减少媒体库扫描造成的周期性卡顿；
+- macOS iPhone、Android 和 HarmonyOS 返回最近 100 项，Windows WPD 最多返回 300 项；macOS iPhone/Android 每 3 秒刷新一次，HarmonyOS 每 9 秒一次，Windows WPD 在上次扫描完成后至少间隔 15 秒，避免长扫描无间断重复执行；
 - 列表没有变化时不重新绘制页面；
 - 显示真实文件名、时间、大小、图片尺寸和视频时长；
 - 当前屏及下一屏的缩略图在后台按批加载；只有当前屏和预加载区保留已解码的 Tk 图片，滚出范围后及时释放；
@@ -148,7 +148,7 @@ hdc list targets -v
 
 ## Windows 最简部署
 
-1. 完整解压 `phone-media-desktop-windows-x64-0.6.13.zip`；iPhone 离线完整包使用 `-apple-devices-full` 后缀。
+1. 完整解压 `phone-media-desktop-windows-x64-<版本>.zip`；iPhone 离线完整包使用 `-apple-devices-full` 后缀。
 2. 使用 iPhone 时，双击“首次使用.cmd”，先选 **2** 检查包内 Apple Devices 文件，再选 **3** 安装 Apple Devices。它为当前用户安装 Apple Devices 和所需微软运行库，不安装 iTunes。
 3. 双击“启动应用.cmd”。不用安装 Python、pip、HEIC 插件、ADB 或 FFmpeg。
 
@@ -180,7 +180,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portab
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_portable.ps1 -IncludeAppleSupport
 ```
 
-macOS/Linux 也可构建：
+macOS/Linux 也可构建，但须先在 Windows 运行 `scripts/build_windows_wpd_helper.ps1`，把生成的 `bin/wpd/` 三个运行文件复制到本项目对应目录；缺少 WPD 助手时构建会直接停止，不会生成无法启动的 ZIP：
 
 ```bash
 ./scripts/build_windows_portable.sh
@@ -192,7 +192,7 @@ macOS/Linux 构建 iPhone 完整版：
 ./scripts/build_windows_portable.sh --include-apple-support
 ```
 
-输出位于 `dist/windows/`。标准包名为 `phone-media-desktop-windows-x64-<版本>.zip`，Apple Devices 完整包增加 `-apple-devices-full` 后缀，内置经固定 SHA-256 校验的 Apple Devices 原始 MSIX、两个微软依赖以及 Apple USB 538 驱动；不再包含 iTunes。版本从 `app.py` 读取，Windows 原生构建会检查 Python/Tk、HEIC 原生解码库、iPhone DLL、FFmpeg 和界面启动。macOS/Linux 构建通过 pip 安装 Windows wheel，并逐文件校验安装位置与内容；不能在该宿主执行 Windows DLL，交付前仍需 Windows 启动验证。构建不会自动安装或更改系统 Apple 驱动。
+输出位于 `dist/windows/`。标准包名为 `phone-media-desktop-windows-x64-<版本>.zip`，Apple Devices 完整包增加 `-apple-devices-full` 后缀，内置经固定 SHA-256 校验的 Apple Devices 原始 MSIX、两个微软依赖以及 Apple USB 538 驱动；不再包含 iTunes。版本从 `app.py` 读取，Windows 原生构建会检查 Python/Tk、HEIC 原生解码库、iPhone DLL、WPD 助手、FFmpeg 和界面启动。macOS/Linux 构建通过 pip 安装 Windows wheel，并逐文件校验安装位置与内容；不能在该宿主执行 Windows DLL 或 WPD 助手，交付前仍需 Windows 启动验证。构建不会自动安装或更改系统 Apple 驱动。
 
 ## 项目结构
 

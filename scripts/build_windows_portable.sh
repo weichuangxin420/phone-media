@@ -20,14 +20,25 @@ python_asset="cpython-${python_release}-x86_64-pc-windows-msvc-install_only_stri
 python_url="https://github.com/astral-sh/python-build-standalone/releases/download/20260804/${python_asset/+/%2B}"
 adb_url="https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
 ffmpeg_url="https://github.com/GyanD/codexffmpeg/releases/download/9.0.1/ffmpeg-9.0.1-essentials_build.zip"
-work_dir="$(mktemp -d /tmp/phone-media-windows-build.XXXXXX)"
 package_suffix=""
 if test "$include_apple_support" -eq 1; then
   package_suffix="-apple-devices-full"
 fi
 package_name="phone-media-desktop-windows-x64-${version}${package_suffix}"
-package_dir="$work_dir/$package_name"
 dist_dir="$project_dir/dist/windows"
+wpd_bin_dir="$project_dir/bin/wpd"
+
+# WPD interop can only be generated from the Windows Portable Devices type
+# library. Cross builds must stage binaries produced by the Windows helper build.
+for filename in wpd-helper.exe wpd-bridge.exe Interop.PortableDeviceApiLib.dll; do
+  if test ! -s "$wpd_bin_dir/$filename"; then
+    echo "缺少 WPD 构建产物：$wpd_bin_dir/${filename}；请先在 Windows 运行 scripts/build_windows_wpd_helper.ps1。" >&2
+    exit 1
+  fi
+done
+
+work_dir="$(mktemp -d /tmp/phone-media-windows-build.XXXXXX)"
+package_dir="$work_dir/$package_name"
 
 mkdir -p \
   "$package_dir/runtime/Lib/site-packages" \
@@ -119,9 +130,11 @@ python3 "$project_dir/scripts/windows_build_helpers.py" \
 cp "$project_dir/app.py" "$package_dir/app.py"
 cp "$project_dir/launch_app.py" "$package_dir/launch_app.py"
 cp "$project_dir/afc_backend.py" "$package_dir/afc_backend.py"
+cp "$project_dir/wpd_backend.py" "$package_dir/wpd_backend.py"
 cp "$project_dir/memory_diagnostics.py" "$package_dir/memory_diagnostics.py"
 cp "$project_dir/requirements.txt" "$package_dir/requirements.txt"
 cp -R "$project_dir/assets" "$package_dir/assets"
+cp -R "$wpd_bin_dir" "$package_dir/bin/wpd"
 for filename in \
   "启动应用.cmd" \
   "诊断启动.cmd" \
@@ -145,6 +158,8 @@ if test "$include_apple_support" -eq 1; then
 fi
 
 archive="$dist_dir/$package_name.zip"
+python3 "$project_dir/scripts/windows_build_helpers.py" \
+  verify-layout "$package_dir"
 python3 "$project_dir/scripts/windows_build_helpers.py" \
   normalize "$package_dir"
 python3 "$project_dir/scripts/windows_build_helpers.py" \

@@ -55,7 +55,7 @@ from wpd_backend import WpdError, WpdHelper, system_channel_status
 
 
 APP_NAME = "手机最近媒体"
-APP_VERSION = "0.6.13"
+APP_VERSION = "0.6.14"
 _SUBPROCESS_CREATION_FLAGS = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if platform.system() == "Windows"
@@ -275,6 +275,18 @@ def prune_cache_directory(
             path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def media_refresh_due(
+    now: float,
+    interval: float,
+    started_at: float | None,
+    finished_at: float | None,
+    *,
+    after_completion: bool,
+) -> bool:
+    anchor = finished_at if after_completion and finished_at is not None else started_at
+    return anchor is None or now - anchor >= interval
 
 def human_size(size: int) -> str:
     value = float(max(0, size))
@@ -1070,6 +1082,11 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
 
     MEDIA_LIMIT = 300
     FAST_SCAN_CAP = 600
+    FAST_THUMBNAIL_BATCH = 12
+    LISTING_CACHE_MAX_FILE_BYTES = 1024 * 1024
+    LISTING_CACHE_MAX_BYTES = 8 * 1024 * 1024
+    LISTING_CACHE_MAX_FILES = 16
+    REFRESH_INTERVAL_SECONDS = 15.0
     VIDEO_RESERVE = 20
     IMAGE_EXTENSIONS = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".dng"}
     VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v"}
@@ -1090,6 +1107,12 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         self.thumbnail_directory = cache_root / "wpd-thumbnails" / namespace
         self.preview_directory = cache_root / "previews" / namespace
         self.listing_cache_path = cache_root / "wpd-listings" / f"{namespace}.json"
+        prune_cache_directory(
+            self.listing_cache_path.parent,
+            max_bytes=self.LISTING_CACHE_MAX_BYTES,
+            max_files=self.LISTING_CACHE_MAX_FILES,
+            protected_paths={self.listing_cache_path},
+        )
         self.cache_lock = threading.Lock()
         self.retained_preview_paths: dict[Path, int] = {}
         prune_cache_directory(
@@ -1146,27 +1169,52 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         session object ids are deliberately never persisted.
         """
         try:
+            if self.listing_cache_path.stat().st_size > self.LISTING_CACHE_MAX_FILE_BYTES:
+                return []
             payload = json.loads(self.listing_cache_path.read_text(encoding="utf-8"))
-            if payload.get("version") != 1 or payload.get("device") != self.identifier:
+            if not isinstance(payload, dict) or payload.get("version") != 2 or payload.get("device") != self.identifier:
+                return []
+            records = payload.get("items")
+            if not isinstance(records, list):
                 return []
             items: list[MediaItem] = []
-            for record in payload.get("items", []):
+            cached_references: dict[str, tuple[str, str]] = {}
+            for record in records:
                 try:
+                    persistent_id = record["persistent_id"]
+                    if not isinstance(persistent_id, str):
+                        continue
+                    item_id = str(record["id"])
+                    if not persistent_id or item_id != f"wpd:{self.identifier}:{persistent_id}":
+                        continue
                     created = datetime.fromisoformat(record["created_at"])
-                    thumb = Path(record["thumbnail_path"]) if record.get("thumbnail_path") else None
-                    if thumb is not None and not thumb.is_file():
-                        thumb = None
-                    items.append(MediaItem(
-                        id=str(record["id"]),
+                    kind = str(record["kind"])
+                    if kind not in {"image", "video"}:
+                        continue
+                    raw_modified = record.get("modified_at")
+                    modified_at = float(raw_modified) if raw_modified is not None else None
+                    if modified_at is not None and not math.isfinite(modified_at):
+                        continue
+                    item = MediaItem(
+                        id=item_id,
                         filename=str(record["filename"]),
-                        kind=str(record["kind"]),
+                        kind=kind,
                         created_at=created,
                         size=max(0, int(record.get("size", 0))),
-                        thumbnail_path=thumb,
-                        modified_at=record.get("modified_at"),
-                    ))
+                        modified_at=modified_at,
+                    )
+                    thumb = self._thumbnail_cache_path(item)
+                    if thumb.is_file():
+                        item = replace(item, thumbnail_path=thumb)
+                    items.append(item)
+                    cached_references[item_id] = ("", persistent_id)
                 except (KeyError, TypeError, ValueError, OSError):
                     continue
+                if len(items) >= self.MEDIA_LIMIT:
+                    break
+            # A persistent ID can be resolved in a fresh WPD session, unlike
+            # an object ID. This keeps cached cards usable before enumeration.
+            self.object_index.update(cached_references)
             return items[: self.MEDIA_LIMIT]
         except (OSError, ValueError, TypeError):
             return []
@@ -1176,25 +1224,35 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         try:
             self.listing_cache_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
-                "version": 1,
+                "version": 2,
                 "device": self.identifier,
                 "saved_at": datetime.now().isoformat(timespec="seconds"),
                 "items": [
                     {
                         "id": item.id,
+                        "persistent_id": self.object_index[item.id][1],
                         "filename": item.filename,
                         "kind": item.kind,
                         "created_at": item.created_at.isoformat(),
                         "size": item.size,
-                        "thumbnail_path": str(item.thumbnail_path) if item.thumbnail_path else None,
                         "modified_at": item.modified_at,
                     }
                     for item in items[: self.MEDIA_LIMIT]
+                    if item.id in self.object_index and self.object_index[item.id][1]
                 ],
             }
+            encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if len(encoded) > self.LISTING_CACHE_MAX_FILE_BYTES:
+                return
             temporary = self.listing_cache_path.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            temporary.write_bytes(encoded)
             temporary.replace(self.listing_cache_path)
+            prune_cache_directory(
+                self.listing_cache_path.parent,
+                max_bytes=self.LISTING_CACHE_MAX_BYTES,
+                max_files=self.LISTING_CACHE_MAX_FILES,
+                protected_paths={self.listing_cache_path},
+            )
         except (OSError, TypeError, ValueError):
             # A cache write must never turn a successful phone read into a failure.
             pass
@@ -1219,6 +1277,9 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
     def active_device_identifier(self) -> str | None:
         return self.identifier
 
+    def media_refresh_interval_seconds(self) -> float:
+        return self.REFRESH_INTERVAL_SECONDS
+
     # ---- 枚举 -------------------------------------------------------------
 
     def list_media(self) -> list[MediaItem]:
@@ -1235,7 +1296,9 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
             objects, meta = self.helper.list_media(
                 limit=self.MEDIA_LIMIT,
                 thumbnail_directory=self.thumbnail_directory,
-                thumbnail_count=0,
+                thumbnail_count=(
+                    self.FAST_THUMBNAIL_BATCH if scan_cap else self.THUMBNAIL_BATCH
+                ),
                 scan_cap=scan_cap,
             )
         if meta.get("device_name"):
@@ -1287,8 +1350,10 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         self.media_cache = active_cache
         self.object_index = object_index
         self.detail = self._channel_detail()
-        self._save_listing_cache(items)
-        return items, bool(meta.get("partial"))
+        partial = bool(meta.get("partial"))
+        if not partial:
+            self._save_listing_cache(items)
+        return items, partial
 
     def _adopt_thumbnail(self, item: MediaItem, obj) -> Path | None:
         """把助手顺手取回的缩略图挪到缓存指纹路径上。
@@ -1318,6 +1383,7 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
             if item.kind in {"image", "video"}
             and item.id not in self.thumbnail_attempted_ids
             and item.id in self.object_index
+            and self.object_index[item.id][0]
         ][: self.THUMBNAIL_BATCH]
         if not candidates:
             return set()
@@ -1354,11 +1420,14 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
     # ---- 读取 -------------------------------------------------------------
 
     def _read_object(self, item: MediaItem, destination: Path) -> None:
-        reference = self.object_index.get(item.id)
-        if reference is None:
-            raise RuntimeError("媒体标识已失效，请刷新设备后重试。")
-        object_id, persistent_id = reference
         with self.wpd_lock:
+            # A cold-start card may initially only have a persistent ID. If a
+            # scan finishes while this read waits for the lock, use its fresh
+            # session object ID instead of forcing a second full ID walk.
+            reference = self.object_index.get(item.id)
+            if reference is None:
+                raise RuntimeError("媒体标识已失效，请刷新设备后重试。")
+            object_id, persistent_id = reference
             self.helper.read(
                 destination,
                 object_id=object_id,
@@ -5237,6 +5306,7 @@ class IPhoneMediaApp:
         self.device_detection_misses = 0
         self.device_last_seen_at: float | None = None
         self.last_media_refresh_started_at: float | None = None
+        self.last_media_refresh_finished_at: float | None = None
         self.device_generation = 0
         self.last_columns = 0
         self.last_card_width = 0
@@ -6306,6 +6376,8 @@ class IPhoneMediaApp:
         self.device_generation += 1
         self.loading = False
         self.thumbnail_loading = False
+        self.last_media_refresh_started_at = None
+        self.last_media_refresh_finished_at = None
         self.current_device_key = device_key
         self.force_progressive_refresh = isinstance(
             getattr(self.provider, "active", None), WpdMediaProvider
@@ -6421,11 +6493,16 @@ class IPhoneMediaApp:
                     missed_polls=recovered_misses,
                 )
             refresh_interval = self.provider.media_refresh_interval_seconds()
-            media_refresh_due = (
-                self.last_media_refresh_started_at is None
-                or now - self.last_media_refresh_started_at >= refresh_interval
+            refresh_due = media_refresh_due(
+                now,
+                refresh_interval,
+                self.last_media_refresh_started_at,
+                self.last_media_refresh_finished_at,
+                after_completion=isinstance(
+                    getattr(self.provider, "active", self.provider), WpdMediaProvider
+                ),
             )
-            if not self.loading and media_refresh_due:
+            if not self.loading and refresh_due:
                 self.refresh_media(automatic=True)
         else:
             has_device_state = bool(
@@ -6488,6 +6565,8 @@ class IPhoneMediaApp:
         self.device_generation += 1
         self.loading = False
         self.thumbnail_loading = False
+        self.last_media_refresh_started_at = None
+        self.last_media_refresh_finished_at = None
 
         for attribute in (
             "layout_job",
@@ -6599,6 +6678,7 @@ class IPhoneMediaApp:
         self.loading = False
         if self.closed:
             return
+        self.last_media_refresh_finished_at = time.monotonic()
         if automatic and error and self.items:
             self._log_memory_event(
                 "media_refresh_error",
@@ -6620,6 +6700,11 @@ class IPhoneMediaApp:
             self.device_detail.configure(text=self.provider.detail)
             self.device_status.configure(text=f"已读取 {len(items)} 个最近项目", fg=SUCCESS)
             self.set_status("设备已连接 · 最近 100 个媒体没有变化")
+            if self.force_progressive_refresh:
+                # Cached cards may have been shown before their current-session
+                # WPD references existed. Their thumbnail misses are retryable now.
+                self.thumbnail_failed_ids.clear()
+                self.thumbnail_retry_after.clear()
             self._schedule_thumbnail_load()
             if partial:
                 self._schedule_full_media_refresh(generation, len(items))

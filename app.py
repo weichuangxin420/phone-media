@@ -51,7 +51,7 @@ except ImportError:
 
 from afc_backend import AfcClient, AfcError, connected_device_ids, read_device_name
 from memory_diagnostics import MemoryDiagnostics
-from wpd_backend import WpdError, WpdHelper
+from wpd_backend import WpdError, WpdHelper, system_channel_status
 
 
 APP_NAME = "手机最近媒体"
@@ -1108,7 +1108,18 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         # 一次设备会话里有效，每次枚举后必须重新登记。
         self.object_index: dict[str, tuple[str, str | None]] = {}
         self.name = device_name or "iPhone"
-        self.detail = "USB · WPD 媒体通道"
+        self.detail = self._channel_detail()
+
+    def _channel_detail(self) -> str:
+        """设备详情里带上 SYSTEM 通道的状态。
+
+        读媒体需要 SYSTEM 身份，拿不到时列表必然是空的。把原因写在设备详情
+        上，用户不必对着空相册猜是自己没照片还是没权限。
+        """
+        available, reason = system_channel_status()
+        if available:
+            return "USB · WPD 媒体通道"
+        return f"USB · WPD 媒体通道 · {reason}"
 
     # ---- 标识 -------------------------------------------------------------
 
@@ -1205,7 +1216,7 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
 
         self.media_cache = active_cache
         self.object_index = object_index
-        self.detail = "USB · WPD 媒体通道"
+        self.detail = self._channel_detail()
         return items
 
     def _adopt_thumbnail(self, item: MediaItem, obj) -> Path | None:
@@ -3396,10 +3407,11 @@ class UnsupportedProvider(MediaProvider):
 
     def list_media(self) -> list[MediaItem]:
         if platform.system() == "Windows":
+            available, reason = system_channel_status()
+            detail = "" if available else f"（SYSTEM 助手不可用：{reason}）"
             raise RuntimeError(
-                "未发现可用真机。Windows 上走 WPD 通道读取媒体需要以 SYSTEM 身份"
-                "运行助手（设置环境变量 WPD_SYSTEM_HELPER=1 启用，需要管理员权限）；"
-                "仅以当前身份只能枚举到设备、读不到相册。"
+                "未发现可用真机。Windows 上走 WPD 通道读取媒体需要 SYSTEM 助手，"
+                "它在首次使用时自动注册，需要管理员权限。" + detail
             )
         raise RuntimeError("未发现可用真机；当前平台的真机适配器仅支持 macOS。")
 

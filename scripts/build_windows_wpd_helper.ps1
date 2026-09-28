@@ -150,6 +150,15 @@ $helperExe = Join-Path $outputDirectory 'wpd-helper.exe'
 $code = Invoke-Tool $csc @('/nologo', '/target:exe', "/out:$helperExe", "/r:$interopAssembly", $sourcePath)
 if (-not (Test-Path -LiteralPath $helperExe)) { throw "wpd-helper.exe 编译失败（csc 退出码 $code）" }
 
+# 固定路径的启动器：计划任务只指向这个 exe，它自己去读请求文件，因此 SYSTEM
+# 侧执行的永远是这个固定二进制，而不是调用方写出来的命令行。它只调用同目录
+# 的 wpd-helper.exe，不碰互操作程序集，所以不需要 /r。
+$bridgeSource = Join-Path $projectDir 'native\windows\WpdBridge.cs'
+if (-not (Test-Path -LiteralPath $bridgeSource)) { throw "找不到 WpdBridge.cs：$bridgeSource" }
+$bridgeExe = Join-Path $outputDirectory 'wpd-bridge.exe'
+$code = Invoke-Tool $csc @('/nologo', '/target:exe', "/out:$bridgeExe", $bridgeSource)
+if (-not (Test-Path -LiteralPath $bridgeExe)) { throw "wpd-bridge.exe 编译失败（csc 退出码 $code）" }
+
 # 生成器只用于构建，不随包分发。
 Remove-Item -LiteralPath $generatorSource, $generatorExe -Force -ErrorAction SilentlyContinue
 

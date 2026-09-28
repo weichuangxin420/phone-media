@@ -14,9 +14,10 @@ SYSTEM 令牌都返回 E_ACCESSDENIED；唯一能打开的取值（访问位=0�
 
 关于 SYSTEM 上下文
 ------------------
-SystemTaskRunner 用一次性计划任务把助手提升到 SYSTEM。它会创建系统登记，
-需要管理员权限，因此默认关闭：只有显式设置环境变量 WPD_SYSTEM_HELPER=1
-才会启用。见该类的文档字符串。
+BridgeTaskRunner 通过一个固定路径的 SYSTEM 计划任务把助手提升到 SYSTEM。
+默认开启：首次使用时注册一次该任务（需要管理员权限），注册不了就退回当前
+身份并把原因记在 system_channel_status() 里交给界面显示。设置
+WPD_SYSTEM_HELPER=0 可以显式关掉这条路径。见该类的文档字符串。
 """
 
 from __future__ import annotations
@@ -214,14 +215,16 @@ class WpdHelper:
     # ---- 运行方式 ---------------------------------------------------------
 
     def _default_runner(self, argv: list[str]) -> subprocess.CompletedProcess:
-        if (
-            platform.system() == "Windows"
-            and os.environ.get(SYSTEM_HELPER_ENV_VAR) == "1"
-        ):
+        available, reason = system_channel_status()
+        if available:
             try:
-                return SystemTaskRunner()(argv)
+                return BridgeTaskRunner()(argv)
             except Exception as exc:  # 提升失败就退回当前身份，让错误码说话
                 self.last_error = f"SYSTEM 计划任务不可用：{exc}"
+        elif reason:
+            # 记下来给界面显示：读不到相册时要能说清是权限没拿到，而不是让
+            # 用户对着一个空列表猜。
+            self.last_error = reason
         return subprocess.run(
             argv,
             capture_output=True,
@@ -264,7 +267,16 @@ class WpdHelper:
         stdout = result.stdout or b""
         stderr = result.stderr or b""
         payload = _decode_json_output(stdout, source="WPD 助手")
-        _raise_for_payload(payload)
+        try:
+            _raise_for_payload(payload)
+        except WpdAccessDeniedError as exc:
+            # 助手报权限不足时，真正的原因往往是 SYSTEM 通道没建起来（注册
+            # 失败 / 不是管理员 / 被显式关掉）。把那个原因接在错误里，否则用
+            # 户只看到一个 access_denied，无从下手。
+            available, reason = system_channel_status()
+            if available:
+                raise
+            raise WpdAccessDeniedError(f"{exc}；{reason}", code=exc.code) from exc
         if stderr:
             self.last_error = stderr.decode("utf-8", "replace").strip()[:400] or None
         return payload
@@ -420,90 +432,208 @@ class WpdHelper:
         )
 
 
-class SystemTaskRunner:
-    """用一次性 SYSTEM 计划任务运行助手，以取得读取媒体所需的权限。
+BRIDGE_TASK_NAME = "PhoneMediaDesktopWpdHelper"
+BRIDGE_RELATIVE_PATH = Path("bin") / "wpd" / "wpd-bridge.exe"
+BRIDGE_DIR_ENV_VAR = "WPD_BRIDGE_DIR"
+
+#: 应用侧与 SYSTEM 侧交换请求/响应的目录。必须在调用方进程可写的位置，
+#: 因为请求是由普通用户进程写、由 SYSTEM 读的。
+def bridge_directory() -> Path:
+    override = os.environ.get(BRIDGE_DIR_ENV_VAR)
+    if override:
+        return Path(override)
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        return Path(local) / "PhoneMediaDesktop" / "wpd-bridge"
+    return Path(tempfile.gettempdir()) / "PhoneMediaDesktop" / "wpd-bridge"
+
+
+def bridge_path() -> Path | None:
+    """定位 wpd-bridge.exe：固定跟 wpd-helper.exe 放在同一个目录里。"""
+    helper = helper_path()
+    if helper is None:
+        return None
+    candidate = helper.parent / "wpd-bridge.exe"
+    return candidate if candidate.is_file() else None
+
+
+class BridgeTaskRunner:
+    """用固定路径的 SYSTEM 计划任务运行助手，以取得读取媒体所需的权限。
 
     实测结论（见 native/windows/WpdHelper.cs 中 OpenDevice 的注释）：在这个
     目标机器上，非 SYSTEM 身份无论请求哪种访问权限，IPortableDevice::Open
     都会被拒绝。系统里只有 SYSTEM 身份能完整枚举并读取媒体。
 
-    这个类因此会创建系统登记，需要管理员权限，并且默认关闭——只有显式
-    设置 WPD_SYSTEM_HELPER=1 才会启用。即便是开启后，每次调用都会注册、
-    启动并删除一个同名任务，不在系统里留下长期驻留。
+    做法与取舍
+    ----------
+    计划任务指向一个固定的、应用自带的 wpd-bridge.exe，不接受调用方给的命令
+    行。它自己从 bridge_directory() 读请求文件，请求内容只可能是一条
+    wpd-helper.exe 的命令行。因此 SYSTEM 侧执行的永远是这个固定二进制，而
+    不是调用方写出来的脚本——这消掉了先前"把 .cmd 写在用户可写的 TEMP 里让
+    SYSTEM 执行"带来的任意代码执行面。
 
-    已知限制（交付给真实用户前必须解决）：暂存目录在用户可写的 TEMP 下，
-    而 SYSTEM 会执行该目录中的文件，理论上存在本地权限提升面。正式方案应
-    改为常驻服务或安装时注册的固定路径任务，见 docs/windows-wpd-channel.md。
+    剩下的风险要说清楚：任务指向的是安装目录，如果这个目录对非管理员可写，
+    能写它的人就可以替换这个 exe。这比 TEMP 方案弱很多（那个不需要对安装目录
+    有任何写权限），但不是零。换成从管理员独占目录注册可以彻底堵上，评估后
+    没有采用，见 docs/windows-wpd-channel.md。
+
+    任务在首次使用时注册一次，需要管理员权限；注册失败不影响程序启动，只是
+    退回当前身份并给出原因。
     """
 
-    TASK_NAME = "PhoneMediaDesktopWpdHelper"
-    RUNNER_TIMEOUT_SECONDS = 240.0
+    TASK_NAME = BRIDGE_TASK_NAME
+    RUNNER_TIMEOUT_SECONDS = 300.0
+    #: 任务起来之后应该立刻读走请求文件；超过这个时间还不见动静就判定它根本
+    #: 没跑起来，不必干等到整体超时。
+    LIVENESS_SECONDS = 30.0
 
-    def __init__(self, task_name: str = TASK_NAME) -> None:
+    def __init__(self, task_name: str = TASK_NAME,
+                 directory: Path | None = None) -> None:
         self.task_name = task_name
-        self.staging_directory = (
-            Path(tempfile.gettempdir()) / "iphone-media-desktop" / "wpd-helper"
-        )
+        self.directory = Path(directory) if directory is not None else bridge_directory()
+
+    # ---- 任务登记 ---------------------------------------------------------
+
+    @classmethod
+    def is_registered(cls, task_name: str = TASK_NAME) -> bool:
+        return cls._query_xml(task_name) != ""
+
+    @classmethod
+    def matches(cls, executable: Path, request_file: Path,
+                task_name: str = TASK_NAME) -> bool:
+        """已注册的任务是不是指向当前这个助手和这个请求文件。
+
+        便携包会被解压到不同目录，同一个用户也可能换一个包；任务留着旧路径
+        的话每次调用都会跑起一个找不到请求文件的进程，而 is_registered()
+        仍然返回 True。用 /xml 而不是 /fo LIST 来读，是因为 XML 的元素名不
+        随系统语言变化，而 LIST 的字段名会被本地化。
+        """
+        xml = cls._query_xml(task_name)
+        if not xml:
+            return False
+        return str(executable) in xml and str(request_file) in xml
+
+    @classmethod
+    def _query_xml(cls, task_name: str) -> str:
+        try:
+            result = subprocess.run(
+                ["schtasks.exe", "/query", "/tn", task_name, "/xml"],
+                capture_output=True,
+                timeout=60,
+                creationflags=_SUBPROCESS_CREATION_FLAGS,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        if result.returncode:
+            return ""
+        return (result.stdout or b"").decode("utf-8", "replace")
+
+    @classmethod
+    def register(cls, task_name: str = TASK_NAME,
+                 directory: Path | None = None) -> None:
+        """注册常驻的 SYSTEM 任务。需要管理员权限，失败时抛 WpdUnavailableError。
+
+        请求文件路径是固定的，直接写进任务的命令行里——这样 SYSTEM 侧那条命令
+        行里没有任何随调用变化的内容，任务本身也就没什么可被利用的。
+        """
+        if platform.system() != "Windows":
+            raise WpdUnavailableError("SYSTEM 计划任务只在 Windows 上可用。")
+        executable = bridge_path()
+        if executable is None:
+            raise WpdUnavailableError(
+                f"找不到 {BRIDGE_RELATIVE_PATH.name}；需要先构建助手。",
+                code="bridge_missing",
+            )
+        request = (Path(directory) if directory is not None else bridge_directory()) / "request.txt"
+        # schtasks 要求带空格的路径整体带引号，所以 /tr 的值本身是一个带引号
+        # 的命令行字符串。
+        command = f'"{executable}" --request "{request}"'
+        cls._schtasks(["/create", "/tn", task_name, "/tr", command,
+                       "/sc", "once", "/st", "00:00", "/ru", "SYSTEM", "/f"])
+
+    @classmethod
+    def unregister(cls, task_name: str = TASK_NAME) -> None:
+        try:
+            cls._schtasks(["/delete", "/tn", task_name, "/f"])
+        except WpdUnavailableError:
+            pass
+
+    # ---- 调用 -------------------------------------------------------------
 
     def __call__(self, argv: list[str]) -> subprocess.CompletedProcess:
         if platform.system() != "Windows":
             raise WpdUnavailableError("SYSTEM 计划任务只在 Windows 上可用。")
-        self.staging_directory.mkdir(parents=True, exist_ok=True)
-        token = uuid.uuid4().hex[:12]
-        stdout_file = self.staging_directory / f"out-{token}.json"
-        stderr_file = self.staging_directory / f"err-{token}.txt"
-        code_file = self.staging_directory / f"code-{token}.txt"
-        script_file = self.staging_directory / f"run-{token}.cmd"
 
-        # 退出码单独落到第三个文件：cmd 的 %ERRORLEVEL% 在助手进程退出之后
-        # 才写入，所以这个文件既带回真实退出码，本身也是一个可靠的完成信号。
-        lines = [
-            "@echo off",
-            f'"{argv[0]}" {self._quote_arguments(argv[1:])}'
-            f' 1>"{stdout_file}" 2>"{stderr_file}"',
-            f'echo %ERRORLEVEL%> "{code_file}"',
-            "exit /b %ERRORLEVEL%",
-        ]
-        script_file.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+        bridge = Path(argv[0]).parent / BRIDGE_RELATIVE_PATH.name
+        if not bridge.is_file():
+            raise WpdUnavailableError(f"找不到 {bridge}。", code="bridge_missing")
+
+        self.directory.mkdir(parents=True, exist_ok=True)
+        token = uuid.uuid4().hex[:12]
+        request_file = self.directory / "request.txt"
+        stdout_file = self.directory / f"out-{token}.json"
+        stderr_file = self.directory / f"err-{token}.txt"
+        code_file = self.directory / f"code-{token}.txt"
+        for path in (stdout_file, stderr_file, code_file):
+            path.unlink(missing_ok=True)
+
+        # 请求固定写成同一个文件名，因为 SYSTEM 侧那条命令行必须是固定的。
+        # 调用本身由 WpdHelper.lock 串行化，所以不会有两次调用抢同一个文件。
+        request_file.write_text(
+            "\n".join([token, *(str(argument) for argument in argv)]) + "\n",
+            encoding="utf-8",
+        )
 
         try:
-            self._schtasks(["/create", "/tn", self.task_name, "/tr", str(script_file),
-                            "/sc", "once", "/st", "00:00", "/ru", "SYSTEM", "/f"])
             self._schtasks(["/run", "/tn", self.task_name])
-            self._wait_for(stdout_file, stderr_file, code_file)
+            self._wait_for(request_file, stdout_file, stderr_file, code_file)
             stdout = stdout_file.read_bytes() if stdout_file.exists() else b""
             stderr = stderr_file.read_bytes() if stderr_file.exists() else b""
             returncode = 0
             if code_file.exists():
                 try:
-                    # cmd 的 echo 会带行尾空白，也可能整个文件是空的。
                     returncode = int(code_file.read_text("ascii", "ignore").strip() or 0)
                 except ValueError:
                     returncode = 0
             return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
         finally:
-            # 无论成功失败都要注销，避免系统里留下常驻任务；任务不存在时
-            # schtasks 会返回非零，这里不再抛错掩盖原始异常。
-            try:
-                self._schtasks(["/delete", "/tn", self.task_name, "/f"])
-            except Exception:
-                pass
-            for path in (stdout_file, stderr_file, code_file, script_file):
+            for path in (request_file, stdout_file, stderr_file, code_file):
                 try:
                     path.unlink(missing_ok=True)
                 except OSError:
                     pass
 
-    @staticmethod
-    def _quote_arguments(arguments: list[str]) -> str:
-        quoted = []
-        for argument in arguments:
-            text = str(argument)
-            if any(character in text for character in ' \t"&|<>^'):
-                quoted.append('"' + text.replace('"', '""') + '"')
-            else:
-                quoted.append(text)
-        return " ".join(quoted)
+    def _wait_for(self, request_file: Path, stdout_file: Path,
+                  stderr_file: Path, code_file: Path) -> None:
+        """等 SYSTEM 侧跑完。
+
+        退出码文件由 wpd-bridge.exe 最后写入，所以它出现即代表整条命令跑完，
+        不需要再靠文件大小猜。请求文件被读走是很早的存活信号：任务根本没起
+        来时它会一直躺在那里，这种失败快速报出来，不干等到整体超时。
+        """
+        started = time.monotonic()
+        deadline = started + self.RUNNER_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if code_file.exists():
+                return
+            if not request_file.exists():
+                started = time.monotonic()  # 已经起来了，重新计时
+            elif time.monotonic() - started > self.LIVENESS_SECONDS:
+                raise WpdUnavailableError(
+                    "SYSTEM 计划任务没有读取请求文件；任务可能未注册或当前账户"
+                    "没有权限启动它。",
+                    code="task_not_running",
+                )
+            time.sleep(0.2)
+        detail = ""
+        if stderr_file.exists():
+            detail = stderr_file.read_text("utf-8", "replace").strip()
+        raise WpdError(
+            f"等待 SYSTEM 计划任务输出超时。{detail}".strip(),
+            code="timeout",
+        )
+
+    # ---- schtasks ---------------------------------------------------------
 
     @staticmethod
     def _schtasks(arguments: list[str]) -> str:
@@ -521,53 +651,54 @@ class SystemTaskRunner:
             )
         return (result.stdout or b"").decode("utf-8", "replace")
 
-    def _wait_for(self, stdout_file: Path, stderr_file: Path, code_file: Path) -> None:
-        """等助手写完，判定完成。
 
-        权威信号是退出码文件：它在助手进程退出之后由 cmd 写入，所以出现即
-        代表整条命令已经跑完。刻意不用任务的 lastResult，也不主要依赖
-        schtasks 的输出文本——助手的 stdout 重定向要等进程退出才关闭，而任务
-        状态可能先一步回到 Ready，此时读文件会读到半截。文件大小的稳定性只
-        作兜底：万一 cmd 连 echo 都没执行到（例如任务根本没起来），不能一直
-        等到超时。
-        """
-        deadline = time.monotonic() + self.RUNNER_TIMEOUT_SECONDS
-        previous_signature: tuple[int, int] | None = None
-        stable_rounds = 0
-        while time.monotonic() < deadline:
-            if code_file.exists():
-                return
-            signature = (
-                stdout_file.stat().st_size if stdout_file.exists() else -1,
-                stderr_file.stat().st_size if stderr_file.exists() else -1,
-            )
-            if signature != previous_signature:
-                previous_signature = signature
-                stable_rounds = 0
-            else:
-                stable_rounds += 1
-            # 兜底：已经写下了内容、连续三轮（约 0.6 秒）不再增长，并且任务
-            # 已经不在运行，就认为结束。
-            if (
-                stable_rounds >= 3
-                and (signature[0] > 0 or signature[1] > 0)
-                and not self._task_running()
-            ):
-                return
-            time.sleep(0.2)
-        raise WpdError("等待 SYSTEM 计划任务输出超时。", code="timeout")
+_bridge_status: tuple[bool, str] | None = None
 
-    def _task_running(self) -> bool:
-        try:
-            result = subprocess.run(
-                ["schtasks.exe", "/query", "/tn", self.task_name, "/fo", "LIST"],
-                capture_output=True,
-                timeout=30,
-                creationflags=_SUBPROCESS_CREATION_FLAGS,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        text = (result.stdout or b"").decode("utf-8", "replace")
-        # schtasks 的状态字样是本地化的，中文系统上是"正在运行"；只匹配
-        # 英文会让这个兜底在中文 Windows 上永远判 False。
-        return "Running" in text or "正在运行" in text
+
+def system_channel_status(*, refresh: bool = False) -> tuple[bool, str]:
+    """能不能把助手提升到 SYSTEM，结果在本进程内缓存。
+
+    默认开启：Windows 上首次调用会尝试注册固定路径的计划任务（需要管理员权
+    限）。注册不了不是错误——退回当前身份、把原因交给界面显示，比直接不可用
+    要好。WPD_SYSTEM_HELPER=0 可以显式关掉这条路径，=1 用于强制。
+    """
+    global _bridge_status
+    if _bridge_status is not None and not refresh:
+        return _bridge_status
+
+    if platform.system() != "Windows":
+        _bridge_status = (False, "SYSTEM 助手只在 Windows 上可用。")
+        return _bridge_status
+
+    mode = os.environ.get(SYSTEM_HELPER_ENV_VAR, "").strip()
+    if mode == "0":
+        _bridge_status = (False, "已通过 WPD_SYSTEM_HELPER=0 关闭。")
+        return _bridge_status
+
+    executable = bridge_path()
+    if executable is None:
+        _bridge_status = (
+            False,
+            f"缺少 {BRIDGE_RELATIVE_PATH.name}，无法以 SYSTEM 身份读取媒体；"
+            "需要用当前代码重新构建助手。",
+        )
+        return _bridge_status
+
+    request_file = bridge_directory() / "request.txt"
+    if BridgeTaskRunner.matches(executable, request_file):
+        _bridge_status = (True, "")
+        return _bridge_status
+
+    try:
+        BridgeTaskRunner.register(directory=request_file.parent)
+    except WpdUnavailableError as exc:
+        _bridge_status = (
+            False,
+            f"注册 SYSTEM 助手失败（{exc}）。以管理员身份运行一次即可启用，"
+            f"或先手动执行：schtasks /create /tn {BRIDGE_TASK_NAME} /tr "
+            f'\"<安装目录>\\bin\\wpd\\wpd-bridge.exe\" /sc once /st 00:00 /ru SYSTEM /f',
+        )
+        return _bridge_status
+
+    _bridge_status = (True, "")
+    return _bridge_status

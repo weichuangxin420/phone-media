@@ -55,7 +55,7 @@ from wpd_backend import WpdError, WpdHelper, system_channel_status
 
 
 APP_NAME = "手机最近媒体"
-APP_VERSION = "0.6.14"
+APP_VERSION = "0.6.15"
 _SUBPROCESS_CREATION_FLAGS = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if platform.system() == "Windows"
@@ -661,7 +661,8 @@ class AfcMediaProvider(BoundedDiskCacheMediaProvider):
                     candidates.append(
                         (
                             self._sequence_number(directory),
-                            self._sequence_number(filename),
+                            # MP4/M4V 扩展名中的数字不属于媒体文件序号。
+                            self._sequence_number(PurePosixPath(filename).stem),
                             filename,
                             remote_path,
                         )

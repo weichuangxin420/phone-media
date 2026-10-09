@@ -17,12 +17,12 @@
 - 所有媒体处理均在本机完成，不上传媒体或文件名；只有用户主动使用“传输文字”功能时，才把输入文字和当前手机 ID 发送到指定后端。
 - 当前重点是稳定读取、低内存、快速预览和多设备切换，不要为了视觉效果牺牲这些目标。
 
-## 当前交接快照（2026-09-11）
+## 当前交接快照（2026-10-09）
 
 ### 代码与运行状态
 
 - Windows 项目路径：`D:\Develop\CodeHome\iphone-media-desktop`；macOS 项目路径：`/Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop`。
-- 当前代码版本：`0.6.14`，定义在 `app.py` 的 `APP_VERSION`；Windows 便携包现包含启动必需的 `wpd_backend.py`，构建前检查 WPD 助手文件；WPD 列表缓存仅保存持久 ID 并设定容量上限，快速/完整扫描恢复批量缩略图，长扫描完成后至少间隔 15 秒再刷新。未接入应用的旧 macOS ImageCaptureCore 助手已删除。此前 Windows 分阶段启动日志、Python/Tcl 环境隔离、PowerShell 5.1 编码、64 位剪贴板及 HEIC wheel 重定位修复继续保留；Android 镜像和工作进程继续保持删除。
+- 当前代码版本：`0.6.15`，定义在 `app.py` 的 `APP_VERSION`；iPhone AFC 候选排序从文件名主体提取序号，避免 MP4/M4V 扩展名中的数字挤掉新视频，目录编号排序和 100 项/20 个视频优先名额保持不变。Windows 便携包现包含启动必需的 `wpd_backend.py`，构建前检查 WPD 助手文件；WPD 列表缓存仅保存持久 ID 并设定容量上限，快速/完整扫描恢复批量缩略图，长扫描完成后至少间隔 15 秒再刷新。未接入应用的旧 macOS ImageCaptureCore 助手已删除。此前 Windows 分阶段启动日志、Python/Tcl 环境隔离、PowerShell 5.1 编码、64 位剪贴板及 HEIC wheel 重定位修复继续保留；Android 镜像和工作进程继续保持删除。
 - 此目录已初始化 Git，远程仓库为 `weichuangxin420/iphone-media-desktop`，默认分支为 `main`；修改时仍需保留用户已有改动，并保持改动小而可验证。
 - 上次 macOS 交接中的实例由用户图形会话中的临时 LaunchAgent 后台托管，任务标签为 `com.phone-media-desktop`；当前 Windows 调试未检查远端 macOS 运行状态。它没有配置 KeepAlive，关闭应用后不应自动重启。
 - 检查后台实例：`launchctl print gui/$(id -u)/com.phone-media-desktop`。
@@ -110,6 +110,8 @@ launchctl submit \
 - 媒体仍不上传。“传输文字”功能会发送用户输入文字和当前手机 ID；当前域名为明文 HTTP，后端迁移到 HTTPS 前不得宣称传输加密或用于敏感文字。
 
 ### 最近验证结果
+
+- 2026-10-09 `0.6.15` 修复 AFC 把 MP4/M4V 扩展名中的 `4` 当成媒体序号的问题；新排序回归 3 项通过，旧代码其中 2 项失败。全套 unittest 共 36 项，21 项通过、15 项因当前非 Windows/无 PowerShell 跳过；语法与 Smoke 检查通过。当前真实 iPhone 的 Tk 自动刷新连续两轮返回 100 项（80 图/20 视频），此前漏掉的 4 个新 MP4 位于列表前 4 项，4 张真实视频封面均可解码，100 张卡片且无 UI 回调错误；验证窗口正常关闭后仅剩主线程。macOS 后台标签 `com.phone-media-desktop` 已更新为单实例 `0.6.15`（PID `79715`），生产日志 `media_updated` 为 `error=false`，30 个驻留缩略图、2 个线程、UI 队列 0。未测试视频播放、剪贴板写入、热拔插或新 Windows 包；未清空媒体缓存。
 
 - 已通过：
 

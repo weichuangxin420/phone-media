@@ -1,0 +1,2061 @@
+/**
+ * Phone Media TS 桌面前端主界面。
+ *
+ * 数据全部来自 window.desktop（Electron 主进程 -> Python sidecar -> 真实手机），
+ * 不使用任何 mock 或演示数据。视觉与交互规范见 desktop/docs/design-direction.md。
+ */
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type {
+  KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
+} from "react";
+import type {
+  DeviceInfo,
+  DeviceKind,
+  DevicesSnapshot,
+  EnvironmentInfo,
+  MediaItemInfo,
+  MediaSnapshot,
+  PreviewPayload,
+  RendererState,
+} from "../shared/contract";
+import {
+  automationBridge,
+  canLaunchAutomationConsole,
+  sanitizeAutomationError,
+} from "./automation/bridge";
+import { TerminalGlyph } from "./automation/components/AutomationGlyphs";
+import { ApkDropLayer } from "./apk/ApkDropLayer";
+import { useApkDelivery } from "./apk/useApkDelivery";
+import { SettingsPage } from "./settings/SettingsPage";
+import { resolveMediaPollInterval } from "./mediaPolling";
+import {
+  DEFAULT_PREFERENCES,
+  loadPreferences,
+  savePreferences,
+  type AppPreferences,
+} from "./settings/preferences";
+import { TextTransferPanel } from "./text/TextTransferPanel";
+import { useDeviceText } from "./text/useDeviceText";
+
+function MirrorGlyph() {
+  return (
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
+      <rect x="1.5" y="2.5" width="13" height="9" rx="0.5" fill="none" stroke="currentColor" strokeWidth="1.2" />
+      <path d="M5 14h6M8 11.5V14" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="square" />
+      <path d="M4 8.2l2.3-2.4 1.8 1.8 2.6-2.6" fill="none" stroke="currentColor" strokeWidth="1.1" />
+    </svg>
+  );
+}
+
+function SettingsGlyph() {
+  return (
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
+      <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="square" />
+      <circle cx="5" cy="4.5" r="1.4" fill="var(--surface-1)" stroke="currentColor" strokeWidth="1.2" />
+      <circle cx="11" cy="8" r="1.4" fill="var(--surface-1)" stroke="currentColor" strokeWidth="1.2" />
+      <circle cx="7" cy="11.5" r="1.4" fill="var(--surface-1)" stroke="currentColor" strokeWidth="1.2" />
+    </svg>
+  );
+}
+
+const THUMB_WIDTH = 384;
+const THUMB_HEIGHT = 288;
+const THUMB_MAX_ATTEMPTS = 2;
+const THUMB_CONCURRENCY = 3;
+const THUMB_CACHE_LIMIT = 400;
+const GRID_COLUMN_ESTIMATE = 4;
+
+/**
+ * 复制快捷键提示按宿主平台显示：macOS 用 ⌘C，Windows/Linux 用 Ctrl+C。
+ * 只影响文案；按键处理仍同时接受 metaKey 与 ctrlKey（见 copySelected 的 keydown）。
+ */
+const IS_MAC_PLATFORM = /Mac/i.test(navigator.platform);
+const COPY_SHORTCUT_LABEL = IS_MAC_PLATFORM ? "⌘C" : "Ctrl+C";
+
+const DEVICE_POLL_INTERVAL_MS = 2000;
+/** 设备轮询失败后的重试间隔：2s → 4s → 8s → 16s 封顶，成功一次即重置。 */
+const DEVICE_POLL_BACKOFF_MS = [2000, 4000, 8000, 16000] as const;
+/** 媒体轮询失败后的重试间隔：3s → 6s → 12s → 24s → 30s 封顶，成功一次即重置。 */
+const MEDIA_POLL_BACKOFF_MS = [3000, 6000, 12000, 24000, 30000] as const;
+/** 回前台/获得焦点补刷新距上次发起的最小间隔，避免 focus 与 visibilitychange 双触发。 */
+const REFRESH_WAKE_THROTTLE_MS = 1000;
+const TOAST_DURATION_MS = 3200;
+/** 放大态拖动超过该像素才捕获指针，短按/双击仍按普通点击处理。 */
+const DRAG_THRESHOLD_PX = 4;
+
+type ToastTone = "info" | "success" | "error";
+
+interface ToastState {
+  id: number;
+  text: string;
+  tone: ToastTone;
+}
+
+interface ThumbStats {
+  loaded: Set<string>;
+  failed: Set<string>;
+}
+
+interface OpenPreviewState {
+  itemId: string;
+  index: number;
+  payload: PreviewPayload;
+}
+
+const EMPTY_THUMB_STATS: ThumbStats = { loaded: new Set(), failed: new Set() };
+
+/* ---------- 缩略图调度与缓存 ---------- */
+
+const thumbnailCache = new Map<string, string>();
+let activeThumbnailTasks = 0;
+const thumbnailQueue: Array<() => void> = [];
+
+function scheduleThumbnail<T>(task: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      activeThumbnailTasks += 1;
+      task()
+        .then(resolve, reject)
+        .finally(() => {
+          activeThumbnailTasks -= 1;
+          const next = thumbnailQueue.shift();
+          if (next) {
+            next();
+          }
+        });
+    };
+    if (activeThumbnailTasks < THUMB_CONCURRENCY) {
+      start();
+    } else {
+      thumbnailQueue.push(start);
+    }
+  });
+}
+
+function rememberThumbnail(id: string, dataUrl: string): void {
+  if (thumbnailCache.size >= THUMB_CACHE_LIMIT) {
+    const oldest = thumbnailCache.keys().next().value;
+    if (oldest !== undefined) {
+      thumbnailCache.delete(oldest);
+    }
+  }
+  thumbnailCache.set(id, dataUrl);
+}
+
+/* ---------- 格式化 ---------- */
+
+function sanitizeError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const cleaned = raw
+    .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, "")
+    .trim();
+  return cleaned || "操作失败，请重试。";
+}
+
+/* ---------- 可见性感知的顺序轮询 ---------- */
+
+interface VisiblePollingOptions {
+  /** 执行一次轮询；返回 false 表示失败，调度器按退避阶梯重试。 */
+  request: () => Promise<boolean>;
+  /** 成功后下一次轮询的间隔（预览态等松弛策略由调用方决定）。 */
+  interval: () => number;
+  /** 失败重试间隔阶梯，最后一级即封顶值。 */
+  backoff: readonly number[];
+}
+
+/**
+ * 顺序轮询调度器：
+ * - 只有上一次请求完成（含失败）后才排下一次定时器，绝不并发；
+ * - document.hidden 时不排新定时器；恢复可见前已排的 timer 由 visibilitychange 清掉；
+ * - visibilitychange 变为可见或 window focus 时立即补一次；距上次发起不足
+ *   REFRESH_WAKE_THROTTLE_MS 时只补一个紧随其后的请求，请求在飞时不做追加；
+ * - 失败按 backoff 阶梯退避，成功一次即重置。
+ * 返回停止函数：取消定时器并移除两个监听（在 effect 清理/卸载时调用）。
+ */
+function startVisiblePolling({ request, interval, backoff }: VisiblePollingOptions): () => void {
+  let stopped = false;
+  let inFlight = false;
+  let timer: number | undefined;
+  let lastStartedAt = Number.NEGATIVE_INFINITY;
+  let failures = 0;
+
+  const clearTimer = (): void => {
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+
+  const schedule = (delay: number): void => {
+    clearTimer();
+    if (stopped || document.hidden) {
+      return;
+    }
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      void run();
+    }, delay);
+  };
+
+  const run = async (): Promise<void> => {
+    if (stopped || inFlight) {
+      return;
+    }
+    clearTimer();
+    inFlight = true;
+    lastStartedAt = Date.now();
+    let ok = false;
+    try {
+      ok = await request();
+    } catch {
+      /* request 自己负责把错误写进界面；这里只保证调度器不会卡死。 */
+      ok = false;
+    } finally {
+      inFlight = false;
+      if (stopped) {
+        return;
+      }
+      failures = ok ? 0 : failures + 1;
+      if (document.hidden) {
+        return;
+      }
+      schedule(ok ? interval() : backoff[Math.min(failures, backoff.length) - 1]);
+    }
+  };
+
+  const wake = (): void => {
+    if (stopped || document.hidden || inFlight) {
+      return;
+    }
+    const elapsed = Date.now() - lastStartedAt;
+    if (elapsed < REFRESH_WAKE_THROTTLE_MS) {
+      /* 刚发起过请求，补一个紧随其后的定时器即可，避免连续双触发。 */
+      if (timer === undefined) {
+        schedule(REFRESH_WAKE_THROTTLE_MS - elapsed);
+      }
+      return;
+    }
+    void run();
+  };
+
+  const handleVisibilityChange = (): void => {
+    if (document.hidden) {
+      clearTimer();
+      return;
+    }
+    wake();
+  };
+
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+  window.addEventListener("focus", wake);
+  /* 首帧始终发起一次请求：窗口在 ready-to-show 之前可能仍被判定为 hidden，
+     若跳过会推迟首次加载；这次请求完成后若仍隐藏则不再排定时器。 */
+  void run();
+
+  return () => {
+    stopped = true;
+    clearTimer();
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
+    window.removeEventListener("focus", wake);
+  };
+}
+
+/** 媒体列表逐项完全一致（含尺寸/时长）时才允许跳过状态更新，其它字段变化仍重渲染。 */
+function sameMediaItems(current: readonly MediaItemInfo[], next: readonly MediaItemInfo[]): boolean {
+  if (current.length !== next.length) {
+    return false;
+  }
+  for (let index = 0; index < next.length; index += 1) {
+    const previous = current[index];
+    const candidate = next[index];
+    if (
+      previous.id !== candidate.id ||
+      previous.filename !== candidate.filename ||
+      previous.kind !== candidate.kind ||
+      previous.createdAt !== candidate.createdAt ||
+      previous.size !== candidate.size ||
+      previous.width !== candidate.width ||
+      previous.height !== candidate.height ||
+      previous.duration !== candidate.duration
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 焦点在输入框/可编辑区域时，键盘交给控件本身处理，暂停列表快捷键。 */
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+function parseCreatedAt(value: string): Date | null {
+  if (!value) {
+    return null;
+  }
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function formatRelative(value: string): string {
+  const date = parseCreatedAt(value);
+  if (!date) {
+    return "时间未知";
+  }
+  const diffMs = Date.now() - date.getTime();
+  if (diffMs < 60_000) {
+    return "刚刚";
+  }
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 60) {
+    return minutes + " 分钟前";
+  }
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    return hours + " 小时前";
+  }
+  const days = Math.floor(hours / 24);
+  if (days < 7) {
+    return days + " 天前";
+  }
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  if (date.getFullYear() === new Date().getFullYear()) {
+    return month + " 月 " + day + " 日";
+  }
+  return date.getFullYear() + " 年 " + month + " 月 " + day + " 日";
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "大小未知";
+  }
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  const digits = value >= 100 || unitIndex === 0 ? 0 : 1;
+  return value.toFixed(digits) + " " + units[unitIndex];
+}
+
+function formatDuration(seconds: number | null): string | null {
+  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) {
+    return null;
+  }
+  const total = Math.round(seconds);
+  const minutes = Math.floor(total / 60);
+  const remainder = total % 60;
+  return minutes + ":" + String(remainder).padStart(2, "0");
+}
+
+function formatResolution(width: number | null, height: number | null): string | null {
+  if (!width || !height) {
+    return null;
+  }
+  return width + " × " + height;
+}
+
+function formatRefresh(updatedAt: number | null, now: number): string {
+  if (!updatedAt) {
+    return "等待首次刷新";
+  }
+  const seconds = Math.max(0, Math.round((now - updatedAt) / 1000));
+  if (seconds < 3) {
+    return "刚刚更新";
+  }
+  if (seconds < 60) {
+    return seconds + " 秒前更新";
+  }
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) {
+    return minutes + " 分钟前更新";
+  }
+  return Math.floor(minutes / 60) + " 小时前更新";
+}
+
+function kindLabel(kind: DeviceKind): string {
+  switch (kind) {
+    case "iphone":
+      return "iPhone";
+    case "android":
+      return "Android";
+    case "harmony":
+      return "HarmonyOS";
+    case "wpd":
+      return "WPD";
+    default:
+      return "未知设备";
+  }
+}
+
+/* ---------- 图标 ---------- */
+
+function BrandGlyph() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="2.4" y="4.2" width="11.2" height="8" rx="2.4" stroke="currentColor" strokeWidth="1.3" />
+      <circle cx="8" cy="8.2" r="2.2" stroke="currentColor" strokeWidth="1.3" />
+      <path d="M6.1 4.2l.7-1.2h2.4l.7 1.2" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function DeviceGlyph({ kind }: { kind: DeviceKind }) {
+  if (kind === "iphone") {
+    return (
+      <svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <rect x="5.4" y="2.4" width="9.2" height="15.2" rx="2.4" stroke="currentColor" strokeWidth="1.3" />
+        <path d="M8.7 4.6h2.6" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+        <circle cx="10" cy="14.9" r="0.9" fill="currentColor" />
+      </svg>
+    );
+  }
+  if (kind === "android") {
+    return (
+      <svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <rect x="5.2" y="2.6" width="9.6" height="14.8" rx="2" stroke="currentColor" strokeWidth="1.3" />
+        <path d="M8.4 5.4h3.2M8.4 8h3.2M8.4 10.6h3.2" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" opacity="0.75" />
+        <circle cx="8.6" cy="14.4" r="0.75" fill="currentColor" />
+        <circle cx="11.4" cy="14.4" r="0.75" fill="currentColor" />
+      </svg>
+    );
+  }
+  if (kind === "harmony") {
+    return (
+      <svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <rect x="5.2" y="2.6" width="9.6" height="14.8" rx="3" stroke="currentColor" strokeWidth="1.3" />
+        <path d="M7.6 6.2c1.5-1 3.3-1 4.8 0" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" opacity="0.8" />
+        <path d="M7.6 9c1.5-1 3.3-1 4.8 0M7.6 11.8c1.5-1 3.3-1 4.8 0" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" opacity="0.55" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <rect x="3" y="4.4" width="14" height="10.5" rx="2.2" stroke="currentColor" strokeWidth="1.3" />
+      <path d="M3.4 12.2h13.2" stroke="currentColor" strokeWidth="1.1" opacity="0.65" />
+      <circle cx="6.3" cy="14.6" r="1" fill="currentColor" opacity="0.8" />
+    </svg>
+  );
+}
+
+function PlayGlyph() {
+  return (
+    <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+      <path d="M3.4 1.9l6.2 4.1-6.2 4.1V1.9z" />
+    </svg>
+  );
+}
+
+function CheckGlyph() {
+  return (
+    <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+      <path d="M2.4 6.3l2.3 2.3 4.9-5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function ChevronLeftGlyph() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M10 3.2L5.2 8l4.8 4.8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function ChevronRightGlyph() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M6 3.2L10.8 8 6 12.8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function CloseGlyph() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M3.6 3.6l8.8 8.8M12.4 3.6l-8.8 8.8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function CopyGlyph() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="5.4" y="5.4" width="7.6" height="7.6" rx="1.6" stroke="currentColor" strokeWidth="1.3" />
+      <path d="M10.6 5.4V4.2c0-.9-.7-1.6-1.6-1.6H4.2c-.9 0-1.6.7-1.6 1.6v4.8c0 .9.7 1.6 1.6 1.6h1.2" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function RetryGlyph() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M13 8a5 5 0 1 1-1.6-3.7" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      <path d="M13.2 2.6v3.1H10" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/* ---------- 媒体卡片 ---------- */
+
+interface MediaCardProps {
+  item: MediaItemInfo;
+  index: number;
+  selected: boolean;
+  epoch: number;
+  onSelect: (item: MediaItemInfo) => void;
+  onOpen: (item: MediaItemInfo) => void;
+  onThumbResult: (id: string, ok: boolean) => void;
+}
+
+function MediaCard({ item, index, selected, epoch, onSelect, onOpen, onThumbResult }: MediaCardProps) {
+  const cardRef = useRef<HTMLButtonElement | null>(null);
+  const [visible, setVisible] = useState(false);
+  const cached = thumbnailCache.get(item.id) ?? null;
+  const [src, setSrc] = useState<string | null>(cached);
+  const [failed, setFailed] = useState(false);
+  const attemptsRef = useRef(0);
+  const epochRef = useRef(epoch);
+  epochRef.current = epoch;
+
+  useEffect(() => {
+    if (src) {
+      onThumbResult(item.id, true);
+    }
+  }, [src, item.id, onThumbResult]);
+
+  useEffect(() => {
+    if (src) {
+      return;
+    }
+    const node = cardRef.current;
+    if (!node) {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisible(true);
+        }
+      },
+      { rootMargin: "240px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [src]);
+
+  useEffect(() => {
+    if (!visible || src) {
+      return;
+    }
+    let cancelled = false;
+    const requestEpoch = epochRef.current;
+    const load = async () => {
+      while (attemptsRef.current < THUMB_MAX_ATTEMPTS) {
+        attemptsRef.current += 1;
+        try {
+          const payload = await scheduleThumbnail(() =>
+            window.desktop.loadThumbnail({ id: item.id, width: THUMB_WIDTH, height: THUMB_HEIGHT }),
+          );
+          if (cancelled || epochRef.current !== requestEpoch) {
+            return;
+          }
+          const dataUrl = "data:" + payload.mime + ";base64," + payload.base64;
+          rememberThumbnail(item.id, dataUrl);
+          setSrc(dataUrl);
+          return;
+        } catch {
+          if (cancelled || epochRef.current !== requestEpoch) {
+            return;
+          }
+        }
+      }
+      if (!cancelled && epochRef.current === requestEpoch) {
+        setFailed(true);
+        onThumbResult(item.id, false);
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, src, item.id, onThumbResult, epoch]);
+
+  const duration = formatDuration(item.duration);
+  const isVideo = item.kind === "video";
+
+  return (
+    <button
+      ref={cardRef}
+      type="button"
+      className={"media-card" + (selected ? " is-selected" : "")}
+      style={{ animationDelay: Math.min(index, 12) * 28 + "ms" }}
+      data-media-id={item.id}
+      aria-pressed={selected}
+      aria-label={item.filename + "，" + (isVideo ? "视频" : "图片") + "，" + formatRelative(item.createdAt)}
+      onClick={() => onSelect(item)}
+      onDoubleClick={() => onOpen(item)}
+    >
+      <span className={"thumb" + (src ? " is-loaded" : "") }>
+        {src ? (
+          <img
+            src={src}
+            alt=""
+            width={THUMB_WIDTH}
+            height={THUMB_HEIGHT}
+            className="is-loaded"
+            draggable={false}
+          />
+        ) : failed ? (
+          <span className="thumb-fallback">
+            <PlayGlyph />
+            无法预览
+          </span>
+        ) : (
+          <span className="thumb-skeleton" />
+        )}
+        {isVideo && duration ? <span className="thumb-badge">{duration}</span> : null}
+        {isVideo ? (
+          <span className="thumb-play">
+            <PlayGlyph />
+          </span>
+        ) : null}
+        {selected ? (
+          <span className="thumb-check">
+            <CheckGlyph />
+          </span>
+        ) : null}
+      </span>
+      <span className="card-body">
+        <span className="card-name" title={item.filename}>
+          {item.filename}
+        </span>
+        <span className="card-meta">
+          <span>{formatRelative(item.createdAt)}</span>
+          <span className="card-meta-dot" />
+          <span>{formatBytes(item.size)}</span>
+          {duration ? (
+            <>
+              <span className="card-meta-dot" />
+              <span>{duration}</span>
+            </>
+          ) : null}
+        </span>
+      </span>
+    </button>
+  );
+}
+
+/* ---------- 预览层 ---------- */
+
+interface PreviewOverlayProps {
+  preview: PreviewPayload;
+  item: MediaItemInfo;
+  index: number;
+  total: number;
+  /** 视频预览是否默认静音（设置页偏好）。 */
+  muted: boolean;
+  onClose: () => void;
+  onNavigate: (delta: number) => void;
+  onCopy: () => void;
+}
+
+function PreviewOverlay({
+  preview,
+  item,
+  index,
+  total,
+  muted,
+  onClose,
+  onNavigate,
+  onCopy,
+}: PreviewOverlayProps) {
+  const [zoom, setZoom] = useState(1);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const [dragging, setDragging] = useState(false);
+  const [rate, setRate] = useState(1);
+  /**
+   * 切换图片时先关掉 transform 过渡一帧：否则持久挂载的 <img> 会从上一张的
+   * 200% 平滑缩回 100%，看起来像闪动；这里直接以 100% 呈现新图。
+   */
+  const [switchingItem, setSwitchingItem] = useState(false);
+  /** 上一次渲染的预览令牌；用于在切换媒体时复位缩放/平移，而不是重建整个预览层。 */
+  const lastTokenRef = useRef(preview.token);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    captured: boolean;
+  } | null>(null);
+  /** 本次按下是否真的拖动过（超过阈值）；用于双击复位与拖拽后误触的区分。 */
+  const dragMovedRef = useRef(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const isImage = preview.kind === "image";
+
+  /* 对话框焦点管理：打开时把焦点移进预览层，关闭时还给触发它的卡片。 */
+  useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    overlayRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (previous !== null && previous.isConnected) {
+        previous.focus({ preventScroll: true });
+      }
+    };
+  }, []);
+
+  /*
+   * 切换上一项/下一项时只换内容，不重建预览层（重建会重播 260ms 入场动画，
+   * 整屏一黑一亮就是用户看到的“闪烁”）。缩放、平移和视频倍速按换图复位；
+   * 复用在 useLayoutEffect 里、绘制前完成，避免先以 200% 画一帧再缩回。
+   */
+  useLayoutEffect(() => {
+    if (lastTokenRef.current === preview.token) {
+      return;
+    }
+    lastTokenRef.current = preview.token;
+    setZoom(1);
+    setOffset({ x: 0, y: 0 });
+    setDragging(false);
+    setRate(1);
+    dragRef.current = null;
+    dragMovedRef.current = false;
+    setSwitchingItem(true);
+  }, [preview.token]);
+
+  /* switchingItem 只用于抑制一帧 transform 过渡，下一帧即恢复常规过渡。 */
+  useEffect(() => {
+    if (!switchingItem) {
+      return;
+    }
+    const frame = requestAnimationFrame(() => setSwitchingItem(false));
+    return () => cancelAnimationFrame(frame);
+  }, [switchingItem]);
+
+  /* Tab 焦点圈限制在预览层内，避免焦点落到背后的媒体网格。 */
+  const handleOverlayKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Tab") {
+      return;
+    }
+    const root = overlayRef.current;
+    if (root === null) {
+      return;
+    }
+    const focusables = Array.from(root.querySelectorAll<HTMLElement>("button:not([disabled])"));
+    if (focusables.length === 0) {
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const current = document.activeElement;
+    if (event.shiftKey) {
+      if (current === first || current === root) {
+        event.preventDefault();
+        last.focus();
+      }
+      return;
+    }
+    if (current === last || current === root) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  const applyZoom = useCallback((nextZoom: number) => {
+    const clamped = Math.min(4, Math.max(1, Math.round(nextZoom * 100) / 100));
+    setZoom(clamped);
+    if (clamped === 1) {
+      setOffset({ x: 0, y: 0 });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isImage) {
+      return;
+    }
+    const stage = stageRef.current;
+    if (!stage) {
+      return;
+    }
+    const handleWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      setZoom((current) => {
+        const delta = event.deltaY < 0 ? 0.25 : -0.25;
+        const next = Math.min(4, Math.max(1, Math.round((current + delta) * 100) / 100));
+        if (next === 1) {
+          setOffset({ x: 0, y: 0 });
+        }
+        return next;
+      });
+    };
+    stage.addEventListener("wheel", handleWheel, { passive: false });
+    return () => stage.removeEventListener("wheel", handleWheel);
+  }, [isImage]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (video) {
+      video.playbackRate = rate;
+    }
+  }, [rate]);
+
+  /**
+   * 放大态拖动：pointerdown 只记录起点，不立刻 setPointerCapture。
+   * 立即捕获会让后续 click/dblclick 全部改派到 stage，导致图片双击复位与
+   * 左右导航按钮失效（手动测试中复位截图与放大截图完全相同）。现在等指针
+   * 真正移动超过阈值才捕获，按钮、图片的点击语义保持原样。
+   */
+  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (zoom <= 1 || event.button !== 0) {
+      return;
+    }
+    const target = event.target;
+    if (
+      typeof target === "object" &&
+      target !== null &&
+      "closest" in target &&
+      typeof (target as Element).closest === "function" &&
+      (target as Element).closest("button, a, input, select, textarea, [role='button']") !== null
+    ) {
+      return;
+    }
+    dragMovedRef.current = false;
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: offset.x,
+      originY: offset.y,
+      captured: false,
+    };
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) {
+      return;
+    }
+    const deltaX = event.clientX - drag.startX;
+    const deltaY = event.clientY - drag.startY;
+    if (!drag.captured) {
+      if (Math.hypot(deltaX, deltaY) < DRAG_THRESHOLD_PX) {
+        return;
+      }
+      drag.captured = true;
+      dragMovedRef.current = true;
+      setDragging(true);
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // 某些指针类型不支持捕获；退化为普通拖拽。
+      }
+    }
+    setOffset({
+      x: drag.originX + deltaX,
+      y: drag.originY + deltaY,
+    });
+  };
+
+  const finishDrag = (event: ReactPointerEvent<HTMLDivElement>, releaseCapture: boolean) => {
+    const drag = dragRef.current;
+    dragRef.current = null;
+    setDragging(false);
+    if (
+      releaseCapture &&
+      drag !== null &&
+      drag.captured &&
+      event.currentTarget.hasPointerCapture(event.pointerId)
+    ) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    finishDrag(event, true);
+  };
+
+  const handlePointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    finishDrag(event, true);
+  };
+
+  /** 未捕获就离开 stage 时丢弃拖拽起点，避免指针回到 stage 后无 pointerdown 也被拖动。 */
+  const handlePointerLeave = () => {
+    const drag = dragRef.current;
+    if (drag !== null && !drag.captured) {
+      dragRef.current = null;
+      setDragging(false);
+    }
+  };
+
+  const resetZoom = () => {
+    setZoom(1);
+    setOffset({ x: 0, y: 0 });
+  };
+
+  /**
+   * 双击复位兜底：图片自身 onDoubleClick 负责常规路径；这里覆盖双击落在
+   * 图片之外的 stage 空白区。拖动刚结束时 dragMovedRef 为 true，不触发复位，
+   * 避免“拖完松手误触双击”把视图跳回 100%。
+   */
+  const handleStageDoubleClick = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (zoom <= 1) return;
+    const target = event.target;
+    if (
+      typeof target === "object" &&
+      target !== null &&
+      "closest" in target &&
+      typeof (target as Element).closest === "function" &&
+      (target as Element).closest("button, a, input, select, textarea, [role='button']") !== null
+    ) {
+      return;
+    }
+    if (dragMovedRef.current) {
+      dragMovedRef.current = false;
+      return;
+    }
+    resetZoom();
+  };
+
+  const resolution = formatResolution(item.width, item.height);
+
+  return (
+    <div
+      ref={overlayRef}
+      className="preview-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="媒体预览"
+      tabIndex={-1}
+      onKeyDown={handleOverlayKeyDown}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div className="preview-top">
+        <div className="preview-heading">
+          <span className="preview-title">{preview.filename}</span>
+          <span className="preview-subtitle">
+            <span>{item.kind === "video" ? "视频" : "图片"}</span>
+            <span className="hero-divider" />
+            <span>{formatRelative(item.createdAt)}</span>
+            <span className="hero-divider" />
+            <span>{formatBytes(item.size)}</span>
+            {resolution ? (
+              <>
+                <span className="hero-divider" />
+                <span>{resolution}</span>
+              </>
+            ) : null}
+          </span>
+        </div>
+        <div className="preview-actions">
+          <button
+            type="button"
+            className="button"
+            onClick={onCopy}
+            title={"复制到剪贴板（" + COPY_SHORTCUT_LABEL + "）"}
+          >
+            <CopyGlyph />
+            复制
+          </button>
+          <button type="button" className="icon-button" onClick={onClose} aria-label="关闭预览（Esc）">
+            <CloseGlyph />
+          </button>
+        </div>
+      </div>
+
+      <div
+        ref={stageRef}
+        className={
+          "preview-stage" +
+          (zoom > 1 ? (dragging ? " is-grabbing" : " is-grab") : "") +
+          (switchingItem ? " is-switching" : "")
+        }
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        onPointerLeave={handlePointerLeave}
+        onDoubleClick={handleStageDoubleClick}
+      >
+        <button
+          type="button"
+          className="preview-nav is-prev"
+          onClick={() => onNavigate(-1)}
+          disabled={index <= 0}
+          aria-label="上一项"
+        >
+          <ChevronLeftGlyph />
+        </button>
+
+        {isImage ? (
+          <img
+            className="preview-image"
+            src={preview.url}
+            alt={preview.filename}
+            width={preview.width ?? undefined}
+            height={preview.height ?? undefined}
+            draggable={false}
+            style={{ transform: "translate(" + offset.x + "px, " + offset.y + "px) scale(" + zoom + ")" }}
+            onDoubleClick={() => (zoom > 1 ? resetZoom() : applyZoom(2))}
+          />
+        ) : (
+          <video
+            key={preview.token}
+            ref={videoRef}
+            className="preview-video"
+            src={preview.url}
+            controls
+            controlsList="nodownload noplaybackrate"
+            disablePictureInPicture
+            playsInline
+            preload="metadata"
+            muted={muted}
+          />
+        )}
+
+        <button
+          type="button"
+          className="preview-nav is-next"
+          onClick={() => onNavigate(1)}
+          disabled={index >= total - 1}
+          aria-label="下一项"
+        >
+          <ChevronRightGlyph />
+        </button>
+      </div>
+
+      <div className="preview-bottom">
+        <span className="preview-counter">
+          {String(index + 1).padStart(2, "0")} / {String(total).padStart(2, "0")}
+        </span>
+        <span className="preview-hint">
+          {isImage
+            ? "滚轮缩放 · 双击复位 · ← → 切换 · Esc 关闭"
+            : "← → 切换 · Esc 关闭 · " + COPY_SHORTCUT_LABEL + " 复制"}
+        </span>
+        {isImage ? (
+          <div className="zoom-bar">
+            <button type="button" className="rate-option" onClick={() => applyZoom(zoom - 0.5)} aria-label="缩小">
+              −
+            </button>
+            <span className="zoom-value">{Math.round(zoom * 100)}%</span>
+            <button type="button" className="rate-option" onClick={() => applyZoom(zoom + 0.5)} aria-label="放大">
+              +
+            </button>
+          </div>
+        ) : (
+          <div className="rate-bar" role="group" aria-label="播放速度">
+            {[0.5, 0.75, 1, 1.25, 1.5, 2].map((value) => (
+              <button
+                key={value}
+                type="button"
+                className={"rate-option" + (rate === value ? " is-active" : "")}
+                aria-pressed={rate === value}
+                onClick={() => setRate(value)}
+              >
+                {value}x
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- 主应用 ---------- */
+
+export function App() {
+  const [environment, setEnvironment] = useState<EnvironmentInfo | null>(null);
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [devicesLoading, setDevicesLoading] = useState(true);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [media, setMedia] = useState<MediaSnapshot | null>(null);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [lastRefreshed, setLastRefreshed] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [preview, setPreview] = useState<OpenPreviewState | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [thumbStats, setThumbStats] = useState<ThumbStats>(EMPTY_THUMB_STATS);
+  const [epoch, setEpoch] = useState(0);
+  const [clock, setClock] = useState(() => Date.now());
+  const [preferences, setPreferences] = useState<AppPreferences>(() => loadPreferences());
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const activeKeyRef = useRef<string | null>(null);
+  /* 复制/截图/APK 等非 React 回调里需要读取当前设备（kind / 名称 / key）。 */
+  const activeDeviceRef = useRef<DeviceInfo | null>(null);
+  const itemsRef = useRef<MediaItemInfo[]>([]);
+  /* 已应用的媒体快照：用于判断轮询结果是否与当前列表完全一致。 */
+  const mediaRef = useRef<MediaSnapshot | null>(null);
+  /* 自动刷新档的「最近一次内容变化/回到前台」时刻；固定档不读取它。 */
+  const mediaChangedAtRef = useRef(Date.now());
+  const selectedIdRef = useRef<string | null>(null);
+  const previewRef = useRef<OpenPreviewState | null>(null);
+  const previewOpenSeqRef = useRef(0);
+  const toastTimerRef = useRef<number | undefined>(undefined);
+  const readyReportedRef = useRef(false);
+  /* 「传输文字」输入框：↑ 从首张媒体回来时把焦点和光标放到文本末尾。 */
+  const messageInputRef = useRef<HTMLInputElement | null>(null);
+
+  const items = media?.items ?? [];
+  itemsRef.current = items;
+  mediaRef.current = media;
+  selectedIdRef.current = selectedId;
+  previewRef.current = preview;
+
+  const pushToast = useCallback((text: string, tone: ToastTone = "info") => {
+    if (toastTimerRef.current !== undefined) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToast({ id, text, tone });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((current) => (current && current.id === id ? null : current));
+    }, TOAST_DURATION_MS);
+  }, []);
+
+  /* 自动化脚本控制台入口：仅在主进程接入该能力时显示（旧主进程下不出现）。 */
+  const [automationEntryVisible] = useState(() => canLaunchAutomationConsole());
+  /* 投屏入口：仅在主进程接入 mirror IPC 时显示。 */
+  const [mirrorEntryVisible] = useState(() => typeof window.desktop.openMirrorWindow === "function");
+
+  const openAutomationConsole = useCallback(() => {
+    void automationBridge.openConsole().catch((error: unknown) => {
+      pushToast(sanitizeAutomationError(error), "error");
+    });
+  }, [pushToast]);
+
+  const openMirrorWindow = useCallback(() => {
+    void window.desktop.openMirrorWindow().catch((error: unknown) => {
+      pushToast(sanitizeError(error), "error");
+    });
+  }, [pushToast]);
+
+  const releaseToken = useCallback((token: string) => {
+    void window.desktop.releasePreview(token).catch(() => undefined);
+  }, []);
+
+  const closePreview = useCallback(() => {
+    const current = previewRef.current;
+    if (!current) {
+      return;
+    }
+    previewOpenSeqRef.current += 1;
+    releaseToken(current.payload.token);
+    setPreview(null);
+  }, [releaseToken]);
+
+  /* 设置页只改渲染层偏好：关闭窗口时保存到 localStorage。 */
+  useEffect(() => {
+    savePreferences(preferences);
+  }, [preferences]);
+
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+
+  const updatePreferences = useCallback((patch: Partial<AppPreferences>) => {
+    setPreferences((current) => ({ ...current, ...patch }));
+  }, []);
+
+  const resetPreferences = useCallback(() => {
+    setPreferences({ ...DEFAULT_PREFERENCES });
+  }, []);
+
+  const openSettings = useCallback(() => {
+    /* 设置层与预览层互斥：避免方向键/复制同时落在两个模态上。 */
+    if (previewRef.current !== null) {
+      closePreview();
+    }
+    setSettingsOpen(true);
+  }, [closePreview]);
+
+  const applyMediaSnapshot = useCallback((snapshot: MediaSnapshot) => {
+    /* 列表逐项一致时跳过 setMedia/setSelectedId：保持首次加载（mediaRef 为空）、
+       设备切换（applyDevicesSnapshot 已清空 media）与增删项（长度/内容不同）都会
+       走完整更新，不会漏掉默认选中第一项的语义；这里仅刷新时间戳与错误状态。 */
+    const applied = mediaRef.current;
+    if (!applied || !sameMediaItems(applied.items, snapshot.items)) {
+      /* 自动档根据这里的时间决定 3/5/10 秒节奏；手动刷新也走同一条路径。 */
+      mediaChangedAtRef.current = Date.now();
+      setMedia(snapshot);
+      const list = snapshot.items;
+      setSelectedId((current) => {
+        if (current && list.some((item) => item.id === current)) {
+          return current;
+        }
+        return list.length > 0 ? list[0].id : null;
+      });
+    }
+    setLastRefreshed(snapshot.refreshedAt);
+    setMediaError(null);
+    setMediaLoading(false);
+  }, []);
+
+  const applyDevicesSnapshot = useCallback(
+    (snapshot: DevicesSnapshot) => {
+      const changed = activeKeyRef.current !== snapshot.activeKey;
+      if (changed) {
+        activeKeyRef.current = snapshot.activeKey;
+        setActiveKey(snapshot.activeKey);
+        setEpoch((value) => value + 1);
+        setThumbStats(EMPTY_THUMB_STATS);
+        setSelectedId(null);
+        closePreview();
+        setMedia(null);
+        setLastRefreshed(null);
+        setMediaError(null);
+      }
+      setDevices(snapshot.devices);
+      setDevicesLoading(false);
+      setDevicesError(null);
+    },
+    [closePreview],
+  );
+
+  const selectDevice = useCallback(
+    async (key: string) => {
+      if (key === activeKeyRef.current) {
+        return;
+      }
+      try {
+        const snapshot = await window.desktop.selectDevice(key);
+        applyDevicesSnapshot(snapshot);
+      } catch (error) {
+        pushToast(sanitizeError(error), "error");
+      }
+    },
+    [applyDevicesSnapshot, pushToast],
+  );
+
+  const retryDevices = useCallback(async () => {
+    setDevicesLoading(true);
+    try {
+      const snapshot = await window.desktop.listDevices();
+      applyDevicesSnapshot(snapshot);
+    } catch (error) {
+      setDevicesError(sanitizeError(error));
+      setDevicesLoading(false);
+    }
+  }, [applyDevicesSnapshot]);
+
+  const retryMedia = useCallback(async () => {
+    if (!activeKeyRef.current) {
+      return;
+    }
+    setMediaLoading(true);
+    setMediaError(null);
+    try {
+      const snapshot = await window.desktop.listMedia();
+      applyMediaSnapshot(snapshot);
+    } catch (error) {
+      setMediaError(sanitizeError(error));
+      setMediaLoading(false);
+    }
+  }, [applyMediaSnapshot]);
+
+  const registerThumbResult = useCallback((id: string, ok: boolean) => {
+    setThumbStats((current) => {
+      if (ok && current.loaded.has(id)) {
+        return current;
+      }
+      if (!ok && current.failed.has(id)) {
+        return current;
+      }
+      const loaded = new Set(current.loaded);
+      const failed = new Set(current.failed);
+      if (ok) {
+        loaded.add(id);
+        failed.delete(id);
+      } else {
+        failed.add(id);
+        loaded.delete(id);
+      }
+      return { loaded, failed };
+    });
+  }, []);
+
+  const openPreviewAt = useCallback(
+    async (index: number) => {
+      const list = itemsRef.current;
+      if (index < 0 || index >= list.length) {
+        return;
+      }
+      const item = list[index];
+      const seq = previewOpenSeqRef.current + 1;
+      previewOpenSeqRef.current = seq;
+      try {
+        const payload = await window.desktop.openPreview(item.id);
+        if (seq !== previewOpenSeqRef.current) {
+          releaseToken(payload.token);
+          return;
+        }
+        const previous = previewRef.current;
+        if (previous) {
+          releaseToken(previous.payload.token);
+        }
+        setPreview({ itemId: item.id, index, payload });
+      } catch (error) {
+        pushToast(sanitizeError(error), "error");
+      }
+    },
+    [pushToast, releaseToken],
+  );
+
+  const openPreviewItem = useCallback(
+    (item: MediaItemInfo) => {
+      const index = itemsRef.current.findIndex((candidate) => candidate.id === item.id);
+      void openPreviewAt(index >= 0 ? index : 0);
+    },
+    [openPreviewAt],
+  );
+
+  const navigatePreview = useCallback(
+    (delta: number) => {
+      const current = previewRef.current;
+      if (!current) {
+        return;
+      }
+      const list = itemsRef.current;
+      const currentIndex = list.findIndex((item) => item.id === current.itemId);
+      const base = currentIndex >= 0 ? currentIndex : current.index;
+      const nextIndex = base + delta;
+      if (nextIndex < 0 || nextIndex >= list.length) {
+        pushToast(delta < 0 ? "已经是第一项。" : "已经是最后一项。", "info");
+        return;
+      }
+      void openPreviewAt(nextIndex);
+    },
+    [openPreviewAt, pushToast],
+  );
+
+  const copyItem = useCallback(
+    async (item: MediaItemInfo) => {
+      const deviceKey = activeKeyRef.current;
+      if (!deviceKey) {
+        pushToast("请先连接并选择手机。", "info");
+        return;
+      }
+      try {
+        if (item.kind === "video") {
+          /* 视频复制由主进程取完整原文件（>150MB 在 main/sidecar 双重拒绝）。 */
+          const result = await window.desktop.copyVideo({ deviceKey, itemId: item.id });
+          pushToast(
+            result.ok ? "复制成功" : "复制视频失败。",
+            result.ok ? "success" : "error",
+          );
+          return;
+        }
+        const payload = await window.desktop.openPreview(item.id);
+        try {
+          const result = await window.desktop.copyImage(payload.token);
+          pushToast(result.ok ? "复制成功" : "复制图片失败。", result.ok ? "success" : "error");
+        } finally {
+          releaseToken(payload.token);
+        }
+      } catch (error) {
+        pushToast(sanitizeError(error), "error");
+      }
+    },
+    [pushToast, releaseToken],
+  );
+
+  /* 没有单选媒体时的 Command+C：当前设备是 Android 就复制一张真实截图。 */
+  const copyAndroidScreen = useCallback(async () => {
+    const device = activeDeviceRef.current;
+    if (!device || device.kind !== "android") {
+      pushToast("先选择一张媒体再复制。", "info");
+      return;
+    }
+    try {
+      const result = await window.desktop.captureScreen({ deviceKey: device.key });
+      pushToast(
+        result.ok ? "复制成功" : "获取屏幕截图失败。",
+        result.ok ? "success" : "error",
+      );
+    } catch (error) {
+      pushToast(sanitizeError(error), "error");
+    }
+  }, [pushToast]);
+
+  const copySelected = useCallback(() => {
+    const list = itemsRef.current;
+    const item = selectedIdRef.current
+      ? list.find((candidate) => candidate.id === selectedIdRef.current)
+      : undefined;
+    if (!item) {
+      if (activeDeviceRef.current?.kind === "android") {
+        void copyAndroidScreen();
+        return;
+      }
+      pushToast("先选择一张媒体再复制。", "info");
+      return;
+    }
+    void copyItem(item);
+  }, [copyAndroidScreen, copyItem, pushToast]);
+
+  const copyPreview = useCallback(() => {
+    const current = previewRef.current;
+    if (!current) {
+      return;
+    }
+    const deviceKey = activeKeyRef.current;
+    if (current.payload.kind === "video") {
+      if (!deviceKey) {
+        pushToast("请先连接并选择手机。", "info");
+        return;
+      }
+      void (async () => {
+        try {
+          const result = await window.desktop.copyVideo({ deviceKey, itemId: current.itemId });
+          pushToast(
+            result.ok ? "复制成功" : "复制视频失败。",
+            result.ok ? "success" : "error",
+          );
+        } catch (error) {
+          pushToast(sanitizeError(error), "error");
+        }
+      })();
+      return;
+    }
+    void (async () => {
+      try {
+        const result = await window.desktop.copyImage(current.payload.token);
+        pushToast(result.ok ? "复制成功" : "复制图片失败。", result.ok ? "success" : "error");
+      } catch (error) {
+        pushToast(sanitizeError(error), "error");
+      }
+    })();
+  }, [pushToast]);
+
+  const moveSelection = useCallback((delta: number) => {
+    const list = itemsRef.current;
+    if (list.length === 0) {
+      return;
+    }
+    const currentIndex = selectedIdRef.current
+      ? list.findIndex((item) => item.id === selectedIdRef.current)
+      : -1;
+    const nextIndex =
+      currentIndex < 0 ? 0 : Math.min(list.length - 1, Math.max(0, currentIndex + delta));
+    const nextId = list[nextIndex].id;
+    setSelectedId(nextId);
+    /* 键盘移动选中项时把焦点一并带到新卡片：否则旧卡片仍是 activeElement，
+       按方向键后它进入 :focus-visible（clay 焦点环），与新选中项同时出现，
+       看起来像两个选中态。选中项的焦点环由 CSS 隐藏，只保留选中边框。 */
+    const nextNode = document.querySelector<HTMLElement>(
+      '[data-media-id="' + CSS.escape(nextId) + '"]',
+    );
+    nextNode?.focus({ preventScroll: true });
+  }, []);
+
+  const openSelected = useCallback(() => {
+    const list = itemsRef.current;
+    if (list.length === 0) {
+      return;
+    }
+    const index = selectedIdRef.current
+      ? list.findIndex((item) => item.id === selectedIdRef.current)
+      : -1;
+    void openPreviewAt(index >= 0 ? index : 0);
+  }, [openPreviewAt]);
+
+  /* ---------- 「传输文字」焦点链（与媒体单选共用一条链，AGENTS 产品基线） ---------- */
+
+  /** 首张媒体上按 ↑：把焦点移回输入框并放到文本末尾；输入框禁用时返回 false。 */
+  const focusMessageInputAtEnd = useCallback(() => {
+    const input = messageInputRef.current;
+    if (!input || input.disabled) {
+      return false;
+    }
+    input.focus({ preventScroll: true });
+    const end = input.value.length;
+    input.setSelectionRange(end, end);
+    input.scrollLeft = input.scrollWidth;
+    return true;
+  }, []);
+
+  /** 输入框内连续第二次 ↓：选中第一张媒体，输入框失焦后键盘导航回到列表。 */
+  const selectFirstMediaFromMessage = useCallback(() => {
+    const list = itemsRef.current;
+    if (list.length === 0) {
+      return false;
+    }
+    setSelectedId(list[0].id);
+    return true;
+  }, []);
+
+  /** 输入框获得焦点时清除媒体单选。 */
+  const handleMessageInputFocus = useCallback(() => {
+    setSelectedId(null);
+  }, []);
+
+  /* 环境与平台信息 */
+  useEffect(() => {
+    let cancelled = false;
+    void window.desktop
+      .environment()
+      .then((info) => {
+        if (cancelled) {
+          return;
+        }
+        setEnvironment(info);
+        document.body.dataset.platform = info.platform;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  /* 设备轮询：可见时 2s 一次，窗口隐藏时完全停止；失败按 2/4/8/16s 退避。 */
+  useEffect(() => {
+    let cancelled = false;
+    const stop = startVisiblePolling({
+      request: async () => {
+        try {
+          const snapshot = await window.desktop.listDevices();
+          if (!cancelled) {
+            applyDevicesSnapshot(snapshot);
+          }
+          return true;
+        } catch (error) {
+          if (!cancelled) {
+            setDevicesLoading(false);
+            setDevicesError(sanitizeError(error));
+          }
+          return false;
+        }
+      },
+      interval: () => DEVICE_POLL_INTERVAL_MS,
+      backoff: DEVICE_POLL_BACKOFF_MS,
+    });
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [applyDevicesSnapshot]);
+
+  /* 当前设备的媒体轮询：自动档按空闲时长在 3/5/10 秒间调整，固定档使用用户
+     选择的间隔；预览打开时不低于 7 秒；窗口隐藏时完全停止。失败按
+     3/6/12/24/30 秒退避，成功一次即恢复对应节奏。 */
+  useEffect(() => {
+    if (!activeKey) {
+      setMedia(null);
+      setMediaError(null);
+      setMediaLoading(false);
+      return;
+    }
+    let cancelled = false;
+    mediaChangedAtRef.current = Date.now();
+    setMediaLoading(true);
+    const stop = startVisiblePolling({
+      request: async () => {
+        try {
+          const snapshot = await window.desktop.listMedia();
+          if (cancelled) {
+            return true;
+          }
+          applyMediaSnapshot(snapshot);
+          return true;
+        } catch (error) {
+          if (!cancelled) {
+            setMediaError(sanitizeError(error));
+            setMediaLoading(false);
+          }
+          return false;
+        }
+      },
+      /* 自动档看距上次内容变化的时长；预览打开时策略函数会保证不低于 7 秒。 */
+      interval: () =>
+        resolveMediaPollInterval(preferences, {
+          idleMs: Date.now() - mediaChangedAtRef.current,
+          previewOpen: previewRef.current !== null,
+        }),
+      backoff: MEDIA_POLL_BACKOFF_MS,
+    });
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [
+    activeKey,
+    applyMediaSnapshot,
+    preferences.autoMediaRefresh,
+    preferences.mediaPollIntervalMs,
+  ]);
+
+  /* 回到前台/重新聚焦时把自动档恢复到 3 秒节奏；窗口隐藏时轮询本身会停止。 */
+  useEffect(() => {
+    const markActive = () => {
+      mediaChangedAtRef.current = Date.now();
+    };
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        markActive();
+      }
+    };
+    window.addEventListener("focus", markActive);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", markActive);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, []);
+
+  /* 预览对象被刷新移除时自动关闭 */
+  useEffect(() => {
+    const current = previewRef.current;
+    if (!current) {
+      return;
+    }
+    if (!items.some((item) => item.id === current.itemId)) {
+      closePreview();
+      pushToast("当前预览的媒体已不在列表中。", "info");
+    }
+  }, [items, closePreview, pushToast]);
+
+  /* 选中项滚动到可见区域 */
+  useEffect(() => {
+    if (!selectedId) {
+      return;
+    }
+    const node = document.querySelector('[data-media-id="' + CSS.escape(selectedId) + '"]');
+    node?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [selectedId]);
+
+  /* 键盘交互 */
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) {
+        return;
+      }
+      /* 设置页自己处理 Escape 与 Tab 焦点循环，其余按键不再操作背后的界面。 */
+      if (settingsOpen) {
+        return;
+      }
+      /* 输入框内保留原生编辑/复制行为；焦点链的按键由 TextTransferPanel 处理。 */
+      if (isEditableEventTarget(event.target)) {
+        return;
+      }
+      const modifier = event.metaKey || event.ctrlKey;
+      if (modifier && event.key.toLowerCase() === "c") {
+        event.preventDefault();
+        if (previewRef.current) {
+          copyPreview();
+        } else {
+          copySelected();
+        }
+        return;
+      }
+      if (previewRef.current) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          closePreview();
+        } else if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          navigatePreview(-1);
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          navigatePreview(1);
+        }
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        moveSelection(-1);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        moveSelection(1);
+      } else if (event.key === "ArrowUp") {
+        /* 第一张媒体上按 ↑：回到「传输文字」输入框末尾；否则在网格内向上移动。 */
+        const firstItem = itemsRef.current[0];
+        const activeElement = document.activeElement;
+        const gridFocused =
+          activeElement === null ||
+          activeElement === document.body ||
+          (activeElement instanceof HTMLElement &&
+            activeElement.closest(".grid-scroll") !== null);
+        if (
+          firstItem &&
+          gridFocused &&
+          selectedIdRef.current === firstItem.id &&          focusMessageInputAtEnd()
+        ) {
+          event.preventDefault();
+          return;
+        }
+        event.preventDefault();
+        moveSelection(-GRID_COLUMN_ESTIMATE);
+      } else if (event.key === "ArrowDown") {
+        event.preventDefault();
+        moveSelection(GRID_COLUMN_ESTIMATE);
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        openSelected();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    closePreview,
+    copyPreview,
+    copySelected,
+    focusMessageInputAtEnd,
+    moveSelection,
+    navigatePreview,
+    openSelected,
+    settingsOpen,
+  ]);
+
+  /* 供 --self-check 与外部只读观测：不包含文件名或设备 ID。 */
+  useEffect(() => {
+    const state: RendererState = {
+      ready: true,
+      devices: devices.length,
+      activeKey,
+      items: items.length,
+      thumbnailsLoaded: thumbStats.loaded.size,
+      thumbnailsFailed: thumbStats.failed.size,
+      previewOpen: preview !== null,
+      lastError: mediaError ?? devicesError,
+    };
+    window.__PMD_STATE__ = state;
+  }, [devices, activeKey, items, thumbStats, preview, mediaError, devicesError]);
+
+  useEffect(() => {
+    if (readyReportedRef.current) {
+      return;
+    }
+    readyReportedRef.current = true;
+    void window.desktop.reportReady().catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (toastTimerRef.current !== undefined) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      const current = previewRef.current;
+      if (current) {
+        void window.desktop.releasePreview(current.payload.token).catch(() => undefined);
+      }
+    },
+    [],
+  );
+
+  const activeDevice = devices.find((device) => device.key === activeKey) ?? null;
+  activeDeviceRef.current = activeDevice;
+  const text = useDeviceText(activeDevice, pushToast);
+  const apk = useApkDelivery(activeDevice, pushToast);
+  const previewIndex = preview ? items.findIndex((item) => item.id === preview.itemId) : -1;
+  const previewItem = previewIndex >= 0 ? items[previewIndex] : null;
+  const photoCount = items.filter((item) => item.kind === "image").length;
+  const videoCount = items.filter((item) => item.kind === "video").length;
+  const statusTone = devicesError
+    ? "error"
+    : activeDevice === null && devices.length === 0
+      ? devicesLoading
+        ? "busy"
+        : "idle"
+      : activeDevice !== null
+        ? activeDevice.kind === "unsupported"
+          ? "busy"
+          : "ok"
+        : "idle";
+  const statusText = devicesError
+    ? "设备读取失败"
+    : activeDevice !== null
+      ? `${activeDevice.name} · ${kindLabel(activeDevice.kind)}`
+      : devicesLoading
+        ? "正在查找设备…"
+        : "等待连接手机";
+  const showSkeleton = media === null || (mediaLoading && items.length === 0);
+  const showReadError = mediaError !== null && items.length === 0;
+  const showEmpty =
+    media !== null && items.length === 0 && !mediaLoading && mediaError === null;
+  const showNoDevice = devices.length === 0 && !devicesLoading;
+
+  return (
+    <div className="app-shell" data-density={preferences.gridDensity} {...apk.dropHandlers}>
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark">
+            <BrandGlyph />
+          </span>
+          <span className="brand-title">Phone Media</span>
+          <span className="brand-badge">TS 桌面端</span>
+        </div>
+        <div className="topbar-spacer" />
+        {mirrorEntryVisible && preferences.experimentalFeatures ? (
+          <button
+            type="button"
+            className="topbar-action"
+            onClick={openMirrorWindow}
+            title="打开 USB 有线投屏窗口"
+          >
+            <MirrorGlyph />
+            投屏
+          </button>
+        ) : null}
+        {automationEntryVisible && preferences.experimentalFeatures ? (
+          <button
+            type="button"
+            className="topbar-action"
+            onClick={openAutomationConsole}
+            title="打开自动化脚本控制台"
+          >
+            <TerminalGlyph />
+            自动化脚本
+          </button>
+        ) : null}
+        <button type="button" className="topbar-action" onClick={openSettings} title="打开设置">
+          <SettingsGlyph />
+          设置
+        </button>
+        <div className="status" title={statusText}>
+          <span className="status-dot" data-tone={statusTone} />
+          <span>{statusText}</span>
+        </div>
+        <span className="status-meta">{formatRefresh(lastRefreshed, clock)}</span>
+      </header>
+
+      <div className="workspace">
+        <aside className="sidebar">
+          <div className="eyebrow">Devices / 设备</div>
+          {devices.length > 0 ? (
+            <div className="device-list">
+              {devices.map((device) => {
+                const active = device.key === activeKey;
+                const unauthorized = device.detail.includes("未授权");
+                return (
+                  <button
+                    type="button"
+                    className={`device-card${active ? " is-active" : ""}`}
+                    onClick={() => void selectDevice(device.key)}
+                    aria-pressed={active}
+                    key={device.key}
+                  >
+                    <span className="device-icon">
+                      <DeviceGlyph kind={device.kind} />
+                    </span>
+                    <span className="device-info">
+                      <span className="device-name-row">
+                        <span className="device-name">{device.name}</span>
+                        <span className="device-kind">{kindLabel(device.kind)}</span>
+                      </span>
+                      <span
+                        className={`device-detail${unauthorized ? " device-unauthorized" : ""}`}
+                      >
+                        {device.detail}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : devicesLoading ? (
+            <div className="device-list" aria-hidden="true">
+              <div className="device-skeleton" />
+              <div className="device-skeleton" />
+            </div>
+          ) : devicesError ? (
+            <div className="sidebar-empty">
+              {devicesError}
+              <div className="state-actions">
+                <button type="button" className="button" onClick={() => void retryDevices()}>
+                  <RetryGlyph />
+                  重试
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="sidebar-empty">
+              还没有连接手机。请在手机开发者选项中打开 USB 调试并重新插线。
+            </div>
+          )}
+          <div className="sidebar-footer">
+            <div className="sidebar-footer-row">
+              <span>APP</span>
+              <span>{environment ? `v${environment.appVersion}` : "—"}</span>
+            </div>
+            <div className="sidebar-footer-row">
+              <span>RUNTIME</span>
+              <span>{environment ? `Electron ${environment.electronVersion}` : "—"}</span>
+            </div>
+            <div className="sidebar-footer-row">
+              <span>DATA</span>
+              <span>真实设备 · 本地读取</span>
+            </div>
+          </div>
+        </aside>
+
+        <main className="main">
+          <TextTransferPanel
+            value={text.value}
+            onChange={text.changeValue}
+            onFocusInput={handleMessageInputFocus}
+            onSelectFirstMedia={selectFirstMediaFromMessage}
+            onSend={text.sendText}
+            onFetch={text.fetchText}
+            disabled={!text.canUse}
+            busy={text.busy}
+            deviceName={text.deviceName}
+            inputRef={messageInputRef}
+          />
+
+          <section className="hero">
+            <div className="hero-copy">
+              <div className="eyebrow">Recent media</div>
+            </div>
+            <div className="hero-stats">
+              <div className="hero-stat">
+                <div className="hero-stat-value">{photoCount}</div>
+                <div className="hero-stat-label">Photos</div>
+              </div>
+              <div className="hero-stat">
+                <div className="hero-stat-value">{videoCount}</div>
+                <div className="hero-stat-label">Videos</div>
+              </div>
+            </div>
+          </section>
+          <div className="hero-rule" />
+
+          <div className="grid-scroll">
+            {showNoDevice ? (
+              <div className="state">
+                <div className="state-display">No device</div>
+                <div className="state-title">还没有连接手机</div>
+                <div className="state-text">
+                  用 USB 连接 iPhone 或 Android 手机；Android
+                  需要先在开发者选项中打开 USB
+                  调试，并在手机上允许本机调试。连接后这里会自动出现最近媒体。
+                </div>
+              </div>
+            ) : showReadError ? (
+              <div className="state">
+                <div className="state-display">Read failed</div>
+                <div className="state-title">读取最近媒体失败</div>
+                <div className="state-text">{mediaError}</div>
+                <div className="state-actions">
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    onClick={() => void retryMedia()}
+                  >
+                    <RetryGlyph />
+                    重试
+                  </button>
+                </div>
+              </div>
+            ) : showSkeleton ? (
+              <div className="skeleton-grid" aria-hidden="true">
+                {Array.from({ length: 18 }, (_, index) => (
+                  <div className="skeleton-card" key={index}>
+                    <div className="skeleton-thumb" />
+                    <div className="skeleton-body">
+                      <div className="skeleton-line" />
+                      <div className="skeleton-line is-short" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : showEmpty ? (
+              <div className="state">
+                <div className="state-display">Empty roll</div>
+                <div className="state-title">这台手机还没有可读取的最近媒体</div>
+                <div className="state-text">拍一张照片或录一段视频，列表会在几秒内自动刷新。</div>
+              </div>
+            ) : (
+              <>
+                {mediaError ? (
+                  <div className="banner" role="status">
+                    <span className="banner-text">刷新失败：{mediaError}</span>
+                    <button type="button" className="button" onClick={() => void retryMedia()}>
+                      重试
+                    </button>
+                  </div>
+                ) : null}
+                <div className="media-grid">
+                  {items.map((item, index) => (
+                    <MediaCard
+                      item={item}
+                      index={index}
+                      selected={item.id === selectedId}
+                      epoch={epoch}
+                      onSelect={(target) =>
+                        setSelectedId((current) =>
+                          current === target.id ? null : target.id,
+                        )
+                      }
+                      onOpen={openPreviewItem}
+                      onThumbResult={registerThumbResult}
+                      key={`${epoch}:${item.id}`}
+                    />
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {preview && previewItem ? (
+        <PreviewOverlay
+          preview={preview.payload}
+          item={previewItem}
+          index={previewIndex}
+          total={items.length}
+          onClose={closePreview}
+          onNavigate={navigatePreview}
+          onCopy={copyPreview}
+          muted={preferences.muteVideoPreview}
+        />
+      ) : null}
+
+      <ApkDropLayer
+        dragHintVisible={apk.dragHintVisible}
+        dragDeviceName={apk.dragDeviceName}
+        install={apk.install}
+      />
+
+      <div className="toast-stack" aria-live="polite">
+        {toast ? (
+          <div className="toast" data-tone={toast.tone} key={toast.id}>
+            {toast.text}
+          </div>
+        ) : null}
+      </div>
+
+      {settingsOpen ? (
+        <SettingsPage
+          preferences={preferences}
+          environment={environment}
+          onChange={updatePreferences}
+          onReset={resetPreferences}
+          onClose={closeSettings}
+        />
+      ) : null}
+    </div>
+  );
+}

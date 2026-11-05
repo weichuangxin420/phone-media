@@ -1,0 +1,808 @@
+/* 投屏窗口：Wormhole 风格投屏面板 · Claude Code Terminal Light。
+   独立窗口复用主窗口 token；不引入渐变、模糊或大面积投影。 */
+
+body[data-panel="mirror"] {
+  margin: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.mirror-shell {
+  position: relative;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text-1);
+}
+
+/* ---------- 顶栏 ---------- */
+
+.mirror-control-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-2);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+.mirror-control-strip button { flex: none; }
+
+.mirror-topbar {
+  position: relative;
+  z-index: 20;
+  flex: 0 0 var(--topbar-height);
+  height: var(--topbar-height);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 0 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+body[data-platform="darwin"] .mirror-topbar {
+  padding-left: 92px;
+}
+
+.mirror-topbar button,
+.mirror-topbar .mirror-quality {
+  -webkit-app-region: no-drag;
+}
+
+.mirror-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.mirror-brand-mark {
+  display: inline-flex;
+  color: var(--accent);
+}
+
+.mirror-brand-mark svg {
+  width: 14px;
+  height: 14px;
+}
+
+.mirror-brand-title {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.mirror-device {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 118px;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.mirror-device-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mirror-status-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border: 1px solid currentColor;
+  background: currentColor;
+  color: var(--text-3);
+}
+
+.mirror-status-dot[data-tone="ok"] {
+  color: var(--success);
+}
+
+.mirror-status-dot[data-tone="error"] {
+  color: var(--danger);
+  background: transparent;
+}
+
+.mirror-status-dot[data-tone="busy"] {
+  color: var(--text-3);
+  background: transparent;
+  animation: mirror-pulse 1.1s steps(2, jump-none) infinite;
+}
+
+.mirror-status-text {
+  flex: none;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.mirror-status-text[data-tone="ok"] {
+  color: var(--success);
+}
+
+.mirror-status-text[data-tone="error"] {
+  color: var(--danger);
+}
+
+.mirror-topbar-spacer {
+  flex: 1 1 auto;
+  min-width: 4px;
+}
+
+.mirror-quality {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface-1);
+}
+
+.mirror-quality-option {
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background 120ms var(--ease-quart),
+    border-color 120ms var(--ease-quart),
+    color 120ms var(--ease-quart);
+}
+
+.mirror-quality-option:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+
+.mirror-quality-option[data-active="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.mirror-quality-option:disabled {
+  opacity: 0.5;
+}
+
+.mirror-window-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.mirror-window-button {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  color: var(--text-2);
+  transition:
+    background 120ms var(--ease-quart),
+    border-color 120ms var(--ease-quart),
+    color 120ms var(--ease-quart);
+}
+
+.mirror-window-button:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--surface-1);
+  color: var(--text-1);
+}
+
+.mirror-window-button:disabled {
+  opacity: 0.4;
+}
+
+/* ---------- 画面 + 右侧 Dock ---------- */
+
+.mirror-body {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.mirror-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: var(--surface-2);
+}
+
+/* 画面盒撑满内容区，再由 object-fit: contain 等比缩放；不能只写
+   max-width/max-height，否则在自动轨道里百分比高度可能退化为 auto。 */
+.mirror-image {
+  display: block;
+  flex: none;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: #000;
+  box-shadow: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.mirror-image.is-interactive {
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.mirror-placeholder {
+  max-width: 300px;
+  padding: 22px 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+  background: var(--surface-1);
+  text-align: left;
+}
+
+.mirror-placeholder-mark {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.mirror-placeholder-title {
+  margin: 0 0 6px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.mirror-placeholder-text {
+  margin: 0;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.65;
+}
+
+.mirror-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  background: rgba(255, 255, 255, 0.86);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.mirror-spinner {
+  width: 12px;
+  height: 12px;
+  border: 1px solid var(--line-strong);
+  border-top-color: var(--accent);
+  animation: mirror-spin 0.8s linear infinite;
+}
+
+.mirror-error {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 10;
+  width: min(340px, calc(100% - 32px));
+  transform: translate(-50%, -50%);
+  padding: 18px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-panel);
+  background: var(--surface-1);
+  box-shadow: none;
+}
+
+.mirror-error-title {
+  margin: 0 0 6px;
+  color: var(--danger);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.mirror-error-text {
+  margin: 0;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.65;
+  word-break: break-word;
+}
+
+.mirror-error-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.mirror-button {
+  padding: 4px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface-1);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  transition:
+    background 140ms var(--ease-quart),
+    border-color 140ms var(--ease-quart),
+    color 140ms var(--ease-quart);
+}
+
+.mirror-button:hover:not(:disabled) {
+  border-color: var(--text-3);
+  background: var(--surface-2);
+}
+
+.mirror-button:disabled {
+  opacity: 0.55;
+}
+
+.mirror-button.is-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.mirror-button.is-primary:hover:not(:disabled) {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+}
+
+/* ---------- 右侧 44px Dock ---------- */
+
+.mirror-dock {
+  flex: 0 0 44px;
+  width: 44px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 6px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border-left: 1px solid var(--line);
+  background: var(--bg);
+  /* 横屏窗口较矮时 Dock 需要滚动；保留 4px 可见滑块，避免按钮“消失”得像缺陷。 */
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.mirror-dock::-webkit-scrollbar {
+  display: block;
+  width: 4px;
+}
+
+.mirror-dock::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mirror-dock::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 0;
+}
+
+.mirror-dock-item {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+}
+
+.mirror-dock-button {
+  width: 30px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-2);
+  transition:
+    background 120ms var(--ease-quart),
+    border-color 120ms var(--ease-quart),
+    color 120ms var(--ease-quart);
+}
+
+.mirror-dock-button:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--surface-1);
+  color: var(--text-1);
+}
+
+.mirror-dock-button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.mirror-dock-button:disabled {
+  color: var(--text-3);
+  opacity: 0.38;
+}
+
+.mirror-dock-button:disabled:hover {
+  border-color: transparent;
+  background: transparent;
+}
+
+.mirror-dock-button:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 0;
+}
+
+.mirror-dock-separator {
+  flex: none;
+  width: 18px;
+  height: 1px;
+  margin: 4px 0;
+  background: var(--line);
+}
+
+.mirror-dock-spacer {
+  flex: 1 1 auto;
+  min-height: 4px;
+}
+
+/* ---------- 键盘输入浮层 ---------- */
+
+.mirror-keyboard {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  left: 12px;
+  z-index: 12;
+  width: auto;
+  max-width: 420px;
+  margin-left: auto;
+  padding: 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-panel);
+  background: var(--surface-1);
+  box-shadow: none;
+}
+
+.mirror-keyboard-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.mirror-keyboard-title {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.mirror-keyboard-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mirror-keyboard-close {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  color: var(--text-3);
+}
+
+.mirror-keyboard-close:hover {
+  border-color: var(--line-strong);
+  color: var(--text-1);
+}
+
+.mirror-keyboard-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mirror-keyboard-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.mirror-keyboard-input::placeholder {
+  color: var(--text-3);
+}
+
+.mirror-keyboard-input:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.mirror-keyboard-send {
+  flex: none;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-control);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.mirror-keyboard-send:hover:not(:disabled) {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+}
+
+.mirror-keyboard-send:disabled {
+  opacity: 0.45;
+}
+
+.mirror-keyboard-error {
+  margin: 6px 0 0;
+  color: var(--danger);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+/* ---------- 底栏 / toast ---------- */
+
+.mirror-footer {
+  flex: 0 0 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 14px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+
+.mirror-footer-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mirror-footer-meta {
+  flex: none;
+}
+
+.mirror-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 44px;
+  z-index: 40;
+  max-width: calc(100vw - 96px);
+  transform: translateX(-50%);
+  padding: 7px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface-1);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  box-shadow: none;
+}
+
+.mirror-toast[data-tone="error"] {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+/* ---------- 全屏 ---------- */
+
+.mirror-shell[data-fullscreen="true"] .mirror-topbar,
+.mirror-shell[data-fullscreen="true"] .mirror-footer {
+  display: none;
+}
+
+.mirror-shell[data-fullscreen="true"] .mirror-body {
+  flex: 1 1 auto;
+}
+
+.mirror-shell[data-fullscreen="true"] .mirror-dock {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 15;
+  width: 44px;
+  border-left-color: var(--line);
+  /* 全屏时仍保留一点可见度，鼠标靠近再完全显现，避免 Dock 像“消失了”。 */
+  opacity: 0.35;
+  transition: opacity 120ms var(--ease-quart);
+}
+
+.mirror-shell[data-fullscreen="true"] .mirror-dock:hover,
+.mirror-shell[data-fullscreen="true"] .mirror-dock:focus-within {
+  opacity: 1;
+}
+
+.mirror-shell[data-fullscreen="true"] .mirror-keyboard {
+  right: 56px;
+}
+
+.mirror-shell[data-fullscreen="true"] .mirror-toast {
+  bottom: 16px;
+}
+
+/* ---------- 窄窗口 ---------- */
+
+@media (max-height: 620px) {
+  .mirror-dock {
+    gap: 2px;
+    padding: 6px 5px;
+  }
+
+  .mirror-dock-item,
+  .mirror-dock-button {
+    width: 26px;
+    height: 26px;
+  }
+
+  .mirror-dock-separator {
+    margin: 2px 0;
+  }
+}
+
+@media (max-width: 620px) {
+  .mirror-topbar {
+    gap: 6px;
+    padding-right: 8px;
+  }
+
+  .mirror-quality-option {
+    padding: 0 5px;
+  }
+}
+
+/* 480px 竖屏窗口仍要显示“已连接 · 可控”，否则用户看不出画面可操作。 */
+@media (max-width: 460px) {
+  .mirror-status-text {
+    display: none;
+  }
+
+  .mirror-device {
+    max-width: 84px;
+  }
+
+  .mirror-quality-option {
+    padding: 0 4px;
+    font-size: 9px;
+  }
+}
+
+@media (max-width: 460px) {
+  .mirror-footer {
+    justify-content: flex-end;
+  }
+
+  .mirror-footer-hint {
+    display: none;
+  }
+}
+
+@media (max-width: 430px) {
+  .mirror-device-name {
+    display: none;
+  }
+
+  .mirror-device {
+    max-width: none;
+  }
+
+  .mirror-quality {
+    gap: 0;
+  }
+
+  .mirror-quality-option {
+    padding: 0 3px;
+  }
+
+  .mirror-brand-title {
+    font-size: 11.5px;
+  }
+
+  .mirror-keyboard {
+    right: 8px;
+    bottom: 8px;
+    left: 8px;
+    padding: 8px;
+  }
+
+  .mirror-keyboard-hint {
+    display: none;
+  }
+}
+
+@keyframes mirror-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes mirror-pulse {
+  50% {
+    opacity: 0.2;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mirror-spinner,
+  .mirror-status-dot {
+    animation: none;
+  }
+}

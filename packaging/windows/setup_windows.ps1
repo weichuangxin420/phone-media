@@ -259,7 +259,7 @@ try {
         'InstallAppleUsbDriver' { Install-AppleUsbDriver; exit 0 }
         'AppleConnectionCheck' { Show-AppleConnectionDiagnostics; exit 0 }
     }
-    Write-Host '手机最近媒体 · Windows 首次使用'
+    Write-Host 'Phone Media · Windows 首次使用'
     Write-Host '程序已自带 Python、HEIC、ADB、FFmpeg 和 iPhone 读取库，无需手工安装。'
     Show-AppleStatus
     while ($true) {

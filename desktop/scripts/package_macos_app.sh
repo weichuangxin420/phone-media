@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+#
+# 构建 macOS 应用包，并可选安装到指定的 Applications 目录。
+#
+# 用法:
+#   bash scripts/package_macos_app.sh                     # 只构建 desktop/build/Phone Media.app
+#   bash scripts/package_macos_app.sh --no-build          # 跳过 npm run build，直接用现有产物
+#   bash scripts/package_macos_app.sh /Volumes/ExtSSD/Applications
+#
+# 产物布局（Contents/Resources）:
+#   app/                     # Electron 应用：dist、dist-electron、python/sidecar.py、runtime.json
+#   app.py 等 Provider 文件   # sidecar 的 REPO_ROOT（Resources）里直接 import
+#   AppIcon.icns
+#
+# 说明：
+# - 复用本机已安装的 Python 3 + Pillow，不把 Python 运行时打进包内；
+# - runtime.json 记录打包时的 Python 解释器与 adb/idevice/ffmpeg 目录，
+#   否则从 Finder 启动时 PATH 很短、找不到这些命令；
+# - 未做 Developer ID 签名/公证，只适用于本机或开发机。
+set -euo pipefail
+
+DESKTOP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(dirname "$DESKTOP_DIR")"
+BUILD_DIR="$DESKTOP_DIR/build"
+APP_NAME="Phone Media"
+APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
+ELECTRON_APP="$DESKTOP_DIR/node_modules/electron/dist/Electron.app"
+SKIP_BUILD=0
+TARGET_DIR=""
+
+for argument in "$@"; do
+  case "$argument" in
+    --no-build) SKIP_BUILD=1 ;;
+    -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    *) TARGET_DIR="$argument" ;;
+  esac
+done
+
+fail() {
+  printf '构建失败：%s\n' "$1" >&2
+  exit 1
+}
+
+command -v npm >/dev/null 2>&1 || fail "未找到 npm"
+command -v node >/dev/null 2>&1 || fail "未找到 node"
+[ -d "$ELECTRON_APP" ] || fail "未找到 Electron 运行时：$ELECTRON_APP（请先在 desktop/ 执行 npm ci）"
+
+PYTHON_BIN="$(command -v python3 || true)"
+[ -n "$PYTHON_BIN" ] || fail "未找到 python3"
+"$PYTHON_BIN" -c 'import PIL' >/dev/null 2>&1 || fail "python3 ($PYTHON_BIN) 缺少 Pillow，sidecar 无法读取媒体"
+
+cd "$DESKTOP_DIR"
+
+if [ "$SKIP_BUILD" -eq 0 ]; then
+  echo "==> 构建渲染层与 Electron 主进程"
+  npm run build
+fi
+
+[ -f "$DESKTOP_DIR/dist/index.html" ] || fail "缺少 dist/index.html"
+[ -f "$DESKTOP_DIR/dist-electron/electron/main.js" ] || fail "缺少 dist-electron/electron/main.js"
+
+VERSION="$(node -p "require('./package.json').version")"
+echo "==> 组装 ${APP_NAME}.app（版本 ${VERSION}）"
+rm -rf "$BUILD_DIR"
+mkdir -p "$BUILD_DIR"
+
+echo "==> 编译 iPhone USB 投屏采集 helper"
+bash "$DESKTOP_DIR/scripts/build_ios_capture.sh" "$BUILD_DIR/native"
+bash "$DESKTOP_DIR/scripts/build_ios_hid.sh" "$BUILD_DIR/native"
+
+ditto "$ELECTRON_APP" "$APP_BUNDLE"
+
+APP_RES="$APP_BUNDLE/Contents/Resources"
+APP_DIR="$APP_RES/app"
+INFO_PLIST="$APP_BUNDLE/Contents/Info.plist"
+rm -f "$APP_RES/default_app.asar"
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR"
+
+ditto "$DESKTOP_DIR/dist" "$APP_DIR/dist"
+ditto "$DESKTOP_DIR/dist-electron" "$APP_DIR/dist-electron"
+ditto "$DESKTOP_DIR/python" "$APP_DIR/python"
+ditto "$BUILD_DIR/native" "$APP_DIR/native"
+find "$APP_DIR/python" -name '__pycache__' -type d -prune -exec rm -rf {} +
+find "$APP_DIR/python" -name '*.pyc' -delete
+
+cat > "$APP_DIR/package.json" <<EOF
+{
+  "name": "phone-media-desktop-ts",
+  "productName": "$APP_NAME",
+  "version": "$VERSION",
+  "private": true,
+  "main": "dist-electron/electron/main.js"
+}
+EOF
+
+# sidecar 的 REPO_ROOT = Resources，Provider 文件放在这里才能 import app。
+for provider_file in app.py afc_backend.py automation_backend.py memory_diagnostics.py wpd_backend.py; do
+  [ -f "$REPO_ROOT/$provider_file" ] || fail "缺少 Provider 文件：$provider_file"
+  cp "$REPO_ROOT/$provider_file" "$APP_RES/$provider_file"
+done
+
+echo "==> 写入 runtime.json（Python 与工具目录）"
+"$PYTHON_BIN" - "$APP_DIR" <<'PY'
+import json
+import os
+import shutil
+import sys
+
+app_dir = sys.argv[1]
+directories = []
+for command in ("adb", "idevice_id", "hdc", "ffmpeg", "ffplay"):
+    found = shutil.which(command)
+    if found:
+        directory = os.path.dirname(os.path.realpath(found))
+        if directory not in directories:
+            directories.append(directory)
+for fallback in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+    if os.path.isdir(fallback) and fallback not in directories:
+        directories.append(fallback)
+config = {"pythonPath": os.path.realpath(sys.executable), "pathDirs": directories}
+with open(os.path.join(app_dir, "runtime.json"), "w", encoding="utf-8") as handle:
+    json.dump(config, handle, ensure_ascii=False, indent=2)
+    handle.write("\n")
+print("    python:", config["pythonPath"])
+print("    PATH 目录数:", len(directories))
+PY
+
+echo "==> 生成应用图标"
+ICON_SOURCE="$REPO_ROOT/assets/app-icon.png"
+if [ -f "$ICON_SOURCE" ]; then
+  # iconutil 在本机外置 APFS 卷（/Volumes/ExtSSD）上会报 "Failed to generate
+  # ICNS."，但在系统卷临时目录正常；因此 iconset 与 icns 都先放在 TMPDIR，
+  # 生成后只把最终文件复制进应用包。
+  ICON_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pmd-icon.XXXXXX")"
+  ICONSET="$ICON_WORK_DIR/AppIcon.iconset"
+  mkdir -p "$ICONSET"
+  for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$ICON_SOURCE" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" "$ICON_SOURCE" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  if (cd "$ICON_WORK_DIR" && iconutil -c icns AppIcon.iconset -o AppIcon.icns); then
+    cp "$ICON_WORK_DIR/AppIcon.icns" "$APP_RES/AppIcon.icns"
+  else
+    echo "    警告：生成 .icns 失败，使用 Electron 默认图标"
+  fi
+  rm -rf "$ICON_WORK_DIR"
+else
+  echo "    警告：未找到 assets/app-icon.png，跳过图标"
+fi
+
+echo "==> 写入 Info.plist"
+plutil -replace CFBundleName -string "$APP_NAME" "$INFO_PLIST"
+plutil -replace CFBundleDisplayName -string "$APP_NAME" "$INFO_PLIST"
+plutil -replace CFBundleIdentifier -string "local.phone-media-desktop.ts" "$INFO_PLIST"
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$INFO_PLIST"
+plutil -replace CFBundleVersion -string "$VERSION" "$INFO_PLIST"
+# 采集 iPhone 屏幕会被 TCC 归到相机服务；没有用途说明时系统会直接拒绝。
+/usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 用于通过 USB 采集 iPhone 屏幕进行投屏显示（只读，不上传）。" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Delete :NSBluetoothAlwaysUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :NSBluetoothAlwaysUsageDescription string 用于通过蓝牙向当前选中的 iPhone 发送鼠标点击与滑动，不上传手机数据。" "$INFO_PLIST"
+if [ -f "$APP_RES/AppIcon.icns" ]; then
+  plutil -replace CFBundleIconFile -string "AppIcon" "$INFO_PLIST"
+fi
+
+echo "==> ad-hoc 签名"
+if command -v codesign >/dev/null 2>&1; then
+  ENTITLEMENTS="$DESKTOP_DIR/native/macos/pmd.entitlements"
+  codesign --force --deep --sign - --entitlements "$ENTITLEMENTS" "$APP_BUNDLE" >/dev/null 2>&1 || echo "    警告：ad-hoc 签名失败，仍可尝试直接运行"
+  codesign --verify --deep --strict "$APP_BUNDLE" >/dev/null 2>&1 && echo "    签名校验通过" || echo "    警告：签名校验未通过"
+else
+  echo "    警告：未找到 codesign，跳过签名"
+fi
+
+BUNDLE_SIZE="$(du -sh "$APP_BUNDLE" | awk '{print $1}')"
+echo "==> 完成：${APP_BUNDLE}（${BUNDLE_SIZE}）"
+echo "    启动：open \"${APP_BUNDLE}\""
+echo "    自检：\"${APP_BUNDLE}/Contents/MacOS/Electron\" --self-check --no-sandbox"
+
+if [ -n "$TARGET_DIR" ]; then
+  echo "==> 安装到 $TARGET_DIR"
+  mkdir -p "$TARGET_DIR"
+  INSTALLED_APP="$TARGET_DIR/$APP_NAME.app"
+  rm -rf "$INSTALLED_APP"
+  ditto "$APP_BUNDLE" "$INSTALLED_APP"
+  echo "==> 已安装：$INSTALLED_APP"
+fi

@@ -1,0 +1,430 @@
+#!/usr/bin/env bash
+# 在 macOS 上交叉组装 Windows x64 版，并生成 NSIS 单文件安装器。
+# 本轮只构建，不安装、不启动、不修改 Electron/React 源码。
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+DESKTOP_DIR="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+REPO_ROOT="$(cd "$DESKTOP_DIR/.." && pwd -P)"
+ARTIFACT_DIR="$DESKTOP_DIR/artifacts/windows-desktop-20261103"
+BUILD_DIR="$ARTIFACT_DIR/build"
+
+DEFAULT_ELECTRON_ZIP="$ARTIFACT_DIR/vendor/electron-v45.0.0-win32-x64.zip"
+DEFAULT_WINDOWS_RUNTIME="$REPO_ROOT/dist/windows/phone-media-desktop-windows-x64-0.6.13-apple-devices-full"
+EXPECTED_ELECTRON_SHA256="ae53887a23bb640369c93dbd38c408a2af5c0deb86f2fa76c6c244cb444b7f47"
+
+ELECTRON_ZIP="$DEFAULT_ELECTRON_ZIP"
+WINDOWS_RUNTIME="$DEFAULT_WINDOWS_RUNTIME"
+WPD_HELPER_DIR=""
+# 安装器必须放在 desktop/dist 之外：npm run build 的 Vite 构建会先清空 dist，
+# 把安装器写在 dist/windows 下会被下一次前端构建误删。
+OUT_DIR="$BUILD_DIR/installer"
+DIST_DIR="$DESKTOP_DIR/dist"
+DIST_ELECTRON_DIR="$DESKTOP_DIR/dist-electron"
+DO_BUILD=1
+
+usage() {
+  cat <<'EOF'
+用法: package_windows_app.sh [选项]
+
+选项:
+  --no-build                 复用已有 dist 与 dist-electron，不执行 npm run build
+  --electron-zip <路径>      Electron Windows x64 压缩包（默认 artifacts/.../vendor/electron-v45.0.0-win32-x64.zip）
+  --windows-runtime <目录>   Windows Python/ADB/FFmpeg runtime（默认 dist/windows/...-0.6.13-apple-devices-full）
+  --wpd-helper-dir <目录>    WPD 助手目录，必须包含 wpd-helper.exe、wpd-bridge.exe 与 Interop.*.dll；
+                             默认接受 <windows-runtime>/bin/wpd。WPD 后备通道只能在 Windows 上用
+                             scripts/build_windows_wpd_helper.ps1 构建，macOS 不能自行伪造
+  --out <目录>               安装器输出目录（默认 desktop/artifacts/windows-desktop-20261103/build/installer；不要用 desktop/dist/windows）
+  --dist-dir <目录>          自定义渲染层产物目录（仅配合 --no-build）
+  --dist-electron-dir <目录> 自定义 Electron 主进程产物目录（仅配合 --no-build）
+  -h, --help                 显示本帮助
+
+示例:
+  ./scripts/package_windows_app.sh --no-build
+  ./scripts/package_windows_app.sh --no-build --wpd-helper-dir /path/to/bin/wpd
+  ./scripts/package_windows_app.sh --no-build --dist-dir artifacts/windows-desktop-20261103/build/compiled/dist --dist-electron-dir artifacts/windows-desktop-20261103/build/compiled/dist-electron
+
+不会安装应用、不会启动 Electron、不会写 HKLM 或注册服务。
+EOF
+}
+
+fail() {
+  printf '错误: %s\n' "$*" >&2
+  exit 1
+}
+
+resolve_file() {
+  local path="$1"
+  if [ ! -f "$path" ]; then
+    fail "文件不存在：$path"
+  fi
+  printf '%s/%s\n' "$(cd "$(dirname "$path")" && pwd -P)" "$(basename "$path")"
+}
+
+resolve_dir() {
+  local path="$1"
+  if [ ! -d "$path" ]; then
+    fail "目录不存在：$path"
+  fi
+  (cd "$path" && pwd -P)
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --no-build)
+      DO_BUILD=0
+      shift
+      ;;
+    --electron-zip)
+      [ "$#" -ge 2 ] || fail "--electron-zip 缺少参数"
+      ELECTRON_ZIP="$2"
+      shift 2
+      ;;
+    --windows-runtime)
+      [ "$#" -ge 2 ] || fail "--windows-runtime 缺少参数"
+      WINDOWS_RUNTIME="$2"
+      shift 2
+      ;;
+    --wpd-helper-dir)
+      [ "$#" -ge 2 ] || fail "--wpd-helper-dir 缺少参数"
+      WPD_HELPER_DIR="$2"
+      shift 2
+      ;;
+    --out)
+      [ "$#" -ge 2 ] || fail "--out 缺少参数"
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    --dist-dir)
+      [ "$#" -ge 2 ] || fail "--dist-dir 缺少参数"
+      DIST_DIR="$2"
+      shift 2
+      ;;
+    --dist-electron-dir)
+      [ "$#" -ge 2 ] || fail "--dist-electron-dir 缺少参数"
+      DIST_ELECTRON_DIR="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      fail "未知参数：$1（使用 --help 查看用法）"
+      ;;
+  esac
+done
+
+START_SECONDS=$SECONDS
+
+for cmd in npm node unzip makensis python3; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    fail "缺少命令：$cmd"
+  fi
+done
+if ! python3 -c 'import PIL' >/dev/null 2>&1; then
+  fail "缺少 Pillow，无法生成 Windows 图标（pip install pillow）"
+fi
+
+[ -f "$DESKTOP_DIR/package.json" ] || fail "缺少 desktop/package.json"
+VERSION="$(python3 -c 'import json,sys; data=json.load(open(sys.argv[1], encoding="utf-8")); print(data.get("version", ""))' "$DESKTOP_DIR/package.json")"
+[ -n "$VERSION" ] || fail "desktop/package.json 没有 version 字段"
+if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+([.][0-9]+){1,3}$'; then
+  fail "package.json 版本号格式不支持：$VERSION"
+fi
+NSIS_VERSION="$(python3 -c 'import sys; parts=sys.argv[1].split("."); parts=(parts+["0","0","0"])[:4]; print(".".join(parts))' "$VERSION")"
+
+if [ "$DO_BUILD" -eq 1 ] && { [ "$DIST_DIR" != "$DESKTOP_DIR/dist" ] || [ "$DIST_ELECTRON_DIR" != "$DESKTOP_DIR/dist-electron" ]; }; then
+  fail "构建模式会写入 desktop/dist 与 desktop/dist-electron；使用 --dist-dir/--dist-electron-dir 时必须加 --no-build"
+fi
+
+if [ -d "$WINDOWS_RUNTIME" ]; then
+  WINDOWS_RUNTIME="$(resolve_dir "$WINDOWS_RUNTIME")"
+else
+  fail "Windows runtime 目录不存在：$WINDOWS_RUNTIME"
+fi
+for rel in runtime/python.exe bin/idevice_id.exe bin/ideviceinfo.exe bin/libimobiledevice-1.0.dll ffmpeg/bin/ffmpeg.exe platform-tools/adb.exe; do
+  [ -f "$WINDOWS_RUNTIME/$rel" ] || fail "Windows runtime 缺少必需文件：$rel"
+done
+
+# WPD 后备通道依赖 Windows 上编译的 .NET 助手。当前 runtime 不含它，也绝不能在
+# macOS 用占位文件冒充；要么由 --wpd-helper-dir 指向真实构建产物，要么使用
+# runtime 自带的 bin/wpd，两处都没有就在开始组装前给出可操作的失败信息。
+if [ -n "$WPD_HELPER_DIR" ]; then
+  WPD_HELPER_DIR="$(resolve_dir "$WPD_HELPER_DIR")"
+elif [ -d "$WINDOWS_RUNTIME/bin/wpd" ]; then
+  WPD_HELPER_DIR="$(resolve_dir "$WINDOWS_RUNTIME/bin/wpd")"
+else
+  fail "缺少 WPD 助手：$WINDOWS_RUNTIME/bin/wpd 不存在，也没有传 --wpd-helper-dir。Windows WPD 后备通道的 wpd-helper.exe / wpd-bridge.exe 必须在 Windows 上运行 scripts/build_windows_wpd_helper.ps1 构建，然后用 --wpd-helper-dir 指向生成的 bin/wpd 目录；macOS 构建不能伪造这些二进制。"
+fi
+for rel in wpd-helper.exe wpd-bridge.exe Interop.PortableDeviceApiLib.dll; do
+  [ -s "$WPD_HELPER_DIR/$rel" ] || fail "WPD 助手目录缺少必需文件或文件为空：$WPD_HELPER_DIR/${rel}（需要先在 Windows 上构建 WPD 助手）"
+done
+
+ELECTRON_ZIP="$(resolve_file "$ELECTRON_ZIP")"
+ACTUAL_ELECTRON_SHA256="$(python3 - "$ELECTRON_ZIP" <<'PY'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as handle:
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+print(digest.hexdigest())
+PY
+)"
+if [ "$ACTUAL_ELECTRON_SHA256" != "$EXPECTED_ELECTRON_SHA256" ]; then
+  fail "Electron 压缩包 SHA-256 不匹配：实际 $ACTUAL_ELECTRON_SHA256"
+fi
+
+[ -f "$REPO_ROOT/assets/app-icon.png" ] || fail "缺少 assets/app-icon.png"
+for provider in app.py afc_backend.py automation_backend.py memory_diagnostics.py wpd_backend.py; do
+  [ -f "$REPO_ROOT/$provider" ] || fail "仓库根缺少 Provider：$provider"
+done
+
+if [ "$DO_BUILD" -eq 1 ]; then
+  echo "[1/6] 构建 Electron 主进程与渲染层（npm run build）..."
+  # Vite 的构建会清空 desktop/dist；安装器默认放在 build/installer，不能放回 dist 下。
+  (cd "$DESKTOP_DIR" && npm run build)
+else
+  echo "[1/6] 跳过构建，使用已有产物"
+fi
+
+DIST_DIR="$(resolve_dir "$DIST_DIR")"
+DIST_ELECTRON_DIR="$(resolve_dir "$DIST_ELECTRON_DIR")"
+[ -f "$DIST_DIR/index.html" ] || fail "渲染层产物缺少 index.html：$DIST_DIR"
+[ -f "$DIST_ELECTRON_DIR/electron/main.js" ] || fail "主进程产物缺少 electron/main.js：$DIST_ELECTRON_DIR"
+
+# --no-build 复用现有 dist 时必须确认它不比源码旧。2026-11-04 的旧安装器
+# 就是因为源码已更新、dist 还是旧的而把旧前端重新打进了包；这里在开始
+# 组装前直接拒绝，提示先 npm run build，避免同类问题再次静默发生。
+if [ "$DO_BUILD" -eq 0 ]; then
+  STALE_RENDERER="$(find "$DESKTOP_DIR/src" -type f -newer "$DIST_DIR/index.html" -print -quit 2>/dev/null || true)"
+  STALE_MAIN="$(find "$DESKTOP_DIR/src/electron" "$DESKTOP_DIR/src/shared" -type f -newer "$DIST_ELECTRON_DIR/electron/main.js" -print -quit 2>/dev/null || true)"
+  if [ -n "$STALE_RENDERER" ] || [ -n "$STALE_MAIN" ]; then
+    fail "--no-build 检测到源码比现有 dist 新（${STALE_RENDERER:-$STALE_MAIN}）。请先执行 npm run build，或去掉 --no-build 重新构建后再打包。"
+  fi
+fi
+
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(resolve_dir "$OUT_DIR")"
+case "$OUT_DIR" in
+  "$DESKTOP_DIR/dist"|"$DESKTOP_DIR/dist/"*)
+    fail "安装器输出目录不能位于 desktop/dist 下：npm run build 的 Vite 构建会清空该目录"
+    ;;
+esac
+mkdir -p "$BUILD_DIR"
+BUILD_DIR="$(resolve_dir "$BUILD_DIR")"
+
+STAGING_DIR="$BUILD_DIR/staging"
+EXTRACT_DIR="$BUILD_DIR/electron-extract"
+APP_DIR="$STAGING_DIR/resources/app"
+RESOURCES_DIR="$STAGING_DIR/resources"
+INSTALLER_NAME="Phone Media Setup $VERSION.exe"
+INSTALLER_PATH="$OUT_DIR/$INSTALLER_NAME"
+MAKENSIS_LOG="$BUILD_DIR/makensis.log"
+
+# 只删除本次安装器与校验文件，不清理整个 OUT_DIR，避免误删同目录产物。
+rm -f "$INSTALLER_PATH" "$INSTALLER_PATH.sha256"
+rm -rf "$STAGING_DIR" "$EXTRACT_DIR"
+mkdir -p "$STAGING_DIR" "$EXTRACT_DIR"
+
+echo "[2/6] 解压 Electron Windows x64 并组装 staging..."
+if ! unzip -q "$ELECTRON_ZIP" -d "$EXTRACT_DIR"; then
+  fail "解压 Electron 失败：$ELECTRON_ZIP"
+fi
+ELECTRON_EXE="$(find "$EXTRACT_DIR" -maxdepth 3 -type f -name 'electron.exe' -print -quit)"
+[ -n "$ELECTRON_EXE" ] || fail "Electron 压缩包中找不到 electron.exe"
+ELECTRON_ROOT="$(dirname "$ELECTRON_EXE")"
+cp -R "$ELECTRON_ROOT"/. "$STAGING_DIR"/
+[ -f "$STAGING_DIR/electron.exe" ] || fail "复制 Electron 后缺少 electron.exe"
+mv "$STAGING_DIR/electron.exe" "$STAGING_DIR/Phone Media.exe"
+rm -rf "$EXTRACT_DIR"
+
+echo "[3/6] 生成 512px 图标与多尺寸 installer.ico..."
+python3 "$SCRIPT_DIR/windows/make_icon.py" "$REPO_ROOT/assets/app-icon.png" "$BUILD_DIR/icon.png" "$BUILD_DIR/installer.ico"
+
+echo "[4/6] 复制 app、runtime、Providers 并清理 Python 缓存..."
+mkdir -p "$APP_DIR/dist" "$APP_DIR/dist-electron" "$APP_DIR/python"
+cp -R "$DIST_DIR"/. "$APP_DIR/dist"/
+cp -R "$DIST_ELECTRON_DIR"/. "$APP_DIR/dist-electron"/
+cp -R "$DESKTOP_DIR/python"/. "$APP_DIR/python"/
+cp "$DESKTOP_DIR/package.json" "$APP_DIR/package.json"
+cp "$BUILD_DIR/icon.png" "$APP_DIR/icon.png"
+cp "$BUILD_DIR/installer.ico" "$STAGING_DIR/installer.ico"
+# Provider .py 在 resources/ 下，AFC DLL 与 WPD 助手必须与它同级放在
+# resources/bin；runtime.json 只能引用 resources/app 内的目录（不能使用 ..
+# 逃逸），因此 bin 不再出现在 pathDirs 中。
+printf '%s\n' '{"pythonPath":"runtime/python.exe","pathDirs":["runtime","ffmpeg/bin","platform-tools"]}' > "$APP_DIR/runtime.json"
+
+mkdir -p "$APP_DIR/runtime" "$RESOURCES_DIR/bin/wpd" "$APP_DIR/ffmpeg/bin" "$APP_DIR/platform-tools"
+cp -R "$WINDOWS_RUNTIME/runtime"/. "$APP_DIR/runtime"/
+cp -R "$WINDOWS_RUNTIME/bin"/. "$RESOURCES_DIR/bin"/
+cp -R "$WPD_HELPER_DIR"/. "$RESOURCES_DIR/bin/wpd"/
+cp -R "$WINDOWS_RUNTIME/platform-tools"/. "$APP_DIR/platform-tools"/
+cp "$WINDOWS_RUNTIME/ffmpeg/bin/ffmpeg.exe" "$APP_DIR/ffmpeg/bin/ffmpeg.exe"
+for license in "$WINDOWS_RUNTIME/licenses/FFmpeg-LICENSE.txt" "$WINDOWS_RUNTIME/ffmpeg/LICENSE" "$WINDOWS_RUNTIME/ffmpeg/COPYING"; do
+  if [ -f "$license" ]; then
+    cp "$license" "$APP_DIR/ffmpeg/$(basename "$license")"
+    break
+  fi
+done
+
+for provider in app.py afc_backend.py automation_backend.py memory_diagnostics.py wpd_backend.py; do
+  cp "$REPO_ROOT/$provider" "$RESOURCES_DIR/$provider"
+done
+
+find "$APP_DIR" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
+find "$APP_DIR" -type f -name '*.pyc' -delete 2>/dev/null || true
+
+echo "[5/6] 编译 NSIS 安装器（LZMA 压缩，可能需要几分钟）..."
+if ! makensis -V2 -INPUTCHARSET UTF8 -DAPP_VERSION="$VERSION" -DSTAGING_DIR="$STAGING_DIR" -DOUT_FILE="$INSTALLER_PATH" -DICON_FILE="$BUILD_DIR/installer.ico" "$SCRIPT_DIR/windows/installer.nsi" > "$MAKENSIS_LOG" 2>&1; then
+  tail -n 50 "$MAKENSIS_LOG" >&2 || true
+  fail "NSIS 构建失败，完整日志：$MAKENSIS_LOG"
+fi
+
+echo "[6/6] 最小自检..."
+assert_pe() {
+  python3 - "$1" <<'PY'
+import sys
+
+with open(sys.argv[1], "rb") as handle:
+    if handle.read(2) != b"MZ":
+        raise SystemExit("missing MZ header")
+    handle.seek(0x3C)
+    offset = int.from_bytes(handle.read(4), "little")
+    handle.seek(offset)
+    if handle.read(4) != b"PE\0\0":
+        raise SystemExit("missing PE header")
+PY
+}
+
+check_required() {
+  local rel="$1"
+  [ -s "$STAGING_DIR/$rel" ] || fail "staging 缺少必需文件或文件为空：$rel"
+}
+
+check_required "Phone Media.exe"
+check_required "installer.ico"
+check_required "resources/app.py"
+check_required "resources/afc_backend.py"
+check_required "resources/automation_backend.py"
+check_required "resources/memory_diagnostics.py"
+check_required "resources/wpd_backend.py"
+# AFC 与 WPD 助手放在 resources/bin，与 resources/ 下的 Provider .py 构成
+# 安装包预期的相对布局；旧布局的 resources/app/bin 不再满足查找路径。
+check_required "resources/bin/libimobiledevice-1.0.dll"
+check_required "resources/bin/idevice_id.exe"
+check_required "resources/bin/ideviceinfo.exe"
+check_required "resources/bin/wpd/wpd-helper.exe"
+check_required "resources/bin/wpd/wpd-bridge.exe"
+check_required "resources/bin/wpd/Interop.PortableDeviceApiLib.dll"
+check_required "resources/app/dist/index.html"
+check_required "resources/app/dist-electron/electron/main.js"
+check_required "resources/app/dist-electron/electron/preload.js"
+check_required "resources/app/python/sidecar.py"
+check_required "resources/app/package.json"
+check_required "resources/app/icon.png"
+check_required "resources/app/runtime.json"
+check_required "resources/app/runtime/python.exe"
+check_required "resources/app/ffmpeg/bin/ffmpeg.exe"
+check_required "resources/app/platform-tools/adb.exe"
+[ -d "$APP_DIR/dist/assets" ] || fail "staging 缺少渲染层 assets 目录"
+[ ! -f "$STAGING_DIR/electron.exe" ] || fail "staging 仍包含未改名的 electron.exe"
+
+if ! assert_pe "$STAGING_DIR/Phone Media.exe"; then
+  fail "Phone Media.exe 不是有效 PE 文件"
+fi
+if ! assert_pe "$INSTALLER_PATH"; then
+  fail "生成的安装器不是有效 PE 文件"
+fi
+
+PYC_HIT="$(find "$STAGING_DIR" \( -name '*.pyc' -o -name '__pycache__' \) -print -quit)"
+[ -z "$PYC_HIT" ] || fail "staging 仍包含 Python 缓存：$PYC_HIT"
+# 构建会主动复制 FFmpeg-LICENSE.txt 等许可证文件，校验时一并放行。
+FFMPEG_EXTRA="$(find "$APP_DIR/ffmpeg" -type f ! -name 'ffmpeg.exe' ! -iname '*LICENSE*' ! -iname 'COPYING*' -print -quit)"
+[ -z "$FFMPEG_EXTRA" ] || fail "ffmpeg 目录含多余文件：$FFMPEG_EXTRA"
+
+if ! python3 - "$APP_DIR/runtime.json" "$APP_DIR" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+expected = {
+    "pythonPath": "runtime/python.exe",
+    "pathDirs": ["runtime", "ffmpeg/bin", "platform-tools"],
+}
+with open(sys.argv[1], encoding="utf-8") as handle:
+    actual = json.load(handle)
+if actual != expected:
+    raise SystemExit("runtime.json 内容不匹配: %r" % (actual,))
+
+app_dir = Path(sys.argv[2])
+for rel in actual["pathDirs"]:
+    path = Path(rel)
+    if path.is_absolute() or ".." in path.parts:
+        raise SystemExit("pathDirs 含越界路径: %r" % (rel,))
+    if not (app_dir / path).is_dir():
+        raise SystemExit("pathDirs 指向的目录不存在: %r" % (rel,))
+PY
+then
+  fail "runtime.json 校验失败"
+fi
+
+if ! python3 - "$APP_DIR/icon.png" "$STAGING_DIR/installer.ico" <<'PY'
+from PIL import Image
+import sys
+
+with Image.open(sys.argv[1]) as image:
+    if image.size != (512, 512):
+        raise SystemExit("icon.png 尺寸不是 512x512: %r" % (image.size,))
+expected_sizes = {(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)}
+with Image.open(sys.argv[2]) as icon:
+    sizes = set(icon.info.get("sizes", set()))
+    ico = getattr(icon, "ico", None)
+    if ico is not None:
+        try:
+            sizes.update(ico.sizes())
+        except Exception:
+            pass
+    # Pillow 的 ICO 尺寸是 (宽, 高) 元组；兼容少数返回整数的版本。
+    normalized = {s if isinstance(s, tuple) else (s, s) for s in sizes}
+    missing = expected_sizes - normalized
+    if missing:
+        raise SystemExit("installer.ico 缺少尺寸: %r" % (sorted(missing),))
+PY
+then
+  fail "图标校验失败"
+fi
+
+INSTALLER_BYTES="$(stat -f '%z' "$INSTALLER_PATH")"
+if [ "$INSTALLER_BYTES" -lt 100000000 ]; then
+  fail "安装器大小异常（小于 100 MB）：$INSTALLER_BYTES 字节"
+fi
+INSTALLER_SHA256="$(python3 - "$INSTALLER_PATH" <<'PY'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as handle:
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+print(digest.hexdigest())
+PY
+)"
+printf '%s  %s\n' "$INSTALLER_SHA256" "$(basename "$INSTALLER_PATH")" > "$INSTALLER_PATH.sha256"
+
+STAGING_SIZE="$(du -sh "$STAGING_DIR" | awk '{print $1}')"
+STAGING_KIB="$(du -sk "$STAGING_DIR" | awk '{print $1}')"
+BUILD_SECONDS=$((SECONDS - START_SECONDS))
+
+echo ""
+echo "构建完成"
+echo "  安装器: $INSTALLER_PATH"
+echo "  大小: $INSTALLER_BYTES 字节"
+echo "  SHA-256: $INSTALLER_SHA256"
+echo "  SHA-256 文件: $INSTALLER_PATH.sha256"
+echo "  staging: $STAGING_SIZE ($STAGING_KIB KiB)"
+echo "  耗时: $BUILD_SECONDS 秒"
+echo "  NSIS 日志: $MAKENSIS_LOG"
+echo "  版本: $VERSION (NSIS $NSIS_VERSION)"

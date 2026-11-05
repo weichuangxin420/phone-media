@@ -1,0 +1,56 @@
+# iPhone USB 投屏：原生采集与权限
+
+当前支持 macOS 上的真实 iPhone USB 只读投屏，不要求安装手机 App。Windows 的 AFC/WPD 媒体读取与有线画面采集是不同通道，当前 Windows iPhone 投屏仍未实现。
+
+## 正常使用
+
+1. USB 连接 iPhone，解锁并保持屏幕点亮；手机询问时选择“信任此电脑”。
+2. 通过 Finder、Dock 或 `open` 启动安装版 `Phone Media.app`，选中 iPhone，打开“投屏”。
+3. 首次采集的“摄像头”授权在 **Mac** 上出现。允许 Phone Media；若之前拒绝，在 Mac“系统设置 → 隐私与安全性 → 摄像头”中打开它，并按系统要求退出/重新打开应用。
+
+这是 Mac 上 AVFoundation 的采集授权，不是要求 iPhone 弹摄像头授权，也不需要给整个终端或开发工具开放相机。Apple 的 [requestAccess 文档](https://developer.apple.com/documentation/avfoundation/avcapturedevice/requestaccess(for:completionhandler:))说明该 API 请求运行它的应用取得媒体采集权限；系统保存用户选择，可在系统设置中修改。
+
+开发包使用 ad-hoc 签名。重新打包后代码签名的要求可能变化：系统设置中旧的开关即使显示打开，新版仍可能重新申请授权。应根据当前系统提示确认 Phone Media 的权限；不直接编辑 TCC 数据库，不重置其他应用权限。2026-11-04 的签名失配已由 tccd 日志证实，经用户明确同意后通过系统设置为新版确认并重启。
+
+## 原生会话
+
+入口为 `desktop/native/macos/pmd_ios_capture.swift`，Python 编排位于 `desktop/python/mirror.py`。
+
+```text
+选中真实 iPhone
+  → 启动一个 pmd-ios-capture --device-name <所选设备名>
+  → 设置 CMIO 屏幕采集属性并确认 Mac 摄像头权限
+  → 显式枚举 muxed 通道，通过主 RunLoop 接收连接事件
+  → 名称唯一匹配，在该进程内取得并绑定 uniqueID
+  → AVCaptureSession / AVCaptureVideoDataOutput → JPEG
+  → 有界最新帧 / 本机 MJPEG → 投屏窗口
+```
+
+候选必须为 `modelID == "iOS Device"` 的已连接 muxed 屏幕设备。与 Continuity Camera 的 video 摄像头区分，不按顺序猜第一台；名称为空、找不到所选名称或同名多台时拒绝采集。名称匹配仍不能替代完整的 AFC UDID 与 AVFoundation 身份映射；多机/同名场景需要另外验证。
+
+`--list` 保留给手动诊断；生产启动不再调用它后立即退出，再把结果交给另一个进程采集。CMIO 屏幕通道会随发现进程退出而释放/重建，连续两次探测实测出现“第一次 1 台，第二次 0 台”；拆成两个进程会重新引入启动竞争。当前由同一原生进程拥有发现结果、采集设备和会话。
+
+这与 Wormhole 恢复材料中 `WiredAirPlayer::Start` 请求权限、`VideoSource::setupDevice:` 设置 CMIO 属性并在原生会话中 `deviceWithUniqueID`/添加输出的职责分配一致；反编译伪代码不是原始可编译源码，也不证明当前系统版本上的兼容性。本实现继续使用独立 helper 和现有 Electron/Python/MJPEG 展示，未复刻其完整原生渲染或音频/HID。
+
+## 2026-11-04 定位与修复
+
+- 旧版安装包的 Mac 摄像头开关已打开；在应用自身授权上下文中探针读到 `authorizationStatus == 3`，不能继续将失败归结为“用户没允许”。
+- 在本机 macOS 27，仅用 external/muxed `DiscoverySession` 等待没有发现屏幕；仅把 sleep 换成 RunLoop 也未解决。
+- 显式 muxed 枚举配合 RunLoop，约 0.92 秒发现 1 台；同样的 muxed 枚举使用阻塞 sleep 时仍是 0 台。当前显式枚举并与 modern 结果按 uniqueID 去重，通过 RunLoop 处理连接事件。
+- 原生采集改成同进程选择、绑定和持续输出。`iphone_capture_command` 传所选 DeviceName，不再依赖前一个短命进程的采集 ID。
+- 原生授权失败/超时使用明确退出码，Python 诊断接口不再一概变成空设备列表，不将任意 stderr/设备标识写进用户错误。实际采集错误通过既有有界错误通道返回。
+- 首次授权最多等待 60 秒；同进程采集首帧预算 90 秒，外层 `mirror.start` RPC 100 秒，避免默认 30 秒先结束界面等待。
+
+## 验证与边界
+
+证据目录为 `desktop/artifacts/manual-test/ios-mirror-fix-20261104/`（Git 忽略）。
+
+- 原生候选在真实 Phone Media 授权上下文运行：约 10 秒内收到 139 个真实 JPEG，1206×2622；首帧已检查为手机屏幕，非相机或演示图。
+- 新版已安装到 `/Volumes/ExtSSD/Applications/Phone Media.app`。Mac 授权确认后，安装版显示真实手机画面，帧数持续增长；720p 为 332×720，普通键盘切换到 720p、鼠标恢复 native 均通过。
+- 关闭投屏后原生 helper 为 0，主应用保持 1 个；重新打开可再次采集。安装版无 CDP 参数，9333 没有监听。
+- Python 桌面回归 274 项通过，主动排除 13 项会自动操作真实手机的集成用例；文字纯函数 11 项、TypeScript 类型检查、构建和 macOS 签名验证通过。使用现有本地脚本控制台运行只读采集探针；未向手机注入触摸、按键或 APK 安装命令，未请求业务后端。
+- UI 的 30 fps 表示目标发送节奏，不是实测稳定独立帧率。未覆盖长时间运行、拔插、所有 iOS 版本、多台同名设备、原生音频、iPhone 控制及 Windows iPhone 画面。
+
+发现并保留的限制：本机通过辅助功能 AXPress 激活画质按钮，两次触发 Electron 45 渲染进程 `EXC_BREAKPOINT`；普通键盘/鼠标切换同一控件正常，已在系统崩溃报告中留证。该辅助功能路径尚未修复，不能写成“所有交互无崩溃”。复核时应将 AXPress、普通鼠标和键盘分别记录。
+
+若已连接但画面全黑，先点亮/解锁手机，在主屏或设置页验证，区分锁屏/内容限制与启动失败。本轮亮屏后确认安装版出现真实画面；`unlockedSinceBoot=true` 只表示开机后曾解锁，不能用它单独证明当前没有锁屏。

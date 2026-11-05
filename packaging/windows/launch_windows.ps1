@@ -62,7 +62,7 @@ try {
     Write-LaunchLog "FAILED $($_.Exception.Message)"
     if (-not $NoErrorDialog) {
         Add-Type -AssemblyName System.Windows.Forms
-        [void][Windows.Forms.MessageBox]::Show("应用启动失败，请查看日志：`r`n$logDir`r`n`r`n请将 launcher.log、startup.log 和 bootstrap-stderr.log 提供给开发者。", '手机最近媒体', 'OK', 'Error')
+        [void][Windows.Forms.MessageBox]::Show("应用启动失败，请查看日志：`r`n$logDir`r`n`r`n请将 launcher.log、startup.log 和 bootstrap-stderr.log 提供给开发者。", 'Phone Media', 'OK', 'Error')
     }
 }
 if ($Diagnostic) { Write-Host "日志目录：$logDir" }

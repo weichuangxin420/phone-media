@@ -1,0 +1,691 @@
+"""sidecar 投屏输入、会话队列与画质/adb 路径透传的协议级单元测试。
+
+只替换 sidecar 内部的 MirrorManager / AndroidInputController / 设备快照，
+验证 mirror.start 的 quality 与 adb_path 透传、mirror.input 的会话/序号/有界
+队列语义，以及 stop 清空旧输入后不再发送。不连接真实设备。
+"""
+from __future__ import annotations
+
+import os
+import queue
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "desktop" / "python"))
+sys.path.insert(0, str(REPO_ROOT))
+
+import sidecar  # noqa: E402
+
+
+class FakeMirrorManager:
+    def __init__(self, status=None):
+        self.start_kwargs = None
+        self.stopped = 0
+        self.restarted = 0
+        self._status = dict(status or {"active": False})
+
+    def set_status(self, status):
+        self._status = dict(status)
+
+    def start(self, **kwargs):
+        self.start_kwargs = kwargs
+        self._status = {
+            "active": True,
+            "sessionId": "s",
+            "deviceKey": kwargs.get("device_key"),
+            "deviceKind": kwargs.get("device_kind"),
+        }
+        return {"sessionId": "s", "url": "http://127.0.0.1:1/stream/x", "quality": kwargs.get("quality", "native")}
+
+    def stop(self):
+        self.stopped += 1
+        self._status = {"active": False}
+        return True
+
+    def restart_capture(self, expected_session_id=None):
+        self.restarted += 1
+        self.restart_expected_session_id = expected_session_id
+        return True
+
+    def status(self):
+        return dict(self._status)
+
+
+class FakeController:
+    instances = []
+
+    def __init__(self, adb_path, identifier):
+        self.adb_path = adb_path
+        self.identifier = identifier
+        self.sent = []
+        self.closed = False
+        self.block = False
+        self.send_started = threading.Event()
+        self.send_finished = threading.Event()
+        self.release = threading.Event()
+        FakeController.instances.append(self)
+
+    def send(self, event):
+        self.sent.append(event)
+        self.send_started.set()
+        if self.block:
+            self.release.wait(5.0)
+        self.send_finished.set()
+        if self.closed:
+            raise RuntimeError("closed")
+
+    def close(self):
+        self.closed = True
+        self.release.set()
+
+
+def _snapshot():
+    return {
+        "activeKey": "android:serial",
+        "devices": [
+            {"key": "android:serial", "kind": "android", "identifier": "SERIAL", "name": "Android"},
+            {"key": "iphone:udid", "kind": "iphone", "identifier": "UDID", "name": "iPhone"},
+        ],
+    }
+
+
+def _active_status(session="session-1", key="android:serial", kind="android"):
+    return {
+        "active": True,
+        "sessionId": session,
+        "deviceKey": key,
+        "deviceKind": kind,
+        "deviceName": "Android",
+    }
+
+
+def _payload(event, seq=1, session="session-1", key="android:serial"):
+    return {"event": event, "deviceKey": key, "sessionId": session, "seq": seq}
+
+
+def _wait_until(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+class RecordingQueue:
+    """不启动真实 worker 消费的有界队列替身，只记录入队/出队。"""
+
+    def __init__(self):
+        self.items = []
+
+    def put_nowait(self, item):
+        self.items.append(item)
+
+    def get_nowait(self):
+        if not self.items:
+            raise queue.Empty
+        return self.items.pop(0)
+
+    def get(self, timeout=None):
+        raise queue.Empty
+
+    def empty(self):
+        return not self.items
+
+    def qsize(self):
+        return len(self.items)
+
+    def task_done(self):
+        pass
+
+
+class PausingLock:
+    """指定线程第 N 次进入前暂停，用于命中最终提交锁。"""
+
+    def __init__(self, real, thread_name, block_at, parked, release):
+        self._real = real
+        self._thread_name = thread_name
+        self._block_at = block_at
+        self._parked = parked
+        self._release = release
+        self._count = 0
+
+    def __enter__(self):
+        if threading.current_thread().name == self._thread_name:
+            self._count += 1
+            if self._count == self._block_at:
+                self._parked.set()
+                self._release.wait(5.0)
+        self._real.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._real.release()
+        return False
+
+    def acquire(self, *args, **kwargs):
+        return self._real.acquire(*args, **kwargs)
+
+    def release(self):
+        self._real.release()
+
+
+class MirrorInputTests(unittest.TestCase):
+    def setUp(self):
+        self._saved_provider = sidecar._PROVIDER
+        sidecar._invalidate_mirror_input_queue()
+        sidecar._MIRROR_CONTROL = None
+        FakeController.instances = []
+
+    def tearDown(self):
+        for controller in FakeController.instances:
+            controller.release.set()
+        sidecar._invalidate_mirror_input_queue()
+        sidecar._close_mirror_control()
+        sidecar._PROVIDER = self._saved_provider
+        FakeController.instances = []
+
+    def _context(self, manager, adb_path="/usr/bin/adb"):
+        return mock.patch.multiple(
+            sidecar,
+            _MIRROR=manager,
+            _devices_snapshot=_snapshot,
+            _resolve_adb_path=lambda: adb_path,
+            AndroidInputController=FakeController,
+        )
+
+    def _send(self, params):
+        return sidecar.handle_mirror_input(params)
+
+    def _wait_for_sends(self, count, timeout=3.0):
+        self.assertTrue(
+            _wait_until(
+                lambda: len(FakeController.instances) == 1
+                and len(FakeController.instances[0].sent) >= count
+            ),
+            "等待投屏输入发送超时",
+        )
+        return FakeController.instances[0]
+
+    # ---------- mirror.start ----------
+
+    def test_start_passes_quality_and_resets_input_queue(self):
+        manager = FakeMirrorManager()
+        sidecar._MIRROR_INPUT_SESSION_ID = "stale"
+        with mock.patch.object(sidecar, "_MIRROR", manager), mock.patch.object(
+            sidecar, "_devices_snapshot", _snapshot
+        ), mock.patch.object(sidecar, "_resolve_adb_path", return_value=None):
+            sidecar.handle_mirror_start({"deviceKey": "android:serial", "quality": "720p"})
+        self.assertEqual(manager.start_kwargs["quality"], "720p")
+        self.assertIsNone(sidecar._MIRROR_INPUT_SESSION_ID)
+
+    def test_start_defaults_to_native_and_rejects_unknown_quality(self):
+        manager = FakeMirrorManager()
+        with mock.patch.object(sidecar, "_MIRROR", manager), mock.patch.object(
+            sidecar, "_devices_snapshot", _snapshot
+        ), mock.patch.object(sidecar, "_resolve_adb_path", return_value=None):
+            sidecar.handle_mirror_start({"deviceKey": "android:serial"})
+            self.assertEqual(manager.start_kwargs["quality"], "native")
+            with self.assertRaises(RuntimeError):
+                sidecar.handle_mirror_start({"deviceKey": "android:serial", "quality": "4k"})
+        self.assertEqual(manager.start_kwargs["quality"], "native")
+
+    def test_start_passes_provider_adb_path(self):
+        provider = SimpleNamespace(active=SimpleNamespace(adb_path="/opt/android/adb"))
+        manager = FakeMirrorManager()
+        with mock.patch.object(sidecar, "_MIRROR", manager), mock.patch.object(
+            sidecar, "_devices_snapshot", _snapshot
+        ), mock.patch.object(sidecar, "_PROVIDER", provider), mock.patch.object(
+            sidecar.shutil, "which", return_value="/wrong/path/adb"
+        ):
+            sidecar.handle_mirror_start({"deviceKey": "android:serial"})
+        self.assertEqual(manager.start_kwargs["adb_path"], "/opt/android/adb")
+
+    # ---------- adb 路径解析 ----------
+
+    def test_resolve_adb_prefers_provider_then_env_then_path(self):
+        provider = SimpleNamespace(active=SimpleNamespace(adb_path="/provider/adb"))
+        with mock.patch.object(sidecar, "_PROVIDER", provider):
+            self.assertEqual(sidecar._resolve_adb_path(), "/provider/adb")
+        with mock.patch.object(sidecar, "_PROVIDER", None), mock.patch.dict(
+            os.environ, {"PHONE_MEDIA_ADB": "/env/adb"}, clear=False
+        ):
+            self.assertEqual(sidecar._resolve_adb_path(), "/env/adb")
+        with mock.patch.object(sidecar, "_PROVIDER", None), mock.patch.dict(
+            os.environ, {}, clear=True
+        ), mock.patch.object(sidecar.shutil, "which", return_value="/path/adb"):
+            self.assertEqual(sidecar._resolve_adb_path(), "/path/adb")
+
+    def test_resolve_adb_accepts_pathlike_provider_value(self):
+        # 回归：Provider 的 adb_path 实际是 pathlib.Path；若只接受 str，
+        # 即使 PATH 里是另一个 adb，也会静默回退到 PATH。
+        provider = SimpleNamespace(active=SimpleNamespace(adb_path=Path("/provider/bin/adb")))
+        with mock.patch.object(sidecar, "_PROVIDER", provider), mock.patch.object(
+            sidecar.shutil, "which", return_value="/path/bin/adb"
+        ):
+            self.assertEqual(sidecar._resolve_adb_path(), "/provider/bin/adb")
+
+    def test_provider_adb_path_used_by_input_controller(self):
+        provider = SimpleNamespace(active=SimpleNamespace(adb_path="/provider/adb"))
+        manager = FakeMirrorManager(_active_status())
+        with mock.patch.object(sidecar, "_MIRROR", manager), mock.patch.object(
+            sidecar, "_devices_snapshot", _snapshot
+        ), mock.patch.object(sidecar, "_PROVIDER", provider), mock.patch.object(
+            sidecar, "AndroidInputController", FakeController
+        ), mock.patch.object(sidecar.shutil, "which", return_value="/wrong/path/adb"):
+            self._send(_payload({"type": "key", "key": "home"}))
+            controller = self._wait_for_sends(1)
+        self.assertEqual(controller.adb_path, "/provider/adb")
+
+    # ---------- payload 校验 ----------
+
+    def test_input_requires_event_device_session_and_seq(self):
+        manager = FakeMirrorManager(_active_status())
+        wrong_params = [
+            {"deviceKey": "android:serial", "sessionId": "session-1", "seq": 1},
+            {"event": "tap", "deviceKey": "android:serial", "sessionId": "session-1", "seq": 1},
+            {"event": {}, "deviceKey": "", "sessionId": "session-1", "seq": 1},
+            {"event": {}, "deviceKey": "android:serial", "sessionId": "", "seq": 1},
+            {"event": {}, "deviceKey": "android:serial", "sessionId": "session-1", "seq": 0},
+            {"event": {}, "deviceKey": "android:serial", "sessionId": "session-1", "seq": True},
+            {"event": {}, "deviceKey": "android:serial", "sessionId": "session-1", "seq": "1"},
+        ]
+        with self._context(manager):
+            for params in wrong_params:
+                with self.subTest(params=params), self.assertRaises(RuntimeError):
+                    self._send(params)
+        self.assertEqual(FakeController.instances, [])
+
+    def test_wrong_session_or_device_is_rejected_before_controller(self):
+        manager = FakeMirrorManager(_active_status())
+        with self._context(manager):
+            with self.assertRaises(RuntimeError) as raised:
+                self._send(_payload({"type": "tap"}, session="other-session"))
+            self.assertEqual(str(raised.exception), "投屏会话已变化，请重新操作。")
+            with self.assertRaises(RuntimeError) as raised:
+                self._send(_payload({"type": "tap"}, key="android:other"))
+            self.assertEqual(str(raised.exception), "投屏会话已变化，请重新操作。")
+        self.assertEqual(FakeController.instances, [])
+
+    def test_inactive_session_is_rejected(self):
+        manager = FakeMirrorManager({"active": False})
+        with self._context(manager):
+            with self.assertRaises(RuntimeError) as raised:
+                self._send(_payload({"type": "tap"}))
+        self.assertEqual(str(raised.exception), "投屏尚未启动。")
+
+    def test_iphone_is_rejected(self):
+        manager = FakeMirrorManager(_active_status(key="iphone:udid", kind="iphone"))
+        with self._context(manager):
+            with self.assertRaises(RuntimeError) as raised:
+                self._send(_payload({"type": "key", "key": "home"}, key="iphone:udid"))
+        self.assertIn("iPhone", str(raised.exception))
+        self.assertEqual(FakeController.instances, [])
+
+    def test_missing_adb_is_reported(self):
+        manager = FakeMirrorManager(_active_status())
+        with self._context(manager, adb_path=None):
+            with self.assertRaises(RuntimeError) as raised:
+                self._send(_payload({"type": "key", "key": "home"}))
+        self.assertIn("adb", str(raised.exception))
+
+    # ---------- 队列/序号 ----------
+
+    def test_android_input_reuses_controller_and_closes_on_stop(self):
+        manager = FakeMirrorManager(_active_status())
+        event = {"type": "key", "key": "home"}
+        with self._context(manager):
+            self.assertEqual(self._send(_payload(event, 1)), {"ok": True})
+            self.assertEqual(self._send(_payload(event, 2)), {"ok": True})
+            controller = self._wait_for_sends(2)
+            self.assertEqual(len(FakeController.instances), 1)
+            sidecar.handle_mirror_stop({})
+            self.assertTrue(controller.closed)
+        self.assertEqual(manager.stopped, 1)
+        self.assertEqual(controller.sent, [event, event])
+
+    def test_old_seq_is_dropped_without_sending(self):
+        manager = FakeMirrorManager(_active_status())
+        event = {"type": "key", "key": "home"}
+        with self._context(manager):
+            self._send(_payload(event, 2))
+            controller = self._wait_for_sends(1)
+            self.assertEqual(self._send(_payload(event, 1)), {})
+            self.assertEqual(self._send(_payload(event, 2)), {})
+            time.sleep(0.1)
+            self.assertEqual(controller.sent, [event])
+
+    def test_new_session_resets_seq_after_restart(self):
+        manager = FakeMirrorManager(_active_status("session-1"))
+        with self._context(manager):
+            self._send(_payload({"type": "key", "key": "home"}, 5, "session-1"))
+            controller = self._wait_for_sends(1)
+            # 真实 start 会先 invalidate：代次递增、session 置空、队列清空。
+            sidecar._invalidate_mirror_input_queue()
+            manager.set_status(_active_status("session-2"))
+            self._send(_payload({"type": "key", "key": "back"}, 1, "session-2"))
+            # 新会话不复用旧代次的控制器。
+            self.assertTrue(
+                _wait_until(
+                    lambda: len(FakeController.instances) == 2
+                    and FakeController.instances[1].sent == [{"type": "key", "key": "back"}]
+                )
+            )
+            self.assertTrue(controller.closed)
+        self.assertEqual([item["key"] for item in controller.sent], ["home"])
+        self.assertEqual([item["key"] for item in FakeController.instances[1].sent], ["back"])
+
+    def test_stale_request_cannot_install_old_controller_after_new_session(self):
+        manager = FakeMirrorManager(_active_status("session-1"))
+        paused = threading.Event()
+        release = threading.Event()
+
+        class PausingController(FakeController):
+            def __init__(self, adb_path, identifier):
+                super().__init__(adb_path, identifier)
+                if not paused.is_set():
+                    paused.set()
+                    release.wait(5.0)
+
+        stale_errors = []
+
+        def send_stale():
+            try:
+                self._send(_payload({"type": "key", "key": "home"}, 1, "session-1"))
+            except Exception as exc:  # noqa: BLE001 - 测试记录旧请求的拒绝原因
+                stale_errors.append(exc)
+
+        with mock.patch.multiple(
+            sidecar,
+            _MIRROR=manager,
+            _devices_snapshot=_snapshot,
+            _resolve_adb_path=lambda: "/usr/bin/adb",
+            AndroidInputController=PausingController,
+        ):
+            stale = threading.Thread(target=send_stale, daemon=True)
+            stale.start()
+            self.assertTrue(paused.wait(3.0))
+            # 旧请求停在创建控制器期间切到 session-2；新会话正常入队。
+            manager.set_status(_active_status("session-2"))
+            sidecar._invalidate_mirror_input_queue()
+            self.assertEqual(
+                self._send(_payload({"type": "key", "key": "back"}, 1, "session-2")),
+                {"ok": True},
+            )
+            self.assertTrue(
+                _wait_until(
+                    lambda: len(FakeController.instances) == 2
+                    and FakeController.instances[1].sent == [{"type": "key", "key": "back"}]
+                )
+            )
+            release.set()
+            stale.join(3.0)
+        self.assertFalse(stale.is_alive())
+        self.assertEqual([str(item) for item in stale_errors], ["投屏会话已变化，请重新操作。"])
+        old_controller, new_controller = FakeController.instances
+        self.assertTrue(old_controller.closed)
+        self.assertEqual(old_controller.sent, [])
+        self.assertFalse(new_controller.closed)
+        self.assertEqual(new_controller.identifier, "SERIAL")
+        self.assertEqual([item["key"] for item in new_controller.sent], ["back"])
+
+    def test_final_owner_check_rejects_other_session_without_draining_queue(self):
+        manager = FakeMirrorManager(_active_status("session-1"))
+        fake_queue = RecordingQueue()
+        parked = threading.Event()
+        release = threading.Event()
+        pausing_lock = PausingLock(
+            sidecar._MIRROR_INPUT_LOCK,
+            thread_name="stale-final-owner",
+            block_at=3,
+            parked=parked,
+            release=release,
+        )
+        errors = []
+
+        def send_stale():
+            try:
+                self._send(_payload({"type": "key", "key": "home"}, 1, "session-1"))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with self._context(manager), mock.patch.object(
+            sidecar, "_MIRROR_INPUT_LOCK", pausing_lock
+        ), mock.patch.object(sidecar, "_MIRROR_INPUT_QUEUE", fake_queue):
+            stale = threading.Thread(target=send_stale, name="stale-final-owner", daemon=True)
+            stale.start()
+            self.assertTrue(parked.wait(3.0))
+            # 代次未变但队列已经归属 session-2；新会话有一条待发输入。
+            sidecar._MIRROR_INPUT_SESSION_ID = "session-2"
+            fake_queue.put_nowait({
+                "event": {"type": "key", "key": "back"},
+                "device_key": "android:serial",
+                "session_id": "session-2",
+                "seq": 1,
+                "generation": sidecar._MIRROR_INPUT_GENERATION,
+            })
+            release.set()
+            stale.join(3.0)
+        self.assertFalse(stale.is_alive())
+        self.assertEqual([str(item) for item in errors], ["投屏会话已变化，请重新操作。"])
+        self.assertEqual([item["event"]["key"] for item in fake_queue.items], ["back"])
+        self.assertTrue(all(not controller.sent for controller in FakeController.instances))
+
+    def test_final_generation_check_rejects_stale_request(self):
+        manager = FakeMirrorManager(_active_status("session-1"))
+        fake_queue = RecordingQueue()
+        parked = threading.Event()
+        release = threading.Event()
+        pausing_lock = PausingLock(
+            sidecar._MIRROR_INPUT_LOCK,
+            thread_name="stale-final-generation",
+            block_at=3,
+            parked=parked,
+            release=release,
+        )
+        errors = []
+
+        def send_stale():
+            try:
+                self._send(_payload({"type": "key", "key": "home"}, 1, "session-1"))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with self._context(manager), mock.patch.object(
+            sidecar, "_MIRROR_INPUT_LOCK", pausing_lock
+        ), mock.patch.object(sidecar, "_MIRROR_INPUT_QUEUE", fake_queue):
+            stale = threading.Thread(
+                target=send_stale, name="stale-final-generation", daemon=True
+            )
+            stale.start()
+            self.assertTrue(parked.wait(3.0))
+            # start 已递增代次，但新会话尚未写下第一个 session；队列里已有一条
+            # 属于新代次的待发输入，旧请求被拒绝时绝不能顺带清空它。
+            sidecar._MIRROR_INPUT_GENERATION += 1
+            sidecar._MIRROR_INPUT_SESSION_ID = None
+            fake_queue.put_nowait({
+                "event": {"type": "key", "key": "back"},
+                "device_key": "android:serial",
+                "session_id": "session-2",
+                "seq": 1,
+                "generation": sidecar._MIRROR_INPUT_GENERATION,
+            })
+            release.set()
+            stale.join(3.0)
+        self.assertFalse(stale.is_alive())
+        self.assertEqual([str(item) for item in errors], ["投屏会话已变化，请重新操作。"])
+        self.assertEqual([item["event"]["key"] for item in fake_queue.items], ["back"])
+        self.assertTrue(all(not controller.sent for controller in FakeController.instances))
+
+    def test_queue_full_and_stop_clears_pending_inputs(self):
+        manager = FakeMirrorManager(_active_status())
+        with self._context(manager):
+            self._send(_payload({"type": "key", "key": "home"}, 1))
+            controller = self._wait_for_sends(1)
+            controller.block = True
+            # 第一个输入已被 worker 取走并阻塞；再填满 8 条。
+            for seq in range(2, 10):
+                self._send(_payload({"type": "tap", "x": 0.5, "y": 0.5}, seq))
+            with self.assertRaises(RuntimeError) as raised:
+                self._send(_payload({"type": "tap", "x": 0.6, "y": 0.6}, 10))
+            self.assertEqual(str(raised.exception), "投屏输入过于频繁，请稍候。")
+            sidecar.handle_mirror_stop({})
+            self.assertTrue(controller.closed)
+            self.assertEqual(manager.stopped, 1)
+            self.assertTrue(sidecar._MIRROR_INPUT_QUEUE.empty())
+            controller.release.set()
+            self.assertTrue(controller.send_finished.wait(2.0))
+            time.sleep(0.1)
+        self.assertEqual(controller.sent, [{"type": "key", "key": "home"}])
+
+    def test_scroll_is_dropped_silently_when_queue_is_full(self):
+        manager = FakeMirrorManager(_active_status())
+        with self._context(manager):
+            self._send(_payload({"type": "key", "key": "home"}, 1))
+            controller = self._wait_for_sends(1)
+            controller.block = True
+            seq = 2
+            while True:
+                try:
+                    self._send(_payload({"type": "tap", "x": 0.5, "y": 0.5}, seq))
+                except RuntimeError:
+                    break
+                seq += 1
+            dropped = self._send(
+                _payload({"type": "scroll", "deltaX": 0, "deltaY": 0.5}, seq)
+            )
+            self.assertEqual(dropped, {"ok": True, "dropped": True})
+            # 被丢弃的滚动不占队列；worker 在并发送走旧事件，队列始终有界。
+            self.assertLessEqual(sidecar._MIRROR_INPUT_QUEUE.qsize(), 8)
+            sidecar.handle_mirror_stop({})
+            controller.release.set()
+            self.assertTrue(controller.send_finished.wait(2.0))
+            time.sleep(0.1)
+        self.assertEqual(controller.sent, [{"type": "key", "key": "home"}])
+
+    def test_rotate_input_schedules_capture_restart(self):
+        manager = FakeMirrorManager(_active_status())
+        with self._context(manager), mock.patch.object(
+            sidecar, "_schedule_mirror_capture_restart"
+        ) as schedule:
+            self._send(_payload({"type": "rotate"}, 1))
+            self.assertTrue(_wait_until(lambda: schedule.call_count == 1))
+            args = schedule.call_args.args
+            self.assertEqual(args[0], "session-1")
+            self.assertGreaterEqual(args[1], 1)
+            self.assertEqual(args[2], "android:serial")
+            self._send(_payload({"type": "key", "key": "home"}, 2))
+            self._wait_for_sends(2)
+            self.assertEqual(schedule.call_count, 1)
+
+    def test_scheduled_restart_delegates_to_manager(self):
+        manager = FakeMirrorManager(_active_status("session-1"))
+        generation = sidecar._MIRROR_INPUT_GENERATION
+        sidecar._MIRROR_INPUT_SESSION_ID = "session-1"
+
+        class ImmediateThread:
+            def __init__(self, target, **kwargs):
+                self._target = target
+
+            def start(self):
+                self._target()
+
+        with mock.patch.object(sidecar, "_MIRROR", manager), mock.patch.object(
+            sidecar.time, "sleep", return_value=None
+        ), mock.patch.object(sidecar.threading, "Thread", ImmediateThread):
+            sidecar._schedule_mirror_capture_restart(
+                "session-1", generation, "android:serial"
+            )
+        self.assertEqual(manager.restarted, 1)
+        self.assertEqual(manager.restart_expected_session_id, "session-1")
+
+    def test_scheduled_restart_skips_changed_generation(self):
+        manager = FakeMirrorManager(_active_status("session-1"))
+        generation = sidecar._MIRROR_INPUT_GENERATION
+        sidecar._MIRROR_INPUT_SESSION_ID = "session-1"
+        # 模拟 A 旋转后 stop/start：代次变化，旧回调即使拿到同一 sessionId 也不行。
+        sidecar._invalidate_mirror_input_queue()
+        sidecar._MIRROR_INPUT_SESSION_ID = "session-1"
+
+        class ImmediateThread:
+            def __init__(self, target, **kwargs):
+                self._target = target
+
+            def start(self):
+                self._target()
+
+        with mock.patch.object(sidecar, "_MIRROR", manager), mock.patch.object(
+            sidecar.time, "sleep", return_value=None
+        ), mock.patch.object(sidecar.threading, "Thread", ImmediateThread):
+            sidecar._schedule_mirror_capture_restart(
+                "session-1", generation, "android:serial"
+            )
+        self.assertEqual(manager.restarted, 0)
+
+    def test_scheduled_restart_skips_stale_session(self):
+        manager = FakeMirrorManager(_active_status("session-2"))
+        generation = sidecar._MIRROR_INPUT_GENERATION
+        sidecar._MIRROR_INPUT_SESSION_ID = "session-2"
+
+        class ImmediateThread:
+            def __init__(self, target, **kwargs):
+                self._target = target
+
+            def start(self):
+                self._target()
+
+        with mock.patch.object(sidecar, "_MIRROR", manager), mock.patch.object(
+            sidecar.time, "sleep", return_value=None
+        ), mock.patch.object(sidecar.threading, "Thread", ImmediateThread):
+            sidecar._schedule_mirror_capture_restart(
+                "session-1", generation, "android:serial"
+            )
+        self.assertEqual(manager.restarted, 0)
+
+    def test_failed_send_emits_input_error_event(self):
+        manager = FakeMirrorManager(_active_status("session-1"))
+
+        class FailingController(FakeController):
+            def send(self, event):
+                super().send(event)
+                raise sidecar.MirrorControlError("设备输入执行失败，请重新连接后重试。")
+
+        with mock.patch.object(sidecar, "_MIRROR", manager), mock.patch.object(
+            sidecar, "_devices_snapshot", _snapshot
+        ), mock.patch.object(sidecar, "_resolve_adb_path", lambda: "/usr/bin/adb"), mock.patch.object(
+            sidecar, "AndroidInputController", FailingController
+        ), mock.patch.object(sidecar, "_write_frame") as write_frame:
+            self._send(_payload({"type": "key", "key": "home"}, 1))
+            self.assertTrue(
+                _wait_until(
+                    lambda: any(
+                        call.args[0].get("event") == sidecar.MIRROR_INPUT_ERROR_EVENT
+                        for call in write_frame.call_args_list
+                    )
+                )
+            )
+        frames = [
+            call.args[0]
+            for call in write_frame.call_args_list
+            if call.args[0].get("event") == sidecar.MIRROR_INPUT_ERROR_EVENT
+        ]
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(
+            frames[0]["data"],
+            {
+                "deviceKey": "android:serial",
+                "sessionId": "session-1",
+                "seq": 1,
+                "message": "设备输入执行失败，请重新连接后重试。",
+            },
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

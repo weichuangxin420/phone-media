@@ -1,0 +1,93 @@
+/** 自动化脚本控制台窗口根组件：单页 ?panel=automation 分流后挂载。 */
+import { useEffect } from "react";
+import { automationSuffixes } from "./bridge";
+import { useAutomationSession } from "./hooks/useAutomationSession";
+import { ConsoleHeader } from "./components/ConsoleHeader";
+import { ConsoleHero } from "./components/ConsoleHero";
+import { ScriptPanel } from "./components/ScriptPanel";
+import { LogPanel } from "./components/LogPanel";
+import { ConsoleFooter } from "./components/ConsoleFooter";
+import { ConfirmCloseDialog } from "./components/ConfirmCloseDialog";
+
+export function AutomationConsoleWindow() {
+  const session = useAutomationSession();
+  const { closeRequested, cancelClose, requestClose, runScript, confirmClose } = session;
+
+  useEffect(() => {
+    document.title = "自动化脚本 · Phone Media";
+    document.body.dataset.panel = "automation";
+    return () => {
+      document.body.dataset.panel = "";
+    };
+  }, []);
+
+  /* macOS hiddenInset 顶栏拖拽与红绿灯留白依赖 data-platform。 */
+  useEffect(() => {
+    const platform = session.environment?.platform;
+    if (platform !== undefined && platform.length > 0) {
+      document.body.dataset.platform = platform;
+    }
+  }, [session.environment]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (closeRequested) {
+          cancelClose();
+        } else {
+          requestClose();
+        }
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+        if (closeRequested) return;
+        event.preventDefault();
+        void runScript();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [closeRequested, cancelClose, requestClose, runScript]);
+
+  const running = session.state?.status === "running" || session.state?.status === "stopping";
+  const suffixes = automationSuffixes(session.environment);
+
+  return (
+    <div className="console-shell">
+      <ConsoleHeader state={session.state} available={session.available} />
+      <main className="console-body">
+        <ConsoleHero state={session.state} environment={session.environment} loading={session.loading} />
+        <ScriptPanel
+          scriptPath={session.scriptPath}
+          state={session.state}
+          busy={session.busy}
+          available={session.available}
+          suffixes={suffixes}
+          error={session.error}
+          onChoose={() => {
+            void session.chooseScript();
+          }}
+          onRun={() => {
+            void session.runScript();
+          }}
+          onStop={() => {
+            void session.stopScript();
+          }}
+          onDismissError={session.dismissError}
+        />
+        <LogPanel logs={session.logs} running={running} />
+        <ConsoleFooter state={session.state} running={running} />
+      </main>
+      <ConfirmCloseDialog
+        open={session.closeRequested}
+        busy={session.closeBusy}
+        error={session.closeError}
+        scriptName={session.scriptName}
+        onCancel={session.cancelClose}
+        onConfirm={() => {
+          void confirmClose();
+        }}
+      />
+    </div>
+  );
+}

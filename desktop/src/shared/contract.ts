@@ -1,0 +1,566 @@
+/**
+ * TS 桌面前端与 Electron 主进程、Python sidecar 之间共享的冻结契约。
+ *
+ * 修改本文件前先同步三处实现：
+ * - Electron 主进程（src/electron/main.ts）
+ * - 预加载桥（src/electron/preload.ts）
+ * - Python sidecar（desktop/python/sidecar.py）
+ */
+
+export const DESKTOP_PROTOCOL_VERSION = 7;
+export const PREVIEW_SCHEME = "media-preview";
+export const PREVIEW_URL_PREFIX = PREVIEW_SCHEME + "://preview/";
+
+/** IPC 通道名：invoke/handle 与主进程 -> 渲染层事件推送共用。 */
+export const IPC = {
+  environment: "pmd:environment",
+  listDevices: "pmd:list-devices",
+  selectDevice: "pmd:select-device",
+  listMedia: "pmd:list-media",
+  loadThumbnail: "pmd:load-thumbnail",
+  openPreview: "pmd:open-preview",
+  releasePreview: "pmd:release-preview",
+  copyImage: "pmd:copy-image",
+  reportReady: "pmd:report-ready",
+  automationOpenConsole: "pmd:automation-open-console",
+  automationSelectScript: "pmd:automation-select-script",
+  automationRun: "pmd:automation-run",
+  automationStop: "pmd:automation-stop",
+  automationGetState: "pmd:automation-state",
+  automationCloseConsole: "pmd:automation-close-console",
+  /** 主进程 -> 渲染层的事件推送通道（ipcRenderer.on，不是 invoke）。 */
+  automationEvent: "pmd:automation-event",
+  /** 传输文字：获取当前手机绑定的文案（GET，主进程负责写剪贴板）。 */
+  textTransferGet: "pmd:text-transfer-get",
+  /** 传输文字：把输入框文案发送到当前手机（POST）。 */
+  textTransferSend: "pmd:text-transfer-send",
+  /** 复制视频：主进程把完整原文件写入系统文件剪贴板（体积受限，不读入内存）。 */
+  copyVideo: "pmd:copy-video",
+  /** 复制 Android 当前屏幕：sidecar 真实 adb 截图，主进程写图片剪贴板。 */
+  captureScreen: "pmd:capture-screen",
+  /** 把本地 .apk 安装到当前选中的 Android 设备（非阻塞，结果通过 apkEvent 推送）。 */
+  installApk: "pmd:install-apk",
+  /** 取消正在进行的 APK 安装。 */
+  cancelApkInstall: "pmd:cancel-apk-install",
+  /** 主进程 -> 渲染层的 APK 安装事件（ipcRenderer.on，不是 invoke）。 */
+  apkEvent: "pmd:apk-event",
+  /** 投屏：打开/聚焦独立的投屏窗口。 */
+  mirrorOpenWindow: "pmd:mirror-open-window",
+  /** 投屏：开始当前真实设备的 USB 有线投屏。 */
+  mirrorStart: "pmd:mirror-start",
+  /** 投屏：停止当前投屏会话。 */
+  mirrorStop: "pmd:mirror-stop",
+  /** 投屏：读取当前投屏会话状态。 */
+  mirrorStatus: "pmd:mirror-status",
+  mirrorControlStart: "pmd:mirror-control-start",
+  mirrorControlStop: "pmd:mirror-control-stop",
+  /** 投屏：关闭投屏窗口（渲染层不能直接关窗口）。 */
+  mirrorCloseWindow: "pmd:mirror-close-window",
+  /** 投屏：向当前会话注入输入，能力由设备及控制连接状态决定。 */
+  mirrorInput: "pmd:mirror-input",
+  /** 主进程 -> 投屏窗口：一次已经受理的输入在设备侧执行失败（事件推送）。 */
+  mirrorInputError: "pmd:mirror-input-error",
+  /** 投屏：设置投屏窗口是否置顶，返回窗口最新状态。 */
+  mirrorSetAlwaysOnTop: "pmd:mirror-set-always-on-top",
+  /** 投屏：设置投屏窗口是否全屏，返回窗口最新状态。 */
+  mirrorSetFullscreen: "pmd:mirror-set-fullscreen",
+  /** 投屏：读取投屏窗口的置顶/全屏状态。 */
+  mirrorWindowState: "pmd:mirror-window-state",
+} as const;
+
+/** sidecar JSON Lines 协议的方法名。 */
+export const SIDECAR_METHODS = {
+  ping: "ping",
+  devicesRefresh: "devices.refresh",
+  devicesSelect: "devices.select",
+  mediaList: "media.list",
+  mediaThumbnail: "media.thumbnail",
+  mediaPreview: "media.preview",
+  mediaReleasePreview: "media.release-preview",
+  /** 取视频原文件路径（带预览令牌）；体积超限时 sidecar 在下载前拒绝。 */
+  mediaCopySource: "media.copy-source",
+  /** Android 当前屏幕截图：返回有界 PNG 临时文件 + 预览令牌。 */
+  deviceCaptureScreen: "device.capture-screen",
+  /** 非阻塞 APK 安装：立即返回 started，结果通过 apk.event 推送。 */
+  apkInstall: "apk.install",
+  /** 取消正在进行的 APK 安装；空闲时返回 cancelled=false。 */
+  apkCancel: "apk.cancel",
+  automationRun: "automation.run",
+  automationStop: "automation.stop",
+  /** 投屏：只启动画面采集与本地 MJPEG 服务，不注入控制。 */
+  mirrorStart: "mirror.start",
+  mirrorStop: "mirror.stop",
+  mirrorStatus: "mirror.status",
+  mirrorControlStart: "mirror.control.start",
+  mirrorControlStop: "mirror.control.stop",
+  /** 投屏：Android 经 ADB；iPhone 需显式连接蓝牙 HID。 */
+  mirrorInput: "mirror.input",
+  shutdown: "shutdown",
+} as const;
+
+/** sidecar 主动推送的事件名（JSON Lines 帧不含 id，使用 {"event": ..., "data": ...}）。 */
+export const SIDECAR_EVENTS = {
+  automationLog: "automation.log",
+  automationState: "automation.state",
+  automationError: "automation.error",
+  /** APK 安装状态：installing / succeeded / failed；事件不含设备 ID 与 APK 路径。 */
+  apkEvent: "apk.event",
+  /** 投屏输入入队成功但设备侧执行失败；带 deviceKey/sessionId/seq 供窗口过滤。 */
+  mirrorInputError: "mirror.input-error",
+} as const;
+
+export type DeviceKind = "iphone" | "android" | "harmony" | "wpd" | "unsupported";
+
+/** 与 Python app.ConnectedDevice 对应的可展示设备信息。 */
+export interface DeviceInfo {
+  key: string;
+  kind: DeviceKind;
+  identifier: string;
+  name: string;
+  detail: string;
+}
+
+export interface DevicesSnapshot {
+  devices: DeviceInfo[];
+  activeKey: string | null;
+}
+
+export type MediaKind = "image" | "video" | "other";
+
+/** 与 Python app.MediaItem 对应的媒体摘要，不包含任何文件内容。 */
+export interface MediaItemInfo {
+  id: string;
+  filename: string;
+  kind: MediaKind;
+  /** ISO 8601 本地时间，例如 2026-10-23T11:52:34。 */
+  createdAt: string;
+  /** 字节数；未知时为 0。 */
+  size: number;
+  width: number | null;
+  height: number | null;
+  /** 视频时长（秒），图片为 null。 */
+  duration: number | null;
+}
+
+export interface MediaSnapshot {
+  deviceKey: string | null;
+  items: MediaItemInfo[];
+  /** 主进程收到快照时的 unix 毫秒时间戳。 */
+  refreshedAt: number;
+}
+
+export interface ThumbnailRequest {
+  id: string;
+  width: number;
+  height: number;
+}
+
+export interface ThumbnailPayload {
+  mime: string;
+  base64: string;
+  width: number;
+  height: number;
+}
+
+/** 渲染层可见的预览句柄：只暴露自定义协议 URL，不暴露本地文件路径。 */
+export interface PreviewPayload {
+  url: string;
+  token: string;
+  kind: MediaKind;
+  filename: string;
+  width: number | null;
+  height: number | null;
+}
+
+export interface EnvironmentInfo {
+  appVersion: string;
+  electronVersion: string;
+  platform: string;
+  arch: string;
+  python: string;
+  sidecarProtocol: number;
+  /** 当前宿主平台允许执行的自动化脚本后缀（含点）。 */
+  automationSuffixes: string[];
+}
+
+export interface CopyResult {
+  ok: boolean;
+}
+
+/**
+ * 传输文字 HTTP 接口（与 app.py 的 DEVICE_MESSAGE_API_BASE_URL 保持一致）。
+ * 当前为明文 HTTP，后端迁移 HTTPS 前不得宣称传输加密。
+ */
+export const DEVICE_TEXT_API_BASE_URL = "http://hanshousang-charles_goods_data.test.net/msg";
+export const DEVICE_TEXT_TIMEOUT_MS = 15_000;
+/** 单次发送文字（UTF-8 字节数）上限。 */
+export const DEVICE_TEXT_MAX_MESSAGE_BYTES = 64 * 1024;
+/** 后端响应字节上限，超出直接拒绝，不无界读入内存。 */
+export const DEVICE_TEXT_MAX_RESPONSE_BYTES = 256 * 1024;
+
+/** 传输文字请求：deviceKey 固定发起请求时的设备，响应带回同一 key 供渲染层丢弃过期结果。 */
+export interface DeviceTextRequest {
+  deviceKey: string;
+}
+
+export interface DeviceTextResult {
+  deviceKey: string;
+  text: string;
+  /** 成功获取后主进程是否已把文案写入系统剪贴板；失败时文案仍会在 text 中返回。 */
+  clipboardCopied: boolean;
+}
+
+export interface DeviceTextSendRequest {
+  deviceKey: string;
+  message: string;
+  /** 发送接口的响应内容不展示（与 Tk 版一致），只回传绑定的设备 key。 */
+}
+
+export interface DeviceTextSendResult {
+  deviceKey: string;
+}
+
+/** 视频复制上限：与 app.py 的 MAX_CLIPBOARD_VIDEO_SIZE 一致。 */
+export const MAX_CLIPBOARD_VIDEO_BYTES = 150 * 1024 * 1024;
+/** Android 截图 PNG 上限；超出由 sidecar / 主进程双重拒绝。 */
+export const MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024;
+
+/** 复制视频请求：deviceKey 固定发起请求时的设备，itemId 来自当前媒体列表。 */
+export interface VideoCopyRequest {
+  deviceKey: string;
+  itemId: string;
+}
+
+/** 复制 Android 当前屏幕请求。 */
+export interface CaptureScreenRequest {
+  deviceKey: string;
+}
+
+/** 安装 APK 请求：path 是渲染层通过 preload 的 webUtils 取得的本地绝对路径。 */
+export interface ApkInstallRequest {
+  deviceKey: string;
+  path: string;
+}
+
+export interface ApkInstallStartResult {
+  started: boolean;
+}
+
+export interface ApkCancelResult {
+  cancelled: boolean;
+}
+
+export type ApkInstallStatus = "installing" | "succeeded" | "failed";
+
+/** 主进程 -> 渲染层的 APK 安装事件；error 只含中文提示，不含路径或设备 ID/序列号。 */
+export interface ApkInstallEvent {
+  status: ApkInstallStatus;
+  error: string | null;
+}
+
+/** sidecar media.copy-source 的内部结果；path 只允许主进程使用。 */
+export interface SidecarVideoCopySource {
+  token: string;
+  path: string;
+  filename: string;
+  size: number;
+}
+
+/** sidecar device.capture-screen 的内部结果；path 只允许主进程使用。 */
+export interface SidecarScreenCaptureResult {
+  token: string;
+  path: string;
+  width: number;
+  height: number;
+  size: number;
+}
+
+/** 自动化脚本控制台的运行状态。 */
+export type AutomationStatus = "idle" | "running" | "stopping" | "succeeded" | "failed" | "stopped";
+
+/** 自动化脚本可展示的设备快照；不包含设备 ID / 序列号。 */
+export interface AutomationDevice {
+  name: string;
+  kind: DeviceKind;
+  /** 只有 iphone / android 支持执行脚本。 */
+  supported: boolean;
+}
+
+/** 控制台从主进程读取/接收的完整状态。 */
+export interface AutomationState {
+  status: AutomationStatus;
+  /** 运行中固定为本次运行的设备；空闲时为当前选中设备快照。 */
+  device: AutomationDevice | null;
+  /** 用户选择脚本的绝对路径（仅用于本地展示，不写入日志）。 */
+  scriptPath: string | null;
+  /** 脚本文件名（不含目录）。 */
+  scriptName: string | null;
+  exitCode: number | null;
+  /** unix 毫秒时间戳。 */
+  startedAt: number | null;
+  finishedAt: number | null;
+  error: string | null;
+}
+
+/** 开始一次运行：脚本由 native 对话框选择，deviceKey 由渲染层传入当前选中设备。 */
+export interface AutomationRunRequest {
+  scriptPath: string;
+  deviceKey: string;
+}
+
+export type AutomationStream = "stdout" | "stderr" | "system";
+
+/**
+ * 主进程 -> 控制台窗口的事件。日志逐行推送；单行由后端截断为
+ * 最多 AUTOMATION_MAX_LINE_CHARS 个字符再加省略号（即最多 4001 字符）。
+ */
+export type AutomationEvent =
+  | { type: "log"; seq: number; stream: AutomationStream; line: string }
+  | { type: "state"; state: AutomationState }
+  | { type: "close-request" };
+
+/** 自动化脚本单行输出的字符上限；超出时截断为 4000 字符 + 省略号。 */
+export const AUTOMATION_MAX_LINE_CHARS = 4000;
+
+/** 自检模式读取的渲染层状态（由渲染层上报，仅用于本地验证）。 */
+export interface RendererState {
+  ready: boolean;
+  devices: number;
+  activeKey: string | null;
+  items: number;
+  thumbnailsLoaded: number;
+  thumbnailsFailed: number;
+  previewOpen: boolean;
+  lastError: string | null;
+}
+
+
+/** 投屏画质档位：native 保留手机原生分辨率与源帧率；1080p/720p 降采样并锁 30fps。 */
+export type MirrorQuality = "native" | "1080p" | "720p";
+
+export const MIRROR_QUALITY_LABELS: Record<MirrorQuality, string> = {
+  native: "原生画质",
+  "1080p": "1080p",
+  "720p": "720p",
+};
+
+/** 投屏：只接受当前真实选中设备的 key。 */
+export interface MirrorStartRequest {
+  deviceKey: string;
+  /** 省略时按 native 启动，保持旧调用兼容。 */
+  quality?: MirrorQuality;
+}
+
+/** 主进程返回给投屏窗口的本地 MJPEG 会话信息。 */
+export interface MirrorSessionInfo {
+  sessionId: string;
+  /** http://127.0.0.1:<随机端口>/stream/<随机 token>，只在本机可访问。 */
+  url: string;
+  deviceKey: string;
+  deviceName: string;
+  deviceKind: DeviceKind;
+  width: number | null;
+  height: number | null;
+  /** 采集帧率；null 表示未限帧，按源节奏输出。 */
+  fps: number | null;
+  quality: MirrorQuality;
+}
+
+/** 投屏状态；error 为中文，不含设备 ID。 */
+export interface MirrorStatus {
+  active: boolean;
+  sessionId: string | null;
+  deviceKey: string | null;
+  deviceName: string | null;
+  deviceKind: DeviceKind | null;
+  width: number | null;
+  height: number | null;
+  /** 采集到的源帧数。 */
+  frames: number;
+  /** 实际通过 MJPEG 写给客户端的帧数（含节流器重复的最新帧）。 */
+  sentFrames: number;
+  error: string | null;
+  quality: MirrorQuality | null;
+  control?: MirrorControlState;
+}
+
+export interface MirrorControlRequest {
+  deviceKey: string;
+  sessionId: string;
+}
+
+export interface MirrorControlState {
+  supported: boolean;
+  ready: boolean;
+  phase: "idle" | "starting" | "pairing" | "connecting" | "connected" | "error" | "stopped" | "unsupported";
+  transport: "adb" | "bluetooth_hid" | null;
+  message: string;
+  hostName: string;
+  supportedKeys: MirrorKey[];
+}
+
+/** 投屏窗口可注入的 Android 按键。 */
+export type MirrorKey =
+  | "home"
+  | "back"
+  | "recent"
+  | "power"
+  | "volume_up"
+  | "volume_down"
+  | "enter"
+  | "delete"
+  | "wakeup"
+  | "notification"
+  | "quick_settings";
+
+/** 投屏窗口 -> 主进程 -> sidecar 的一次输入。坐标均为相对手机画面的 0..1。 */
+export type MirrorInputEvent =
+  | { type: "touch"; action: "down" | "move" | "up" | "cancel"; x: number; y: number }
+  | { type: "tap"; x: number; y: number }
+  | {
+      type: "long_press";
+      x: number;
+      y: number;
+      /** 按住时长（毫秒），省略时后端用 600ms。 */
+      durationMs?: number;
+    }
+  | {
+      type: "swipe";
+      fromX: number;
+      fromY: number;
+      toX: number;
+      toY: number;
+      /** 手势时长（毫秒），省略时后端用 180ms。 */
+      durationMs?: number;
+    }
+  | { type: "scroll"; deltaX: number; deltaY: number }
+  | { type: "key"; key: MirrorKey }
+  | { type: "text"; text: string }
+  | { type: "rotate" };
+
+/**
+ * 投屏窗口 -> 主进程 -> sidecar 的一次输入请求。
+ *
+ * deviceKey/sessionId 锁定输入所属的投屏会话；seq 在同一会话内从 1 开始单调递增。
+ * 主进程校验形状后原样转发，避免旧窗口或旧会话的输入落到新会话上。
+ */
+export interface MirrorInputRequest {
+  event: MirrorInputEvent;
+  deviceKey: string;
+  sessionId: string;
+  seq: number;
+}
+
+/** 一次已受理的投屏输入在设备侧执行失败；message 为中文安全提示。 */
+export interface MirrorInputErrorEvent {
+  deviceKey: string;
+  sessionId: string;
+  seq: number;
+  message: string;
+}
+
+/** 投屏窗口的置顶/全屏状态。 */
+export interface MirrorWindowState {
+  alwaysOnTop: boolean;
+  fullscreen: boolean;
+}
+
+/** preload 暴露给渲染层的 window.desktop 接口。 */
+export interface DesktopBridge {
+  environment(): Promise<EnvironmentInfo>;
+  listDevices(): Promise<DevicesSnapshot>;
+  selectDevice(deviceKey: string): Promise<DevicesSnapshot>;
+  listMedia(): Promise<MediaSnapshot>;
+  loadThumbnail(request: ThumbnailRequest): Promise<ThumbnailPayload>;
+  openPreview(itemId: string): Promise<PreviewPayload>;
+  releasePreview(token: string): Promise<void>;
+  copyImage(token: string): Promise<CopyResult>;
+  reportReady(): Promise<void>;
+  /** 打开（或聚焦）自动化脚本控制台窗口。 */
+  openAutomationConsole(): Promise<void>;
+  /** 打开 native 文件选择框，按宿主平台过滤脚本后缀；取消返回 null。 */
+  chooseAutomationScript(): Promise<string | null>;
+  /** 读取当前自动化状态（控制台挂载时使用）。 */
+  getAutomationState(): Promise<AutomationState>;
+  /** 开始对当前选中设备运行脚本；失败时 reject 中文错误。 */
+  startAutomation(request: AutomationRunRequest): Promise<AutomationState>;
+  /** 请求停止正在运行的脚本；立即返回 stopping 状态，最终状态通过事件推送。 */
+  stopAutomation(): Promise<AutomationState>;
+  /** 关闭控制台窗口；force=true 表示用户已确认停止并关闭。 */
+  closeAutomationConsole(force: boolean): Promise<void>;
+  /** 订阅自动化事件（日志 / 状态 / 关闭确认）；返回退订函数。 */
+  onAutomationEvent(listener: (event: AutomationEvent) => void): () => void;
+  /** 获取当前手机绑定的文案；成功后主进程已把完整文案写入系统剪贴板。 */
+  getText(request: DeviceTextRequest): Promise<DeviceTextResult>;
+  /** 把输入框文案发送到当前手机；失败时 reject 中文错误。 */
+  sendText(request: DeviceTextSendRequest): Promise<DeviceTextSendResult>;
+  /** 复制当前单选/预览视频的完整原文件到系统剪贴板；失败时 reject 中文错误。 */
+  copyVideo(request: VideoCopyRequest): Promise<CopyResult>;
+  /** 复制当前 Android 屏幕截图到系统剪贴板；失败时 reject 中文错误。 */
+  captureScreen(request: CaptureScreenRequest): Promise<CopyResult>;
+  /** 把本地 .apk 安装到指定 Android 设备；立即返回，结果通过 onApkEvent 推送。 */
+  installApk(request: ApkInstallRequest): Promise<ApkInstallStartResult>;
+  /** 取消正在进行的 APK 安装；空闲时返回 cancelled=false。 */
+  cancelApkInstall(): Promise<ApkCancelResult>;
+  /** 订阅 APK 安装事件；返回退订函数。 */
+  onApkEvent(listener: (event: ApkInstallEvent) => void): () => void;
+  /** 打开（或聚焦）独立投屏窗口。 */
+  openMirrorWindow(): Promise<void>;
+  /** 开始对当前选中设备投屏；失败时 reject 中文错误。 */
+  startMirror(request: MirrorStartRequest): Promise<MirrorSessionInfo>;
+  /** 停止投屏会话；空闲时也安全。 */
+  stopMirror(): Promise<void>;
+  /** 读取投屏状态（帧数、错误、尺寸）。 */
+  getMirrorStatus(): Promise<MirrorStatus>;
+  startMirrorControl(request: MirrorControlRequest): Promise<MirrorControlState>;
+  stopMirrorControl(request: MirrorControlRequest): Promise<MirrorControlState>;
+  /** 关闭投屏窗口。 */
+  closeMirrorWindow(): Promise<void>;
+  /** 向当前投屏会话注入一次输入；未连接控制时 reject 中文错误。 */
+  sendMirrorInput(request: MirrorInputRequest): Promise<void>;
+  /** 订阅投屏输入执行失败事件；返回退订函数。 */
+  onMirrorInputError(listener: (event: MirrorInputErrorEvent) => void): () => void;
+  /** 设置投屏窗口置顶，返回窗口最新状态。 */
+  setMirrorAlwaysOnTop(enabled: boolean): Promise<MirrorWindowState>;
+  /** 设置投屏窗口全屏，返回窗口最新状态。 */
+  setMirrorFullscreen(enabled: boolean): Promise<MirrorWindowState>;
+  /** 读取投屏窗口的置顶/全屏状态。 */
+  getMirrorWindowState(): Promise<MirrorWindowState>;
+  /**
+   * 把拖入的 File 解析为本地绝对路径（preload 内调用 webUtils.getPathForFile）。
+   * 渲染层不能用它读取文件内容，只用于把路径交给主进程安装 APK。
+   */
+  getDroppedFilePath(file: File): string;
+}
+
+/** sidecar 主动推送的事件帧（不带 id）。 */
+export interface SidecarEventFrame {
+  event: string;
+  data: unknown;
+}
+
+/** sidecar media.preview 的内部结果；path 只允许主进程使用。 */
+export interface SidecarPreviewResult {
+  token: string;
+  path: string;
+  mime: string;
+  kind: MediaKind;
+  filename: string;
+  width: number | null;
+  height: number | null;
+}
+
+/** 缩略图尺寸范围，桌面端与 sidecar 双重收敛。 */
+export const THUMBNAIL_MIN_WIDTH = 96;
+export const THUMBNAIL_MIN_HEIGHT = 64;
+export const THUMBNAIL_MAX_WIDTH = 640;
+export const THUMBNAIL_MAX_HEIGHT = 480;
+
+export function clampThumbnailSize(width: number, height: number): { width: number; height: number } {
+  const safeWidth = Number.isFinite(width) ? Math.round(width) : THUMBNAIL_MIN_WIDTH;
+  const safeHeight = Number.isFinite(height) ? Math.round(height) : THUMBNAIL_MIN_HEIGHT;
+  return {
+    width: Math.min(THUMBNAIL_MAX_WIDTH, Math.max(THUMBNAIL_MIN_WIDTH, safeWidth)),
+    height: Math.min(THUMBNAIL_MAX_HEIGHT, Math.max(THUMBNAIL_MIN_HEIGHT, safeHeight)),
+  };
+}

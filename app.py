@@ -50,12 +50,19 @@ except ImportError:
     TkinterDnD = None
 
 from afc_backend import AfcClient, AfcError, connected_device_ids, read_device_name
+from automation_backend import (
+    AutomationDevice,
+    AutomationScriptRunner,
+    ScriptRunResult,
+    supported_script_suffixes,
+    validate_script_path,
+)
 from memory_diagnostics import MemoryDiagnostics
 from wpd_backend import WpdError, WpdHelper, system_channel_status
 
 
-APP_NAME = "手机最近媒体"
-APP_VERSION = "0.6.15"
+APP_NAME = "Phone Media"
+APP_VERSION = "0.7.0"
 _SUBPROCESS_CREATION_FLAGS = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if platform.system() == "Windows"
@@ -89,6 +96,11 @@ DEVICE_MESSAGE_API_BASE_URL = (
 DEVICE_MESSAGE_TIMEOUT_SECONDS = 15
 MAX_DEVICE_MESSAGE_BYTES = 64 * 1024
 MAX_DEVICE_MESSAGE_RESPONSE_BYTES = 256 * 1024
+AUTOMATION_LOG_MAX_LINES = 600
+AUTOMATION_LOG_MAX_CHARS = 256 * 1024
+AUTOMATION_LOG_TRIM_LINES = 100
+AUTOMATION_POLL_INTERVAL_MS = 150
+AUTOMATION_DEVICE_REFRESH_INTERVAL_MS = 2000
 
 def find_media_tool(name: str) -> str | None:
     executable = f"{name}.exe" if platform.system() == "Windows" else name
@@ -418,6 +430,14 @@ class MediaProvider:
     def media_refresh_interval_seconds(self) -> float:
         return DEVICE_POLL_INTERVAL_MS / 1000
 
+    def media_revision(self) -> str | None:
+        """返回当前媒体列表的轻量变更指纹（供桌面端轮询跳过完整查询）。
+
+        默认适配器不提供指纹，返回 None；调用方必须退化为完整列表刷新，
+        不能把 None 当作“列表未变化”。
+        """
+        return None
+
     def supports_screen_capture(self) -> bool:
         return False
 
@@ -432,6 +452,7 @@ class MediaProvider:
         apk_path: Path,
         *,
         device_key: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         raise RuntimeError("当前设备不支持安装 Android APK。")
 
@@ -441,6 +462,17 @@ class MediaProvider:
 
 class MediaSizeLimitError(RuntimeError):
     pass
+
+
+class ApkInstallCancelled(RuntimeError):
+    """APK 安装被调用方取消。"""
+
+    def __init__(self, message: str = "安装已取消。") -> None:
+        super().__init__(message)
+
+
+class HarmonyMediaUnavailable(RuntimeError):
+    """鸿蒙媒体库当前扫描失败，调用方应保留旧列表并提示用户。"""
 
 
 class BoundedDiskCacheMediaProvider(MediaProvider):
@@ -957,16 +989,6 @@ class AfcMediaProvider(BoundedDiskCacheMediaProvider):
         )
         if result.returncode != 0:
             thumbnail_path.unlink(missing_ok=True)
-
-    def thumbnail(self, item: MediaItem, size: tuple[int, int]) -> Image.Image:
-        thumbnail_path = item.thumbnail_path or self._thumbnail_cache_path(item)
-        if thumbnail_path.exists():
-            try:
-                with Image.open(thumbnail_path) as source:
-                    return contain_image(source, size)
-            except Exception:
-                pass
-        return make_fallback_thumbnail(item, size)
 
     def download(self, items: list[MediaItem], destination: Path) -> tuple[int, list[str]]:
         destination.mkdir(parents=True, exist_ok=True)
@@ -1889,6 +1911,61 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
             self.thumbnail_attempted_ids.intersection_update(active_records)
             return items
 
+    # 桌面端每 2–3 秒轮询一次 media.list；完整查询要在设备端启动 `content`
+    # 命令，本身约 1.2 秒。这里只 stat 已缓存媒体所在目录和几个固定根目录
+    # （一次 adb shell，约 0.08 秒）作为变更指纹，调用方在指纹未变时复用上
+    # 次结果，并另设兜底完整刷新间隔，避免漏掉未监控目录里的变化。
+    MEDIA_REVISION_TIMEOUT_SECONDS = 10
+    MEDIA_REVISION_MAX_DIRECTORIES = 32
+
+    def media_revision(self) -> str | None:
+        try:
+            with self.adb_lock:
+                device = self._authorized_device(allow_cached=True)
+                directories = {
+                    PurePosixPath(record.remote_path).parent.as_posix()
+                    for record in self.records.values()
+                }
+                directories.update(
+                    (
+                        "/sdcard",
+                        "/sdcard/DCIM",
+                        "/sdcard/DCIM/Camera",
+                        "/sdcard/DCIM/Screenshots",
+                        "/sdcard/Pictures",
+                        "/sdcard/Pictures/Screenshots",
+                        "/sdcard/Pictures/WeiXin",
+                        "/sdcard/Movies",
+                        "/sdcard/Download",
+                        "/sdcard/Android/media",
+                    )
+                )
+                ordered = sorted(
+                    directory
+                    for directory in directories
+                    if directory.startswith("/") and "\n" not in directory
+                )[: self.MEDIA_REVISION_MAX_DIRECTORIES]
+                if not ordered:
+                    return None
+                script = (
+                    "stat -c '%Y %n' "
+                    + " ".join(shlex.quote(directory) for directory in ordered)
+                    + " 2>/dev/null"
+                )
+                result = self._run_adb(
+                    ["shell", script],
+                    serial=device.serial,
+                    timeout=self.MEDIA_REVISION_TIMEOUT_SECONDS,
+                )
+                fingerprint = result.stdout.strip()
+                if not fingerprint:
+                    return None
+                return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+        except Exception:
+            # 指纹只用于省流量；任何失败都返回 None，让调用方完整刷新，
+            # 不能影响原有列表的正确性。
+            return None
+
     def _record(self, item: MediaItem) -> AndroidMediaRecord:
         record = self.records.get(item.id)
         if record is None:
@@ -1984,8 +2061,11 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
         apk_path: Path,
         *,
         device_key: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         del device_key
+        if cancel_event is not None and cancel_event.is_set():
+            raise ApkInstallCancelled()
         apk_path = apk_path.expanduser().resolve()
         if not apk_path.is_file() or apk_path.suffix.lower() != ".apk":
             raise RuntimeError("请选择有效的 .apk 安装包。")
@@ -2005,27 +2085,42 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
                 if platform.system() == "Windows"
                 else 0
             )
-            try:
-                process = subprocess.Popen(
-                    [
-                        str(self.adb_path),
-                        "-s",
-                        device.serial,
-                        "install",
-                        "-r",
-                        str(apk_path),
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=creation_flags,
-                )
-            except OSError as exc:
-                raise RuntimeError("无法启动 ADB 安装命令。") from exc
+            # 检查取消、启动 ADB、登记进程必须在同一把锁内完成：
+            # 调用方在 Popen 之前置位 cancel_event 时绝不能启动新进程；在
+            # Popen 之后、登记之前置位时，登记后也能立即终止，不会留下孤儿。
+            cancelled_after_register = False
             with self.apk_install_process_lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ApkInstallCancelled()
+                try:
+                    process = subprocess.Popen(
+                        [
+                            str(self.adb_path),
+                            "-s",
+                            device.serial,
+                            "install",
+                            "-r",
+                            str(apk_path),
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=creation_flags,
+                    )
+                except OSError as exc:
+                    raise RuntimeError("无法启动 ADB 安装命令。") from exc
                 self.apk_install_process = process
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled_after_register = True
+            if cancelled_after_register:
+                self._stop_apk_install()
+                raise ApkInstallCancelled()
+            # 取消也可能发生在登记之后、进入 communicate 之前，再检查一次。
+            if cancel_event is not None and cancel_event.is_set():
+                self._stop_apk_install()
+                raise ApkInstallCancelled()
             try:
                 stdout, stderr = process.communicate(timeout=600)
             except subprocess.TimeoutExpired as exc:
@@ -2235,6 +2330,9 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         self.media_root: str | None = None
         self.api_version: int | None = None
         self.device_info_loaded = False
+        # 最近一次整库扫描失败的内部诊断信息；只用于日志/排查，不作为
+        # 是否向调用方报错的依据（失败必须抛 HarmonyMediaUnavailable）。
+        self.last_scan_error: str | None = None
         self.last_device_scan_at = 0.0
         self.cached_devices: list[HarmonyDevice] = []
         self.name = device_name or "HarmonyOS 设备"
@@ -2457,6 +2555,80 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
     def media_refresh_interval_seconds(self) -> float:
         return HARMONY_MEDIA_REFRESH_INTERVAL_SECONDS
 
+    # 桌面端每 2–3 秒轮询一次 media.list；鸿蒙没有 MediaStore 那样可增量的
+    # 查询接口，完整列表必须在手机上 find 整个媒体库（真机实测 4.5–7 秒）。
+    # 这里只 stat 媒体库下的相册目录（一次 hdc shell，真机实测 0.09–0.15 秒）
+    # 作为变更指纹；调用方在指纹未变时复用上次结果，并另有 15 秒兜底全量刷新，
+    # 因此未监控到的变化最多晚一个兜底周期被发现，不会永久漏掉。
+    #
+    # 用 glob 直接列出全部一级子目录，而不是从已缓存记录反推目录：反推只能覆盖
+    # 「当前列表里出现过的相册」，新内容落在其它相册时（哪个相册出现在最近 100
+    # 项里取决于当前构成）指纹不会变，要等兜底周期才刷新。glob 一次 stat 全部
+    # 子目录的成本几乎与 stat 一个目录相同（HDC 往返占主要成本），覆盖更完整。
+    #
+    # 媒体库根目录不能进指纹：真机（ALT-AL10 / HarmonyOS 的 media_fuse 视图）
+    # 上它每次 stat 都返回“当前时间”（2026-10-26 实测 9 次采样里 mtime 每秒 +1
+    # 秒），一旦纳入就会让指纹每次都变、缓存永远不命中，等于白跑一轮全量扫描。
+    # 相册子目录的 mtime 稳定（连续 5 次探测哈希完全一致），其中「截图」「屏幕
+    # 录制」的目录 mtime 等于该目录最新文件 mtime，新增截图/录屏会立即改变指纹。
+    #
+    # 只做一级子目录：`<root>/*/*/` 这类二级 glob 会让手机端 shell 为每个子目录
+    # 反查目录项（真机实测 3.1–5.1 秒，比一级 glob 慢约 30 倍），因此二级相册的
+    # 变化交给 15 秒兜底。glob 没有匹配时 stat 会失败并输出空，按指纹不可用处理。
+    MEDIA_REVISION_TIMEOUT_SECONDS = 10
+    MEDIA_REVISION_MAX_DIRECTORIES = 32
+
+    def media_revision(self) -> str | None:
+        try:
+            with self.hdc_lock:
+                root = (self.media_root or "").rstrip("/")
+                if root and "\n" not in root:
+                    # 一级 glob：形如 /mnt/data/100/media_fuse/Photo/*/，结果按
+                    # 字典序稳定输出，并限制目录数以界定最坏输出大小。
+                    script = (
+                        f"stat -c '%Y %n' {shlex.quote(root)}/*/ 2>/dev/null "
+                        f"| sort | head -n {self.MEDIA_REVISION_MAX_DIRECTORIES}"
+                    )
+                else:
+                    # 媒体库根目录未知（mediatool 回退路径、刚连上设备等）：退回
+                    # 只用已缓存媒体所在的目录，至少让这些相册的增删能被发现。
+                    directories = {
+                        PurePosixPath(record.remote_path).parent.as_posix()
+                        for record in list(self.records.values())
+                        if record.remote_path
+                    }
+                    ordered = sorted(
+                        directory
+                        for directory in directories
+                        if directory.startswith("/")
+                        and "\n" not in directory
+                    )[: self.MEDIA_REVISION_MAX_DIRECTORIES]
+                    # 还没有任何已缓存目录（首次发现设备/刚清空状态）：不探测，
+                    # 直接让调用方完整刷新，本方法不额外发起 hdc 调用。
+                    if not ordered:
+                        return None
+                    script = (
+                        "stat -c '%Y %n' "
+                        + " ".join(
+                            shlex.quote(directory) for directory in ordered
+                        )
+                        + " 2>/dev/null | sort"
+                    )
+                device = self._authorized_device()
+                result = self._run_hdc(
+                    ["shell", script],
+                    identifier=device.identifier,
+                    timeout=self.MEDIA_REVISION_TIMEOUT_SECONDS,
+                )
+                fingerprint = result.stdout.strip()
+                if result.returncode != 0 or not fingerprint:
+                    return None
+                return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+        except Exception:
+            # 指纹只用于省流量；任何失败都返回 None，让调用方完整刷新，
+            # 不能影响原有列表的正确性。
+            return None
+
     @staticmethod
     def _media_kind(filename: str) -> str | None:
         suffix = PurePosixPath(filename).suffix.lower()
@@ -2524,44 +2696,180 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             self.media_root = roots[0]
         return self.media_root
 
-    def _list_direct_media(
+    # 真机实测（鸿蒙 ALT-AL10、3109 个文件）：`find -print0 | xargs -0 stat`
+    # 整库扫描约 6.6 秒，其中约 3.4 秒花在给每个文件单独起 stat 进程上；
+    # `find -printf` 让 find 在遍历时直接输出，同一次扫描降到约 4.5 秒（−32%）。
+    # -printf 是 GNU/busybox 扩展，不是所有设备的 find 都支持，因此两条路径都保留，
+    # 输出格式一致（mtime|size|path），由调用方在快路径失败或没有条目时回退。
+    MEDIA_SCAN_LIMIT = 400
+    # hdc 客户端不会把远端 shell 的退出码传回来（失败也常是 0），所以命令
+    # 必须在 stdout 末尾打印成功标记；缺少标记即视为扫描失败。
+    MEDIA_SCAN_OK = "PMD_SCAN_OK"
+    MEDIA_SCAN_FAIL_PREFIX = "PMD_SCAN_FAIL"
+
+    def _media_scan_command(self, root: str, *, fast: bool) -> str:
+        """构造整库扫描命令，并显式报告 find/xargs/sort 的成功或失败。
+
+        历史上命令以 sort ... | head 结尾，管道最后一段 head 的 0 退出码
+        会掩蔽 find/stat 的权限、IO 或 -printf 不支持等失败，调用方会把
+        失败当成空相册。这里先把结果落到设备临时文件，逐段检查退出码；
+        注意 hdc 客户端并不会把远端 exit 1 传回来（失败也常是 rc=0），
+        因此成功时在 stdout 末尾打印 PMD_SCAN_OK，失败时打印
+        PMD_SCAN_FAIL:<阶段>，调用方必须看到成功标记才接受结果。临时文件
+        在正常和失败路径都会清理。
+        """
+        quoted_root = shlex.quote(root)
+        head = f"head -n {self.MEDIA_SCAN_LIMIT}"
+        if fast:
+            return (
+                "d=/data/local/tmp; [ -w \"$d\" ] || d=/tmp; "
+                f"tmp=$d/pmd_scan_$$.rows; sorted=$tmp.sorted; "
+                f"find {quoted_root} -type f -printf '%T@|%s|%p\\n' "
+                "> \"$tmp\" 2>/dev/null; find_rc=$?; sort_rc=0; head_rc=0; "
+                "if [ \"$find_rc\" -eq 0 ]; then "
+                "sort -t '|' -k1,1nr \"$tmp\" > \"$sorted\" 2>/dev/null; "
+                "sort_rc=$?; "
+                "if [ \"$sort_rc\" -eq 0 ]; then "
+                f"{head} \"$sorted\"; head_rc=$?; "
+                "fi; fi; "
+                "rm -f \"$tmp\" \"$sorted\"; "
+                "if [ \"$find_rc\" -ne 0 ]; then echo PMD_SCAN_FAIL:find; exit 1; fi; "
+                "if [ \"$sort_rc\" -ne 0 ]; then echo PMD_SCAN_FAIL:sort; exit 1; fi; "
+                "if [ \"$head_rc\" -ne 0 ]; then echo PMD_SCAN_FAIL:head; exit 1; fi; "
+                "echo PMD_SCAN_OK"
+            )
+        return (
+            "d=/data/local/tmp; [ -w \"$d\" ] || d=/tmp; "
+            f"tmp=$d/pmd_scan_$$.names; rows=$tmp.rows; sorted=$rows.sorted; "
+            f"find {quoted_root} -type f -print0 > \"$tmp\" 2>/dev/null; find_rc=$?; "
+            "rows_rc=0; xargs_rc=0; sort_rc=0; head_rc=0; "
+            "if [ \"$find_rc\" -eq 0 ]; then "
+            # 先生成空的 $rows：真正空相册时 xargs 会被跳过，后续 sort
+            # 仍需要一个存在的输入文件，否则 sort 会以 rc=2 退出。
+            "printf '' > \"$rows\" 2>/dev/null; rows_rc=$?; "
+            "if [ \"$rows_rc\" -eq 0 ] && [ -s \"$tmp\" ]; then "
+            "xargs -0 stat -c '%Y|%s|%n' < \"$tmp\" > \"$rows\" 2>/dev/null; "
+            "xargs_rc=$?; "
+            "fi; "
+            "if [ \"$rows_rc\" -eq 0 ] && [ \"$xargs_rc\" -eq 0 ]; then "
+            "sort -t '|' -k1,1nr \"$rows\" > \"$sorted\" 2>/dev/null; "
+            "sort_rc=$?; "
+            "if [ \"$sort_rc\" -eq 0 ]; then "
+            f"{head} \"$sorted\"; head_rc=$?; "
+            "fi; fi; fi; "
+            "rm -f \"$tmp\" \"$rows\" \"$sorted\"; "
+            "if [ \"$find_rc\" -ne 0 ]; then echo PMD_SCAN_FAIL:find; exit 1; fi; "
+            "if [ \"$rows_rc\" -ne 0 ]; then echo PMD_SCAN_FAIL:tmp; exit 1; fi; "
+            "if [ \"$xargs_rc\" -ne 0 ]; then echo PMD_SCAN_FAIL:xargs; exit 1; fi; "
+            "if [ \"$sort_rc\" -ne 0 ]; then echo PMD_SCAN_FAIL:sort; exit 1; fi; "
+            "if [ \"$head_rc\" -ne 0 ]; then echo PMD_SCAN_FAIL:head; exit 1; fi; "
+            "echo PMD_SCAN_OK"
+        )
+
+    def _scan_media_entries(
         self,
         device: HarmonyDevice,
-    ) -> tuple[list[MediaItem], bool]:
-        root = self._discover_media_root(device.identifier)
-        if not root:
-            return [], False
-        root_probe = self._run_hdc(
-            ["shell", f"stat -c '%F' {shlex.quote(root)}"],
-            identifier=device.identifier,
-            timeout=12,
-        )
-        if root_probe.returncode != 0 or self._hdc_reported_failure(root_probe):
-            return [], False
-        command = (
-            f"find {shlex.quote(root)} -type f -print0 "
-            "| xargs -0 stat -c '%Y|%s|%n' 2>/dev/null "
-            "| sort -t '|' -k1,1nr | head -n 400"
-        )
-        result = self._run_hdc(
-            ["shell", command],
-            identifier=device.identifier,
-            timeout=30,
-        )
-        if result.returncode != 0 or self._hdc_reported_failure(result):
-            return [], False
-        items: list[MediaItem] = []
-        records: dict[str, HarmonyMediaRecord] = {}
+        root: str,
+        *,
+        fast: bool,
+    ) -> tuple[list[tuple[float, int, str]], str | None]:
+        """扫描整库，返回 (条目列表, 错误原因)。
+
+        error_reason 为 None 表示 HDC 命令成功执行；空条目列表表示扫描成功但
+        确实没有文件。命令非零、超时、HDC 报告失败、缺少成功标记或输出完全
+        无法解析时返回错误原因，调用方据此区分“真正空相册”和“临时扫描失败”，
+        不能把失败当成空列表继续展示。
+        """
+        try:
+            result = self._run_hdc(
+                ["shell", self._media_scan_command(root, fast=fast)],
+                identifier=device.identifier,
+                timeout=30,
+            )
+        except RuntimeError as exc:
+            return [], str(exc) or "HDC 扫描命令执行失败"
+        if result.returncode != 0:
+            return [], "HDC 扫描命令返回非零退出码"
+        if self._hdc_reported_failure(result):
+            return [], "HDC 扫描命令报告失败"
+        scan_ok = False
+        data_lines: list[str] = []
         for line in result.stdout.splitlines():
+            stripped = line.strip()
+            if stripped == self.MEDIA_SCAN_OK:
+                scan_ok = True
+                continue
+            if stripped.startswith(self.MEDIA_SCAN_FAIL_PREFIX):
+                return [], f"HDC 扫描命令报告失败（{stripped}）"
+            data_lines.append(line)
+        if not scan_ok:
+            # hdc 客户端失败时也可能返回 rc=0，不能只看退出码。
+            return [], "HDC 扫描命令未返回成功标记"
+        entries: list[tuple[float, int, str]] = []
+        for line in data_lines:
             parts = line.strip().split("|", 2)
             if len(parts) != 3:
                 continue
             try:
-                modified_at = float(parts[0])
+                # -printf '%T@' 带小数秒，这里归一化成整秒，保证与 stat 路径完全
+                # 一致：缩略图磁盘缓存的键是 item_id（不是 mtime），但 mtime 参与
+                # 缓存有效性校验（差异 > 0.001 秒即判失效），格式变化会让整库
+                # 缩略图被重建，因此必须归一化。
+                modified_at = float(int(float(parts[0])))
                 size = max(0, int(parts[1]))
             except ValueError:
                 continue
             remote_path = parts[2].strip().strip("'\"")
+            if not remote_path:
+                continue
+            entries.append((modified_at, size, remote_path))
+        if not entries and any(line.strip() for line in data_lines):
+            # 有输出却解析不出任何条目：find 输出格式不对、命令只打印了错误
+            # 文本，或输出被截断。这不是空相册，必须让调用方尝试慢路径/报错。
+            return [], "HDC 扫描输出无法解析"
+        return entries, None
+
+    def _list_direct_media(
+        self,
+        device: HarmonyDevice,
+    ) -> tuple[list[MediaItem], bool]:
+        self.last_scan_error = None
+        try:
+            root = self._discover_media_root(device.identifier)
+        except RuntimeError as exc:
+            self.last_scan_error = str(exc) or "无法探测鸿蒙媒体库根目录"
+            return [], False
+        if not root:
+            return [], False
+        try:
+            root_probe = self._run_hdc(
+                ["shell", f"stat -c '%F' {shlex.quote(root)}"],
+                identifier=device.identifier,
+                timeout=12,
+            )
+        except RuntimeError as exc:
+            self.last_scan_error = str(exc) or "无法探测鸿蒙媒体库根目录"
+            return [], False
+        if root_probe.returncode != 0 or self._hdc_reported_failure(root_probe):
+            self.last_scan_error = "鸿蒙媒体库根目录当前不可用"
+            return [], False
+        rows, fast_error = self._scan_media_entries(device, root, fast=True)
+        if fast_error is not None or not rows:
+            # 快路径失败（-printf 不支持、权限或 IO 错误）或一个条目都没拿到时，
+            # 都退回逐个 stat 的通用写法。快路径即使输出了部分条目，只要退出码
+            # 非零也不能用——那会是一份不完整列表。慢路径成功后才能把空结果当
+            # 作真正空相册；两条路径都失败时向上抛错，由渲染层保留旧列表并提示。
+            rows, slow_error = self._scan_media_entries(device, root, fast=False)
+            if slow_error is not None:
+                self.last_scan_error = slow_error
+                raise HarmonyMediaUnavailable(
+                    "鸿蒙媒体库扫描失败，请保持设备解锁并重新连接。"
+                )
+        # 快路径失败但慢路径成功时按成功处理；只有两条路径都失败才报错。
+        self.last_scan_error = None
+        items: list[MediaItem] = []
+        records: dict[str, HarmonyMediaRecord] = {}
+        for modified_at, size, remote_path in rows:
             filename = PurePosixPath(remote_path).name
             kind = self._media_kind(filename)
             if kind is None:
@@ -2768,6 +3076,8 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
 
     def list_media(self) -> list[MediaItem]:
         with self.hdc_lock:
+            # 每次刷新都从干净状态开始；成功路径结束时再清空一次。
+            self.last_scan_error = None
             device = self._authorized_device()
             if device.identifier != self.device_identity:
                 self.records.clear()
@@ -2808,6 +3118,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
                     )
             api_label = f" API {self.api_version}" if self.api_version else ""
             self.detail = f"HarmonyOS{api_label} · USB 调试 · {source_name}"
+            self.last_scan_error = None
             return items[: self.MEDIA_LIMIT]
 
     def _record(self, item: MediaItem) -> HarmonyMediaRecord:
@@ -3217,6 +3528,12 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
 
 
 class AutoMediaProvider(MediaProvider):
+    # 在线设备优先：当前选中的设备仍然出现在发现结果里、但状态已经不可用
+    # （鸿蒙 HDC Offline、ADB unauthorized 等）时，连续这么多轮发现都不可用
+    # 且另有在线设备，就自动切到在线设备。桌面端每 2 秒发现一次，约 4 秒生效；
+    # 单轮抖动（拔插瞬间、HDC 刚重连）不会触发切换。
+    ACTIVE_UNAVAILABLE_SWITCH_ROUNDS = 2
+
     def __init__(self) -> None:
         self.providers: dict[str, MediaProvider] = {}
         self.android_scanner = AndroidMediaProvider()
@@ -3227,6 +3544,7 @@ class AutoMediaProvider(MediaProvider):
         self.active: MediaProvider | None = None
         self._active_key: str | None = None
         self._connected_devices: list[ConnectedDevice] = []
+        self._active_unavailable_rounds = 0
         self.discovery_lock = threading.RLock()
 
     @property
@@ -3254,6 +3572,10 @@ class AutoMediaProvider(MediaProvider):
     def _discover_devices(self) -> list[ConnectedDevice]:
         with self.discovery_lock:
             descriptors: list[ConnectedDevice] = []
+            # 出现在发现结果里但当前不可用的设备 key（鸿蒙 HDC Offline、
+            # Android unauthorized/offline 等）。iPhone 不在此列：它只要被
+            # libimobiledevice 列出来就算在线，读写失败由 AFC 会话自己判定。
+            unavailable_keys: set[str] = set()
             try:
                 iphone_ids = connected_device_ids()
             except Exception:
@@ -3300,6 +3622,8 @@ class AutoMediaProvider(MediaProvider):
                     self.providers[key] = provider
                 provider.connection_state = device.state
                 provider.last_device = device
+                if device.state != "device":
+                    unavailable_keys.add(key)
                 if device.state == "device":
                     detail = "Android · USB 调试已连接"
                 elif device.state == "unauthorized":
@@ -3326,6 +3650,8 @@ class AutoMediaProvider(MediaProvider):
                 if not isinstance(provider, HarmonyMediaProvider):
                     provider = HarmonyMediaProvider(device.identifier, device.name)
                     self.providers[key] = provider
+                if device.state not in HarmonyMediaProvider.READY_STATES:
+                    unavailable_keys.add(key)
                 if device.state in HarmonyMediaProvider.READY_STATES:
                     detail = "HarmonyOS · HDC USB 调试已连接"
                 elif device.state == "unauthorized":
@@ -3370,11 +3696,51 @@ class AutoMediaProvider(MediaProvider):
                 descriptors.append(descriptor)
                 connected_keys.add(self._active_key)
 
-            # An inactive device can be released immediately. The current one
-            # is kept until the UI's disconnect grace period confirms removal.
+            # 当前设备已确认断开（iPhone 的 AFC 会话在刷新失败后也会在上面的
+            # 分支里失效）：清掉 active 指针，让它所在 Provider 被下面的清理逻辑
+            # 释放，并改选第一台仍在连接的设备。
+            #
+            # 不能只保留旧 active 指针：AutoMediaProvider.device_connected() 以
+            # active key 是否出现在本轮发现里为准，保留旧指针会让它永远返回
+            # False。Tk 界面还有 15 秒重试窗口兜底，TypeScript 桌面端没有这层
+            # 兜底，会一直停留在已拔掉的设备上持续刷新失败——用户从 iPhone
+            # 换成 Android 时表现为“检测不到新手机”。
+            if self._active_key and self._active_key not in connected_keys:
+                self._active_key = None
+                self.active = None
+
+            # 在线设备优先：鸿蒙设备拔线/休眠后 HDC 仍会把它列成 Offline，
+            # 旧逻辑因为它“还在列表里”就一直把它当当前设备，界面只能对着
+            # 掉线的手机反复报「HDC offline」，而旁边插着的 iPhone 明明在线
+            # （2026-10-26 用户截图现场：iPhone 在线、鸿蒙 Offline、界面卡在
+            # 鸿蒙错误）。这里只在连续多轮确认不可用、且另有在线设备时切走。
+            active_unavailable = bool(
+                self._active_key
+                and self._active_key in connected_keys
+                and self._active_key in unavailable_keys
+            )
+            self._active_unavailable_rounds = (
+                self._active_unavailable_rounds + 1 if active_unavailable else 0
+            )
+            if (
+                self._active_unavailable_rounds
+                >= self.ACTIVE_UNAVAILABLE_SWITCH_ROUNDS
+            ):
+                replacement = next(
+                    (
+                        device.key
+                        for device in descriptors
+                        if device.key in connected_keys
+                        and device.key not in unavailable_keys
+                    ),
+                    None,
+                )
+                if replacement is not None and replacement != self._active_key:
+                    self._active_key = replacement
+                    self.active = self.providers.get(replacement)
+                    self._active_unavailable_rounds = 0
+
             for stale_key in set(self.providers) - connected_keys:
-                if stale_key == self._active_key:
-                    continue
                 stale_provider = self.providers.pop(stale_key)
                 stale_provider.close()
 
@@ -3446,6 +3812,8 @@ class AutoMediaProvider(MediaProvider):
                 return False
             self._active_key = device_key
             self.active = provider
+            # 用户手动选中的设备从头计数：刚点掉线设备时不立刻被切走。
+            self._active_unavailable_rounds = 0
             return True
 
     def device_connected(self) -> bool:
@@ -3473,6 +3841,12 @@ class AutoMediaProvider(MediaProvider):
         if self.active is None:
             return super().media_refresh_interval_seconds()
         return self.active.media_refresh_interval_seconds()
+
+    def media_revision(self) -> str | None:
+        provider = self.active
+        if provider is None:
+            return None
+        return provider.media_revision()
 
     def thumbnail(self, item: MediaItem, size: tuple[int, int]) -> Image.Image:
         return self._provider_for_item(item).thumbnail(item, size)
@@ -3526,13 +3900,18 @@ class AutoMediaProvider(MediaProvider):
         apk_path: Path,
         *,
         device_key: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         with self.discovery_lock:
             target_key = device_key or self._active_key
             provider = self.providers.get(target_key or "")
         if not isinstance(provider, AndroidMediaProvider):
             raise RuntimeError("拖入 APK 时选择的 Android 设备已经断开。")
-        provider.install_apk(apk_path)
+        provider.install_apk(
+            apk_path,
+            device_key=device_key,
+            cancel_event=cancel_event,
+        )
 
     def close(self) -> None:
         for provider in self.providers.values():
@@ -5267,6 +5646,522 @@ class ImagePreviewWindow:
             raise RuntimeError("系统视频文件复制失败。")
 
 
+class AutomationConsoleWindow:
+    """自动化脚本控制台：选择本地脚本，绑定当前选中的真机运行并实时显示输出。
+
+    窗口只负责界面、设备快照和日志；子进程、进程组终止与环境变量全部交给
+    AutomationScriptRunner，避免 Tk 主线程直接操作子进程或跨线程改写控件。
+    """
+
+    def __init__(self, app: "IPhoneMediaApp") -> None:
+        self.app = app
+        self.root = app.root
+        self.closed = False
+        self.runner = AutomationScriptRunner()
+        self.poll_job: str | None = None
+        self.device_refresh_job: str | None = None
+        self.reported_dropped_lines = 0
+        self.run_started_at = 0.0
+        self.settle_polls = 0
+        self.initial_directory = app.automation_browse_directory
+        self.script_var = tk.StringVar(
+            master=self.root,
+            value=(
+                str(app.automation_script_path)
+                if app.automation_script_path is not None
+                else ""
+            ),
+        )
+        self.status_var = tk.StringVar(master=self.root, value="未运行")
+        self.device_var = tk.StringVar(master=self.root, value="")
+
+        self.window = tk.Toplevel(self.root)
+        self.window.title(f"自动化脚本 · {APP_NAME}")
+        self.window.geometry("880x660")
+        self.window.minsize(720, 500)
+        self.window.configure(bg=BG)
+        self.window.transient(self.root)
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.window.bind("<Escape>", lambda _event: self.close())
+
+        self._build_ui()
+        self._refresh_device_state()
+        self._schedule_device_refresh()
+
+    # ----- 界面 -----
+
+    def _build_ui(self) -> None:
+        header = tk.Frame(
+            self.window,
+            bg=PANEL,
+            highlightbackground=BORDER,
+            highlightthickness=1,
+        )
+        header.pack(fill="x")
+        title_box = tk.Frame(header, bg=PANEL)
+        title_box.pack(side="left", padx=18, pady=12)
+        tk.Label(
+            title_box,
+            text="自动化脚本",
+            bg=PANEL,
+            fg=TEXT,
+            font=ui_font(13, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            title_box,
+            text="选择本地脚本，在当前选中的 Android / iPhone 上运行；脚本以当前用户权限在本机执行。",
+            bg=PANEL,
+            fg=MUTED,
+            font=ui_font(9),
+        ).pack(anchor="w", pady=(2, 0))
+        self.device_label = tk.Label(
+            header,
+            textvariable=self.device_var,
+            bg=PRIMARY_SOFT,
+            fg=PRIMARY,
+            font=ui_font(9, "bold"),
+            padx=10,
+            pady=5,
+        )
+        self.device_label.pack(side="right", padx=16)
+
+        body = tk.Frame(self.window, bg=BG)
+        body.pack(fill="both", expand=True, padx=18, pady=(14, 12))
+
+        script_panel = tk.Frame(
+            body,
+            bg=PANEL,
+            highlightbackground=BORDER,
+            highlightthickness=1,
+        )
+        script_panel.pack(fill="x")
+        row = tk.Frame(script_panel, bg=PANEL)
+        row.pack(fill="x", padx=12, pady=10)
+        tk.Label(
+            row,
+            text="脚本",
+            bg=PANEL,
+            fg=TEXT,
+            font=ui_font(9, "bold"),
+        ).pack(side="left", padx=(0, 10))
+        self.script_entry = tk.Entry(
+            row,
+            textvariable=self.script_var,
+            bg="#FFFFFF",
+            fg=TEXT,
+            disabledbackground="#F3F4F6",
+            disabledforeground=SUBTLE,
+            insertbackground=TEXT,
+            relief="flat",
+            highlightbackground="#D1D5DB",
+            highlightcolor=PRIMARY,
+            highlightthickness=1,
+            font=ui_font(10),
+        )
+        self.script_entry.pack(side="left", fill="x", expand=True, ipady=5)
+        self.script_entry.bind("<Return>", lambda _event: self._on_run())
+        self.choose_button = self.app._message_button(row, "选择…", self._choose_script)
+        self.choose_button.configure(width=7)
+        self.choose_button.pack(side="left", padx=(8, 0))
+        self.run_button = self.app._message_button(row, "运行", self._on_run)
+        self.run_button.pack(side="left", padx=(8, 0))
+        self.stop_button = self.app._message_button(row, "停止", self._on_stop)
+        self.stop_button.pack(side="left", padx=(6, 0))
+
+        self.script_hint_label = tk.Label(
+            script_panel,
+            text=self._script_hint_text(),
+            bg=PANEL,
+            fg=SUBTLE,
+            font=ui_font(8),
+            anchor="w",
+            justify="left",
+        )
+        self.script_hint_label.pack(fill="x", padx=12, pady=(0, 10))
+
+        log_panel = tk.Frame(
+            body,
+            bg=PANEL,
+            highlightbackground=BORDER,
+            highlightthickness=1,
+        )
+        log_panel.pack(fill="both", expand=True, pady=(12, 0))
+        log_header = tk.Frame(log_panel, bg=PANEL)
+        log_header.pack(fill="x", padx=12, pady=(9, 6))
+        tk.Label(
+            log_header,
+            text="运行日志",
+            bg=PANEL,
+            fg=TEXT,
+            font=ui_font(9, "bold"),
+        ).pack(side="left")
+        self.clear_button = self.app._message_button(log_header, "清空", self._clear_log)
+        self.clear_button.pack(side="right")
+
+        log_body = tk.Frame(log_panel, bg=PANEL)
+        log_body.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self.log_text = tk.Text(
+            log_body,
+            bg="#0B1220",
+            fg="#DCE6F2",
+            insertbackground="#DCE6F2",
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=0,
+            wrap="char",
+            font=self._log_font(),
+            padx=10,
+            pady=8,
+            state="disabled",
+        )
+        self.log_scrollbar = ttk.Scrollbar(
+            log_body,
+            orient="vertical",
+            command=self.log_text.yview,
+            style="Media.Vertical.TScrollbar",
+            takefocus=False,
+        )
+        self.log_text.configure(yscrollcommand=self.log_scrollbar.set)
+        self.log_scrollbar.pack(side="right", fill="y")
+        self.log_text.pack(side="left", fill="both", expand=True)
+
+        footer = tk.Frame(body, bg=BG)
+        footer.pack(fill="x", pady=(10, 0))
+        self.status_label = tk.Label(
+            footer,
+            textvariable=self.status_var,
+            bg=BG,
+            fg=MUTED,
+            font=ui_font(9, "bold"),
+            anchor="w",
+        )
+        self.status_label.pack(side="left")
+        tk.Label(
+            footer,
+            text="关闭窗口会停止正在运行的脚本",
+            bg=BG,
+            fg=SUBTLE,
+            font=ui_font(8),
+        ).pack(side="right")
+
+    @staticmethod
+    def _log_font() -> tuple[str, int]:
+        if platform.system() == "Darwin":
+            return ("Menlo", 10)
+        if platform.system() == "Windows":
+            return ("Consolas", 10)
+        return ("TkFixedFont", 10)
+
+    @staticmethod
+    def _script_hint_text() -> str:
+        suffixes = "、".join(supported_script_suffixes())
+        return (
+            f"支持 {suffixes}；工作目录为脚本所在目录；"
+            "应用会注入 PHONE_DEVICE_PLATFORM / PHONE_DEVICE_ID / PHONE_DEVICE_NAME 等环境变量。"
+        )
+
+    @staticmethod
+    def _device_text(device: AutomationDevice) -> str:
+        platform_label = "Android" if device.platform == "android" else "iPhone"
+        return f"{platform_label} · {device.name}"
+
+    # ----- 选择脚本 -----
+
+    def _choose_script(self) -> None:
+        if self.closed:
+            return
+        patterns = [
+            (f"{suffix.lstrip('.')} 脚本", f"*{suffix}")
+            for suffix in supported_script_suffixes()
+        ]
+        patterns.append(("所有文件", "*"))
+        try:
+            selected = filedialog.askopenfilename(
+                parent=self.window,
+                title="选择自动化脚本",
+                initialdir=str(self.initial_directory),
+                filetypes=patterns,
+            )
+        except tk.TclError:
+            return
+        if not selected:
+            return
+        path = Path(selected)
+        self.script_var.set(str(path))
+        self.app.automation_script_path = path
+        self.app.automation_browse_directory = path.parent
+        self.initial_directory = path.parent
+        self.settle_polls = 0
+        self._set_status("已选择脚本，点击“运行”开始。", MUTED)
+
+    # ----- 设备状态 -----
+
+    def _refresh_device_state(self) -> None:
+        if self.closed:
+            return
+        try:
+            target = self.app.automation_target()
+        except Exception:
+            target = None
+        if self.runner.running:
+            device = self.runner.device
+            if device is not None:
+                self.device_var.set(f"运行目标：{self._device_text(device)}")
+                self.device_label.configure(bg="#ECFDF5", fg="#047857")
+        elif target is not None:
+            self.device_var.set(f"当前设备：{self._device_text(target)}")
+            self.device_label.configure(bg=PRIMARY_SOFT, fg=PRIMARY)
+        else:
+            current = self.app.current_device_key
+            if current is None:
+                text = "请先连接并选中 Android 或 iPhone"
+            else:
+                text = "当前设备不支持脚本执行（仅 Android / iPhone）"
+            self.device_var.set(text)
+            self.device_label.configure(bg="#FEF3C7", fg="#B45309")
+        self._update_controls(target)
+
+    def _update_controls(self, target: AutomationDevice | None) -> None:
+        running = self.runner.running
+        self.run_button.configure(
+            state="normal" if target is not None and not running else "disabled"
+        )
+        self.stop_button.configure(state="normal" if running else "disabled")
+        self.script_entry.configure(state="disabled" if running else "normal")
+        self.choose_button.configure(state="disabled" if running else "normal")
+
+    def _schedule_device_refresh(self) -> None:
+        if self.closed or self.device_refresh_job is not None:
+            return
+        try:
+            self.device_refresh_job = self.window.after(
+                AUTOMATION_DEVICE_REFRESH_INTERVAL_MS,
+                self._on_device_refresh,
+            )
+        except tk.TclError:
+            self.device_refresh_job = None
+
+    def _on_device_refresh(self) -> None:
+        self.device_refresh_job = None
+        if self.closed:
+            return
+        try:
+            self._refresh_device_state()
+        finally:
+            self._schedule_device_refresh()
+
+    # ----- 运行与停止 -----
+
+    def _on_run(self) -> None:
+        if self.closed or self.runner.running:
+            return
+        raw_path = self.script_var.get().strip()
+        if not raw_path:
+            self._set_status("请先选择要运行的本地脚本。", "#B45309")
+            self.script_entry.focus_set()
+            return
+        try:
+            script_path = validate_script_path(Path(raw_path))
+        except RuntimeError as exc:
+            self._set_status(str(exc), "#B45309")
+            self._append_log_lines([f"无法运行：{exc}"])
+            return
+        target = self.app.automation_target()
+        if target is None:
+            self._set_status("当前没有可用的 Android 或 iPhone 设备。", "#B45309")
+            return
+        try:
+            self.runner.start(script_path, target)
+        except RuntimeError as exc:
+            self._set_status(str(exc), "#B45309")
+            self._append_log_lines([f"无法运行：{exc}"])
+            return
+        self.app.automation_script_path = script_path
+        self.app.automation_browse_directory = script_path.parent
+        self.initial_directory = script_path.parent
+        self.reported_dropped_lines = 0
+        self.settle_polls = 0
+        self.run_started_at = time.monotonic()
+        self._append_log_lines(
+            ["", f"──── 运行 {script_path.name} · {self._device_text(target)} ────"]
+        )
+        self._set_status("运行中…", PRIMARY)
+        self._refresh_device_state()
+        self._start_poll()
+        self.app._log_memory_event(
+            "automation_script_started",
+            platform=target.platform,
+            script_suffix=script_path.suffix.lower(),
+        )
+
+    def _on_stop(self) -> None:
+        if self.closed or not self.runner.running:
+            return
+        self._set_status("正在停止脚本…", "#B45309")
+        self.stop_button.configure(state="disabled")
+        threading.Thread(
+            target=self.runner.stop,
+            name="automation-script-stop",
+            daemon=True,
+        ).start()
+
+    def _start_poll(self, delay_ms: int = AUTOMATION_POLL_INTERVAL_MS) -> None:
+        if self.closed or self.poll_job is not None:
+            return
+        try:
+            self.poll_job = self.window.after(delay_ms, self._poll)
+        except tk.TclError:
+            self.poll_job = None
+
+    def _poll(self) -> None:
+        self.poll_job = None
+        if self.closed:
+            return
+        new_lines = self.runner.drain_output()
+        if new_lines:
+            self._append_log_lines(new_lines)
+        dropped = self.runner.dropped_output_lines
+        if dropped > self.reported_dropped_lines:
+            skipped = dropped - self.reported_dropped_lines
+            self.reported_dropped_lines = dropped
+            self._append_log_lines(
+                [f"…已省略 {skipped} 行输出（界面日志最多保留 {AUTOMATION_LOG_MAX_LINES} 行）"]
+            )
+        result = self.runner.poll_result()
+        if result is not None:
+            self._finish_run(result)
+            return
+        if self.runner.running:
+            elapsed = max(0.0, time.monotonic() - self.run_started_at)
+            self._set_status(f"运行中 · {elapsed:.0f} 秒", PRIMARY)
+            self.settle_polls = 0
+            self._start_poll()
+            return
+        # 子进程刚刚退出、输出线程可能还没写完 ScriptRunResult；短暂重试，
+        # 避免界面永久停在“运行中”。超过约 3 秒仍拿不到结果就明确收尾。
+        self.settle_polls += 1
+        if self.settle_polls <= 20:
+            self._set_status("脚本已结束，正在收集退出状态…", MUTED)
+            self._start_poll(50)
+            return
+        self._set_status("脚本已结束，但未能读取退出状态。", "#B45309")
+        self._append_log_lines(["", "──── 脚本已结束（退出状态读取超时）────", ""])
+        self._refresh_device_state()
+
+    def _finish_run(self, result: ScriptRunResult) -> None:
+        remaining = self.runner.drain_output()
+        if remaining:
+            self._append_log_lines(remaining)
+        duration = max(0.0, result.elapsed_seconds)
+        if result.stopped:
+            summary = f"已停止 · 耗时 {duration:.1f} 秒"
+            color = "#B45309"
+        elif result.succeeded:
+            summary = f"完成 · 退出码 0 · 耗时 {duration:.1f} 秒"
+            color = SUCCESS
+        else:
+            code = "未知" if result.returncode is None else str(result.returncode)
+            summary = f"失败 · 退出码 {code} · 耗时 {duration:.1f} 秒"
+            color = "#DC2626"
+        self._append_log_lines(["", f"──── {summary} ────", ""])
+        self._set_status(summary, color)
+        self._refresh_device_state()
+        self.app._log_memory_event(
+            "automation_script_finished",
+            platform=result.device_platform,
+            success=result.succeeded,
+            stopped=result.stopped,
+            returncode=result.returncode,
+            elapsed_seconds=round(duration, 1),
+        )
+
+    # ----- 日志 -----
+
+    def _set_status(self, text: str, color: str = MUTED) -> None:
+        self.status_var.set(text)
+        try:
+            self.status_label.configure(fg=color)
+        except tk.TclError:
+            pass
+
+    def _append_log_lines(self, lines: list[str]) -> None:
+        if self.closed or not lines:
+            return
+        try:
+            if not self.log_text.winfo_exists():
+                return
+            at_bottom = self._log_view_at_bottom()
+            self.log_text.configure(state="normal")
+            self.log_text.insert("end", "\n".join(lines) + "\n")
+            self._trim_log()
+            if at_bottom:
+                self.log_text.see("end")
+            self.log_text.configure(state="disabled")
+        except tk.TclError:
+            return
+
+    def _log_view_at_bottom(self) -> bool:
+        try:
+            return self.log_text.yview()[1] >= 0.999
+        except tk.TclError:
+            return True
+
+    def _trim_log(self) -> None:
+        text = self.log_text
+        line_count = int(text.index("end-1c").split(".")[0])
+        if line_count > AUTOMATION_LOG_MAX_LINES:
+            excess = line_count - (AUTOMATION_LOG_MAX_LINES - AUTOMATION_LOG_TRIM_LINES)
+            text.delete("1.0", f"{excess + 1}.0")
+        content_length = len(text.get("1.0", "end-1c"))
+        while content_length > AUTOMATION_LOG_MAX_CHARS:
+            remove_lines = max(1, (content_length - AUTOMATION_LOG_MAX_CHARS) // 200)
+            text.delete("1.0", f"{remove_lines + 1}.0")
+            content_length = len(text.get("1.0", "end-1c"))
+
+    def _clear_log(self) -> None:
+        if self.closed:
+            return
+        try:
+            self.log_text.configure(state="normal")
+            self.log_text.delete("1.0", "end")
+            self.log_text.configure(state="disabled")
+        except tk.TclError:
+            return
+        self.reported_dropped_lines = self.runner.dropped_output_lines
+
+    # ----- 关闭 -----
+
+    def close(self, *, force: bool = False) -> None:
+        if self.closed:
+            return
+        if self.runner.running and not force:
+            if not messagebox.askyesno(
+                "脚本仍在运行",
+                "自动化脚本仍在运行，停止脚本并关闭窗口？",
+                parent=self.window,
+            ):
+                return
+        self.closed = True
+        for job in (self.poll_job, self.device_refresh_job):
+            if job:
+                try:
+                    self.window.after_cancel(job)
+                except tk.TclError:
+                    pass
+        self.poll_job = None
+        self.device_refresh_job = None
+        try:
+            self.runner.close()
+        except Exception:
+            pass
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
+        if self.app.automation_console is self:
+            self.app.automation_console = None
+
+
 class IPhoneMediaApp:
     CARD_MIN_WIDTH = 128
     CARD_MAX_WIDTH = 158
@@ -5301,6 +6196,9 @@ class IPhoneMediaApp:
         self.recent_image_cache_running = False
         self.recent_image_cache_queue: list[MediaItem] = []
         self.preview_window: ImagePreviewWindow | None = None
+        self.automation_console: AutomationConsoleWindow | None = None
+        self.automation_script_path: Path | None = None
+        self.automation_browse_directory = Path.home()
         self.device_poll_job: str | None = None
         self.device_polling = False
         self.last_device_connected: bool | None = None
@@ -5442,6 +6340,14 @@ class IPhoneMediaApp:
         audio_process = preview.audio_process if preview is not None else None
         if audio_process is not None and audio_process.poll() is None:
             child_pids["audio"] = audio_process.pid
+        console = self.automation_console
+        automation_runner = (
+            console.runner if console is not None and not console.closed else None
+        )
+        if automation_runner is not None and automation_runner.running:
+            automation_pid = automation_runner.process_id
+            if automation_pid:
+                child_pids["automation"] = automation_pid
 
         return {
             "closed": self.closed,
@@ -5463,6 +6369,10 @@ class IPhoneMediaApp:
             "copying": self.copying,
             "message_request_running": self.message_request_running,
             "installing_apk": self.installing_apk,
+            "automation_console_open": automation_runner is not None,
+            "automation_script_running": (
+                automation_runner is not None and automation_runner.running
+            ),
             "thumbnail_loading": self.thumbnail_loading,
             "thumbnail_ready": len(self.thumbnail_ready_ids),
             "thumbnail_photos": sum(card.photo is not None for card in self.cards),
@@ -5677,6 +6587,16 @@ class IPhoneMediaApp:
 
         badge = tk.Label(top, text="USB 真机 · iPhone / Android / HarmonyOS", bg="#ECFDF5", fg="#047857", font=ui_font(9, "bold"), padx=10, pady=4)
         badge.pack(side="left", padx=14)
+
+        self.automation_button = ttk.Button(
+            top,
+            text="自动化脚本",
+            command=self.open_automation_console,
+            style="Message.TButton",
+            takefocus=False,
+            cursor="pointinghand" if platform.system() == "Darwin" else "hand2",
+        )
+        self.automation_button.pack(side="right", padx=(0, 16))
 
     def _build_sidebar(self) -> None:
         self.device_section_label = tk.Label(
@@ -6275,6 +7195,41 @@ class IPhoneMediaApp:
             width=6,
             cursor="pointinghand" if platform.system() == "Darwin" else "hand2",
         )
+
+    def open_automation_console(self) -> None:
+        if self.closed:
+            return
+        console = self.automation_console
+        if console is None or console.closed:
+            self.automation_console = AutomationConsoleWindow(self)
+            return
+        try:
+            console.window.deiconify()
+            console.window.lift()
+            console.window.focus_force()
+        except tk.TclError:
+            self.automation_console = None
+
+    def automation_target(self) -> AutomationDevice | None:
+        """返回当前选中真机的脚本运行目标。
+
+        只读取缓存的设备描述，不启动 adb/idevice 子进程，因此可以在每次界面
+        刷新时安全调用。WPD 与 HarmonyOS 没有真实的脚本运行通道，返回 None。
+        """
+        key = self.current_device_key or self.provider.active_device_key()
+        if not key:
+            return None
+        try:
+            devices = self.provider.connected_devices()
+        except Exception:
+            return None
+        descriptor = next((device for device in devices if device.key == key), None)
+        if descriptor is None or descriptor.kind not in {"android", "iphone"}:
+            return None
+        if not descriptor.identifier:
+            return None
+        model = "android" if descriptor.kind == "android" else "ios"
+        return AutomationDevice(model, descriptor.identifier, descriptor.name)
 
     def _render_device_selector(self) -> None:
         devices = self.provider.connected_devices()
@@ -7474,6 +8429,12 @@ class IPhoneMediaApp:
         self.toast_job = None
         if self.preview_window and not self.preview_window.closed:
             self.preview_window.close()
+        if self.automation_console is not None and not self.automation_console.closed:
+            try:
+                self.automation_console.close(force=True)
+            except tk.TclError:
+                pass
+        self.automation_console = None
         if self.apk_drop_available and hasattr(self.root, "drop_target_unregister"):
             try:
                 self.root.drop_target_unregister()
@@ -7569,6 +8530,19 @@ def main(*, on_ready: Callable[[], None] | None = None) -> None:
         assert app.header_icon_photo is not None
         assert app.header_icon_photo.width() == HEADER_ICON_SIZE
         assert app.header_icon_photo.height() == HEADER_ICON_SIZE
+        assert isinstance(app.automation_button, ttk.Button)
+        assert ".py" in supported_script_suffixes()
+        assert app.automation_target() is None
+        app.open_automation_console()
+        console = app.automation_console
+        assert console is not None and console.window.winfo_exists()
+        console.window.withdraw()
+        assert str(console.run_button.cget("state")) == "disabled"
+        assert str(console.stop_button.cget("state")) == "disabled"
+        assert console.script_hint_label.cget("text")
+        console.close()
+        assert app.automation_console is None
+        print("AUTOMATION_OK console constructed and closed")
         print("SMOKE_OK real-device UI constructed")
         app.close()
         return

@@ -1,6 +1,8 @@
-# 手机最近媒体
+# Phone Media
 
-通过 USB 读取真实 iPhone、Android 或 HarmonyOS 设备中最近的图片和视频。程序不使用演示数据，也不会上传媒体文件；只有用户主动通过“传输文字”发送的内容及当前手机 ID 会请求指定后端。
+通过 USB 读取真实 iPhone、Android 或 HarmonyOS 设备中最近的图片和视频，并可在本机对当前选中的 Android 或 iPhone 运行本地自动化脚本。程序不使用演示数据，也不会上传媒体文件；只有用户主动通过“传输文字”发送的内容及当前手机 ID 会请求指定后端。
+
+> 2026-10-25：产品显示名由「手机最近媒体」改为 **Phone Media**，macOS 应用包为 `Phone Media.app`，安装位置 `/Volumes/ExtSSD/Applications/Phone Media.app`；下文历史验证记录里的旧名称与旧路径是改名前的产物；验证证据见 [改名验证报告](desktop/artifacts/manual-test/rename-to-phone-media-20261025/report.md)。
 
 - iPhone：通过 `libimobiledevice` 的 AFC/DCIM 通道读取，无需安装手机 App。macOS 走这条通道。Windows 上走系统自带的 WPD 接口：读取媒体需要 SYSTEM 身份，因此应用会在首次打开相册时注册一个固定路径的计划任务来提权（需要管理员权限；注册不了就退回当前身份，并把原因显示在设备详情里，不会静默失败）。设置 `WPD_SYSTEM_HELPER=0` 可以关掉这条路径。详见 [Windows WPD 媒体通道](docs/windows-wpd-channel.md)。
 - Android：通过 ADB 查询系统 MediaStore 并读取共享媒体，无需安装手机 App。
@@ -12,7 +14,7 @@
 - 主窗口使用项目自带的 PNG 图标，Windows 便携包会一并包含该图标；
 - 每台设备独立保存媒体列表、选中项、滚动位置、会话和磁盘缓存；
 - Windows WPD 相册会先显示电脑上的最近列表缓存，再从优先相册快速读取首屏，并在后台完成全量扫描和校正；
-- 当前设备断开时保留 15 秒重试窗口，确认断开后释放卡片、预览和设备会话内存；
+- 当前设备断开时保留 15 秒重试窗口，确认断开后释放卡片、预览和设备会话内存；多台手机同时连接时，若当前设备已被确认断开而另一台仍在线，会自动切到在线设备（重试窗口只用于单设备的抖动判定）；若当前设备仍被系统枚举但状态已经不可用（例如鸿蒙 `HDC Offline`、Android 未授权），连续 2 轮发现确认不可用且另有在线设备时同样会切到在线设备，掉线设备仍留在设备列表里，恢复后可手动切回；
 - macOS iPhone、Android 和 HarmonyOS 返回最近 100 项，Windows WPD 最多返回 300 项；macOS iPhone/Android 每 3 秒刷新一次，HarmonyOS 每 9 秒一次，Windows WPD 在上次扫描完成后至少间隔 15 秒，避免长扫描无间断重复执行；
 - iPhone AFC 通道优先为最近视频保留 20 个名额；MOV、MP4、M4V 均按不含扩展名的文件序号筛选候选，再按媒体时间倒序显示，避免扩展名中的数字干扰排序；
 - 列表没有变化时不重新绘制页面；
@@ -32,9 +34,10 @@
 - 视频复制完整原文件并保留文件名，超过 150 MB 时拒绝复制；
 - 视频支持播放/暂停、进度拖动、静音和 0.5×–2× 倍速；
 - 当前选中 Android 设备时，可将单个 `.apk` 安装包拖入主窗口，通过 ADB 自动安装；安装开始时会固定目标设备，切换设备不会把 APK 装到另一台手机；
+- 顶栏“自动化脚本”会打开本机脚本控制台：选择本地 `.py`/`.sh` 等脚本，运行时固定当前选中的 Android 或 iPhone，实时显示输出并支持停止；脚本以当前用户权限在本机执行，输出不写入内存诊断日志；
 - HarmonyOS 支持最近媒体、缩略图、高清预览、复制和导出，不显示投屏按钮；
 - HarmonyOS 会区分“真实空相册”和 HDC/`mediatool` 查询失败，读取失败不会伪装成空列表；
-- Android 不提供屏幕镜像、鼠标控制或键盘注入；未选择媒体时仍可通过复制快捷键获取当前手机屏幕截图；
+- Tk 主应用不提供 Android 屏幕镜像、鼠标控制或键盘注入；未选择媒体时仍可通过复制快捷键获取当前手机屏幕截图；TypeScript 桌面端另提供 Android / iPhone 的 USB 有线投屏（Android USB 控制、macOS iPhone 可另接蓝牙 HID 控制（真机点击/滑动待配对验证），见「TypeScript 桌面前端」）。
 - 本机安装 FFmpeg 时同步播放视频声音；
 - 高清预览与缩略图缓存有容量和文件数上限，启动及运行中自动淘汰旧文件；鸿蒙缓存额外校验来源大小和修改时间，同路径媒体更新后不会继续展示旧内容；
 - 默认每 5 秒记录一次进程、子进程和界面状态内存，日志自动轮转；
@@ -94,7 +97,7 @@ python3 app.py
 
 程序会通过 MediaStore 精确读取最近 100 个图片和视频。首次显示某个缩略图或打开预览时，才会通过 ADB 将对应文件缓存到电脑；体积较大的视频不会为了生成卡片封面而自动下载。
 
-连接 Android 后，有选中媒体时，`Command+C` 或 `Ctrl+C` 复制该媒体；没有选中媒体时，则通过 ADB 获取此刻的完整手机屏幕并复制。应用不再提供 Android 屏幕镜像、鼠标控制或键盘注入。
+连接 Android 后，有选中媒体时，`Command+C` 或 `Ctrl+C` 复制该媒体；没有选中媒体时，则通过 ADB 获取此刻的完整手机屏幕并复制。Tk 主应用不提供 Android 屏幕镜像、鼠标控制或键盘注入；TypeScript 桌面端（`desktop/`）另提供 USB 有线投屏：Android 可触控/按键/旋转，iPhone 只读；不含电脑剪贴板粘贴到手机或无线投屏。
 
 需要安装 Android 应用时，先在左侧选择目标 Android 设备，再把一个 `.apk` 文件拖入应用主窗口。程序会使用 `adb install -r` 在后台自动安装并保留已有应用数据；一次只接受一个 APK。拖入时选中的设备会被固定为本次安装目标，即使安装过程中切换到其他设备，也不会改变目标。安装失败时界面会显示 ADB 返回的失败原因。
 
@@ -120,6 +123,69 @@ python3 app.py
 4. 执行 `python3 app.py`。
 
 同时连接多台设备时，左侧会显示统一的设备列表。点击目标设备后，程序只高频刷新当前设备；切回之前的设备时会恢复其列表、选中项和滚动位置。Android 截图以及各平台的预览、复制和导入始终绑定当前选择的设备。
+
+## 自动化脚本（Android / iPhone）
+
+点击顶栏“自动化脚本”打开控制台，选择本地脚本后点“运行”。运行开始时会固定当前选中的 Android 手机或 iPhone；运行过程中切换到其他设备不会改变本次运行的目标。WPD 后备通道和 HarmonyOS 设备不提供脚本执行。脚本的工作目录是脚本所在目录，`.py` 使用应用自带的 Python 解释器运行；需要自己的虚拟环境或项目依赖时，请用 `.sh`（macOS/Linux）或 `.bat`/`.cmd`（Windows）包装后选择包装脚本。
+
+应用为脚本注入以下环境变量，详细约定见 [自动化脚本说明](docs/automation-scripts.md)：
+
+| 变量 | 说明 |
+| --- | --- |
+| `PHONE_DEVICE_PLATFORM` | `android` 或 `ios` |
+| `PHONE_DEVICE_ID` | Android serial 或 iPhone UDID |
+| `PHONE_DEVICE_NAME` | 当前设备显示名称 |
+| `PHONE_DEVICE_SERIAL` / `ANDROID_SERIAL` | 仅 Android |
+| `PHONE_DEVICE_UDID` / `UDID` | 仅 iPhone |
+
+控制台实时显示脚本输出，界面最多保留最近 600 行（约 256 KB），超出部分会丢弃并提示；“停止”会终止脚本及其子进程组；关闭控制台窗口或应用时会先停止仍在运行的脚本。脚本以当前用户权限在本机运行，只应选择可信脚本。Windows 便携包自带 Python 只包含媒体功能依赖，需要 uiautomator2、tidevice 等第三方库时同样请用 `.bat` 包装并调用自己的 Python 环境。
+
+## TypeScript 桌面前端（实验，desktop/）
+
+iPhone USB 投屏的 macOS 原生采集与首次授权说明见 [iPhone USB 投屏说明](desktop/docs/ios-usb-capture.md)。摄像头授权在 Mac 上完成，iPhone 不会弹出这项授权；Windows iPhone 投屏仍未实现。
+
+仓库内另有独立的 TypeScript 桌面前端原型 `desktop/`：Electron 45 + React 19 + TypeScript 5.9，Electron 主进程通过 stdin/stdout JSON Lines 驱动 `desktop/python/sidecar.py`，sidecar 复用本文档描述的同一套真实设备 Provider（AFC/ADB/HDC/WPD）。它不改变 `app.py`/Tk 主应用的界面与行为，也不进入 Tk 的 Windows 便携包流程；它有自己的 macOS `.app` 与 Windows 安装器（见下文命令）。不要同时启动两个实例去抢同一台手机连接。
+
+界面为 Claude Code 终端风格的浅色（白底）设备栏 + 媒体墙：真实设备列表、最近媒体卡片（4:3 缩略图、单行省略的文件名、相对时间/大小/时长）、懒加载缩略图、自动刷新、图片/视频大图预览（缩放、拖动、左右切换、视频倍速）、`⌘C`/`Ctrl+C` 复制图片与键盘操作；另有 Android / iPhone 的 USB 有线投屏独立窗口：Android 支持触控/滑动/滚轮/按键/旋转/通知栏/快捷设置与三档画质（native 原生分辨率 + 60Hz 平滑发送，1080p/720p 为 30 fps），iPhone 只读、采集目标 30 fps；窗口高度按画面比例自适应（1200×2670 竖屏 480×1013、2670×1200 横屏 720×407），不提供电脑剪贴板粘贴到手机或无线投屏。不使用 mock 数据，渲染层拿不到本地文件路径，媒体只通过 `media-preview://` 令牌地址访问。
+
+```bash
+cd desktop
+npm_config_cache=/tmp/npm-cache npm ci
+npm run typecheck && npm run build
+env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron . --no-sandbox
+python3 -m unittest discover -s desktop/tests
+```
+
+真实设备自检（会显示窗口，并写入 `desktop/artifacts/` 截图与报告）：
+
+```bash
+cd desktop
+env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron . --self-check --no-sandbox
+```
+
+构建 macOS 应用包（生成 `desktop/build/Phone Media.app`，可选安装到指定 Applications 目录）：
+
+```bash
+cd desktop
+npm run package:macos
+npm run package:macos -- /Volumes/ExtSSD/Applications   # 可选：安装
+```
+
+安装版复用本机已安装的 Python 3 + Pillow 与 adb / idevice / ffmpeg，打包时把解释器与工具目录写入 `runtime.json`；只做 ad-hoc 签名，不做 Developer ID 签名与公证，适合本机使用。
+
+在 macOS 上交叉构建 Windows x64 安装器（复用 `dist/windows/` 的 Windows runtime / platform-tools / ffmpeg / idevice，需 `makensis`、`unzip`、带 Pillow 的 `python3`）：
+
+```bash
+cd desktop
+npm run package:windows            # 先 build，再组装安装器
+npm run package:windows -- --no-build
+```
+
+产物为 `desktop/artifacts/windows-desktop-20261103/build/installer/Phone Media Setup 0.1.0.exe`（约 200 MB，NSIS per-user，安装到 `%LOCALAPPDATA%\Programs\Phone Media`，支持 `/S`）与同名 `.sha256`；安装器无数字签名。该安装器已在 Windows 11 Arm64 虚拟机内完成静默安装、启动、sidecar 协议 5、无设备界面与卸载验证；**未在 Windows 连接真实手机**，媒体读取、投屏、控制、APK 与自动化脚本的 Windows 真机路径仍未验证。详见 [Windows 交付报告](desktop/artifacts/windows-desktop-20261103/report.md)。
+
+2026-10-23 修复安装版从 Finder 启动时的竞态：macOS 可能在 Electron `ready` 前派发 `activate`，旧代码提前读取 `session.defaultSession`，弹出「无法启动桌面界面。Session can only be received when app is ready」。现在启动逻辑先等待 `app.whenReady()`，`activate` 只在 `app.isReady()` 后启动，自检加入 ready 前 `activate` 回归；19:40 重新打包安装并独立复验 6/6 PASS（Finder 等价 `open -a`、启动后 121–122 ms 强制 `activate` ×3、连续冷启动 ×5、二次启动聚焦、安装版自检），详见 [复验报告](desktop/artifacts/manual-test/startup-race-fix/report.md)。
+
+2026-10-23 完成两轮真机验证：开发版在 macOS + 真实 Android（Xiaomi 23127PN0CC，Android 16，最近 100 项）自检通过；随后把 `desktop/` 组装为 macOS `.app` 并安装到 `/Volumes/ExtSSD/Applications/手机最近媒体.app`，安装版在 macOS arm64 + 真实 iPhone 上自检 `DESKTOP_SELF_CHECK_OK`（`installed:true`、`python` 为 `runtime.json` 绝对路径、10 项 checks 全 true、100 项媒体 / 24 张缩略图，约 4 秒），`open` 启动后 sidecar 输出 `[sidecar] ready protocol=1`。两轮都覆盖网格与懒加载缩略图、真实图片预览、`media-preview://` 整文件 200 / Range 206 / 未知令牌 404、复制图片到系统剪贴板并恢复原剪贴板内容、`Esc` 关闭后释放预览令牌与临时文件。媒体网格改为 `minmax(124px, 1fr)`/gap 14px（默认 1280 宽窗口单行 6 张），预览图片修复 `width/height` 属性与 max 约束叠加导致的拉伸，保持真实宽高比。**未验证**：HarmonyOS/WPD 真机、视频播放与倍速（iPhone 有 20 个视频但未播放）、Developer ID 签名/公证与全新 macOS 机器、Windows 宿主；APK 拖放、传输文字、自动化控制台未移植。详见 [desktop/README.md](desktop/README.md)。
 
 ## 自动检查
 
@@ -202,6 +268,9 @@ iphone-media-desktop/
 ├── assets/app-icon.png    # 应用窗口与页头图标
 ├── app.py                 # 桌面 UI、Android/HarmonyOS/自动设备适配器
 ├── afc_backend.py         # iPhone AFC 适配器
+├── automation_backend.py  # 自动化脚本校验、设备环境变量与子进程执行
+├── wpd_backend.py         # Windows WPD 助手客户端
+├── desktop/               # 独立 TypeScript 桌面前端原型（Electron + React + sidecar；macOS 打包脚本在 scripts/）
 └── requirements.txt
 ```
 

@@ -118,10 +118,13 @@ class WpdTransfer:
 def helper_path() -> Path | None:
     """定位 wpd-helper.exe。
 
-    顺序：环境变量显式指定 → 便携包内的相对位置 → PATH。
-    便携包里 app.py 在包根目录，助手在 bin/wpd/ 下（刻意不是 bin/，
-    因为构建校验会 glob bin/*.dll 并逐个 ctypes.CDLL 加载，而助手依赖的
-    互操作程序集是托管程序集）。
+    顺序：环境变量显式指定 → Provider 目录下的 bin/wpd → 旧版安装包的
+    resources/app/bin/wpd → PATH。Windows 桌面版把 Provider 放在
+    resources/、助手放在 resources/bin/wpd；早期打包版本则把助手放在
+    resources/app/bin/wpd，因此两种位置都要兼容。
+
+    助手刻意放在 bin/wpd/ 而不是 bin/：Windows 打包校验会 glob bin/*.dll
+    并逐个 ctypes.CDLL 加载，而助手依赖的互操作程序集是托管程序集。
     """
     override = os.environ.get(HELPER_ENV_VAR)
     if override:
@@ -129,13 +132,30 @@ def helper_path() -> Path | None:
         if candidate.is_file():
             return candidate
         return None
+    provider_dir = Path(__file__).resolve().parent
+    candidates = [
+        provider_dir / HELPER_RELATIVE_PATH,
+        provider_dir / "app" / HELPER_RELATIVE_PATH,
+    ]
     if getattr(sys, "frozen", False):
-        base = Path(sys.executable).resolve().parent
+        candidates.append(Path(sys.executable).resolve().parent / HELPER_RELATIVE_PATH)
     else:
-        base = Path(__file__).resolve().parent
-    candidate = base / HELPER_RELATIVE_PATH
-    if candidate.is_file():
-        return candidate
+        # sidecar 由安装包内的 runtime/python.exe 启动：runtime 的三级父目录
+        # 分别是 resources/app、resources 与安装目录，覆盖两种历史布局。
+        executable = Path(sys.executable).resolve()
+        for parent in (
+            executable.parent,
+            executable.parent.parent,
+            executable.parent.parent.parent,
+        ):
+            candidates.append(parent / HELPER_RELATIVE_PATH)
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if candidate.is_file():
+            return candidate
     found = shutil.which("wpd-helper")
     return Path(found) if found else None
 

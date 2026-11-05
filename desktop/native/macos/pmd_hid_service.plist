@@ -1,0 +1,244 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>0001 - ServiceClassIDList</key>
+	<array>
+		<data>
+		ESQ=
+		</data>
+	</array>
+	<key>0004 - ProtocolDescriptionList {{L2CAP, PSM for BT-HID Control channel}. {HID}}</key>
+	<array>
+		<array>
+			<data>
+			AQA=
+			</data>
+			<dict>
+				<key>DataElementType</key>
+				<integer>1</integer>
+				<key>DataElementSize</key>
+				<integer>0</integer>
+				<key>DataElementValue</key>
+				<data>
+				ABE=
+				</data>
+			</dict>
+		</array>
+		<array>
+			<data>
+			ABE=
+			</data>
+		</array>
+	</array>
+	<key>0005 - BrowseGroupList (top level group - PublicBrowseRoot)</key>
+	<array>
+		<data>
+		EAI=
+		</data>
+	</array>
+	<key>0006 - LanguageBaseAttributeIDList (Eng, UTF-8, PrimaryLang)</key>
+	<array>
+		<dict>
+			<key>DataElementType</key>
+			<integer>1</integer>
+			<key>DataElementSize</key>
+			<integer>0</integer>
+			<key>DataElementValue</key>
+			<data>
+			ZW4=
+			</data>
+		</dict>
+		<dict>
+			<key>DataElementType</key>
+			<integer>1</integer>
+			<key>DataElementSize</key>
+			<integer>0</integer>
+			<key>DataElementValue</key>
+			<data>
+			AGo=
+			</data>
+		</dict>
+		<dict>
+			<key>DataElementType</key>
+			<integer>1</integer>
+			<key>DataElementSize</key>
+			<integer>0</integer>
+			<key>DataElementValue</key>
+			<data>
+			AQA=
+			</data>
+		</dict>
+	</array>
+	<key>0009 - BluetoothProfileDescriptorList (HID, versionNum)</key>
+	<array>
+		<array>
+			<data>
+			ESQ=
+			</data>
+			<dict>
+				<key>DataElementType</key>
+				<integer>1</integer>
+				<key>DataElementSize</key>
+				<integer>0</integer>
+				<key>DataElementValue</key>
+				<data>
+				AQA=
+				</data>
+			</dict>
+		</array>
+	</array>
+	<key>000D - AdditionalProtocolDescriptorLists {{L2CAP, PSM for BT-HID Interrupt channel}, {HID}}</key>
+	<array>
+		<array>
+			<array>
+				<data>
+				AQA=
+				</data>
+				<dict>
+					<key>DataElementType</key>
+					<integer>1</integer>
+					<key>DataElementSize</key>
+					<integer>0</integer>
+					<key>DataElementValue</key>
+					<data>
+					ABM=
+					</data>
+				</dict>
+			</array>
+			<array>
+				<data>
+				ABE=
+				</data>
+			</array>
+		</array>
+	</array>
+	<key>0100 - ServiceName</key>
+	<string>Phone Media Input</string>
+	<key>0101 - ServiceDescription</key>
+	<string>iPhone pointer and keyboard</string>
+	<key>0102 - ProviderName</key>
+	<string>Phone Media</string>
+	<key>0201 - HIDParserVersion</key>
+	<dict>
+		<key>DataElementType</key>
+		<integer>1</integer>
+		<key>DataElementSize</key>
+		<integer>0</integer>
+		<key>DataElementValue</key>
+		<data>
+		ARE=
+		</data>
+	</dict>
+	<key>0202 - HIDDeviceSubclass (Keyboard)</key>
+	<dict>
+		<key>DataElementType</key>
+		<integer>1</integer>
+		<key>DataElementSize</key>
+		<integer>0</integer>
+		<key>DataElementValue</key>
+		<data>
+		wA==
+		</data>
+	</dict>
+	<key>0203 - HIDCountryCode ( ??)</key>
+	<dict>
+		<key>DataElementType</key>
+		<integer>1</integer>
+		<key>DataElementSize</key>
+		<integer>0</integer>
+		<key>DataElementValue</key>
+		<data>
+		IQ==
+		</data>
+	</dict>
+	<key>0204 - HIDVirtualCable (Yes)</key>
+	<true/>
+	<key>0205 - HIDReconnectInitiate (Yes)</key>
+	<true/>
+	<key>0206 - HIDDescriptorList</key>
+	<array>
+		<array>
+			<dict>
+				<key>DataElementSize</key>
+				<integer>0</integer>
+				<key>DataElementType</key>
+				<integer>1</integer>
+				<key>DataElementValue</key>
+				<data>
+				Ig==
+				</data>
+			</dict>
+			<dict>
+				<key>DataElementType</key>
+				<integer>4</integer>
+				<key>DataElementValue</key>
+				<data>
+				BQEJBqEBhQEFBxngKecVACUBdQGVCIEClQF1CIEBlQV1
+				AQUIGQEpBZEClQF1A5EBlQZ1CBUAJWUFBxkAKWWBAMAF
+				AQkCoQGFAgkBoQAFCRkBKQUVACUBdQGVBYEClQF1A4EB
+				BQEJMAkxCTgVgSV/dQiVA4EGBQwKOAIVgSV/dQiVAYEG
+				wMAFDQkBoQGFAwUNCSChAglCFQAlAXUBlQGBAgkygQJ1
+				AoEDdQQlDwlRgQKhAAUBJv8PdQxVDmUzCTA1AIECJv8P
+				CTGBAkUAwMAFDZUBdQgJVbECwAUMCQGhAYUEFQAlAXUB
+				lQ0KJAIJQAojAgquAQohAgm2Cc0JtQniCeoJ6QkwCUCB
+				ApUBdQOBA8A=
+				</data>
+			</dict>
+		</array>
+	</array>
+	<key>0207 - HIDLANGIDBaseList {{UnitedStates, Bluetooth String Offset}}</key>
+	<array>
+		<dict>
+			<key>DataElementType</key>
+			<integer>1</integer>
+			<key>DataElementSize</key>
+			<integer>0</integer>
+			<key>DataElementValue</key>
+			<data>
+			BAk=
+			</data>
+		</dict>
+		<dict>
+			<key>DataElementType</key>
+			<integer>1</integer>
+			<key>DataElementSize</key>
+			<integer>0</integer>
+			<key>DataElementValue</key>
+			<data>
+			AQA=
+			</data>
+		</dict>
+	</array>
+	<key>0209 - HIDBatteryPower</key>
+	<true/>
+	<key>020A - HIDRemoteWake (True)</key>
+	<true/>
+	<key>020B - HIDProfileVersion</key>
+	<dict>
+		<key>DataElementType</key>
+		<integer>1</integer>
+		<key>DataElementSize</key>
+		<integer>0</integer>
+		<key>DataElementValue</key>
+		<data>
+		AQA=
+		</data>
+	</dict>
+	<key>020C - HIDSupervisionTimeout</key>
+	<dict>
+		<key>DataElementType</key>
+		<integer>1</integer>
+		<key>DataElementSize</key>
+		<integer>0</integer>
+		<key>DataElementValue</key>
+		<data>
+		DIA=
+		</data>
+	</dict>
+	<key>020D - HIDNormallyConnectable</key>
+	<true/>
+	<key>020E - HIDBootDevice (True)</key>
+	<true/>
+</dict>
+</plist>

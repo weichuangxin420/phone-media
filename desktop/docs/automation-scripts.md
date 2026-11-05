@@ -1,0 +1,166 @@
+# 自动化脚本控制台（desktop/）
+
+TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台：先在主窗口「设置」→「实验功能」打开「显示实验入口」，再点顶栏「自动化脚本」打开独立窗口，对**当前选中的真实 Android / iPhone** 运行用户自己的本地脚本，流式展示输出，支持停止、关闭控制台与退出应用时的进程清理。入口默认隐藏。
+
+它复用仓库根目录的 `automation_backend.py`（后缀校验、`PHONE_DEVICE_*` 环境变量、独立进程组/整树停止、有界输出），与 Tk 主应用的「自动化脚本」是同一套后端语义；区别在宿主与界面实现（见第 9 节）。共享能力边界、示例脚本与 Tk 版验证见根目录 [docs/automation-scripts.md](../../docs/automation-scripts.md)。
+
+## 1. 能力与边界
+
+- 仅对真实 **iPhone（AFC / libimobiledevice）** 与 **Android（ADB）** 提供脚本执行；Windows WPD 后备通道、HarmonyOS 设备明确拒绝，不提供脚本执行。
+- 不做 mock 设备、不内置演示脚本；脚本通过环境变量拿到当前设备信息，应用不向脚本传递其它设备数据。
+- 同一时间只允许一个脚本运行；脚本在**开始运行时固定**当前选中的设备，运行期间切换设备不改变本次目标。
+- 脚本在本机以子进程运行：stdin 关闭，stdout/stderr 合并后流式读取；进程属于独立进程组（POSIX）或独立进程树（Windows），停止时整组结束。
+- 脚本输出只进入控制台日志，不写入 sidecar 日志、memory 日志或自检报告；自动化事件只记录平台、脚本后缀、状态、退出码与耗时。
+
+## 2. 入口与窗口行为
+
+- 入口：先在主窗口「设置」→「实验功能」打开「显示实验入口」，顶栏才出现「自动化脚本」按钮（`title="打开自动化脚本控制台"`）；仅当主进程暴露 `openAutomationConsole` 时出现。关闭实验开关只隐藏入口，不关闭已打开的控制台。
+- 窗口：独立 `BrowserWindow`，默认 980×760、最小 760×560；标题固定为 **自动化脚本 · Phone Media**（页面 `<title>` 不覆盖）；macOS 使用 `hiddenInset` 标题栏。
+- 页面：同一份单页构建，URL 带 `?panel=automation` 分流到控制台根组件（`.console-shell`）。
+- 重复点击入口：不新开窗口，恢复并聚焦已有控制台。
+- 控制台打开期间每 2 秒轮询一次自动化状态（窗口隐藏时 6 秒），并与主进程推送的 `automation.state` 事件合并；轮询是兜底，不替代事件流。
+- 快捷键：`⌘/Ctrl+Enter` 运行；非对话框状态按 `Esc` 触发关闭窗口；关闭确认框内 `Esc` 等于「继续运行」。
+- 运行中关闭窗口：主进程拦截关闭事件并推送 `{type:"close-request"}`，渲染层弹出自定义确认框「脚本仍在运行」，按钮为「继续运行」/「停止脚本并关闭」；确认后先停止脚本再关闭窗口。空闲时关闭窗口直接关闭并回到 idle 状态。
+
+## 3. 允许的脚本类型
+
+由宿主平台决定（主进程按平台下发 `automationSuffixes`，sidecar 再用 `automation_backend` 校验一次）：
+
+| 宿主 | 允许后缀 | 执行方式 |
+| --- | --- | --- |
+| macOS | `.py` `.sh` `.command` | `.py` 用 sidecar 自己的 Python 解释器；`.sh`/`.command` 用 `/bin/sh` |
+| Linux | `.py` `.sh` | 同上 |
+| Windows | `.py` `.bat` `.cmd` `.ps1` | `.py` 用 sidecar 自己的 Python；`.bat`/`.cmd` 用 `cmd.exe /c`；`.ps1` 用 `powershell -NoProfile -ExecutionPolicy Bypass -File` |
+
+- 脚本必须是绝对路径的普通文件，扩展名不区分大小写；选择框按平台后缀过滤，路径长度上限 4096。
+- 安装版（`.app`）中的 Python 解释器来自打包时写入的 `Contents/Resources/app/runtime.json`（`pythonPath`）；开发模式使用启动 sidecar 的 `sys.executable`。
+
+## 4. 环境变量、解释器与工作目录
+
+每次运行向脚本注入：
+
+| 变量 | 值 |
+| --- | --- |
+| `PHONE_DEVICE_PLATFORM` | `ios` 或 `android` |
+| `PHONE_DEVICE_ID` | 当前真实设备标识（iPhone 为 UDID，Android 为 serial） |
+| `PHONE_DEVICE_NAME` | 设备显示名 |
+| `PHONE_DEVICE_UDID` / `UDID` | 仅 iPhone，值与 `PHONE_DEVICE_ID` 相同 |
+| `PHONE_DEVICE_SERIAL` / `ANDROID_SERIAL` | 仅 Android，值与 `PHONE_DEVICE_ID` 相同 |
+| `PYTHONUNBUFFERED` | 固定 `1` |
+| `PYTHONIOENCODING` | 固定 `utf-8` |
+
+- 工作目录固定为**脚本所在目录**；脚本用相对路径读写自己的资源时以该目录为基准。
+- 除上述变量外继承启动 sidecar 的进程环境；脚本可以自行调用 `adb` / `idevice` 等本机工具（安装版在 `runtime.json` 里补全 `PATH` 目录）。
+- 设备 ID 只通过环境变量交给脚本：不写入主进程状态、界面错误、自动化事件或测试产物。
+
+## 5. 状态机与界面文案
+
+状态字段：`status` 为 `idle | running | stopping | succeeded | failed | stopped`；运行态快照包含 `device`（只有 `name/kind/supported`，不含设备 ID）、`scriptPath/scriptName`、`exitCode`、`startedAt/finishedAt`（Unix 毫秒）、`error`。
+
+| 状态 | 控制台文案 |
+| --- | --- |
+| idle | 未运行 · 选择脚本后点击运行 |
+| running | 运行中 · 已运行 N 秒（每秒刷新） |
+| stopping | 正在停止… · 等待脚本进程退出 |
+| succeeded | 完成 · 退出码 0 · 耗时 N 秒 |
+| failed | 失败 · 退出码 N（或未能读取退出码）· 耗时 N 秒 |
+| stopped | 已停止 · 耗时 N 秒 |
+
+- 状态流转只由主进程/sidecar 的真实快照驱动：开始运行时广播 running，停止时广播 stopping，脚本结束后广播 terminal 状态。
+- 运行开始时控制台补一行系统边界日志「──── 运行 <脚本名> · <设备类型> · <设备名> ────」，结束时补「──── 完成/失败/已停止 · … ────」；这些边界行由渲染层生成，不属于脚本输出。
+- 运行中/停止中主进程返回**本次运行固定的设备快照**；空闲时显示主窗口当前选中的设备。注意：当前主进程在本轮结束（succeeded/stopped/failed）后仍保留该轮设备快照，Tk 版是「不在运行就显示当前选中设备」——这一点 desktop-shell 正在评估是否对齐，验证结论以实际构建为准。
+
+## 6. 日志管道与上限
+
+链路：脚本 stdout/stderr → `automation_backend` 逐行读取 → sidecar `automation.log` 事件（JSON Lines）→ Electron 主进程转发 → 渲染层 `useLogStream` 有界缓冲。
+
+- 单行上限：后端读取时把超过 **4000 字符**的行截断为 4000 字符 + `…`（最多 4001 字符）；主进程和渲染层各自再做一次防御性截断。
+- sidecar 事件：`{seq, stream: "stdout" | "stderr" | "system", line}`，`seq` 每轮从 1 重新编号、单调递增；`system` 目前只由渲染层边界行使用。
+- 后端待取缓冲：desktop sidecar 使用 **2048 行**（`max_pending_lines`，比 Tk 版默认 400 行更大的突发余量）；监控线程有输出时连续排空、无输出才休眠 10ms，进程结束前再排空一次尾行。
+- 极端突发导致待取缓冲溢出时，sidecar 会在结束前追加一行「（输出过快，已省略 N 行）」。
+- 界面日志上限：**600 行 / 256 KB**；超出丢弃最早的行并显示丢弃提示；「清空日志」清空当前缓冲。
+- 日志面板是 `role="log" aria-label="脚本运行输出"`，每行包含序号与文本；运行中自动跟随到底部。
+- 日志不写入磁盘（`artifacts/` 里的 sidecar 日志只有 `automation started/finished status=… suffix=… elapsed=…` 这类元信息，不含脚本输出与设备 ID）。
+
+## 7. 停止与关闭清理语义
+
+- **停止按钮**：状态先变 `stopping`；POSIX 下向脚本所在的独立进程组发送 `SIGTERM`，等待 `STOP_GRACE_SECONDS = 3.0` 秒仍未退出则 `SIGKILL`；Windows 下优先 `taskkill /T /F /PID <pid>` 结束整棵进程树，失败再回落 `terminate()/kill()`。最终状态为 `stopped`。
+- **关闭控制台（运行中）**：渲染层确认「停止脚本并关闭」后，主进程先执行与停止按钮相同的停止逻辑，再关闭窗口；确认框取消或 `Esc` 则脚本继续运行。
+- **关闭应用**：`before-quit` 先兜底停止运行中的脚本；sidecar 的 shutdown 再停止一次并等待最多 2 秒，然后关闭设备 Provider 并退出。退出后不得残留 Electron / sidecar / 脚本（含脚本自己启动的子进程）。
+- **sidecar 意外退出**：主进程把状态降级为 `failed`，错误文案「设备服务已中断，正在运行的脚本已结束。」。
+- **输出监控异常**：sidecar 把状态降级为 `failed`，错误文案「自动化脚本输出处理已中断。」并推送 `automation.error`。
+
+## 8. 错误文案（界面直接展示）
+
+| 场景 | 文案 |
+| --- | --- |
+| 已有脚本运行 | 已有自动化脚本正在运行，请先停止或等待结束。 |
+| 设备已断开 | 该设备已经断开，请刷新设备列表。 |
+| 不支持设备（WPD/HarmonyOS） | 当前设备不支持运行自动化脚本，请选择 Android 或 iPhone。 |
+| 后缀不被当前系统支持 | 当前系统不支持 <后缀> 脚本，可用类型：<列表> |
+| 脚本文件无效 | 请选择有效的自动化脚本文件。 |
+| 参数不合法 | 脚本参数不正确。 / 设备参数不正确。 / 自动化参数不正确。 |
+| 渲染层前置检查 | 请先选择一个本地脚本。 / 请先连接并选中 Android 或 iPhone。 |
+| 非控制台窗口调用 | 自动化脚本控制台尚未打开。 |
+| 主进程未接入该能力 | 当前桌面端尚未接入自动化脚本控制台，请使用包含该功能的主进程版本。 |
+| 脚本无法启动 | 无法启动自动化脚本，请检查脚本权限和运行环境。 |
+
+## 9. 与 Tk 主应用的差异
+
+| 维度 | Tk 主应用（`app.py`） | TypeScript 桌面前端（`desktop/`） |
+| --- | --- | --- |
+| 窗口 | Tk 非模态独立控制台 | 独立 `BrowserWindow`（`?panel=automation`） |
+| 进程结构 | `app.py` 进程内 `automation_backend` + Tk UI | Electron 主进程 + Python sidecar（JSON Lines）+ React 渲染层 |
+| 脚本类型 / 环境变量 / 校验 / 停止语义 | `automation_backend.py` | 同一份 `automation_backend.py`（sidecar 导入） |
+| 单行日志上限 | 4000 字符 + `…` | 相同，主进程/渲染层再加防御性截断 |
+| 后端待取缓冲 | 默认 400 行 | 2048 行（desktop sidecar 覆盖） |
+| 界面日志上限 | 600 行 / 256 KB | 相同（`useLogStream`） |
+| 状态同步 | Tk 事件/轮询 | `automation.state` 事件 + 2 秒（隐藏时 6 秒）轮询兜底 |
+| 结束后的设备显示 | 不在运行即显示当前选中设备 | 当前实现仍显示该轮固定设备（待 shell 评估是否对齐） |
+| 已验证宿主 | Windows（Android 真机）、macOS（iPhone/Android 真机） | macOS（iPhone 真机；安装版 E2E 16 项检查通过，见第 10 节） |
+
+## 10. 验证状态（2026-10-23）
+
+### A 层：sidecar 自动化测试（已完成）
+
+- `desktop/tests/test_sidecar_automation.py` **16 项全部通过**：8 项协议/参数校验（含 `ping` 协议号、`automation.stop` 空闲返回 idle、重复运行拒绝、无效脚本/目录/后缀、未知设备、不支持设备、`automation.state` 不含设备 ID），7 项真实 iPhone（真实 `examples/automation/device_info.py` 运行、环境变量注入、流式日志、退出码 3、停止后根/子进程均消失、长行截断为 4001 字符、2000 行突发仍有界），1 项 shutdown 清理进程树。
+- 全套 `cd desktop && python3 -m unittest discover -s tests` → **Ran 29 tests, OK**（3.0 秒，当前协议 3）。
+- 协议 3 由 desktop-shell 为「传输文字」通道升级；automation 的 IPC 名、sidecar 方法、事件字段、4000+… 截断均未变化。
+
+### B 层：安装版真实设备端到端（已通过，2026-10-23 14:33）
+
+- 目标：14:22 打包的安装版 `/Volumes/ExtSSD/Applications/手机最近媒体.app`（ad-hoc 签名冻结产物，侧车协议为该次打包时的版本 = 2），真实 iPhone；`idevice_id -l` 可见 1 台设备。
+- 结果：`installed/e2e-report.md` / `e2e-report.json` 记录 **16 项检查全部通过**（总耗时约 6.3 秒），B1–B5 全覆盖：
+  - B1 主窗口真实点击顶栏「自动化脚本」→ 控制台独立窗口出现（标题/页头核验为「自动化脚本 · 手机最近媒体」，URL 带 `?panel=automation`），初始 idle + 当前真实设备快照；
+  - B2 经控制台真实 IPC 运行 `examples/automation/device_info.py`：开始即返回 running，**运行中**就收到 14 行流式日志（`automation.log` 的 `seq` 严格递增），终态 `succeeded` / 退出码 0，界面显示「完成 · 退出码 0 · 耗时 0.2 秒」，日志含真实 `PHONE_DEVICE_PLATFORM=ios`、真实 UDID 行、机型标识 `iPhone18,1`、iOS `27.0.1`、系统构建号与「以上信息均来自真实命令输出」；再点真实 UI「运行」按钮重跑同样成功；
+  - B3 长脚本（打印根/子进程 PID、循环输出）经真实 UI「停止」按钮停止 → 终态 `stopped`（界面「已停止 · 耗时 0.1 秒」），根进程与脚本自己启动的子进程均消失（PID 存活性检查）；
+  - B4 运行中触发窗口关闭 → 渲染层自定义确认框「脚本仍在运行」出现，点「停止脚本并关闭」→ 控制台窗口关闭、根/子进程清理、主窗口仍存活；
+  - B5 运行中通过 CDP `Browser.close` 优雅退出应用 → Electron 主进程退出、全部窗口关闭、脚本进程树清理（主进程 `before-quit` + sidecar shutdown 两层兜底），进程快照对比无新增残留进程。
+- 证据：`desktop/artifacts/manual-test/automation-e2e/installed/` 下 `00-main-window.png`（主窗口）、`01-console-idle.png`（控制台首屏，可交视觉评审）、`02-console-device-info-top.png`（完成后状态/脚本信息）、`03-console-device-info-log-tail.png`（真实日志尾部，设备 ID 行已裁掉）、`04-console-stopped-top.png`（已停止）、`electron.log` 与报告（`artifacts/` 被 git 忽略）。
+- 说明：安装版冻结于打包时的 sidecar 协议 2；仓库当前协议 3（传输文字通道）不影响 automation 语义，A 层测试在协议 3 下同样全绿。E2E 驱动脚本见同目录 `run-e2e.mjs`，测试计划见 `TEST_PLAN.md`。
+
+### 未验证（不要当成已完成）
+
+- Windows 宿主与 `.bat/.cmd/.ps1`、`taskkill /T /F` 整树停止路径：代码复用 `automation_backend` 且仅 POSIX 路径在 macOS 实测，Windows 需在 Windows 构建机上跑；
+- Linux 宿主；Android 真机（本轮无 Android 连接）；WPD/HarmonyOS 的「不支持运行」界面路径只做过 sidecar 单元测试，未在对应真机上点过；
+- 安装版的 Developer ID 签名/公证（只做本机 ad-hoc 签名）。
+
+## 11. 复现与测试入口
+
+```bash
+# 自动化 sidecar 测试（真实 iPhone 在线时 16 项全跑；无设备时真实设备用例自动跳过）
+cd desktop && python3 -m unittest discover -s tests
+
+# 只跑自动化测试
+cd desktop && python3 -m unittest discover -s tests -p 'test_sidecar_automation.py'
+
+# 手工验证脚本：控制台里选择 examples/automation/device_info.py 运行
+# （会在日志中出现真实设备平台、UDID、机型标识、iOS 版本，均来自真实 libimobiledevice 命令）
+```
+
+## 12. 隐私边界
+
+- 设备 ID 只通过环境变量交给脚本，不进入 `AutomationState`、`automation.*` 事件、界面错误或 sidecar 日志；
+- 脚本输出只存在于控制台内存与用户可见界面，不落盘、不上传；
+- 自动化事件与 sidecar 日志只记录平台、脚本后缀、成败、退出码、耗时；
+- E2E 产物默认脱敏（设备 ID 替换为「<设备 ID 已隐藏>」，截图避开脚本打印设备 ID 的行）。

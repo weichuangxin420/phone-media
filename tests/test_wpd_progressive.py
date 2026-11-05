@@ -111,9 +111,10 @@ class WpdProgressiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)
             (package / "app.py").write_bytes(b"x")
-            with self.assertRaisesRegex(RuntimeError, "wpd_backend.py"):
+            with self.assertRaisesRegex(RuntimeError, "automation_backend.py"):
                 verify_package_layout(package)
             for name in (
+                "automation_backend.py",
                 "wpd_backend.py",
                 "bin/wpd/wpd-helper.exe",
                 "bin/wpd/wpd-bridge.exe",
@@ -133,6 +134,7 @@ class WpdProgressiveTests(unittest.TestCase):
             with self.subTest(builder=relative):
                 source = (project / relative).read_text(encoding="utf-8-sig")
                 self.assertIn("wpd_backend.py", source)
+                self.assertIn("automation_backend.py", source)
                 self.assertIn("verify-layout", source)
 
 

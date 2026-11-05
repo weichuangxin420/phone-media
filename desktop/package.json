@@ -1,0 +1,32 @@
+{
+  "name": "phone-media-desktop-ts",
+  "productName": "Phone Media",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Phone Media TypeScript 桌面前端（Electron + React），复用 Python 设备/媒体 Provider。",
+  "main": "dist-electron/electron/main.js",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "build:renderer": "vite build",
+    "build": "npm run build:electron && npm run build:renderer",
+    "start": "npm run build && electron .",
+    "self-check": "npm run build && electron . --self-check",
+    "package:macos": "bash scripts/package_macos_app.sh",
+    "package:windows": "bash scripts/package_windows_app.sh",
+    "test:renderer": "node --test tests-renderer/paste.test.ts tests-renderer/preferences.test.ts tests-renderer/media-polling.test.ts"
+  },
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "electron": "^45.0.0",
+    "typescript": "~5.9.0",
+    "vite": "^8.3.5"
+  }
+}

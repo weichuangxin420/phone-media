@@ -1,0 +1,1527 @@
+/* 自动化脚本控制台样式。视觉语言沿用 desktop/docs/design-direction.md：深色暗房、单一橙色强调、
+   细发丝边框、系统等宽字体标签与终端语汇。本文件只服务控制台窗口与主窗口入口。 */
+
+/* ---------- 主窗口顶栏入口 ---------- */
+
+.topbar-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  padding: 6px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: rgba(18, 18, 21, 0.56);
+  color: var(--text-2);
+  font-size: 12px;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  transition:
+    color 160ms var(--ease-quart),
+    border-color 160ms var(--ease-quart),
+    background 160ms var(--ease-quart);
+}
+
+.topbar-action:hover {
+  color: var(--text-1);
+  border-color: var(--hairline-strong);
+  background: var(--surface-2);
+}
+
+.topbar-action:active {
+  transform: scale(0.985);
+}
+
+/* ---------- 控制台窗口骨架 ---------- */
+
+.console-shell {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background:
+    radial-gradient(1000px 560px at 10% -10%, var(--bg-glow-warm), transparent 68%),
+    radial-gradient(820px 460px at 106% 104%, var(--bg-glow-cool), transparent 70%),
+    var(--bg);
+}
+
+.console-topbar {
+  position: relative;
+  z-index: 10;
+  flex: 0 0 var(--topbar-height);
+  height: var(--topbar-height);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--hairline);
+  background: rgba(10, 10, 11, 0.72);
+  backdrop-filter: blur(18px);
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+/* macOS hiddenInset：给红绿灯留出与主窗口一致的 96px，并保持整条顶栏可拖动。 */
+body[data-platform="darwin"] .console-topbar {
+  padding-left: 96px;
+}
+
+.console-topbar button {
+  -webkit-app-region: no-drag;
+}
+
+.console-brand-mark {
+  font-size: 14px;
+}
+
+.console-glyph {
+  width: 1em;
+  height: 1em;
+  display: block;
+  flex: none;
+}
+
+.console-offline {
+  padding: 3px 10px;
+  border: 1px solid rgba(255, 107, 107, 0.35);
+  border-radius: 999px;
+  background: rgba(255, 107, 107, 0.1);
+  color: #ffb4b4;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.console-device-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 320px;
+  padding: 4px 11px 4px 9px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: rgba(18, 18, 21, 0.66);
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.console-device-glyph {
+  font-size: 14px;
+  color: var(--text-2);
+  display: grid;
+  place-items: center;
+}
+
+.console-device-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-1);
+}
+
+.console-device-kind {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--text-3);
+}
+
+.console-device-chip[data-supported="no"] {
+  border-color: rgba(255, 179, 71, 0.32);
+  color: var(--warning);
+}
+
+.console-device-chip[data-supported="no"] .console-device-name {
+  color: #ffd9a3;
+}
+
+.console-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 5px 12px 5px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: rgba(18, 18, 21, 0.66);
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.console-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+  flex: none;
+}
+
+.console-status-dot[data-tone="running"] {
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+  animation: pulse 1.8s var(--ease-quart) infinite;
+}
+
+.console-status-dot[data-tone="warning"] {
+  background: var(--warning);
+  box-shadow: 0 0 0 4px rgba(255, 179, 71, 0.12);
+}
+
+.console-status-dot[data-tone="success"] {
+  background: var(--success);
+  box-shadow: 0 0 0 4px rgba(110, 231, 168, 0.12);
+}
+
+.console-status-dot[data-tone="danger"] {
+  background: var(--danger);
+  box-shadow: 0 0 0 4px rgba(255, 107, 107, 0.12);
+}
+
+.console-status-label {
+  color: var(--text-1);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.console-status-detail {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 主体 ---------- */
+
+.console-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  padding: 20px 28px 14px;
+  overflow: hidden;
+}
+
+.console-hero {
+  flex: none;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 28px;
+  padding: 2px 4px 0;
+  animation: console-rise 420ms var(--ease-expo) both;
+}
+
+.console-hero-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.console-hero-title {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  font-size: clamp(26px, 3.4vw, 34px);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.05;
+  color: var(--text-1);
+}
+
+.console-hero-serif {
+  font-family: var(--font-display);
+  font-size: 1.34em;
+  font-style: italic;
+  letter-spacing: -0.01em;
+  color: rgba(246, 241, 231, 0.52);
+  transform: translateY(1px);
+}
+
+.console-hero-text {
+  margin: 0;
+  max-width: 560px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-3);
+}
+
+.console-target {
+  flex: none;
+  width: 268px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.028), rgba(255, 255, 255, 0)) var(--surface-1);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.console-target[data-tone="running"] {
+  border-color: rgba(255, 90, 31, 0.36);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.04),
+    0 0 0 1px rgba(255, 90, 31, 0.08);
+}
+
+.console-target[data-tone="unsupported"] {
+  border-color: rgba(255, 179, 71, 0.32);
+}
+
+.console-target-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.console-target-lock {
+  padding: 1px 8px 2px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: #ffb594;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+}
+
+.console-target-device {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.console-target-glyph {
+  width: 34px;
+  height: 34px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 19px;
+}
+
+.console-target-names {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.console-target-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.console-target-kind {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--text-3);
+  text-transform: uppercase;
+}
+
+.console-target-detail {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-3);
+}
+
+.console-target-env {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  color: rgba(246, 241, 231, 0.34);
+}
+
+/* ---------- 面板通用 ---------- */
+
+.console-panel {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-panel);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.022), rgba(255, 255, 255, 0)) var(--surface-1);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  animation: console-rise 460ms var(--ease-expo) both;
+}
+
+.script-panel {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 14px 16px 13px;
+  animation-delay: 40ms;
+}
+
+.panel-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.panel-heading .eyebrow {
+  flex: none;
+}
+
+.panel-caption {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.script-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.script-file {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: rgba(12, 12, 14, 0.52);
+}
+
+.script-file.is-empty {
+  border-style: dashed;
+  border-color: var(--hairline-strong);
+  background: rgba(12, 12, 14, 0.32);
+}
+
+.script-file-icon {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  border: 1px solid var(--hairline);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 17px;
+}
+
+.script-file-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.script-file-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.script-file-path {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.script-file-tag {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 7px 2px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline-strong);
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.14em;
+}
+
+.script-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.console-run-button {
+  min-width: 92px;
+  justify-content: center;
+}
+
+.console-run-button:disabled {
+  opacity: 0.45;
+}
+
+.console-stop-button {
+  color: var(--text-2);
+}
+
+.console-stop-button:not(:disabled) {
+  border-color: rgba(255, 107, 107, 0.34);
+  color: #ffb4b4;
+}
+
+.console-stop-button:not(:disabled):hover {
+  border-color: rgba(255, 107, 107, 0.6);
+  background: rgba(255, 107, 107, 0.12);
+}
+
+.console-stop-button.is-solid:not(:disabled) {
+  background: #c84343;
+  border-color: #c84343;
+  color: #fff;
+}
+
+.console-stop-button.is-solid:not(:disabled):hover {
+  background: #d94c4c;
+  border-color: #d94c4c;
+}
+
+.console-stop-button:disabled {
+  opacity: 0.4;
+}
+
+.script-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 16px;
+}
+
+.script-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: #ffcf9c;
+  font-size: 11px;
+}
+
+.script-warning .console-glyph {
+  font-size: 12px;
+}
+
+.script-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: rgba(246, 241, 231, 0.38);
+}
+
+.console-error {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border: 1px solid rgba(255, 107, 107, 0.36);
+  border-radius: var(--radius-control);
+  background: rgba(255, 107, 107, 0.1);
+  color: #ffc4c4;
+  font-size: 12px;
+  animation: console-rise 220ms var(--ease-quart) both;
+}
+
+.console-error-text {
+  min-width: 0;
+  flex: 1;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.console-error-dismiss {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 6px;
+  color: #ffd3d3;
+  font-size: 11px;
+}
+
+.console-error-dismiss:hover {
+  background: rgba(255, 107, 107, 0.18);
+}
+
+/* ---------- 日志面板 ---------- */
+
+.log-panel {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation-delay: 80ms;
+}
+
+.log-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.log-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 1px 8px 2px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: #ffb594;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+}
+
+.log-count {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.log-drop {
+  flex: none;
+  padding: 1px 8px 2px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 179, 71, 0.34);
+  color: #ffcf9c;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+}
+
+.log-clear {
+  flex: none;
+  padding: 4px 11px;
+  font-size: 11.5px;
+}
+
+.log-clear:disabled {
+  opacity: 0.38;
+}
+
+.log-view {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-behavior: auto;
+  background: rgba(6, 6, 7, 0.5);
+}
+
+.log-view:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 0;
+}
+
+.log-lines {
+  padding: 10px 14px 14px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+  color: rgba(246, 241, 231, 0.8);
+}
+
+.log-line {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: 10px;
+  padding: 0.5px 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 20px;
+}
+
+.log-seq {
+  text-align: right;
+  color: var(--text-3);
+  font-size: 10.5px;
+  line-height: 1.85;
+  user-select: none;
+}
+
+.log-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+
+.log-line[data-stream="stderr"] .log-text {
+  color: #ffc9c9;
+}
+
+.log-line[data-stream="stderr"] .log-seq {
+  color: rgba(255, 107, 107, 0.55);
+}
+
+.log-line[data-stream="system"] .log-text {
+  color: #ffca9c;
+  font-style: italic;
+}
+
+/* 运行边界等系统行没有脚本序号，隐藏序号列避免出现 000。 */
+.log-line[data-stream="system"] .log-seq {
+  visibility: hidden;
+}
+
+.log-empty {
+  height: 100%;
+  min-height: 150px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 24px;
+  text-align: center;
+}
+
+.log-empty-display {
+  font-family: var(--font-display);
+  font-size: 30px;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  color: rgba(246, 241, 231, 0.24);
+}
+
+.log-empty-text {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.log-resume {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border: 1px solid var(--accent-ring);
+  border-radius: 999px;
+  background: rgba(20, 12, 8, 0.92);
+  color: #ffc1a4;
+  font-size: 11.5px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(10px);
+  animation: console-rise 180ms var(--ease-quart) both;
+}
+
+.log-resume:hover {
+  background: rgba(255, 90, 31, 0.18);
+  color: #ffd9c7;
+}
+
+.log-resume .console-glyph {
+  font-size: 13px;
+}
+
+/* ---------- 底栏 ---------- */
+
+.console-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 0 6px;
+  min-height: 18px;
+}
+
+.console-footer-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  color: var(--text-3);
+}
+
+.console-footer-sep {
+  width: 2px;
+  height: 2px;
+  border-radius: 50%;
+  background: rgba(246, 241, 231, 0.28);
+}
+
+.console-footer-hint {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.console-footer-hint.is-danger {
+  color: #ffb4b4;
+}
+
+/* ---------- 关闭确认对话框 ---------- */
+
+.console-dialog-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(5, 5, 6, 0.72);
+  backdrop-filter: blur(10px);
+  animation: overlay-in 180ms var(--ease-quart) both;
+}
+
+.console-dialog {
+  width: min(440px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 20px 22px 18px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-panel);
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0)) var(--surface-1);
+  box-shadow: var(--shadow-overlay);
+  animation: dialog-in 220ms var(--ease-expo) both;
+}
+
+.console-dialog-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-1);
+}
+
+.console-dialog-text {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-2);
+}
+
+.console-dialog-error {
+  margin: 2px 0 0;
+  padding: 7px 10px;
+  border: 1px solid rgba(255, 107, 107, 0.36);
+  border-radius: 8px;
+  background: rgba(255, 107, 107, 0.1);
+  color: #ffc4c4;
+  font-size: 11.5px;
+}
+
+.console-dialog-actions {
+  margin-top: 8px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 9px;
+}
+
+/* ---------- 响应式与动效 ---------- */
+
+@keyframes console-rise {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@media (max-width: 860px) {
+  .console-body {
+    padding: 16px 18px 12px;
+  }
+
+  .console-hero {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+  }
+
+  .console-target {
+    width: 100%;
+  }
+
+  .script-row {
+    flex-wrap: wrap;
+  }
+
+  .script-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .console-footer {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+}
+
+/* ==========================================================================
+   Claude Code 终端主题（控制台覆盖层）
+   --------------------------------------------------------------------------
+   与主窗口同一套视觉语言：等宽字体、方角、1px 实线边框、无投影无光晕、
+   单一 clay 强调色。基础布局仍由上方规则负责。
+   ========================================================================== */
+
+/* ---------- 主窗口顶栏入口 ---------- */
+
+.topbar-action {
+  padding: 5px 10px;
+  border-radius: 4px;
+  border-color: var(--line);
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+}
+
+.topbar-action:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+}
+
+.topbar-action:active {
+  transform: none;
+}
+
+/* ---------- 控制台窗口骨架 ---------- */
+
+.console-shell {
+  background: var(--bg);
+}
+
+.console-topbar {
+  background: var(--bg);
+  border-bottom-color: var(--line);
+  backdrop-filter: none;
+}
+
+.console-brand-mark {
+  font-size: 14px;
+}
+
+.console-offline {
+  padding: 2px 8px;
+  border-radius: 3px;
+  border-color: rgba(224, 115, 107, 0.4);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.console-device-chip {
+  padding: 3px 9px;
+  border-radius: 4px;
+  border-color: var(--line);
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.console-device-kind {
+  font-size: 9.5px;
+}
+
+.console-device-chip[data-supported="no"] {
+  border-color: rgba(217, 164, 65, 0.4);
+}
+
+.console-device-chip[data-supported="no"] .console-device-name {
+  color: var(--warning);
+}
+
+.console-status {
+  padding: 4px 10px;
+  border-radius: 4px;
+  border-color: var(--line);
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.console-status-dot {
+  width: 6px;
+  height: 6px;
+}
+
+.console-status-dot[data-tone="running"] {
+  box-shadow: none;
+}
+
+.console-status-dot[data-tone="warning"] {
+  box-shadow: none;
+}
+
+.console-status-dot[data-tone="success"] {
+  box-shadow: none;
+}
+
+.console-status-dot[data-tone="danger"] {
+  box-shadow: none;
+}
+
+.console-status-label {
+  font-weight: 600;
+}
+
+.console-status-detail {
+  font-size: 10px;
+}
+
+/* ---------- 主体 ---------- */
+
+.console-body {
+  gap: 11px;
+  padding: 18px 22px 12px;
+}
+
+.console-hero {
+  animation: none;
+}
+
+.console-hero-copy {
+  gap: 6px;
+}
+
+.console-hero-title {
+  gap: 10px;
+  font-family: var(--font-mono);
+  font-size: clamp(20px, 2.4vw, 26px);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.15;
+}
+
+/* “Console” 从衬线斜体装饰改成终端里的方括号注释。 */
+.console-hero-serif {
+  font-family: var(--font-mono);
+  font-size: 0.72em;
+  font-style: normal;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+  transform: none;
+}
+
+.console-hero-serif::before {
+  content: "[";
+}
+
+.console-hero-serif::after {
+  content: "]";
+}
+
+.console-hero-text {
+  font-size: 11.5px;
+}
+
+.console-target {
+  padding: 10px 12px;
+  border-radius: 4px;
+  border-color: var(--line);
+  background: var(--surface-1);
+  box-shadow: none;
+}
+
+.console-target[data-tone="running"] {
+  border-color: var(--accent-ring);
+  box-shadow: none;
+}
+
+.console-target[data-tone="unsupported"] {
+  border-color: rgba(217, 164, 65, 0.4);
+}
+
+.console-target-lock {
+  padding: 1px 6px 2px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 9px;
+}
+
+.console-target-glyph {
+  width: 28px;
+  height: 28px;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 16px;
+}
+
+.console-target-name {
+  font-size: 12.5px;
+}
+
+.console-target-kind {
+  font-size: 9.5px;
+}
+
+.console-target-detail {
+  font-size: 11px;
+}
+
+.console-target-env {
+  font-size: 9.5px;
+  color: var(--text-3);
+}
+
+/* ---------- 面板通用 ---------- */
+
+.console-panel {
+  border-radius: var(--radius-panel);
+  border-color: var(--line);
+  background: var(--surface-1);
+  box-shadow: none;
+  animation: none;
+}
+
+.script-panel {
+  gap: 9px;
+  padding: 12px 14px 11px;
+  animation-delay: 0;
+}
+
+.panel-caption {
+  font-size: 10.5px;
+}
+
+.script-row {
+  gap: 10px;
+}
+
+.script-file {
+  padding: 8px 10px;
+  border-radius: 4px;
+  border-color: var(--line);
+  background: var(--bg);
+}
+
+.script-file.is-empty {
+  border-color: var(--line-strong);
+  background: transparent;
+}
+
+.script-file-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 15px;
+}
+
+.script-file-name {
+  font-size: 12px;
+}
+
+.script-file-path {
+  font-size: 10px;
+}
+
+.script-file-tag {
+  padding: 1px 5px 2px;
+  border-radius: 3px;
+  border-color: var(--line-strong);
+  font-size: 8.5px;
+}
+
+.script-actions {
+  gap: 6px;
+}
+
+.console-run-button {
+  min-width: 84px;
+}
+
+.console-stop-button:not(:disabled) {
+  border-color: rgba(224, 115, 107, 0.4);
+  color: var(--danger);
+}
+
+.console-stop-button:not(:disabled):hover {
+  border-color: rgba(224, 115, 107, 0.7);
+  background: var(--danger-soft);
+}
+
+.console-stop-button.is-solid:not(:disabled) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--on-accent);
+}
+
+.console-stop-button.is-solid:not(:disabled):hover {
+  background: var(--danger);
+  border-color: var(--danger);
+}
+
+.script-meta {
+  gap: 10px;
+}
+
+.script-warning {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--warning);
+}
+
+.script-hint {
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.console-error {
+  padding: 7px 10px;
+  border-radius: 4px;
+  border-color: rgba(224, 115, 107, 0.4);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  animation: none;
+}
+
+.console-error-dismiss {
+  border-radius: 3px;
+  color: var(--danger);
+}
+
+.console-error-dismiss:hover {
+  background: rgba(224, 115, 107, 0.16);
+}
+
+/* ---------- 日志面板 ---------- */
+
+.log-panel {
+  animation: none;
+}
+
+.log-head {
+  padding: 8px 14px;
+  border-bottom-color: var(--line);
+}
+
+.log-live {
+  padding: 1px 6px 2px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 9px;
+}
+
+.log-count {
+  font-size: 10px;
+}
+
+.log-drop {
+  padding: 1px 6px 2px;
+  border-radius: 3px;
+  border-color: rgba(217, 164, 65, 0.4);
+  color: var(--warning);
+  font-size: 9px;
+}
+
+.log-clear {
+  padding: 4px 10px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+
+.log-view {
+  background: var(--bg);
+}
+
+.log-view:focus-visible {
+  outline-width: 1px;
+  outline-offset: -1px;
+}
+
+.log-lines {
+  padding: 8px 12px 12px;
+  font-size: 11.5px;
+}
+
+.log-line {
+  grid-template-columns: 34px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.log-line[data-stream="stderr"] .log-text {
+  color: var(--danger);
+}
+
+.log-line[data-stream="stderr"] .log-seq {
+  color: rgba(224, 115, 107, 0.6);
+}
+
+.log-line[data-stream="system"] .log-text {
+  color: var(--warning);
+  font-style: normal;
+}
+
+.log-empty-display {
+  font-size: 22px;
+  color: var(--text-3);
+}
+
+.log-resume {
+  padding: 5px 12px;
+  border-radius: 4px;
+  border-color: var(--accent-ring);
+  background: var(--surface-2);
+  color: var(--accent);
+  box-shadow: none;
+  backdrop-filter: none;
+  animation: none;
+}
+
+.log-resume:hover {
+  background: var(--surface-3);
+  color: var(--accent-strong);
+}
+
+/* ---------- 底栏 ---------- */
+
+.console-footer-meta {
+  font-size: 9.5px;
+}
+
+.console-footer-sep {
+  width: 1px;
+  height: 10px;
+  border-radius: 0;
+  background: var(--line-strong);
+}
+
+.console-footer-hint {
+  font-size: 10.5px;
+}
+
+.console-footer-hint.is-danger {
+  color: var(--danger);
+}
+
+/* ---------- 关闭确认对话框 ---------- */
+
+.console-dialog-scrim {
+  background: rgba(20, 20, 19, 0.86);
+  backdrop-filter: none;
+  animation: term-fade-in 120ms linear both;
+}
+
+.console-dialog {
+  padding: 18px 20px 16px;
+  border-color: var(--line-strong);
+  border-radius: var(--radius-panel);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-overlay);
+  animation: term-fade-in 140ms linear both;
+}
+
+.console-dialog-title {
+  font-size: 15px;
+  letter-spacing: 0;
+}
+
+.console-dialog-text {
+  font-size: 11.5px;
+}
+
+.console-dialog-error {
+  border-radius: 4px;
+  border-color: rgba(224, 115, 107, 0.4);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+@media (max-width: 860px) {
+  .console-body {
+    padding: 14px 16px 10px;
+  }
+}
+
+
+
+/* ==========================================================================
+   浅色主题补丁（控制台）
+   --------------------------------------------------------------------------
+   基底控制台样式仍保留若干旧深色硬编码；这里统一映射到浅色 token，
+   保持错误红、警告黄、运行绿在白色面板上的 4.5:1 读字对比。
+   ========================================================================== */
+
+.console-offline {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.console-device-chip[data-supported="no"] {
+  border-color: var(--warning);
+}
+
+.console-device-chip[data-supported="no"] .console-device-name {
+  color: var(--warning);
+}
+
+.console-hero-serif {
+  color: var(--text-2);
+}
+
+.console-target {
+  box-shadow: none;
+}
+
+.console-target[data-tone="running"] {
+  border-color: var(--accent);
+  box-shadow: none;
+}
+
+.console-target[data-tone="unsupported"] {
+  border-color: var(--warning);
+  box-shadow: none;
+}
+
+.console-target-lock {
+  color: var(--warning);
+}
+
+.console-target-env {
+  color: var(--text-3);
+}
+
+.console-panel {
+  box-shadow: none;
+}
+
+.script-file.is-empty {
+  background: var(--surface-1);
+}
+
+.console-stop-button:not(:disabled) {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.console-stop-button:not(:disabled):hover {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.console-stop-button.is-solid:not(:disabled) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--on-accent);
+}
+
+.console-stop-button.is-solid:not(:disabled):hover {
+  background: var(--danger-strong);
+  border-color: var(--danger-strong);
+}
+
+.script-warning {
+  color: var(--warning);
+}
+
+.script-hint {
+  color: var(--text-3);
+}
+
+.console-error {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.console-error-dismiss {
+  color: var(--danger);
+}
+
+.console-error-dismiss:hover {
+  background: rgba(179, 57, 47, 0.14);
+}
+
+.log-live {
+  color: var(--accent);
+}
+
+.log-drop {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.log-lines {
+  color: var(--text-1);
+}
+
+.log-seq {
+  color: var(--text-3);
+}
+
+.log-line[data-stream="stderr"] .log-seq {
+  color: rgba(179, 57, 47, 0.7);
+}
+
+.log-line[data-stream="system"] .log-text {
+  color: var(--warning);
+}
+
+.console-dialog-scrim {
+  background: rgba(29, 28, 25, 0.45);
+}
+
+.console-dialog-error {
+  border-color: var(--danger);
+}
+

@@ -1,0 +1,149 @@
+/* 设计 tokens：Claude Code 终端主题（浅色 / 白底）。视觉依据见 desktop/docs/design-direction.md。
+   颜色、字体、圆角、动效全部集中在这里；组件层只引用 token，不自己发明色值。 */
+:root {
+  color-scheme: light;
+
+  /* 白底 + 暖灰面板：终端界面用实色层级，不使用渐变光晕。
+     面板用 surface-1/2/3 区分层级，边框一律 1px 实线。 */
+  --bg: #ffffff;
+  --surface-1: #faf9f6;
+  --surface-2: #f2f0eb;
+  --surface-3: #e9e6df;
+  --line: #e2ded4;
+  --line-strong: #8f897d;
+  /* 兼容既有变量名：旧主题的 hairline 语义在新主题里就是 1px 实线边框。 */
+  --hairline: var(--line);
+  --hairline-strong: var(--line-strong);
+  /* 旧主题的背景光晕 token 在新主题里归零（组件层仍引用它们）。 */
+  --bg-glow-warm: transparent;
+  --bg-glow-cool: transparent;
+
+  --text-1: #1d1c19;
+  --text-2: #5c5850;
+  /* 在 #ffffff 上实测约 5.4:1，在白底小字场景满足 AA 4.5:1。 */
+  --text-3: #6f6a61;
+  /* clay 强调色：白底小字对比约 5.1:1，白字在 clay 底上也约 5.1:1。 */
+  --accent: #b0532f;
+  --accent-strong: #9a4526;
+  --accent-soft: rgba(176, 83, 47, 0.1);
+  --accent-ring: rgba(176, 83, 47, 0.55);
+  /* clay 底上的正文色：与 --accent 对比约 5.1:1。 */
+  --on-accent: #ffffff;
+  --success: #2f7d43;
+  --warning: #8a5a12;
+  --danger: #b3392f;
+  --danger-strong: #8f2a23;
+  --danger-soft: rgba(179, 57, 47, 0.08);
+
+  --radius-card: 4px;
+  --radius-panel: 6px;
+  --radius-control: 4px;
+  --shadow-card: none;
+  --shadow-overlay: 0 18px 48px rgba(29, 28, 25, 0.18);
+
+  /* 终端界面用短促、无回弹的过渡；不再有长时间缓动。 */
+  --ease-expo: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-quart: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* 单一等宽字体栈：终端观感；没有等宽拉丁字形的字符回退到系统中文黑体。 */
+  --font-mono: "SF Mono", "SFMono-Regular", "Cascadia Mono", "Cascadia Code",
+    "JetBrains Mono", "Fira Code", ui-monospace, Menlo, Consolas, "Liberation Mono",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", monospace;
+  --font-body: var(--font-mono);
+  --font-display: var(--font-mono);
+
+  --topbar-height: 52px;
+  --sidebar-width: 296px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text-1);
+  font-family: var(--font-body);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+img,
+video {
+  display: block;
+  max-width: 100%;
+}
+
+::selection {
+  background: rgba(176, 83, 47, 0.22);
+  color: var(--text-1);
+}
+
+:focus {
+  outline: none;
+}
+
+/* 终端式焦点：1px clay 实线，不用外发光。 */
+:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* 细滚动条：轨道融入背景，方形滑块，不显示箭头按钮。 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 0;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--text-3);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

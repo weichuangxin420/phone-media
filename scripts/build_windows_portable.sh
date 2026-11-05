@@ -130,6 +130,7 @@ python3 "$project_dir/scripts/windows_build_helpers.py" \
 cp "$project_dir/app.py" "$package_dir/app.py"
 cp "$project_dir/launch_app.py" "$package_dir/launch_app.py"
 cp "$project_dir/afc_backend.py" "$package_dir/afc_backend.py"
+cp "$project_dir/automation_backend.py" "$package_dir/automation_backend.py"
 cp "$project_dir/wpd_backend.py" "$package_dir/wpd_backend.py"
 cp "$project_dir/memory_diagnostics.py" "$package_dir/memory_diagnostics.py"
 cp "$project_dir/requirements.txt" "$package_dir/requirements.txt"

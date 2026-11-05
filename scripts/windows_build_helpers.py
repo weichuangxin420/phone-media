@@ -150,6 +150,7 @@ def verify_package_layout(package: Path) -> None:
     """Reject a portable package that cannot import its WPD backend at startup."""
     required = (
         "app.py",
+        "automation_backend.py",
         "wpd_backend.py",
         "bin/wpd/wpd-helper.exe",
         "bin/wpd/wpd-bridge.exe",

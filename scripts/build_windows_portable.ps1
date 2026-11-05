@@ -178,7 +178,7 @@ foreach ($license in $licenseDownloads) {
 Copy-Item -LiteralPath (Join-Path $msysDir 'ucrt64\share\licenses\openssl\LICENSE') -Destination (Join-Path $licensesDir 'OpenSSL-LICENSE.txt')
 [IO.File]::WriteAllText((Join-Path $licensesDir 'upstream-downloads.json'), ($downloads | ConvertTo-Json -Depth 4), $utf8)
 
-foreach ($filename in @('app.py', 'launch_app.py', 'afc_backend.py', 'wpd_backend.py', 'memory_diagnostics.py', 'requirements.txt')) {
+foreach ($filename in @('app.py', 'launch_app.py', 'afc_backend.py', 'automation_backend.py', 'wpd_backend.py', 'memory_diagnostics.py', 'requirements.txt')) {
     Copy-Item -LiteralPath (Join-Path $projectDir $filename) -Destination (Join-Path $packageDir $filename)
 }
 Copy-DirectoryContents (Join-Path $projectDir 'assets') (Join-Path $packageDir 'assets')
@@ -194,7 +194,7 @@ if ($IncludeAppleSupport) {
 Invoke-Native $python @($helper, 'verify-layout', $packageDir)
 Invoke-Native $python @($helper, 'normalize', $packageDir)
 Invoke-Native $python @('-I', $helper, 'verify', $packageDir)
-Invoke-Native $python @('-m', 'py_compile', (Join-Path $packageDir 'app.py'), (Join-Path $packageDir 'afc_backend.py'), (Join-Path $packageDir 'wpd_backend.py'), (Join-Path $packageDir 'memory_diagnostics.py'))
+Invoke-Native $python @('-m', 'py_compile', (Join-Path $packageDir 'app.py'), (Join-Path $packageDir 'afc_backend.py'), (Join-Path $packageDir 'automation_backend.py'), (Join-Path $packageDir 'wpd_backend.py'), (Join-Path $packageDir 'memory_diagnostics.py'))
 Invoke-Native $python @((Join-Path $packageDir 'app.py'), '--smoke-test')
 
 # Publish only after validation. Previous generated packages are preserved.

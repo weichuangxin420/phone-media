@@ -4,9 +4,11 @@ import ctypes
 import ctypes.util
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -19,6 +21,42 @@ _SUBPROCESS_CREATION_FLAGS = (
 
 class AfcError(RuntimeError):
     pass
+
+
+# 连接诊断钩子：桌面端 sidecar 注入一个轻量回调，把 idevice_id / ideviceinfo
+# 这类子进程探测的返回码、耗时和是否为空写进连接日志，用于区分「USB/usbmuxd
+# 层掉线」与「应用层 AFC 会话失败」。回调可选，未注入时行为完全不变。
+_DIAGNOSTIC_LOGGER = None
+# 日志里绝不能出现完整设备 UDID，也不记录媒体文件名。
+_DEVICE_ID_PATTERN = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16,}|[0-9A-Fa-f]{40,}")
+_MEDIA_NAME_PATTERN = re.compile(
+    r"[^\s/：（）]+\.(?:jpe?g|png|heic|heif|dng|mov|mp4|m4v|avi|mkv|webm|3gp)",
+    re.IGNORECASE,
+)
+
+
+def set_diagnostic_logger(logger) -> None:
+    """设置连接诊断回调（接收已脱敏的单行文本）；传 None 关闭。"""
+    global _DIAGNOSTIC_LOGGER
+    _DIAGNOSTIC_LOGGER = logger
+
+
+def _sanitize_diagnostic(text: str, limit: int = 200) -> str:
+    """压平换行、去掉设备 ID 与媒体文件名，限制长度。"""
+    flat = " ".join(str(text).split())
+    flat = _DEVICE_ID_PATTERN.sub("<device>", flat)
+    flat = _MEDIA_NAME_PATTERN.sub("<media>", flat)
+    return flat[:limit]
+
+
+def _diagnose(message: str) -> None:
+    logger = _DIAGNOSTIC_LOGGER
+    if logger is None:
+        return
+    try:
+        logger(_sanitize_diagnostic(message))
+    except Exception:  # noqa: BLE001 - 诊断失败绝不影响设备探测
+        pass
 
 
 class AfcClient:
@@ -68,22 +106,41 @@ class AfcClient:
         executable = shutil.which("afcclient")
         executable_prefix = Path(executable).resolve().parent.parent if executable else None
         project_root = Path(__file__).resolve().parent
+        # Windows 安装包把 Provider 放在 resources/、AFC DLL 放在
+        # resources/bin，Python runtime 在 resources/app/runtime；旧布局则把
+        # DLL 放在 resources/app/bin。除了 __file__ 推导出的目录，再从解释器
+        # 位置向上回退，避免 Provider 被复制到别处后只能靠 PATH。
+        interpreter = Path(sys.executable).resolve()
+        interpreter_bins = [
+            interpreter.parent / "bin",
+            interpreter.parent.parent / "bin",
+            interpreter.parent.parent.parent / "bin",
+        ]
         system = platform.system()
 
         if system == "Darwin":
             names = ("libimobiledevice-1.0.dylib", "libimobiledevice-1.0.6.dylib")
             directories = [
                 project_root / "bin",
+                *interpreter_bins,
                 executable_prefix / "lib" if executable_prefix else None,
                 Path("/opt/homebrew/opt/libimobiledevice/lib"),
                 Path("/usr/local/opt/libimobiledevice/lib"),
             ]
         elif system == "Windows":
             names = ("libimobiledevice-1.0.dll", "libimobiledevice.dll")
-            directories = [project_root / "bin", executable_prefix / "bin" if executable_prefix else None]
+            directories = [
+                project_root / "bin",
+                *interpreter_bins,
+                executable_prefix / "bin" if executable_prefix else None,
+            ]
         else:
             names = ("libimobiledevice-1.0.so", "libimobiledevice-1.0.so.6")
-            directories = [project_root / "bin", executable_prefix / "lib" if executable_prefix else None]
+            directories = [
+                project_root / "bin",
+                *interpreter_bins,
+                executable_prefix / "lib" if executable_prefix else None,
+            ]
 
         candidates: list[Path] = []
         if configured:
@@ -257,7 +314,9 @@ def _find_idevice_tool(name: str) -> str | None:
 def read_device_name(device_id: str | None = None) -> str:
     command = _find_idevice_tool("ideviceinfo")
     if not command:
+        _diagnose("ideviceinfo missing")
         return "iPhone"
+    started = time.monotonic()
     try:
         arguments = [command]
         if device_id:
@@ -272,15 +331,39 @@ def read_device_name(device_id: str | None = None) -> str:
             check=False,
             creationflags=_SUBPROCESS_CREATION_FLAGS,
         )
-        return result.stdout.strip() or "iPhone"
-    except (OSError, subprocess.SubprocessError):
+        name = result.stdout.strip()
+        elapsed_ms = (time.monotonic() - started) * 1000
+        if result.returncode != 0 or not name or elapsed_ms >= 1500:
+            _diagnose(
+                "ideviceinfo name rc=%d empty=%s ms=%.0f %s"
+                % (
+                    result.returncode,
+                    "yes" if not name else "no",
+                    elapsed_ms,
+                    result.stderr,
+                )
+            )
+        return name or "iPhone"
+    except subprocess.TimeoutExpired:
+        _diagnose(
+            "ideviceinfo timeout ms=%.0f"
+            % ((time.monotonic() - started) * 1000,)
+        )
+        return "iPhone"
+    except (OSError, subprocess.SubprocessError) as exc:
+        _diagnose(
+            "ideviceinfo error %s ms=%.0f"
+            % (type(exc).__name__, (time.monotonic() - started) * 1000)
+        )
         return "iPhone"
 
 
 def connected_device_ids() -> list[str]:
     command = _find_idevice_tool("idevice_id")
     if not command:
+        _diagnose("idevice_id missing")
         return []
+    started = time.monotonic()
     try:
         result = subprocess.run(
             [command, "-l"],
@@ -291,8 +374,27 @@ def connected_device_ids() -> list[str]:
             check=False,
             creationflags=_SUBPROCESS_CREATION_FLAGS,
         )
-        if result.returncode != 0:
-            return []
-        return [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    except (OSError, subprocess.SubprocessError):
+    except subprocess.TimeoutExpired:
+        _diagnose(
+            "idevice_id timeout ms=%.0f"
+            % ((time.monotonic() - started) * 1000,)
+        )
         return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        _diagnose(
+            "idevice_id error %s ms=%.0f"
+            % (type(exc).__name__, (time.monotonic() - started) * 1000)
+        )
+        return []
+    device_ids = [
+        line.strip() for line in result.stdout.splitlines() if line.strip()
+    ]
+    elapsed_ms = (time.monotonic() - started) * 1000
+    # 正常情况（能看到设备、返回码 0、耗时短）不写日志，避免每 2 秒一次
+    # 设备轮询把连接日志刷满；只有“看不到设备/失败/明显变慢”才留下证据。
+    if result.returncode != 0 or not device_ids or elapsed_ms >= 500:
+        _diagnose(
+            "idevice_id rc=%d count=%d ms=%.0f %s"
+            % (result.returncode, len(device_ids), elapsed_ms, result.stderr)
+        )
+    return device_ids

@@ -2221,7 +2221,10 @@ body[data-platform="darwin"] .preview-top {
 }
 
 .settings-body {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 2px 22px 16px;
 }
 
@@ -2454,6 +2457,208 @@ body[data-platform="darwin"] .preview-top {
   border-color: var(--accent-strong);
 }
 
+/* 设置页：后端域名输入与诊断日志上传。 */
+.settings-row-field {
+  align-items: flex-start;
+}
+
+.settings-field {
+  flex: none;
+  width: 260px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings-input {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  outline: none;
+}
+
+.settings-input::placeholder {
+  color: var(--text-3);
+}
+
+.settings-input:hover {
+  border-color: var(--accent);
+}
+
+.settings-input:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.settings-input.is-invalid {
+  border-color: var(--danger);
+}
+
+.settings-input.is-invalid:focus-visible {
+  box-shadow: 0 0 0 1px var(--danger);
+}
+
+.settings-input-hint,
+.settings-input-error {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.settings-input-hint {
+  color: var(--text-3);
+}
+
+.settings-input-error {
+  color: var(--danger);
+}
+
+/* 设置页：内置 Apple USB 驱动包路径（仅 Windows 安装版渲染）。 */
+.settings-field-driver {
+  width: 268px;
+}
+
+.settings-driver-path {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  /* 单击即可整条选中，方便复制到资源管理器地址栏。 */
+  user-select: all;
+  cursor: text;
+}
+
+.settings-upload {
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.settings-upload-button {
+  padding: 7px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.settings-upload-button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.settings-upload-button:disabled {
+  cursor: progress;
+  color: var(--text-3);
+  border-color: var(--line);
+}
+
+.settings-upload-state {
+  max-width: 260px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  line-height: 1.45;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.settings-upload-state.is-info {
+  color: var(--text-2);
+}
+
+.settings-upload-state.is-success {
+  color: var(--success);
+}
+
+.settings-upload-state.is-error {
+  color: var(--danger);
+}
+
+/* 设置页：桌面端更新检查与下载。 */
+.settings-update {
+  align-items: stretch;
+  gap: 6px;
+}
+
+.settings-update-button {
+  padding: 7px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.settings-update-button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.settings-update-button.is-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.settings-update-button.is-primary:hover:not(:disabled) {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+  color: var(--on-accent);
+}
+
+.settings-update-button:disabled {
+  border-color: var(--line);
+  color: var(--text-3);
+  cursor: progress;
+}
+
+.settings-release-notes {
+  margin: 2px 0 0;
+  padding: 9px 11px;
+  border-left: 2px solid var(--accent);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.settings-release-notes-title {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+
 /* 紧凑网格：只改列宽与间距，缩略图比例和卡片结构保持不变。 */
 .app-shell[data-density="compact"] .media-grid {
   grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
@@ -2520,4 +2725,67 @@ body[data-platform="darwin"] .preview-top {
   }
 }
 
+/* 品牌图标：顶栏与安装包使用同一只狗狗图标，透明底、方角。 */
+.brand-mark {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  overflow: hidden;
+}
 
+.brand-mark-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+/* ---------- 顶栏投屏开关 ---------- */
+
+/* 首页「投屏」现在是开关：开启后首页让位给投屏窗口，关闭后自动回到前台。
+   沿用终端风格方角，track 只有 14px 高，和顶栏 9.5px 的等宽标签齐平。 */
+.topbar-switch {
+  gap: 8px;
+}
+
+.topbar-switch-track {
+  display: inline-flex;
+  align-items: center;
+  width: 26px;
+  height: 14px;
+  padding: 1px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--surface-2);
+  transition:
+    background 120ms var(--ease-quart),
+    border-color 120ms var(--ease-quart);
+}
+
+.topbar-switch-thumb {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--text-3);
+  transition:
+    transform 120ms var(--ease-quart),
+    background 120ms var(--ease-quart);
+}
+
+.topbar-switch[aria-checked="true"] .topbar-switch-track {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.topbar-switch[aria-checked="true"] .topbar-switch-thumb {
+  background: #fff;
+  transform: translateX(12px);
+}
+
+.topbar-switch:disabled {
+  opacity: 0.6;
+}

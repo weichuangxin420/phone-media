@@ -19,6 +19,7 @@ import hashlib
 import inspect
 import io
 import json
+from collections import deque
 import os
 import queue
 import platform as host_platform
@@ -34,17 +35,27 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Callable
 
-from mirror import MirrorManager  # noqa: E402
+from mirror import (  # noqa: E402
+    MIRROR_STATS_MAX_SAMPLES,
+    MirrorError,
+    MirrorManager,
+    normalize_stop_reason,
+    percentile_nearest_rank,
+)
 from mirror_control import AndroidInputController, MirrorControlError  # noqa: E402
+from android_control import AndroidSocketController, text_bytes  # noqa: E402
 from iphone_control import IOSInputController  # noqa: E402
+from coredevice_control import IOSCoreDeviceController  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-SIDECAR_PROTOCOL = 7
-MAX_REQUEST_LINE_CHARS = 64 * 1024
+SIDECAR_PROTOCOL = 17
+# 64 KiB Unicode 原文经 JSON 转义最坏约 384 KiB；仍在协议入口设置硬上限。
+MAX_REQUEST_LINE_CHARS = 512 * 1024
 PREVIEW_MAX_SIDE = 2560
 PREVIEW_JPEG_QUALITY = 88
 THUMBNAIL_JPEG_QUALITY = 82
@@ -66,6 +77,8 @@ APK_EVENT = "apk.event"
 # 投屏输入入队成功后 adb 失败无法走 RPC 响应，改为推送带会话上下文的事件；
 # 渲染层按当前 session 过滤，避免旧会话的失败提示弹到新会话。
 MIRROR_INPUT_ERROR_EVENT = "mirror.input-error"
+# Capture restoration warnings outlive the session/window that initiated stop.
+MIRROR_WARNING_EVENT = "mirror.warning"
 # 与 app.AndroidMediaProvider.install_apk 内部的 600 秒超时保持一致。
 APK_INSTALL_TIMEOUT_SECONDS = 600
 # 安装期间轮询目标设备是否仍连接；确认断开即终止 adb install。
@@ -95,12 +108,28 @@ _ITEMS_LOCK = threading.Lock()
 # 变更指纹缓存。deviceKey 变化（切设备）或 select_device 成功时失效。
 _MEDIA_CACHE: dict[str, object] | None = None
 _MEDIA_CACHE_LOCK = threading.Lock()
+# 冷启动首屏：WPD 通道会把上一次成功的列表落盘（app.py 的
+# load_cached_media），但新建一个 WPD 会话要整库枚举 30–200 秒。首次见到
+# 某个 deviceKey 时先把磁盘列表交给渲染层，15 秒兜底再在后台核对；同一
+# deviceKey 只尝试一次，切设备后重新允许读取。
+_MEDIA_BOOTSTRAP_LOCK = threading.Lock()
+_MEDIA_BOOTSTRAP_ATTEMPTED: set[str] = set()
+# 读盘在锁外进行：慢盘/杀毒扫描时不能阻塞其它媒体请求或 devices.refresh。
+# INFLIGHT 拦住同一设备的并发重复读盘；FAILURES 记录失败次数——失败不登记
+# attempted（下一次轮询允许重试），连续失败到上限后本设备生命周期内不再读盘。
+_MEDIA_BOOTSTRAP_INFLIGHT: set[str] = set()
+_MEDIA_BOOTSTRAP_FAILURES: dict[str, int] = {}
+_MEDIA_BOOTSTRAP_MAX_ATTEMPTS = 2
+# WPD 读媒体被系统拒绝时是否还允许自动回退到 AFC（见 _retry_after_wpd_fallback）。
+# 每个进程只自动回退一次；用户在设置页重新选择 WPD 时重置。
+_WPD_FALLBACK_LOCK = threading.Lock()
+_WPD_FALLBACK_ALLOWED = True
 # 整库查询的并发控制。渲染层是单飞轮询，但切设备、预览关闭后的补刷、手动刷新
 # 与 15 秒兜底叠在一起时，仍可能有两个请求同时未命中缓存：真机实测两次并发
 # 整库扫描会把 6.6 秒叠加成约 14 秒的停顿（HDC 在设备端串行执行）。这里用
 # _MEDIA_REBUILD_LOCK 保证同一时刻只做一次整库查询，后来的请求直接复用结果。
 _MEDIA_REBUILD_LOCK = threading.Lock()
-# 下面三个状态位由 _MEDIA_STATE_LOCK 保护：
+# 下面两个状态位由 _MEDIA_STATE_LOCK 保护：
 # - _MEDIA_REBUILD_ACTIVE：有整库查询在飞。轮询看到它时直接返回上一次列表，
 #   不再探测指纹（探测要排在同一条 HDC 锁后面，会让这次轮询白等 4–7 秒）。
 # - _MEDIA_RECONCILE_ACTIVE：15 秒兜底核对正在后台执行，不重复排队。
@@ -123,6 +152,12 @@ _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pmd-rpc")
 # 取消安装和 shutdown 一起堵在队列里。控制方法本身都应当是短操作；真正
 # 耗时的扫描仍留在 _EXECUTOR，不能把长任务挪进控制池。
 _CONTROL_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pmd-ctl")
+# mirror.start 会阻塞到设备握手/采集进程拉起（实测最坏 88 秒），必须与控制池
+# 分开：否则它占一个控制线程、投屏窗口 2 秒一次的 mirror.status 再占另一个，
+# devices.select 就会排队到客户端 30 秒超时（2026-11-16 设备切换失效事故）。
+# 单线程池同时保证同一时间只有一个启动请求在跑。
+_MIRROR_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pmd-mirror")
+_MIRROR_EXECUTOR_METHODS = frozenset({"mirror.start"})
 _CONTROL_METHODS = frozenset(
     {
         "devices.select",
@@ -130,12 +165,13 @@ _CONTROL_METHODS = frozenset(
         "apk.cancel",
         "automation.run",
         "automation.stop",
-        "mirror.start",
         "mirror.stop",
         "mirror.status",
         "mirror.input",
         "mirror.control.start",
         "mirror.control.stop",
+        "mirror.clipboard.get",
+        "mirror.clipboard.set",
         "shutdown",
     }
 )
@@ -146,13 +182,13 @@ _EXECUTORS_SHUTDOWN_LOCK = threading.RLock()
 
 
 def _shutdown_executors() -> None:
-    """进程退出/收到终止信号时关闭两个执行池；重复调用只生效一次。"""
+    """进程退出/收到终止信号时关闭全部执行池；重复调用只生效一次。"""
     global _EXECUTORS_SHUTDOWN
     with _EXECUTORS_SHUTDOWN_LOCK:
         if _EXECUTORS_SHUTDOWN:
             return
         _EXECUTORS_SHUTDOWN = True
-    for executor in (_CONTROL_EXECUTOR, _EXECUTOR):
+    for executor in (_MIRROR_EXECUTOR, _CONTROL_EXECUTOR, _EXECUTOR):
         try:
             executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
@@ -166,9 +202,9 @@ def _shutdown_executors() -> None:
 # fd 0 指向 /dev/null，所有子进程都拿不到协议数据。
 _PROTOCOL_FD = 0
 # 投屏会话是全局单例：同一时间只允许一个投屏窗口采集画面。
-_MIRROR = MirrorManager()
+_MIRROR = MirrorManager(on_warning=lambda code, warning_id: _emit_mirror_warning(code, warning_id))
 # Android / iPhone 输入控制器与当前投屏会话绑定；切换设备/停止投屏/退出时关闭。
-_MIRROR_CONTROL: AndroidInputController | IOSInputController | None = None
+_MIRROR_CONTROL: AndroidInputController | AndroidSocketController | IOSInputController | IOSCoreDeviceController | None = None
 # 控制器只能服务创建时的会话/设备/代次；旧请求在创建期间遇到 stop/start 时
 # 不能再把旧设备的控制器装回全局缓存。
 _MIRROR_CONTROL_OWNER: tuple[str, str, int] | None = None
@@ -190,6 +226,17 @@ _MIRROR_INPUT_GENERATION = 0
 _MIRROR_INPUT_SESSION_ID: str | None = None
 _MIRROR_INPUT_LAST_SEQ = 0
 _MIRROR_INPUT_LAST_SENT = 0
+# 成功启动的投屏会话起点：mirror.stop 日志用它给出 totalMs（含 start 等待首帧）。
+_MIRROR_SESSION_STARTED_AT: float | None = None
+# 渲染层约每秒轮询一次 mirror.status：只在明显变慢时记一条，并按 60 秒限频，
+# 避免设备卡顿时把日志刷满。
+_MIRROR_STATUS_SLOW_MS = 200.0
+_MIRROR_STATUS_SLOW_LOG_INTERVAL_SECONDS = 60.0
+_MIRROR_STATUS_SLOW_LOCK = threading.Lock()
+_MIRROR_STATUS_SLOW_LOGGED_AT: float | None = None
+# 画质值集合：attempt 日志对非法值只记 invalid，避免任意参数串进入日志。
+_MIRROR_QUALITIES = ("native", "1080p", "720p")
+_MIRROR_KINDS = ("android", "iphone")
 
 
 # ---------- 基础设施 ----------
@@ -286,13 +333,143 @@ def _provider():
     global _PROVIDER
     with _APP_LOCK:
         if _PROVIDER is None:
-            _PROVIDER = _load_app().build_provider()
+            provider = _load_app().build_provider()
+            # Windows 默认优先 WPD：libimobiledevice/AFC 在目标机上常常枚举不到
+            # 设备，而 WPD 能直接看到同一台 iPhone。渲染层随后会用用户保存的
+            # 偏好覆盖这里（AFC 优先时仍需手动切回）；Tk 路径不经过本函数。
+            if host_platform.system() == "Windows":
+                setter = getattr(provider, "set_iphone_channel", None)
+                if callable(setter):
+                    setter("wpd")
+            # Provider 内部的非致命失败（例如 WPD 磁盘列表缓存读失败）接到
+            # connection.log；Tk 不安装这个钩子，所以不会多写日志文件。
+            install = getattr(_load_app(), "set_diagnostic_logger", None)
+            if callable(install):
+                install(
+                    lambda message: _connection_log(
+                        _sanitize_connection_text(message, 200)
+                    )
+                )
+            _PROVIDER = provider
         return _PROVIDER
 
 
 def _debug(message: str) -> None:
     if os.environ.get("PHONE_MEDIA_SIDECAR_DEBUG") == "1":
         _log(message)
+
+
+# ---------- 投屏输入往返 ----------
+# mirror.input 在后台单飞队列里执行；这里统计从出队到 controller.send 返回的
+# 耗时（含排队等待与 adb 往返）。5 秒窗口、最多 300 个样本，逐条明细只在
+# PHONE_MEDIA_SIDECAR_DEBUG=1 时写，稳定态只输出窗口汇总。
+MIRROR_INPUT_STATS_WINDOW_SECONDS = 5.0
+MIRROR_INPUT_STATS_MAX_CMDS = 12
+
+
+def _mirror_input_command(event: object) -> str:
+    """把输入事件压成低基数命令名；绝不带坐标、键入文本或设备信息。"""
+    if not isinstance(event, dict):
+        return "unknown"
+    kind = str(event.get("type") or "unknown")
+    if kind == "touch":
+        action = str(event.get("action") or "")
+        return "touch." + action if action else "touch"
+    if kind == "key":
+        key = str(event.get("key") or "")
+        return "key." + key if key else "key"
+    return kind
+
+
+class MirrorInputMetrics:
+    """mirror.input 往返耗时的有界窗口统计，按命令计数。"""
+
+    def __init__(
+        self,
+        log: Callable[[str], None] = _log,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._log = log
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._started_at = clock()
+        self._samples: deque[float] = deque(maxlen=MIRROR_STATS_MAX_SAMPLES)
+        self._commands: dict[str, int] = {}
+        self._ok = 0
+        self._fail = 0
+        self._dropped = 0
+        self._max_ms = 0.0
+
+    def record(self, command: str, elapsed_ms: float, *, ok: bool = True) -> None:
+        value = max(0.0, float(elapsed_ms))
+        with self._lock:
+            if ok:
+                self._ok += 1
+            else:
+                self._fail += 1
+            if command in self._commands or len(self._commands) < MIRROR_INPUT_STATS_MAX_CMDS:
+                self._commands[command] = self._commands.get(command, 0) + 1
+            else:
+                self._commands["other"] = self._commands.get("other", 0) + 1
+            self._samples.append(value)
+            if value > self._max_ms:
+                self._max_ms = value
+
+    def record_drop(self) -> None:
+        with self._lock:
+            self._dropped += 1
+
+    def maybe_flush(self, *, force: bool = False) -> bool:
+        """收口窗口；无样本时不输出空行。"""
+        with self._lock:
+            now = self._clock()
+            if not force and now - self._started_at < MIRROR_INPUT_STATS_WINDOW_SECONDS:
+                return False
+            if not self._samples and not self._dropped:
+                self._started_at = now
+                return False
+            window_ms = int(round(max(0.0, now - self._started_at) * 1000.0))
+            samples = list(self._samples)
+            commands = dict(self._commands)
+            ok, fail, dropped, max_ms = self._ok, self._fail, self._dropped, self._max_ms
+            self._samples.clear()
+            self._commands.clear()
+            self._ok = self._fail = self._dropped = 0
+            self._max_ms = 0.0
+            self._started_at = now
+            self._seq += 1
+            seq = self._seq
+        cmd_text = (
+            ",".join(
+                command + ":" + str(count)
+                for command, count in sorted(
+                    commands.items(), key=lambda item: (-item[1], item[0])
+                )
+            )
+            or "-"
+        )
+        self._log(
+            "mirror.input stats seq=%d windowMs=%d n=%d ok=%d fail=%d dropped=%d"
+            " p50Ms=%.1f p95Ms=%.1f maxMs=%.1f cmds=%s"
+            % (
+                seq,
+                window_ms,
+                len(samples),
+                ok,
+                fail,
+                dropped,
+                percentile_nearest_rank(samples, 0.5),
+                percentile_nearest_rank(samples, 0.95),
+                max_ms,
+                cmd_text,
+            )
+        )
+        return True
+
+
+_MIRROR_INPUT_METRICS = MirrorInputMetrics()
 
 
 # ---------- 连接诊断日志 ----------
@@ -302,11 +479,16 @@ def _debug(message: str) -> None:
 # 历史）。只记录连接状态、返回码与耗时，不写设备 ID、设备名和媒体文件名。
 CONNECTION_LOG_MAX_BYTES = 1024 * 1024
 CONNECTION_LOG_HEARTBEAT_SECONDS = 60.0
+CONNECTION_LOG_SLOW_MS = 1000.0
+# 从 sidecar 模块加载完成起算，用来记录「启动到 ready / 首帧数据」的耗时。
+_CONNECTION_STARTED_AT = time.monotonic()
 _CONNECTION_LOG_LOCK = threading.Lock()
 _CONNECTION_LOG_PATH: Path | None = None
 _CONNECTION_LOG_READY = False
 _LAST_DEVICES_SIGNATURE: str | None = None
 _LAST_DEVICES_LOG_AT = 0.0
+_LAST_DEVICES_STATES: dict[str, tuple[str, str]] | None = None
+_LAST_ACTIVE_TAG: str | None = None
 _LAST_MEDIA_ITEMS: int | None = None
 _DEVICE_ID_PATTERN = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16,}|[0-9A-Fa-f]{40,}")
 # adb / hdc 的错误原文形如「device 'a1b2c3d4' not found」「device 68Q0000000000000
@@ -380,6 +562,85 @@ def _connection_log(message: str) -> None:
     _log(line)
 
 
+class _RefreshMetrics:
+    """按 60 秒窗口汇总刷新耗时；只记耗时，不记设备名或媒体名。"""
+
+    def __init__(
+        self,
+        name: str,
+        slow_ms: float,
+        window_seconds: float = 60.0,
+        max_samples: int = 512,
+    ) -> None:
+        self.name = name
+        self.slow_ms = slow_ms
+        self.window_seconds = window_seconds
+        self._samples: deque[float] = deque(maxlen=max_samples)
+        self._last_logged_at: float | None = None
+        self._lock = threading.Lock()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._samples.clear()
+            self._last_logged_at = None
+
+    def record(self, elapsed_ms: float, now: float | None = None) -> str | None:
+        """记录一次耗时；满一个窗口返回汇总行，否则返回 None。"""
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            self._samples.append(max(0.0, float(elapsed_ms)))
+            if self._last_logged_at is None:
+                self._last_logged_at = current
+                return None
+            if current - self._last_logged_at < self.window_seconds:
+                return None
+            self._last_logged_at = current
+            summary = self._summary_locked()
+            self._samples.clear()
+            return summary
+
+    def _summary_locked(self) -> str:
+        if not self._samples:
+            return ""
+        values = sorted(self._samples)
+        count = len(values)
+        average = sum(values) / count
+        p95 = values[min(count - 1, int(round((count - 1) * 0.95)))]
+        slow = sum(1 for value in values if value >= self.slow_ms)
+        return "metrics %s n=%d avgMs=%.0f p95Ms=%.0f maxMs=%.0f slow=%d" % (
+            self.name,
+            count,
+            average,
+            p95,
+            values[-1],
+            slow,
+        )
+
+
+_DEVICES_REFRESH_METRICS = _RefreshMetrics("devices.refresh", CONNECTION_LOG_SLOW_MS)
+_MEDIA_REFRESH_METRICS = _RefreshMetrics("media.refresh", 2000.0)
+_STARTUP_LOCK = threading.Lock()
+_FIRST_DEVICES_LOGGED = False
+_FIRST_MEDIA_LOGGED = False
+
+
+def _log_startup_first(name: str, elapsed_ms: float, detail: str) -> None:
+    """首次成功拿到设备/媒体时各写一行启动耗时。"""
+    global _FIRST_DEVICES_LOGGED, _FIRST_MEDIA_LOGGED
+    with _STARTUP_LOCK:
+        if name == "devices":
+            if _FIRST_DEVICES_LOGGED:
+                return
+            _FIRST_DEVICES_LOGGED = True
+        elif name == "media":
+            if _FIRST_MEDIA_LOGGED:
+                return
+            _FIRST_MEDIA_LOGGED = True
+        else:
+            return
+    _connection_log("startup first %s ms=%.0f %s" % (name, elapsed_ms, detail))
+
+
 def _register_device_identifiers(devices: object) -> None:
     """登记本轮发现的设备 ID/序列号，供连接日志脱敏使用。"""
     if not isinstance(devices, list):
@@ -439,6 +700,44 @@ def _device_tag(key: object) -> str:
     return kind + "#" + hashlib.sha256(identifier.encode("utf-8")).hexdigest()[:8]
 
 
+def _device_state(device: dict) -> str:
+    """把设备详情压成稳定的状态词，便于日志里按状态做时间线。"""
+    detail = str(device.get("detail") or "").lower()
+    if "offline" in detail:
+        return "offline"
+    if "unauthorized" in detail or "未授权" in detail:
+        return "unauthorized"
+    if "等待" in detail or "waiting" in detail or "authorizing" in detail:
+        return "waiting"
+    if "wpd" in detail:
+        return "wpd"
+    if "已信任" in detail or "trusted" in detail:
+        return "trusted"
+    if "已连接" in detail or "connected" in detail:
+        return "connected"
+    return "present"
+
+
+def _describe_device_states(snapshot: dict) -> str:
+    """输出 kind:state 摘要；同类型多台时附短哈希，绝不写完整设备 ID。"""
+    devices = snapshot.get("devices")
+    if not isinstance(devices, list):
+        devices = []
+    kinds: dict[str, int] = {}
+    for device in devices:
+        kind = str((device or {}).get("kind") or "")
+        if kind:
+            kinds[kind] = kinds.get(kind, 0) + 1
+    parts: list[str] = []
+    for device in devices:
+        if not isinstance(device, dict):
+            continue
+        kind = str(device.get("kind") or "")
+        tag = kind if kinds.get(kind, 0) <= 1 else _device_tag(device.get("key"))
+        parts.append("%s:%s" % (tag, _device_state(device)))
+    return "states=" + (",".join(parts) if parts else "none")
+
+
 def _describe_devices(snapshot: dict) -> str:
     devices = snapshot.get("devices")
     if not isinstance(devices, list):
@@ -451,11 +750,64 @@ def _describe_devices(snapshot: dict) -> str:
     kinds = " ".join(
         "%s=%d" % (kind, count) for kind, count in counts.items() if count
     )
-    return "total=%d %s active=%s" % (
+    return "total=%d %s %s active=%s" % (
         len(devices),
         kinds or "kinds=none",
+        _describe_device_states(snapshot),
         _device_tag(snapshot.get("activeKey")),
     )
+
+
+def _devices_state_map(snapshot: dict) -> dict[str, tuple[str, str]]:
+    """设备 key → (kind, state)，只用于检测上下线与状态变化。"""
+    devices = snapshot.get("devices")
+    if not isinstance(devices, list):
+        devices = []
+    states: dict[str, tuple[str, str]] = {}
+    for device in devices:
+        if not isinstance(device, dict):
+            continue
+        key = str(device.get("key") or "")
+        if not key:
+            key = "unknown:" + _device_tag(device.get("kind"))
+        states[key] = (str(device.get("kind") or "unknown"), _device_state(device))
+    return states
+
+
+def _log_device_transitions(states: dict[str, tuple[str, str]]) -> None:
+    """设备上线、下线或状态变化时各写一行（首次快照不写，避免启动噪音）。"""
+    global _LAST_DEVICES_STATES
+    previous = _LAST_DEVICES_STATES
+    _LAST_DEVICES_STATES = states
+    if previous is None:
+        return
+    for key, (kind, state) in states.items():
+        tag = _device_tag(key)
+        if key not in previous:
+            _connection_log("device online kind=%s tag=%s state=%s" % (kind, tag, state))
+            continue
+        old_kind, old_state = previous[key]
+        if old_state != state:
+            _connection_log(
+                "device state kind=%s tag=%s old=%s new=%s"
+                % (old_kind, tag, old_state, state)
+            )
+    for key, (kind, state) in previous.items():
+        if key not in states:
+            _connection_log(
+                "device offline kind=%s tag=%s last=%s" % (kind, _device_tag(key), state)
+            )
+
+
+def _log_active_transition(active_key: object) -> None:
+    """当前设备变化时写 from/to；调用方负责保证前后顺序。"""
+    global _LAST_ACTIVE_TAG
+    active_tag = _device_tag(active_key)
+    if _LAST_ACTIVE_TAG is not None and active_tag != _LAST_ACTIVE_TAG:
+        _connection_log(
+            "devices active from=%s to=%s" % (_LAST_ACTIVE_TAG, active_tag)
+        )
+    _LAST_ACTIVE_TAG = active_tag
 
 
 def _log_devices_snapshot(
@@ -463,22 +815,32 @@ def _log_devices_snapshot(
     elapsed_ms: float,
     error: str | None = None,
     now: float | None = None,
+    *,
+    probe_ms: float | None = None,
+    snapshot_ms: float | None = None,
 ) -> None:
-    """设备状态变化、每 60 秒心跳或出错时写一行；其余轮询不写。"""
+    """设备变化/60 秒心跳/慢轮询/出错时写一行；其余轮询不写。"""
     global _LAST_DEVICES_SIGNATURE, _LAST_DEVICES_LOG_AT
     current = time.monotonic() if now is None else now
     signature = _describe_devices(snapshot)
     changed = signature != _LAST_DEVICES_SIGNATURE
     heartbeat = current - _LAST_DEVICES_LOG_AT >= CONNECTION_LOG_HEARTBEAT_SECONDS
-    if not (changed or heartbeat or error):
+    slow = elapsed_ms >= CONNECTION_LOG_SLOW_MS
+    if not (changed or heartbeat or error or slow):
         return
     _LAST_DEVICES_SIGNATURE = signature
     _LAST_DEVICES_LOG_AT = current
     suffix = "" if not error else " error=" + _sanitize_connection_text(error)
+    state = "changed" if changed else ("slow" if slow else "steady")
+    timing = ""
+    if probe_ms is not None and snapshot_ms is not None:
+        timing = " probeMs=%.0f snapshotMs=%.0f" % (probe_ms, snapshot_ms)
     _connection_log(
-        "devices %s ms=%.0f %s%s"
-        % ("changed" if changed else "steady", elapsed_ms, signature, suffix)
+        "devices %s ms=%.0f%s %s%s"
+        % (state, elapsed_ms, timing, signature, suffix)
     )
+    _log_device_transitions(_devices_state_map(snapshot))
+    _log_active_transition(snapshot.get("activeKey"))
 
 
 def _install_connection_diagnostics() -> None:
@@ -495,11 +857,13 @@ def _install_connection_diagnostics() -> None:
 
 def _log_connection_start() -> None:
     _connection_log(
-        "sidecar start protocol=%d python=%s platform=%s log=%s"
+        "sidecar start protocol=%d python=%s platform=%s pid=%d ppid=%d log=%s"
         % (
             SIDECAR_PROTOCOL,
             host_platform.python_version(),
             host_platform.system() + "-" + host_platform.release(),
+            os.getpid(),
+            os.getppid(),
             connection_log_path(),
         )
     )
@@ -648,8 +1012,13 @@ def _devices_snapshot() -> dict:
     devices = provider.connected_devices()
     if active_key is None and devices:
         provider.select_device(devices[0].key)
-        # 自动选择首台设备同样是一次设备切换；正在进行的旧设备扫描必须作废。
+        # 自动选择首台设备同样是一次设备切换；正在进行的旧设备扫描必须作废，
+        # 上一台设备（或另一条通道）的列表缓存与缩略图查找表也不能再命中。
         _bump_media_device_epoch()
+        _invalidate_media_cache()
+        _connection_log(
+            "devices auto-select active=" + _device_tag(devices[0].key)
+        )
         active_key = provider.active_device_key()
     payload = [_device_payload(device) for device in devices]
     # 把真实标识登记给连接日志脱敏用（设备掉线后错误原文里仍可能出现它）。
@@ -664,21 +1033,85 @@ def handle_devices_refresh(params: dict) -> dict:
     provider = _provider()
     started = time.monotonic()
     error: str | None = None
+    probe_started = time.monotonic()
     try:
         provider.device_connected()
     except Exception as exc:
         error = type(exc).__name__ + ": " + _sanitize_connection_text(exc)
         _log("device_connected failed: " + type(exc).__name__)
-    snapshot = _devices_snapshot()
-    _log_devices_snapshot(snapshot, (time.monotonic() - started) * 1000, error=error)
+    probe_ms = (time.monotonic() - probe_started) * 1000
+    snapshot_started = time.monotonic()
+    try:
+        snapshot = _devices_snapshot()
+    except Exception as exc:
+        # 发现/选择设备可能因为驱动、权限或设备拔出失败；写一行脱敏诊断再
+        # 原样抛出，渲染层照旧显示错误，不能静默变成空设备列表。
+        _connection_log(
+            "devices snapshot failed type=%s ms=%.0f error=%s"
+            % (
+                type(exc).__name__,
+                (time.monotonic() - snapshot_started) * 1000,
+                _sanitize_connection_text(exc),
+            )
+        )
+        raise
+    snapshot_ms = (time.monotonic() - snapshot_started) * 1000
+    elapsed_ms = (time.monotonic() - started) * 1000
+    metrics_line = _DEVICES_REFRESH_METRICS.record(elapsed_ms)
+    if metrics_line:
+        _connection_log(metrics_line)
+    _log_devices_snapshot(
+        snapshot,
+        elapsed_ms,
+        error=error,
+        probe_ms=probe_ms,
+        snapshot_ms=snapshot_ms,
+    )
+    devices = snapshot.get("devices")
+    if error is None and isinstance(devices, list) and devices:
+        _log_startup_first(
+            "devices",
+            (time.monotonic() - _CONNECTION_STARTED_AT) * 1000,
+            "total=%d" % len(devices),
+        )
     return snapshot
+
+
+def handle_set_iphone_channel(params: dict) -> dict:
+    global _WPD_FALLBACK_ALLOWED
+    channel = params.get("channel")
+    if channel not in ("wpd", "afc"):
+        raise RuntimeError("iPhone 连接通道参数不正确。")
+    if host_platform.system() != "Windows":
+        # 连接通道只在 Windows 上存在（macOS/Linux 走 libimobiledevice AFC）；
+        # 与设置页隐藏该行的行为一致，这里如实返回不支持而不是假装生效。
+        return {"channel": channel, "supported": False}
+    provider = _provider()
+    setter = getattr(provider, "set_iphone_channel", None)
+    if not callable(setter):
+        # 非 Windows Provider（macOS/Linux）没有这条通道，按 no-op 处理。
+        return {"channel": channel, "supported": False}
+    setter(channel)
+    # 通道优先级变了：旧设备 key 的缓存可能对应另一条通道，代次与列表缓存
+    # 都必须失效，下一轮 devices.refresh 会重新发现并按新优先级选设备。
+    _bump_media_device_epoch()
+    _invalidate_media_cache()
+    if channel == "wpd":
+        # 用户显式重新选择 WPD = 新的用户意图，重新允许一次自动回退。
+        with _WPD_FALLBACK_LOCK:
+            _WPD_FALLBACK_ALLOWED = True
+    _connection_log("iphone channel set " + channel)
+    return {"channel": channel, "supported": True}
 
 
 def handle_devices_select(params: dict) -> dict:
     key = params.get("key")
     if not isinstance(key, str) or not key:
         raise RuntimeError("设备参数不正确。")
+    select_started = time.monotonic()
+    _connection_log("devices.select request target=" + _device_tag(key))
     provider = _provider()
+    previous_active = provider.active_device_key()
     if not provider.select_device(key):
         _connection_log("devices.select failed target=" + _device_tag(key))
         raise RuntimeError("该设备已经断开，请刷新设备列表。")
@@ -693,9 +1126,15 @@ def handle_devices_select(params: dict) -> dict:
             % (_device_tag(key), _device_tag(snapshot.get("activeKey")))
         )
         raise RuntimeError("切换设备失败，请重试。")
+    if snapshot.get("activeKey") != previous_active:
+        _log_active_transition(snapshot.get("activeKey"))
     _connection_log(
-        "devices.select ok active=%s %s"
-        % (_device_tag(key), _describe_devices(snapshot))
+        "devices.select ok active=%s ms=%.0f %s"
+        % (
+            _device_tag(key),
+            (time.monotonic() - select_started) * 1000,
+            _describe_devices(snapshot),
+        )
     )
     return snapshot
 
@@ -737,6 +1176,89 @@ def _invalidate_media_cache() -> None:
     # 缩略图查找表也属于设备级状态；切设备后旧设备 id 不应继续命中。
     with _ITEMS_LOCK:
         _ITEMS.clear()
+    # 新设备（或切回原设备）重新允许用磁盘列表做首屏；失败计数与在飞标记
+    # 也一并清掉，避免上一次设备读盘失败的记录影响新设备。
+    with _MEDIA_BOOTSTRAP_LOCK:
+        _MEDIA_BOOTSTRAP_ATTEMPTED.clear()
+        _MEDIA_BOOTSTRAP_INFLIGHT.clear()
+        _MEDIA_BOOTSTRAP_FAILURES.clear()
+
+
+def _bootstrap_media_cache(provider: object, active_key: str | None) -> None:
+    """先用磁盘上上一次成功的列表渲染首屏，避免冷启动阻塞整库枚举。
+
+    只有 WPD（Windows 上的 iPhone）通道提供 load_cached_media()：重新建立
+    WPD 会话要 30–200 秒整库枚举，而磁盘列表通常已经在。写入缓存时把
+    fullAt 置 0，15 秒兜底会立即在后台核对，拿到新内容后替换，因此界面不会
+    停在旧列表；核对失败时仍可保留这份列表继续浏览。
+    """
+    global _MEDIA_CACHE
+    if active_key is None:
+        return
+    loader = getattr(provider, "load_cached_media", None)
+    if not callable(loader):
+        return
+    if _media_cache_lookup_device(active_key) is not None:
+        return
+    # 状态登记在锁内、读盘在锁外：读盘可能被慢盘或杀毒扫描拖到几十毫秒以上，
+    # 不能占着 _MEDIA_BOOTSTRAP_LOCK 让 devices.refresh 和其它媒体请求排队。
+    with _MEDIA_BOOTSTRAP_LOCK:
+        if active_key in _MEDIA_BOOTSTRAP_ATTEMPTED:
+            return
+        if active_key in _MEDIA_BOOTSTRAP_INFLIGHT:
+            # 另一个请求正在读同一台设备的磁盘列表：这次先走缓存/整库路径，
+            # 不重复读盘，也不阻塞等待。
+            return
+        _MEDIA_BOOTSTRAP_INFLIGHT.add(active_key)
+        # 读盘期间用户可能切设备：先记下代次，写缓存前复核。
+        epoch = _media_device_epoch()
+    try:
+        items = list(loader())
+    except Exception as exc:  # noqa: BLE001
+        with _MEDIA_BOOTSTRAP_LOCK:
+            _MEDIA_BOOTSTRAP_INFLIGHT.discard(active_key)
+            failures = _MEDIA_BOOTSTRAP_FAILURES.get(active_key, 0) + 1
+            _MEDIA_BOOTSTRAP_FAILURES[active_key] = failures
+            if failures >= _MEDIA_BOOTSTRAP_MAX_ATTEMPTS:
+                # 连续失败到上限：不再每 3 秒轮询都去碰同一个坏文件，
+                # 本次设备生命周期内放弃磁盘首屏。
+                _MEDIA_BOOTSTRAP_ATTEMPTED.add(active_key)
+        _log(
+            "media disk cache read failed: %s attempt=%d"
+            % (type(exc).__name__, failures)
+        )
+        return
+    # 读盘成功（含空缓存）后才登记 attempted：失败允许下一次轮询再试一次，
+    # 但空列表也算成功——再读还是空，只会白费 I/O。
+    with _MEDIA_BOOTSTRAP_LOCK:
+        _MEDIA_BOOTSTRAP_INFLIGHT.discard(active_key)
+        _MEDIA_BOOTSTRAP_FAILURES.pop(active_key, None)
+        _MEDIA_BOOTSTRAP_ATTEMPTED.add(active_key)
+    if not items:
+        return
+    # loader 读的是 provider 当前设备的缓存；读盘期间切了设备就丢弃，绝不能
+    # 挂到旧 key 下（渲染层只按 deviceKey 取列表，不校验条目归属）。
+    active_key_of = getattr(provider, "active_device_key", None)
+    if callable(active_key_of) and active_key_of() != active_key:
+        _log("media disk cache discarded: device changed")
+        return
+    payload = [_media_payload(item) for item in items]
+    with _MEDIA_CACHE_LOCK:
+        if _MEDIA_CACHE is not None:
+            return
+        current_epoch = _media_device_epoch()
+        if current_epoch != epoch:
+            _log("media disk cache discarded: device epoch changed")
+            return
+        _MEDIA_CACHE = {
+            "deviceKey": active_key,
+            "revision": None,
+            "fullAt": 0.0,
+            "items": items,
+            "payload": payload,
+        }
+    _store_items(items, active_key, current_epoch)
+    _log("media list restored from disk cache items=%d" % len(items))
 
 
 def _media_device_epoch() -> int:
@@ -758,16 +1280,24 @@ def _media_cache_lookup(
     active_key: str | None,
     revision: str | None,
 ) -> dict | None:
-    """取与当前设备 key + 指纹都匹配的缓存条目（不检查兜底期限）。"""
-    if active_key is None or revision is None:
+    """取当前设备可用的缓存条目（不检查兜底期限）。
+
+    指纹是判断「列表有没有变」的唯一便宜手段，但不是所有通道都提供：
+    AFC / WPD 只能整库枚举（WPD 约 6.5 秒），探测失败时也会得到 None。
+    这类情况不能按「无缓存」处理——否则 3 秒轮询每次都要排队做一次整库
+    查询，45 秒客户端超时后重试还会继续堆在锁后面（实测单次等 218 秒）。
+    因此 revision 为 None 时只按 deviceKey 复用缓存，由 15 秒兜底在后台
+    重新核对；最多让界面晚 15 秒看到新内容，但轮询不再被扫描拖住。
+    """
+    if active_key is None:
         return None
     with _MEDIA_CACHE_LOCK:
         cached = _MEDIA_CACHE
-    if (
-        isinstance(cached, dict)
-        and cached.get("deviceKey") == active_key
-        and cached.get("revision") == revision
-    ):
+    if not isinstance(cached, dict) or cached.get("deviceKey") != active_key:
+        return None
+    if revision is None:
+        return cached
+    if cached.get("revision") == revision:
         return cached
     return None
 
@@ -809,10 +1339,19 @@ def _set_media_rebuild_active(active: bool) -> None:
 
 
 def _cache_is_fresh(cached: dict) -> bool:
-    return (
-        time.monotonic() - float(cached.get("fullAt", 0.0))
-        < MEDIA_LIST_RECONCILE_SECONDS
-    )
+    """fullAt<=0 是磁盘缓存的冷启动首屏标记，必须立刻排后台核对。
+
+    不能直接拿 fullAt=0 参与 "now - fullAt < 15 秒" 判断：monotonic 的起点
+    不保证远大于 15 秒（例如进程刚启动时），否则首屏会误判成新鲜缓存，
+    新内容要等满 15 秒才被扫到。
+    """
+    try:
+        full_at = float(cached.get("fullAt") or 0.0)
+    except (TypeError, ValueError):
+        full_at = 0.0
+    if full_at <= 0.0:
+        return False
+    return time.monotonic() - full_at < MEDIA_LIST_RECONCILE_SECONDS
 
 
 def _run_full_media_list(
@@ -891,16 +1430,17 @@ def _run_full_media_list(
         committed = commit_key == scan_key and commit_epoch == scan_epoch
         if committed:
             _store_items(items, scan_key, scan_epoch)
-            if full_revision is None:
-                _MEDIA_CACHE = None
-            else:
-                _MEDIA_CACHE = {
-                    "deviceKey": scan_key,
-                    "revision": full_revision,
-                    "fullAt": time.monotonic(),
-                    "items": items,
-                    "payload": payload,
-                }
+            # 无指纹也照样缓存：AFC / WPD 没有廉价变更指纹，整库查询一次要
+            # 零点几秒到 6.5 秒；不缓存会让 3 秒轮询反复整库扫描、客户端
+            # 45 秒超时后重试继续堆在锁后面。缓存只按 deviceKey 复用，
+            # 15 秒兜底会在后台重新核对（见 _media_cache_lookup 注释）。
+            _MEDIA_CACHE = {
+                "deviceKey": scan_key,
+                "revision": full_revision,
+                "fullAt": time.monotonic(),
+                "items": items,
+                "payload": payload,
+            }
     if not committed:
         return recover(commit_key, commit_epoch, allow_retry)
     _log(
@@ -1016,24 +1556,85 @@ def _schedule_media_reconcile(provider: object, active_key: str | None) -> None:
             _MEDIA_RECONCILE_ACTIVE = False
 
 
+def _retry_after_wpd_fallback(provider: object, error: BaseException) -> bool:
+    """WPD 读媒体/缩略图被系统拒绝时，自动切到 AFC，成功返回 True。
+
+    Windows 标准用户下默认 WPD 通道只能枚举 iPhone，读取媒体会被系统拒绝
+    （access_denied / 0x80070005）。这里替用户做一次自动回退：调用 Provider
+    的 fallback_from_wpd_access_denied()（只有真实 AutoMediaProvider 提供，
+    且仅在 Windows + 用户选择 wpd 时生效）。成功后失效设备级缓存并写一行
+    脱敏诊断；每个进程只自动回退一次，AFC 也失败时不再来回切换。
+    """
+    global _WPD_FALLBACK_ALLOWED
+    if host_platform.system() != "Windows":
+        # WPD 只存在于 Windows；同时也避免测试里的 Mock Provider 被误判成
+        # 可回退对象（Mock 的任意属性都可调用）。
+        return False
+    fallback = getattr(provider, "fallback_from_wpd_access_denied", None)
+    if not callable(fallback):
+        return False
+    with _WPD_FALLBACK_LOCK:
+        if not _WPD_FALLBACK_ALLOWED:
+            return False
+    try:
+        switched = bool(fallback(error))
+    except Exception as exc:  # noqa: BLE001 - 回退失败按原错误上报
+        _log("wpd fallback failed: " + type(exc).__name__)
+        switched = False
+    if not switched:
+        # 不是权限拒绝（或 AFC 接不上）时不消耗这一次机会，返回 False 由
+        # 调用方按原错误处理；只有真的切换成功才关闭自动回退。
+        return False
+    with _WPD_FALLBACK_LOCK:
+        _WPD_FALLBACK_ALLOWED = False
+    # 通道变了：旧设备 key 的列表、缩略图查找表与磁盘首屏都作废，下一次
+    # 查询按 AFC 重新发现并整库枚举。
+    _bump_media_device_epoch()
+    _invalidate_media_cache()
+    _connection_log("iphone channel fallback wpd-to-afc reason=access_denied")
+    return True
+
+
+def _log_media_list_failure(
+    provider: object, error: BaseException, started: float
+) -> None:
+    elapsed_ms = (time.monotonic() - started) * 1000
+    _connection_log(
+        "media.list failed active=%s type=%s ms=%.0f error=%s"
+        % (
+            _device_tag(provider.active_device_key()),
+            type(error).__name__,
+            elapsed_ms,
+            _sanitize_connection_text(error),
+        )
+    )
+    metrics_line = _MEDIA_REFRESH_METRICS.record(elapsed_ms)
+    if metrics_line:
+        _connection_log(metrics_line)
+
+
 def handle_media_list(params: dict) -> dict:
     global _LAST_MEDIA_ITEMS
     provider = _provider()
     started = time.monotonic()
+    source: list[str] = []
     try:
-        result = _media_list_impl(provider)
+        result = _media_list_impl(provider, source)
     except Exception as exc:
-        _connection_log(
-            "media.list failed active=%s type=%s ms=%.0f error=%s"
-            % (
-                _device_tag(provider.active_device_key()),
-                type(exc).__name__,
-                (time.monotonic() - started) * 1000,
-                _sanitize_connection_text(exc),
-            )
-        )
-        raise
+        # Windows 上 WPD 被系统拒绝（典型：非管理员）时自动改走 AFC 并重试
+        # 一次；回退不成立或 AFC 也失败就直接报原错误，不再来回切换。
+        if not _retry_after_wpd_fallback(provider, exc):
+            _log_media_list_failure(provider, exc, started)
+            raise
+        try:
+            result = _media_list_impl(provider, source)
+        except Exception as retry_exc:
+            _log_media_list_failure(provider, retry_exc, started)
+            raise
     elapsed_ms = (time.monotonic() - started) * 1000
+    metrics_line = _MEDIA_REFRESH_METRICS.record(elapsed_ms)
+    if metrics_line:
+        _connection_log(metrics_line)
     items = result.get("items")
     count = len(items) if isinstance(items, list) else 0
     count_changed = _LAST_MEDIA_ITEMS is not None and _LAST_MEDIA_ITEMS != count
@@ -1050,32 +1651,67 @@ def handle_media_list(params: dict) -> dict:
                 "yes" if count_changed else "no",
             )
         )
+    if count > 0 and (not source or source[0] != "disk"):
+        # 磁盘列表只是首屏回放，不能当成「首屏读取真实完成」的耗时记录；
+        # 只有真实查询（整库或本进程缓存）才记 startup first media。
+        _log_startup_first(
+            "media",
+            (time.monotonic() - _CONNECTION_STARTED_AT) * 1000,
+            "items=%d source=%s" % (count, source[0] if source else "live"),
+        )
     return result
 
 
-def _media_list_impl(provider: object) -> dict:
+def _cache_entry_source(cached: dict) -> str:
+    """区分磁盘首屏与内存缓存（fullAt=0 表示这份列表来自磁盘缓存）。"""
+    try:
+        return "disk" if float(cached.get("fullAt") or 0.0) <= 0.0 else "cache"
+    except (TypeError, ValueError):
+        return "cache"
+
+
+def _media_list_impl(provider: object, source: list[str] | None = None) -> dict:
+    def mark(value: str, result: dict) -> dict:
+        # 用调用方传入的单元素列表回传来源，避免改动既有返回结构（协议不变）。
+        if source is not None:
+            source[:] = [value]
+        return result
+
     started = time.monotonic()
     active_key = provider.active_device_key()
+    # 冷启动先给磁盘列表；_media_list_impl 稍后会因 fullAt=0 立刻排一次
+    # 后台核对，不阻塞这一次轮询。
+    _bootstrap_media_cache(provider, active_key)
+    # 读盘期间用户可能切了设备：以最新 key 为准，并给新设备补一次磁盘首屏
+    # （同一 key 不会重复读盘），否则会拿旧列表去查新设备。
+    latest_key = provider.active_device_key()
+    if latest_key != active_key:
+        active_key = latest_key
+        _bootstrap_media_cache(provider, active_key)
     # 整库查询在飞时（启动加载、新内容触发的刷新、15 秒兜底）不探测指纹：
     # 指纹探测要排在同一条 HDC 锁后面，会让这一次轮询白等 4.5–7 秒。直接给
     # 同一设备的上一次结果，下一次轮询（≤3 秒）就能拿到新数据。
     if _media_rebuild_active():
         stale = _media_cache_lookup_device(active_key)
         if stale is not None:
-            return _media_list_response(active_key, stale)
+            return mark(
+                _cache_entry_source(stale),
+                _media_list_response(active_key, stale),
+            )
     revision = _probe_media_revision(provider)
     cached = _media_cache_lookup(active_key, revision)
     if cached is not None:
-        if started - float(cached.get("fullAt", 0.0)) < MEDIA_LIST_RECONCILE_SECONDS:
-            return _media_list_response(active_key, cached)
+        cache_source = _cache_entry_source(cached)
+        if _cache_is_fresh(cached):
+            return mark(cache_source, _media_list_response(active_key, cached))
         # 只是兜底周期到期：先返回现有列表，后台核对，界面不再每 15 秒停顿。
         _schedule_media_reconcile(provider, active_key)
-        return _media_list_response(active_key, cached)
-    return _refresh_media_list(provider, revision)
+        return mark(cache_source, _media_list_response(active_key, cached))
+    return mark("live", _refresh_media_list(provider, revision))
 
 
-def _prepare_thumbnail(item: object) -> None:
-    """按需补齐单张缩略图。
+def _prepare_thumbnail(item: object) -> BaseException | None:
+    """按需补齐单张缩略图，失败时返回异常（由调用方决定是否回退通道）。
 
     Provider.thumbnail() 只读取磁盘缓存，缓存缺失时直接返回占位图
     （Android 设备的缩略图由 ensure_thumbnails() 拉取并生成，Tk 界面
@@ -1087,13 +1723,34 @@ def _prepare_thumbnail(item: object) -> None:
     except Exception as exc:  # noqa: BLE001
         # 失败时仍返回占位图；不记录媒体名或设备 ID。
         _log("thumbnail ensure failed: " + type(exc).__name__)
+        return exc
+    return None
+
+
+def _placeholder_thumbnail(width: int, height: int) -> object:
+    """生成纯色缩略图占位（WPD 回退 AFC 后旧条目无法原地重试时使用）。"""
+    from PIL import Image  # 延迟导入：只有占位路径才需要
+
+    return Image.new("RGB", (width, height), (244, 244, 244))
 
 
 def handle_media_thumbnail(params: dict) -> dict:
     item = _lookup_item(params.get("id"))
     width, height = _clamp_thumbnail_size(params)
-    _prepare_thumbnail(item)
-    image = _provider().thumbnail(item, (width, height))
+    error = _prepare_thumbnail(item)
+    if error is not None and _retry_after_wpd_fallback(_provider(), error):
+        # WPD 被系统拒绝、已切到 AFC：换通道后这条旧条目 id 不再属于 AFC，
+        # 无法原地重试；先返回纯色占位图，下一次 media.list 就会返回 AFC
+        # 的真实条目。
+        image = _placeholder_thumbnail(width, height)
+    else:
+        # ensure 失败（非权限问题）时仍按原行为尝试读缓存缩略图。
+        try:
+            image = _provider().thumbnail(item, (width, height))
+        except Exception as exc:  # noqa: BLE001
+            if not _retry_after_wpd_fallback(_provider(), exc):
+                raise
+            image = _placeholder_thumbnail(width, height)
     buffer = io.BytesIO()
     image.convert("RGB").save(
         buffer, "JPEG", quality=THUMBNAIL_JPEG_QUALITY, optimize=True
@@ -1913,6 +2570,12 @@ def _mirror_input_error_message(exc: BaseException) -> str:
     return " ".join(text.split())[:300]
 
 
+def _emit_mirror_warning(code: str, warning_id: str) -> None:
+    # Fixed code + opaque random ID only. Never forward USB text or identities.
+    if code == "usb_restore_failed" and re.fullmatch(r"[0-9a-f]{32}", warning_id):
+        _write_frame({"event": MIRROR_WARNING_EVENT, "data": {"code": code, "warningId": warning_id}})
+
+
 def _emit_mirror_input_error(item: dict, message: str) -> None:
     _write_frame(
         {
@@ -1934,8 +2597,12 @@ def _mirror_input_worker() -> None:
         try:
             item = _MIRROR_INPUT_QUEUE.get(timeout=0.5)
         except queue.Empty:
+            # 空闲时也检查窗口：最后一批输入不会因为用户停手而永远不汇总。
+            _MIRROR_INPUT_METRICS.maybe_flush()
             continue
         sent = False
+        started_at = time.perf_counter()
+        command = _mirror_input_command(item.get("event"))
         try:
             with _MIRROR_INPUT_LOCK:
                 if item.get("generation") != _MIRROR_INPUT_GENERATION:
@@ -1963,10 +2630,16 @@ def _mirror_input_worker() -> None:
                 if item.get("session_id") != _MIRROR_INPUT_SESSION_ID:
                     continue
                 _MIRROR_INPUT_LAST_SENT = int(item["seq"])
-            if isinstance(controller, IOSInputController):
+            if isinstance(controller, (IOSInputController, IOSCoreDeviceController)):
                 controller.set_geometry(status.get("width"), status.get("height"))
             controller.send(item["event"])
             sent = True
+            input_ms = (time.perf_counter() - started_at) * 1000.0
+            _MIRROR_INPUT_METRICS.record(command, input_ms)
+            _debug(
+                "mirror.input cmd=%s ms=%.1f seq=%d"
+                % (command, input_ms, int(item["seq"]))
+            )
             if item["event"].get("type") == "rotate":
                 _schedule_mirror_capture_restart(
                     str(item["session_id"]),
@@ -1978,6 +2651,11 @@ def _mirror_input_worker() -> None:
             if sent:
                 # 输入已经送达，后续重建采集失败不应提示“输入失败”。
                 continue
+            _MIRROR_INPUT_METRICS.record(
+                command,
+                (time.perf_counter() - started_at) * 1000.0,
+                ok=False,
+            )
             with _MIRROR_INPUT_LOCK:
                 still_current = (
                     item.get("generation") == _MIRROR_INPUT_GENERATION
@@ -1986,6 +2664,7 @@ def _mirror_input_worker() -> None:
             if still_current:
                 _emit_mirror_input_error(item, _mirror_input_error_message(exc))
         finally:
+            _MIRROR_INPUT_METRICS.maybe_flush()
             try:
                 _MIRROR_INPUT_QUEUE.task_done()
             except ValueError:
@@ -2011,6 +2690,11 @@ def _validate_mirror_input_params(params: dict) -> tuple[dict, str, str, int]:
     event = params.get("event")
     if not isinstance(event, dict):
         raise RuntimeError("投屏输入格式不正确。")
+    if event.get("type") == "scroll" and ("x" in event or "y" in event):
+        for axis in ("x", "y"):
+            value = event.get(axis)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+                raise RuntimeError("投屏滚动起点不正确。")
     device_key = params.get("deviceKey")
     if not isinstance(device_key, str) or not device_key:
         raise RuntimeError("投屏输入设备参数不正确。")
@@ -2036,7 +2720,7 @@ def _close_mirror_control() -> None:
             pass
 
 
-def _close_controller_quietly(controller: AndroidInputController | IOSInputController | None) -> None:
+def _close_controller_quietly(controller: AndroidInputController | IOSInputController | IOSCoreDeviceController | None) -> None:
     if controller is None:
         return
     try:
@@ -2050,7 +2734,9 @@ def _mirror_control_for_active_session(
     device_key: str,
     generation: int,
     *, allow_start_ios: bool = False,
-) -> AndroidInputController | IOSInputController:
+    ios_transport: str = "coredevice",
+    prepare_image: bool = False,
+) -> AndroidInputController | IOSInputController | IOSCoreDeviceController:
     """按指定投屏会话获取输入控制器；会话已变时拒绝且不污染控制器缓存。
 
     控制器创建可能被 stop/start 打断。创建完成后必须复核代次和归属，旧请求
@@ -2090,15 +2776,19 @@ def _mirror_control_for_active_session(
     # 只能排队，反而放大竞态窗口。
     if kind == "iphone":
         if not allow_start_ios:
-            raise RuntimeError("请先连接 iPhone 蓝牙控制。")
-        controller = IOSInputController(identifier, str(device.get("name") or "iPhone"))
+            raise RuntimeError("请先连接 iPhone 控制。")
+        controller = (IOSInputController(identifier, str(device.get("name") or "iPhone"))
+                      if ios_transport == "bluetooth_hid"
+                      else IOSCoreDeviceController(identifier, prepare_image=prepare_image))
+    elif status.get("transport") == "h264":
+        controller = _MIRROR.create_input_controller(session_id, device_key)
     else:
         adb_path = _resolve_adb_path()
         if not adb_path:
             raise RuntimeError("找不到 adb，无法控制 Android 设备。")
         controller = AndroidInputController(adb_path, identifier)
 
-    stale: AndroidInputController | IOSInputController | None = None
+    stale: AndroidInputController | IOSInputController | IOSCoreDeviceController | None = None
     install = False
     reject = False
     with _MIRROR_CONTROL_LOCK:
@@ -2139,34 +2829,75 @@ def _mirror_control_for_active_session(
     return cached
 
 
+def _mirror_start_labels(params: dict, kind: str = "") -> tuple[str, str]:
+    """把 attempt 日志的 kind/quality 收敛到低基数值。"""
+    kind_text = str(kind or "")
+    if kind_text not in _MIRROR_KINDS:
+        kind_text = "other"
+    quality = params.get("quality", "native")
+    if quality not in _MIRROR_QUALITIES:
+        quality = "invalid"
+    return kind_text, str(quality)
+
+
+def _log_mirror_start_attempt(kind: str, quality: str, device: str) -> None:
+    _log(
+        "mirror.start attempt kind=%s quality=%s device=%s" % (kind, quality, device)
+    )
+
+
 def handle_mirror_start(params: dict) -> dict:
+    global _MIRROR_SESSION_STARTED_AT
+    started_at = time.perf_counter()
     # 新会话开始前作废旧队列：即使本次 start 最终失败，也不能把上一会话
     # 排队中的触摸事件发到新会话。
     _invalidate_mirror_input_queue()
     _close_mirror_control()
     key = params.get("deviceKey")
     if not isinstance(key, str) or not key:
+        kind_label, quality_label = _mirror_start_labels(params)
+        _log_mirror_start_attempt(kind_label, quality_label, "invalid")
         raise RuntimeError("投屏设备参数不正确。")
     snapshot = _devices_snapshot()
     if snapshot.get("activeKey") != key:
+        kind_label, quality_label = _mirror_start_labels(params)
+        _log_mirror_start_attempt(kind_label, quality_label, "stale")
         raise RuntimeError("设备已切换，请重新打开投屏。")
     device = next((item for item in snapshot["devices"] if item.get("key") == key), None)
     if device is None:
+        kind_label, quality_label = _mirror_start_labels(params)
+        _log_mirror_start_attempt(kind_label, quality_label, "missing")
         raise RuntimeError("该设备已经断开，请刷新设备列表。")
     kind = str(device.get("kind") or "")
+    identifier = str(device.get("identifier") or "")
+    if kind == "wpd" and sys.platform == "win32":
+        # WPD is a media channel, not a capture identity. Only an Apple USB PnP
+        # ID containing a real serial can bridge to the selected physical phone.
+        from ios_quicktime_runtime import CaptureError, usb_identifier
+
+        try:
+            identifier = usb_identifier(identifier)
+        except CaptureError as exc:
+            raise RuntimeError("无法从当前 WPD 设备确认 iPhone 的 USB 身份；请在设置中切换 AFC 或重新连接。") from exc
+        kind = "iphone"
+    kind_label, quality_label = _mirror_start_labels(params, kind)
     if kind not in {"android", "iphone"}:
+        _log_mirror_start_attempt(kind_label, quality_label, "unsupported")
         raise RuntimeError("当前设备不支持投屏。")
     detail = str(device.get("detail") or "")
     if kind == "android" and ("未授权" in detail or "离线" in detail):
+        _log_mirror_start_attempt(kind_label, quality_label, "blocked")
         raise RuntimeError("Android 设备未授权或离线，无法投屏。")
     quality = params.get("quality", "native")
     if quality not in {"native", "1080p", "720p"}:
+        _log_mirror_start_attempt(kind_label, "invalid", "invalid")
         raise RuntimeError("投屏画质参数不正确。")
+    _log_mirror_start_attempt(kind, quality, "ready")
     start_params = {
         "device_key": key,
         "device_kind": kind,
         "device_name": str(device.get("name") or "手机"),
-        "identifier": str(device.get("identifier") or ""),
+        "identifier": identifier,
         "quality": quality,
     }
     # mirror.py 与本文件由不同成员并行修改：旧版 MirrorManager.start 没有
@@ -2181,14 +2912,72 @@ def handle_mirror_start(params: dict) -> dict:
     )
     if supports_adb_path:
         start_params["adb_path"] = _resolve_adb_path()
-    return _MIRROR.start(**start_params)
+    if kind == "android" and "prefer_h264" in parameters:
+        start_params["prefer_h264"] = True
+    if kind == "iphone" and "prefer_ios_h264" in parameters:
+        start_params["prefer_ios_h264"] = True
+    try:
+        result = _MIRROR.start(**start_params)
+    except Exception as exc:
+        _MIRROR_SESSION_STARTED_AT = None
+        _log(
+            "mirror.start failed ms=%.1f kind=%s quality=%s class=%s"
+            % (
+                (time.perf_counter() - started_at) * 1000.0,
+                kind,
+                quality,
+                type(exc).__name__,
+            )
+        )
+        raise
+    transport = "?"
+    fps: object = "?"
+    size = "?x?"
+    if isinstance(result, dict):
+        transport = str(result.get("transport") or "mjpeg")
+        fps = result.get("fps", "?")
+        size = "%sx%s" % (result.get("width", "?"), result.get("height", "?"))
+    _MIRROR_SESSION_STARTED_AT = started_at
+    _log(
+        "mirror.start done ms=%.1f kind=%s quality=%s transport=%s fps=%s size=%s"
+        % ((time.perf_counter() - started_at) * 1000.0, kind, quality, transport, fps, size)
+    )
+    _MIRROR_INPUT_METRICS.maybe_flush(force=True)
+    return result
+
+
+def _stop_mirror_with_reason(reason: str) -> bool:
+    """把停止原因传给管理器；测试替身只有无参 stop()，按签名兼容。"""
+    try:
+        parameters = inspect.signature(_MIRROR.stop).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if "reason" in parameters:
+        return _MIRROR.stop(reason)
+    return _MIRROR.stop()
 
 
 def handle_mirror_stop(params: dict) -> dict:
+    global _MIRROR_SESSION_STARTED_AT
+    started_at = time.perf_counter()
+    session_started_at = _MIRROR_SESSION_STARTED_AT
+    reason = normalize_stop_reason(params.get("reason"))
     # 先作废代次并清空队列，停止请求不会被仍在排队的旧输入拖在后面。
     _invalidate_mirror_input_queue()
     _close_mirror_control()
-    return {"stopped": _MIRROR.stop()}
+    stopped = _stop_mirror_with_reason(reason)
+    _MIRROR_INPUT_METRICS.maybe_flush(force=True)
+    total_ms = (
+        (time.perf_counter() - session_started_at) * 1000.0
+        if session_started_at is not None
+        else 0.0
+    )
+    _MIRROR_SESSION_STARTED_AT = None
+    _log(
+        "mirror.stop done ms=%.1f totalMs=%.1f stopped=%s reason=%s"
+        % ((time.perf_counter() - started_at) * 1000.0, total_ms, stopped, reason)
+    )
+    return {"stopped": stopped}
 
 
 def _schedule_mirror_capture_restart(
@@ -2224,9 +3013,13 @@ def _schedule_mirror_capture_restart(
             ):
                 _log("mirror capture restart skipped: generation changed")
                 return
+        restarted_at = time.perf_counter()
         try:
             restarted = _MIRROR.restart_capture(expected_session_id=session_id)
-            _log("mirror capture restart after rotate=%s" % restarted)
+            _log(
+                "mirror capture restart after rotate=%s ms=%.1f"
+                % (restarted, (time.perf_counter() - restarted_at) * 1000.0)
+            )
         except Exception as exc:  # noqa: BLE001 - 后台重启失败不能影响输入响应
             _log("mirror capture restart failed: %s" % exc)
 
@@ -2305,6 +3098,7 @@ def handle_mirror_input(params: dict) -> dict:
                 _MIRROR_INPUT_QUEUE.put_nowait(item)
             elif event.get("type") == "scroll" or (event.get("type") == "touch" and event.get("action") == "move"):
                 _log("mirror input scroll dropped: queue full")
+                _MIRROR_INPUT_METRICS.record_drop()
                 dropped = True
             else:
                 raise RuntimeError("投屏输入过于频繁，请稍候。") from exc
@@ -2316,19 +3110,25 @@ def handle_mirror_input(params: dict) -> dict:
 
 
 def _mirror_control_state(status: dict) -> dict:
+    if status.get("active") and status.get("deviceKind") == "android" and status.get("transport") == "h264":
+        try:
+            return _MIRROR.android_session(status["sessionId"], status["deviceKey"]).control_channel().status()
+        except MirrorError:
+            return {"supported": True, "ready": False, "phase": "error", "transport": "scrcpy",
+                    "message": "Android 控制通道已断开，请重新连接投屏。", "hostName": "", "supportedKeys": []}
     with _MIRROR_CONTROL_LOCK:
         controller, owner = _MIRROR_CONTROL, _MIRROR_CONTROL_OWNER
         with _MIRROR_INPUT_LOCK:
             generation = _MIRROR_INPUT_GENERATION
         target = (status.get("sessionId"), status.get("deviceKey"), generation)
-        if isinstance(controller, IOSInputController) and owner == target and not controller.closed:
+        if isinstance(controller, (IOSInputController, IOSCoreDeviceController)) and owner == target and not controller.closed:
             return controller.status()
     android = status.get("deviceKind") == "android" and status.get("active")
     supported = android or (status.get("deviceKind") == "iphone" and sys.platform == "darwin")
     return {"supported": bool(supported), "ready": bool(android),
             "phase": "connected" if android else "idle" if supported else "unsupported",
-            "transport": "adb" if android else "bluetooth_hid" if supported else None,
-            "message": "Android USB 控制已连接。" if android else "点击连接控制，再在 iPhone 辅助触控中配对本机。" if supported else "当前平台不支持 iPhone 控制。",
+            "transport": "adb" if android else "coredevice" if supported else None,
+            "message": "Android USB 控制已连接。" if android else "连接 USB 高级控制可使用触控、中文输入与纯文本剪贴板；蓝牙为后备。" if supported else "当前平台不支持 iPhone 控制。",
             "hostName": "", "supportedKeys": []}
 
 
@@ -2342,11 +3142,29 @@ def _validate_control_context(params: dict) -> tuple[str, str]:
 
 
 def handle_mirror_control_start(params: dict) -> dict:
+    transport = params.get("transport", "coredevice")
+    prepare_image = params.get("prepareImage", False)
+    if transport not in {"coredevice", "bluetooth_hid"} or not isinstance(prepare_image, bool) or (prepare_image and transport != "coredevice"):
+        raise RuntimeError("iPhone 控制参数不正确。")
     with _MIRROR_INPUT_LOCK:
         generation = _MIRROR_INPUT_GENERATION
     key, session_id = _validate_control_context(params)
-    controller = _mirror_control_for_active_session(session_id, key, generation, allow_start_ios=True)
-    return controller.status() if isinstance(controller, IOSInputController) else _mirror_control_state(_MIRROR.status())
+    if prepare_image and (_MIRROR.status().get("deviceKind") != "iphone" or sys.platform != "darwin"):
+        raise RuntimeError("只允许为当前 macOS iPhone 显式准备开发者镜像。")
+    # Explicit retry/transport switch retires the previous lease before creating
+    # a helper. Ordinary input/status requests must never start either transport.
+    with _MIRROR_CONTROL_LOCK:
+        existing = _MIRROR_CONTROL
+        restart = (isinstance(existing, (IOSInputController, IOSCoreDeviceController))
+                   and (existing.status().get("phase") == "error"
+                        or existing.status().get("transport") != transport or prepare_image))
+    if restart:
+        handle_mirror_control_stop(params)
+        with _MIRROR_INPUT_LOCK:
+            generation = _MIRROR_INPUT_GENERATION
+    controller = _mirror_control_for_active_session(session_id, key, generation, allow_start_ios=True,
+                                                     ios_transport=transport, prepare_image=prepare_image)
+    return controller.status() if isinstance(controller, (IOSInputController, IOSCoreDeviceController)) else _mirror_control_state(_MIRROR.status())
 
 
 def handle_mirror_control_stop(params: dict) -> dict:
@@ -2362,9 +3180,68 @@ def handle_mirror_control_stop(params: dict) -> dict:
     return _mirror_control_state(_MIRROR.status())
 
 
+def _maybe_warn_slow_mirror_status(
+    elapsed_ms: float, *, now: float | None = None
+) -> bool:
+    """mirror.status 约每秒一次：只在明显变慢时记一条，并按 60 秒限频。"""
+    global _MIRROR_STATUS_SLOW_LOGGED_AT
+    if elapsed_ms < _MIRROR_STATUS_SLOW_MS:
+        return False
+    moment = time.monotonic() if now is None else now
+    with _MIRROR_STATUS_SLOW_LOCK:
+        last = _MIRROR_STATUS_SLOW_LOGGED_AT
+        if last is not None and moment - last < _MIRROR_STATUS_SLOW_LOG_INTERVAL_SECONDS:
+            return False
+        _MIRROR_STATUS_SLOW_LOGGED_AT = moment
+    _log(
+        "mirror.status slow ms=%.1f limitMs=%d"
+        % (elapsed_ms, int(_MIRROR_STATUS_SLOW_MS))
+    )
+    return True
+
+
 def handle_mirror_status(params: dict) -> dict:
+    started_at = time.perf_counter()
     status = _MIRROR.status()
-    return {**status, "control": _mirror_control_state(status)}
+    result = {**status, "control": _mirror_control_state(status)}
+    _maybe_warn_slow_mirror_status((time.perf_counter() - started_at) * 1000.0)
+    return result
+
+
+def handle_mirror_clipboard_get(params: dict) -> dict:
+    key, session_id = _validate_control_context(params)
+    copy = params.get("copy", False)
+    if not isinstance(copy, bool):
+        raise RuntimeError("剪贴板参数不正确。")
+    channel = _mirror_clipboard_channel(session_id, key)
+    text = channel.get_clipboard(copy=copy)
+    _validate_control_context(params)  # 等待期间切设备，不把旧手机文字交给新窗口。
+    return {"text": text}
+
+
+def handle_mirror_clipboard_set(params: dict) -> dict:
+    text = params.get("text")
+    text_bytes(text)
+    paste = params.get("paste", False)
+    if not isinstance(paste, bool):
+        raise RuntimeError("剪贴板参数不正确。")
+    key, session_id = _validate_control_context(params)
+    channel = _mirror_clipboard_channel(session_id, key)
+    channel.set_clipboard(text, paste=paste)
+    _validate_control_context(params)
+    return {"ok": True}
+
+
+def _mirror_clipboard_channel(session_id: str, key: str):
+    status = _MIRROR.status()
+    if status.get("deviceKind") == "android":
+        return _MIRROR.android_session(session_id, key).control_channel()
+    with _MIRROR_INPUT_LOCK:
+        generation = _MIRROR_INPUT_GENERATION
+    controller = _mirror_control_for_active_session(session_id, key, generation)
+    if not isinstance(controller, IOSCoreDeviceController) or controller.status().get("clipboard") is not True:
+        raise RuntimeError("请先连接支持纯文本剪贴板的 iPhone USB 控制。")
+    return controller
 
 
 def _stop_mirror_for_shutdown() -> None:
@@ -2377,6 +3254,7 @@ def _stop_mirror_for_shutdown() -> None:
 
 
 def handle_shutdown(params: dict) -> dict:
+    _connection_log("sidecar shutdown begin")
     _STOP.set()
     _stop_mirror_for_shutdown()
     _stop_automation_for_shutdown()
@@ -2394,6 +3272,7 @@ def handle_shutdown(params: dict) -> dict:
                     leftover.unlink(missing_ok=True)
     except OSError:
         pass
+    _connection_log("sidecar shutdown done")
     return {"ok": True}
 
 
@@ -2401,6 +3280,7 @@ HANDLERS = {
     "ping": handle_ping,
     "devices.refresh": handle_devices_refresh,
     "devices.select": handle_devices_select,
+    "settings.set-iphone-channel": handle_set_iphone_channel,
     "media.list": handle_media_list,
     "media.thumbnail": handle_media_thumbnail,
     "media.preview": handle_media_preview,
@@ -2417,6 +3297,8 @@ HANDLERS = {
     "mirror.control.start": handle_mirror_control_start,
     "mirror.control.stop": handle_mirror_control_stop,
     "mirror.input": handle_mirror_input,
+    "mirror.clipboard.get": handle_mirror_clipboard_get,
+    "mirror.clipboard.set": handle_mirror_clipboard_set,
     "shutdown": handle_shutdown,
 }
 
@@ -2451,7 +3333,12 @@ def _dispatch_line(line: str) -> None:
         _fail(request_id, "未知方法：" + method, "unknown_method")
         return
     _debug("submit " + method + " #" + str(request_id))
-    executor = _CONTROL_EXECUTOR if method in _CONTROL_METHODS else _EXECUTOR
+    if method in _MIRROR_EXECUTOR_METHODS:
+        executor = _MIRROR_EXECUTOR
+    elif method in _CONTROL_METHODS:
+        executor = _CONTROL_EXECUTOR
+    else:
+        executor = _EXECUTOR
     try:
         executor.submit(_run_handler, request_id, method, params)
     except RuntimeError:
@@ -2461,6 +3348,7 @@ def _dispatch_line(line: str) -> None:
 
 
 def _run_handler(request_id: int, method: str, params: dict) -> None:
+    started_at = time.perf_counter()
     _debug("start " + method + " #" + str(request_id))
     try:
         result = HANDLERS[method](params)
@@ -2470,7 +3358,10 @@ def _run_handler(request_id: int, method: str, params: dict) -> None:
             _log(traceback.format_exc())
         _fail(request_id, message)
         return
-    _debug("done " + method + " #" + str(request_id))
+    _debug(
+        "done %s #%d ms=%.1f"
+        % (method, request_id, (time.perf_counter() - started_at) * 1000.0)
+    )
     _ok(request_id, result)
     if method == "shutdown":
         _shutdown_executors()
@@ -2526,6 +3417,7 @@ def _handle_termination_signal(signum, frame) -> None:  # noqa: ANN001
     """Electron 直接结束 sidecar 前先杀脚本进程组，避免留下孤儿脚本。"""
 
     _log("received signal " + str(signum) + ", stopping automation")
+    _connection_log("sidecar signal signum=" + str(signum))
     _stop_mirror_for_shutdown()
     _stop_automation_for_shutdown()
     _stop_apk_for_shutdown()
@@ -2548,6 +3440,9 @@ def main() -> None:
     _isolate_protocol_stdin()
     _install_connection_diagnostics()
     _log_connection_start()
+    _connection_log(
+        "sidecar ready ms=%.0f" % ((time.monotonic() - _CONNECTION_STARTED_AT) * 1000)
+    )
     _log("ready protocol=" + str(SIDECAR_PROTOCOL))
     _install_signal_handlers()
     if os.environ.get("PHONE_MEDIA_SIDECAR_DEBUG") == "1":
@@ -2581,6 +3476,7 @@ def main() -> None:
         + " buffer_closed="
         + str(getattr(sys.stdin, "buffer", None) and sys.stdin.buffer.closed)
     )
+    _connection_log("sidecar stdin closed, exiting")
     _stop_mirror_for_shutdown()
     _stop_automation_for_shutdown()
     _stop_apk_for_shutdown()

@@ -4,6 +4,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { DEFAULT_TEXT_API_ORIGIN } from "../src/shared/text-api.ts";
 import {
   DEFAULT_PREFERENCES,
   MEDIA_POLL_OPTIONS,
@@ -12,13 +13,17 @@ import {
   preferencesStorageKey,
 } from "../src/renderer/settings/preferences.ts";
 
-test("默认偏好：自动刷新、3 秒后备、标准密度、不静音、关闭实验功能", () => {
+test("默认偏好：自动刷新、3 秒后备、标准密度、不静音、关闭实验功能、WPD 通道、开启触控板适配", () => {
   assert.deepEqual({ ...DEFAULT_PREFERENCES }, {
     mediaPollIntervalMs: 3000,
     autoMediaRefresh: true,
     gridDensity: "standard",
     muteVideoPreview: false,
     experimentalFeatures: false,
+    iphoneChannel: "wpd",
+    mirrorQuality: "native",
+    trackpadScroll: true,
+    textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
   });
   assert.deepEqual(MEDIA_POLL_OPTIONS, [3000, 5000, 10000]);
 });
@@ -37,6 +42,10 @@ test("合法字段全部保留", () => {
       gridDensity: "compact",
       muteVideoPreview: true,
       experimentalFeatures: true,
+      iphoneChannel: "afc",
+      mirrorQuality: "720p",
+      trackpadScroll: false,
+      textApiOrigin: "https://api.example.com:8443",
     }),
     {
       mediaPollIntervalMs: 10000,
@@ -44,6 +53,10 @@ test("合法字段全部保留", () => {
       gridDensity: "compact",
       muteVideoPreview: true,
       experimentalFeatures: true,
+      iphoneChannel: "afc",
+      mirrorQuality: "720p",
+      trackpadScroll: false,
+      textApiOrigin: "https://api.example.com:8443",
     },
   );
 });
@@ -71,7 +84,56 @@ test("逐字段校验：非法值只回退该字段", () => {
       gridDensity: "standard",
       muteVideoPreview: true,
       experimentalFeatures: false,
+      iphoneChannel: "wpd",
+      mirrorQuality: "native",
+      trackpadScroll: true,
+      textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
     },
+  );
+});
+
+test("投屏画质：只接受 native/1080p/720p，非法值回退原生", () => {
+  for (const value of ["native", "1080p", "720p"]) {
+    assert.equal(normalizePreferences({ mirrorQuality: value }).mirrorQuality, value);
+  }
+  for (const value of ["720", "1080P", "4k", "", null, 1, true, ["720p"]]) {
+    assert.equal(normalizePreferences({ mirrorQuality: value }).mirrorQuality, "native");
+  }
+});
+
+test("触控板适配：缺省为开，只接受布尔值", () => {
+  assert.equal(normalizePreferences({}).trackpadScroll, true);
+  assert.equal(normalizePreferences({ trackpadScroll: false }).trackpadScroll, false);
+  assert.equal(normalizePreferences({ trackpadScroll: true }).trackpadScroll, true);
+  for (const value of ["false", 0, 1, null, [], {}]) {
+    assert.equal(normalizePreferences({ trackpadScroll: value }).trackpadScroll, true);
+  }
+});
+
+test("iPhone 连接通道：只接受 wpd/afc，非法值回退 wpd", () => {
+  assert.equal(normalizePreferences({ iphoneChannel: "afc" }).iphoneChannel, "afc");
+  assert.equal(normalizePreferences({ iphoneChannel: "wpd" }).iphoneChannel, "wpd");
+  for (const value of ["AFC", "auto", "", null, 1, true, ["wpd"]]) {
+    assert.equal(normalizePreferences({ iphoneChannel: value }).iphoneChannel, "wpd");
+  }
+});
+
+test("旧默认域名迁移到新域名，自定义域名保留", () => {
+  assert.equal(
+    normalizePreferences({
+      textApiOrigin: "http://hanshousang-charles_goods_data.test.net",
+    }).textApiOrigin,
+    DEFAULT_TEXT_API_ORIGIN,
+  );
+  assert.equal(
+    parsePreferences(
+      JSON.stringify({ textApiOrigin: "http://hanshousang-charles_goods_data.test.net/" }),
+    ).textApiOrigin,
+    DEFAULT_TEXT_API_ORIGIN,
+  );
+  assert.equal(
+    normalizePreferences({ textApiOrigin: "https://api.example.com:8443/" }).textApiOrigin,
+    "https://api.example.com:8443",
   );
 });
 
@@ -109,6 +171,10 @@ test("JSON 往返：合法偏好不丢失", () => {
     gridDensity: "compact",
     muteVideoPreview: true,
     experimentalFeatures: true,
+    iphoneChannel: "afc",
+    mirrorQuality: "1080p",
+    trackpadScroll: false,
+    textApiOrigin: "http://127.0.0.1:8080",
   });
   assert.deepEqual(parsePreferences(stored), {
     mediaPollIntervalMs: 5000,
@@ -116,6 +182,10 @@ test("JSON 往返：合法偏好不丢失", () => {
     gridDensity: "compact",
     muteVideoPreview: true,
     experimentalFeatures: true,
+    iphoneChannel: "afc",
+    mirrorQuality: "1080p",
+    trackpadScroll: false,
+    textApiOrigin: "http://127.0.0.1:8080",
   });
 });
 

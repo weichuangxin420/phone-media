@@ -1,20 +1,20 @@
 {
   "name": "phone-media-desktop-ts",
   "productName": "Phone Media",
-  "version": "0.1.0",
+  "version": "0.1.18",
   "private": true,
   "description": "Phone Media TypeScript 桌面前端（Electron + React），复用 Python 设备/媒体 Provider。",
   "main": "dist-electron/electron/main.js",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
-    "build:electron": "tsc -p tsconfig.electron.json",
+    "build:electron": "tsc -p tsconfig.electron.json && vite build --config vite.preload.config.ts",
     "build:renderer": "vite build",
     "build": "npm run build:electron && npm run build:renderer",
     "start": "npm run build && electron .",
     "self-check": "npm run build && electron . --self-check",
     "package:macos": "bash scripts/package_macos_app.sh",
     "package:windows": "bash scripts/package_windows_app.sh",
-    "test:renderer": "node --test tests-renderer/paste.test.ts tests-renderer/preferences.test.ts tests-renderer/media-polling.test.ts"
+    "test:renderer": "node --test --test-force-exit tests-renderer/paste.test.ts tests-renderer/preferences.test.ts tests-renderer/media-polling.test.ts tests-renderer/text-api.test.ts tests-renderer/diagnostics.test.ts tests-renderer/update.test.ts tests-renderer/update-install.test.ts tests-renderer/update-signature.test.ts tests-renderer/snapshotGuards.test.ts tests-renderer/composition.test.ts tests-renderer/thumbnails.test.ts tests-renderer/updateStatus.test.ts tests-renderer/devicePending.test.ts tests-renderer/h264.test.ts tests-renderer/mirror-clipboard.test.ts tests-renderer/mirror-input.test.ts tests-renderer/trackpad.test.ts tests-renderer/mirror-ui.test.ts tests-renderer/mirror-metrics.test.ts tests/mirror-perf.test.ts tests/mirror-trace.test.ts tests/mirror-warning.test.ts tests/stderr-lines.test.ts"
   },
   "dependencies": {
     "react": "^19.3.1",

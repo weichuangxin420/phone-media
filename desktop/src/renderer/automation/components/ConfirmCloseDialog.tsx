@@ -20,16 +20,31 @@ export function ConfirmCloseDialog({
 }: ConfirmCloseDialogProps) {
   const cancelRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  /** 只记录一次打开前的焦点：busy/onCancel 变化不再触发清理与重新记录，避免恢复目标漂移。 */
+  const restoreFocusRef = useRef<HTMLElement | null>(null);
+  /** 键盘监听只随 open 重建，用最新值 ref 读取 busy/onCancel，避免依赖抖动。 */
+  const latestRef = useRef({ busy, onCancel });
+  latestRef.current = { busy, onCancel };
 
   useEffect(() => {
     if (!open) return;
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    restoreFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     cancelRef.current?.focus();
+    return () => {
+      const target = restoreFocusRef.current;
+      restoreFocusRef.current = null;
+      if (target?.isConnected) target.focus();
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        if (busy) return;
+        if (latestRef.current.busy) return;
         event.preventDefault();
-        onCancel();
+        latestRef.current.onCancel();
         return;
       }
       if (event.key !== "Tab") return;
@@ -51,9 +66,8 @@ export function ConfirmCloseDialog({
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
-      previous?.focus();
     };
-  }, [open, busy, onCancel]);
+  }, [open]);
 
   if (!open) return null;
 

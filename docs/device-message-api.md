@@ -2,7 +2,7 @@
 
 ## 基本信息
 
-- 域名：`http://hanshousang-charles_goods_data.test.net`
+- 域名：`http://hanshousang-hss.test.net`
 - 编码：UTF-8
 - `{device_id}`：当前选中手机的真实设备 ID，需要进行 URL 编码
 
@@ -23,7 +23,7 @@ GET /msg/{device_id}
 示例：
 
 ```bash
-curl 'http://hanshousang-charles_goods_data.test.net/msg/emulator-5554'
+curl 'http://hanshousang-hss.test.net/msg/emulator-5554'
 ```
 
 ## 发送文案
@@ -56,7 +56,7 @@ curl \
   -X POST \
   -H 'Content-Type: application/json; charset=utf-8' \
   -d '{"message":"需要保存的文字"}' \
-  'http://hanshousang-charles_goods_data.test.net/msg/emulator-5554'
+  'http://hanshousang-hss.test.net/msg/emulator-5554'
 ```
 
 ## 约定

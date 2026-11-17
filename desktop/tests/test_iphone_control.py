@@ -136,7 +136,7 @@ class IOSSidecarControlTests(unittest.TestCase):
         FakeIOSController.instances = []
         FakeIOSController.during_create = None
         self.manager = FakeMirrorManager(_active_status(key="iphone:udid", kind="iphone"))
-        self.context = {"deviceKey": "iphone:udid", "sessionId": "session-1"}
+        self.context = {"deviceKey": "iphone:udid", "sessionId": "session-1", "transport": "bluetooth_hid"}
         self.patch = mock.patch.multiple(sidecar, _MIRROR=self.manager, _devices_snapshot=_snapshot,
                                         IOSInputController=FakeIOSController, _ensure_mirror_input_worker=lambda: None)
         self.patch.start()

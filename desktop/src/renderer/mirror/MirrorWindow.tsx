@@ -1,23 +1,25 @@
 /**
  * 独立投屏窗口（?panel=mirror）。
  *
- * 画面是主进程本地 MJPEG 服务提供的 multipart/x-mixed-replace <img>；
+ * Android / macOS iPhone 使用 H.264/WebCodecs；旧路径兼容 MJPEG。
  * 渲染层只负责展示与把指针/滚轮/按键换算成 MirrorInputEvent，不直接
- * 执行 adb/scrcpy。iPhone 通过单独连接的蓝牙 HID 通道控制。
+ * 执行 adb/scrcpy。iPhone USB 高级控制与画面独立，保留蓝牙后备。
  */
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
 import type {
+  DragEvent as ReactDragEvent,
   KeyboardEvent as ReactKeyboardEvent,
   PointerEvent as ReactPointerEvent,
 } from "react";
 import {
-  MIRROR_QUALITY_LABELS,
   type MirrorInputErrorEvent,
+  type MirrorClipboardRequest,
   type MirrorInputEvent,
   type MirrorInputRequest,
   type MirrorKey,
@@ -26,8 +28,39 @@ import {
   type MirrorStatus,
   type MirrorWindowState,
 } from "../../shared/contract";
+import type { EnvironmentInfo } from "../../shared/contract";
 import { MirrorDock } from "./MirrorDock";
-import { CastIcon, CloseIcon, RefreshIcon } from "./MirrorIcons";
+import {
+  CastIcon,
+  CloseIcon,
+  CollapseDockIcon,
+  ExpandDockIcon,
+} from "./MirrorIcons";
+import { playH264 } from "./h264";
+import { continuousInput, appendControlRequest, unicodeTextProblem } from "./input";
+import { isCompositionKeyEvent } from "../text/composition";
+import {
+  DEFAULT_PREFERENCES,
+  loadPreferences,
+  savePreferences,
+  type AppPreferences,
+} from "../settings/preferences";
+import { SettingsPage } from "../settings/SettingsPage";
+import { installMirrorPerf, type MirrorPerfSampler } from "./perf";
+import { MIRROR_RENDER_WINDOW_MS, MirrorRenderWindow } from "./metrics";
+import {
+  TrackpadScrollPump,
+  wheelDeltaCss,
+  type TrackpadViewport,
+} from "./trackpad";
+import {
+  apkDragBanner,
+  apkDropDecision,
+  DEVICE_LOSS_CLOSE_ROUNDS,
+  deviceSessionLost,
+  nextDeviceLossRounds,
+  isCaptureShortcut,
+} from "./mirror-ui";
 
 const STATUS_POLL_MS = 2000;
 const DEVICE_POLL_MS = 2500;
@@ -44,7 +77,6 @@ const TOAST_MS = 2800;
 // 设备侧连续失败（例如快速滑动时 adb 忙）只保留一条提示，避免刷屏。
 const INPUT_ERROR_DEDUPE_MS = 2000;
 const TEXT_MAX_LENGTH = 256;
-const QUALITY_OPTIONS: readonly MirrorQuality[] = ["native", "1080p", "720p"];
 const SPECIAL_TEXT_CHARS = new Set([
   "'",
   '"',
@@ -172,13 +204,78 @@ function validateText(text: string): string | null {
   return null;
 }
 
+/**
+ * 可回退的解码耗时探针：临时包裹 window.VideoDecoder，按 PTS 记录 decode() 到 output() 的耗时。
+ * WebCodecs 不暴露单帧解码耗时，这里量到的是含解码队列等待的端到端延迟。
+ * 任何安装失败都静默回退（返回 null），不影响投屏本身。
+ */
+function installDecodeLatencyProbe(
+  onSample: (ms: number) => void,
+): (() => void) | null {
+  const host = window as unknown as { VideoDecoder?: typeof VideoDecoder };
+  const Original = host.VideoDecoder;
+  if (
+    typeof Original !== "function" ||
+    typeof Original.isConfigSupported !== "function"
+  ) {
+    return null;
+  }
+  const pending = new Map<number, number>();
+  const Wrapped = function (init: VideoDecoderInit): VideoDecoder {
+    const decoder = new Original({
+      output: (frame) => {
+        const startedAt = pending.get(frame.timestamp);
+        if (startedAt !== undefined) {
+          pending.delete(frame.timestamp);
+          onSample(performance.now() - startedAt);
+        }
+        init.output(frame);
+      },
+      error: (error) => {
+        init.error(error);
+      },
+    });
+    try {
+      const decode = decoder.decode.bind(decoder);
+      decoder.decode = (chunk: EncodedVideoChunk): void => {
+        // 有界：异常流里时间戳对不上时最多留 120 个待匹配项。
+        if (pending.size >= 120) {
+          pending.clear();
+        }
+        if (!pending.has(chunk.timestamp)) {
+          pending.set(chunk.timestamp, performance.now());
+        }
+        decode(chunk);
+      };
+    } catch {
+      // 改写实例方法失败时照常解码，只是拿不到这一帧的耗时样本。
+    }
+    return decoder;
+  } as unknown as typeof VideoDecoder;
+  try {
+    Object.setPrototypeOf(Wrapped, Original);
+    Wrapped.prototype = Original.prototype;
+    if (typeof Wrapped.isConfigSupported !== "function") {
+      return null;
+    }
+    host.VideoDecoder = Wrapped;
+  } catch {
+    return null;
+  }
+  return () => {
+    if (host.VideoDecoder === Wrapped) {
+      host.VideoDecoder = Original;
+    }
+    pending.clear();
+  };
+}
+
 export function MirrorWindow() {
   const [phase, setPhase] = useState<Phase>("idle");
   const [session, setSession] = useState<MirrorSessionInfo | null>(null);
   const [status, setStatus] = useState<MirrorStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [deviceName, setDeviceName] = useState<string | null>(null);
-  const [quality, setQuality] = useState<MirrorQuality>("native");
   const [startingLabel, setStartingLabel] = useState("正在启动投屏…");
   const [windowState, setWindowState] =
     useState<MirrorWindowState>(EMPTY_WINDOW_STATE);
@@ -187,7 +284,41 @@ export function MirrorWindow() {
   const [textError, setTextError] = useState<string | null>(null);
   const [textSending, setTextSending] = useState(false);
   const [capturing, setCapturing] = useState(false);
+  const [apkDragging, setApkDragging] = useState(false);
+  const [apkInstalling, setApkInstalling] = useState(false);
   const [controlBusy, setControlBusy] = useState(false);
+  const controlBusyRef = useRef(false);
+  const [clipboardBusy, setClipboardBusy] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // 收起右侧操作栏：只影响本窗口的本次显示，不写偏好；收起后在右边缘留展开把手。
+  const [dockCollapsed, setDockCollapsed] = useState(false);
+  const controlStripRef = useRef<HTMLDivElement | null>(null);
+  const [controlHeight, setControlHeight] = useState(0);
+  useLayoutEffect(() => {
+    const node = controlStripRef.current;
+    if (!node) { setControlHeight(0); return; }
+    const measure = () => setControlHeight(Math.min(160, Math.ceil(node.getBoundingClientRect().height)));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [session?.deviceKind, phase]);
+
+  /*
+   * Dock 收起/设置页打开都会改变窗口内容宽度；iPhone 控制条会改变窗口高度。
+   * controlHeight 在主进程侧表示「顶栏以下、画面以外的固定高度」，画面区域
+   * 始终按流宽高比填满，不额外留白。
+   */
+  useEffect(() => {
+    const bridge = window.desktop;
+    if (typeof bridge.setMirrorChrome !== "function") return;
+    const chromeHeight = Math.min(160, Math.max(0, Math.ceil(controlHeight)));
+    void bridge.setMirrorChrome({ dockCollapsed, settingsOpen, controlHeight: chromeHeight }).catch(() => undefined);
+  }, [dockCollapsed, settingsOpen, controlHeight]);
+  const [preferences, setPreferences] = useState<AppPreferences>(() =>
+    loadPreferences(),
+  );
+  const [environment, setEnvironment] = useState<EnvironmentInfo | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const phaseRef = useRef<Phase>("idle");
@@ -200,11 +331,13 @@ export function MirrorWindow() {
     sessionId: string;
   } | null>(null);
   const inputSeqRef = useRef(0);
-  const qualityRef = useRef<MirrorQuality>("native");
   const windowStateRef = useRef<MirrorWindowState>(EMPTY_WINDOW_STATE);
   const keyboardOpenRef = useRef(false);
   const startedRef = useRef(false);
   const closingRef = useRef(false);
+  const deviceLostRoundsRef = useRef(0);
+  /* 截屏在飞行中：F3 连按不重复触发，快捷键判定与按钮状态保持同一份事实。 */
+  const capturingRef = useRef(false);
   const teardownRef = useRef(false);
   const startInFlightRef = useRef(false);
   const statusInFlightRef = useRef(false);
@@ -216,7 +349,7 @@ export function MirrorWindow() {
     at: number;
   } | null>(null);
 
-  const imgRef = useRef<HTMLImageElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | HTMLCanvasElement | null>(null);
   const gestureRef = useRef<GestureStart | null>(null);
   const iosQueueRef = useRef<MirrorInputRequest[]>([]);
   const iosSendingRef = useRef(false);
@@ -224,21 +357,34 @@ export function MirrorWindow() {
   const longPressTimerRef = useRef<number | null>(null);
   const dragInFlightRef = useRef(false);
   const dragTokenRef = useRef(0);
+  const apkDragDepthRef = useRef(0);
   const wheelRef = useRef<{ deltaY: number; timer: number | null }>({
     deltaY: 0,
     timer: null,
   });
+  const trackpadPumpRef = useRef<TrackpadScrollPump | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
   const rotateWatchRef = useRef<number | null>(null);
   const windowSyncTimersRef = useRef<number[]>([]);
   const textInputRef = useRef<HTMLInputElement | null>(null);
+  const perfRef = useRef<MirrorPerfSampler | null>(null);
+  const lastDisplayedRef = useRef(0);
+  // 每 5 秒上报的窗口累加器；只在渲染层改数字，不触发 React 状态更新。
+  const renderWindowRef = useRef<MirrorRenderWindow | null>(null);
+  const lastDroppedRef = useRef(0);
+  const streamStartedAtRef = useRef(0);
+  const firstFrameMsRef = useRef<number | null>(null);
   const fullscreenExpectationRef = useRef<{
     value: boolean;
     until: number;
   } | null>(null);
 
   const changePhase = useCallback((next: Phase) => {
+    // 首帧前的建连/等待时间不计入 fps 窗口，否则第一条统计会被明显摊薄。
+    if (next === "streaming" && phaseRef.current !== "streaming") {
+      renderWindowRef.current?.reset(performance.now());
+    }
     phaseRef.current = next;
     setPhase(next);
   }, []);
@@ -287,11 +433,15 @@ export function MirrorWindow() {
   }, []);
 
   const cancelGesture = useCallback(() => {
+    const hadScroll = trackpadPumpRef.current?.clear();
+    if (hadScroll && sessionRef.current?.deviceKind === "android" && sessionRef.current.transport === "h264") {
+      iosTouchSenderRef.current?.("cancel", .5, .5);
+    }
     clearLongPressTimer();
     const gesture = gestureRef.current;
     gestureRef.current = null;
     if (gesture) {
-      if (sessionRef.current?.deviceKind === "iphone") {
+      if (continuousInput(sessionRef.current)) {
         iosTouchSenderRef.current?.("cancel", gesture.lastX, gesture.lastY);
       }
       try {
@@ -329,13 +479,53 @@ export function MirrorWindow() {
     setTextError(null);
   }, []);
 
+  /*
+   * 设置页与主窗口共用同一个 SettingsPage。打开时重新读偏好（另一窗口可能
+   * 刚改过）；改动立即写回 localStorage，投屏画质在下次重连时生效。
+   */
+  const openSettings = useCallback(() => {
+    setPreferences(loadPreferences());
+    setSettingsOpen(true);
+    void window.desktop
+      .environment()
+      .then(setEnvironment)
+      .catch(() => {
+        /* 环境信息只用于版本行，读取失败时留空即可。 */
+      });
+  }, []);
+
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+  }, []);
+
+  const updatePreferences = useCallback((patch: Partial<AppPreferences>) => {
+    setPreferences((current) => {
+      const next = { ...current, ...patch };
+      savePreferences(next);
+      return next;
+    });
+  }, []);
+
+  const resetPreferences = useCallback(() => {
+    const next = { ...DEFAULT_PREFERENCES };
+    savePreferences(next);
+    setPreferences(next);
+  }, []);
+
   const canControl = useCallback(
     () =>
-      phaseRef.current === "streaming" &&
-      (sessionRef.current?.deviceKind === "android" ||
+      !controlBusyRef.current && phaseRef.current === "streaming" &&
+      ((sessionRef.current?.deviceKind === "android" && latestStatusRef.current?.control?.ready !== false) ||
         (sessionRef.current?.deviceKind === "iphone" && latestStatusRef.current?.control?.ready === true)),
     [],
   );
+  const canUseClipboard = useCallback(() => {
+    if (controlBusyRef.current) return false;
+    const current = sessionRef.current;
+    const control = latestStatusRef.current?.control;
+    return (current?.deviceKind === "android" && current.transport === "h264")
+      || (current?.deviceKind === "iphone" && control?.transport === "coredevice" && control.ready && control.clipboard === true);
+  }, []);
 
   /**
    * 为一次输入生成完整请求。会话已经失效、最新状态属于别的会话，
@@ -378,6 +568,41 @@ export function MirrorWindow() {
       };
     },
     [canControl],
+  );
+
+  const closeWindow = useCallback(() => {
+    if (closingRef.current) {
+      return;
+    }
+    closingRef.current = true;
+    cancelGesture();
+    startedRef.current = false;
+    closeKeyboard();
+    try {
+      void window.desktop.stopMirror().catch(() => undefined);
+    } catch {
+      /* 忽略关闭竞态。 */
+    }
+    try {
+      void window.desktop.closeMirrorWindow().catch(() => undefined);
+    } catch {
+      /* 忽略关闭竞态。 */
+    }
+  }, [cancelGesture, closeKeyboard]);
+
+  /**
+   * 设备已断开或被切换：会话不可能继续，直接关掉投屏窗口让首页回来，
+   * 不再停在「请重新连接」的错误页。会话与进程的清理交给窗口关闭流程。
+   */
+  const closeForDeviceLoss = useCallback(
+    (reason: string) => {
+      if (closingRef.current) {
+        return;
+      }
+      console.info("mirror.device-lost reason=" + reason);
+      closeWindow();
+    },
+    [closeWindow],
   );
 
   const fail = useCallback(
@@ -436,6 +661,8 @@ export function MirrorWindow() {
         }
         return;
       }
+      const previous = latestStatusRef.current;
+      if (previous?.width && previous?.height && (previous.width !== next.width || previous.height !== next.height)) cancelGesture();
       latestStatusRef.current = next;
       rememberInputSession(
         next.deviceKey ?? current.deviceKey,
@@ -443,7 +670,7 @@ export function MirrorWindow() {
       );
       setStatus(next);
     },
-    [fail, rememberInputSession],
+    [fail, rememberInputSession, cancelGesture],
   );
 
   const refreshStatus = useCallback(async (): Promise<MirrorStatus | null> => {
@@ -453,6 +680,19 @@ export function MirrorWindow() {
     statusInFlightRef.current = true;
     try {
       const next = await window.desktop.getMirrorStatus();
+      if (closingRef.current) {
+        return next;
+      }
+      const current = sessionRef.current;
+      if (!next.active && current !== null) {
+        // 会话在设备侧结束：设备真的断开或被切换时直接关窗，其余（编码器退出等）
+        // 仍按原来的错误页处理，用户还能点重新连接。
+        const snapshot = await window.desktop.listDevices().catch(() => null);
+        if (!closingRef.current && deviceSessionLost(snapshot, current.deviceKey)) {
+          closeForDeviceLoss("status");
+          return next;
+        }
+      }
       if (!closingRef.current) {
         applyStatus(next);
       }
@@ -468,41 +708,44 @@ export function MirrorWindow() {
     } finally {
       statusInFlightRef.current = false;
     }
-  }, [applyStatus, fail]);
+  }, [applyStatus, closeForDeviceLoss, fail]);
 
-  // 所有 iPhone 输入共用一条有界序列，避免按键越过尚未发送的抬起事件。
-  const enqueueIOSRequest = useCallback((request: MirrorInputRequest) => {
-    const action = request.event.type === "touch" ? request.event.action : null;
-    const queue = iosQueueRef.current;
-    const last = queue[queue.length - 1];
-    if (action === "move" && last?.event.type === "touch" && last.event.action === "move") {
-      queue[queue.length - 1] = request;
-    } else {
-      if (queue.length >= 8) {
-        if (action !== "up" && action !== "cancel") return;
-        queue.length = 0;
-      }
-      queue.push(request);
+  // 输入往返计时：把 IPC + 设备响应一起算进渲染层分位；采样器未就绪时静默跳过。
+  const sendMirrorInputTimed = async (request: MirrorInputRequest): Promise<void> => {
+    const startedAt = performance.now();
+    try {
+      await window.desktop.sendMirrorInput(request);
+    } finally {
+      perfRef.current?.noteInput(performance.now() - startedAt);
     }
-    if (iosSendingRef.current) return;
+  };
+
+  // iPhone HID 与 Android 常驻通道共用有界序列，按键不能越过抬起事件。
+  const iosDrainRef = useRef<Promise<void>>(Promise.resolve());
+  const enqueueIOSRequest = useCallback((request: MirrorInputRequest) => {
+    const queue = iosQueueRef.current;
+    if (!appendControlRequest(queue, request)) return Promise.resolve();
+    if (iosSendingRef.current) return iosDrainRef.current;
     iosSendingRef.current = true;
-    void (async () => {
+    iosDrainRef.current = (async () => {
       try {
         while (iosQueueRef.current.length) {
           const next = iosQueueRef.current.shift()!;
           const current = sessionRef.current;
           if (!current || current.sessionId !== next.sessionId || current.deviceKey !== next.deviceKey) continue;
           try {
-            await window.desktop.sendMirrorInput(next);
+            await sendMirrorInputTimed(next);
           } catch (failure) {
+            if (sessionRef.current?.sessionId !== next.sessionId) continue;
             iosQueueRef.current = [];
             // 失去应答时也回收原生通道，由 helper 发送 all-up，画面继续保留。
             await window.desktop.stopMirrorControl({ deviceKey: next.deviceKey, sessionId: next.sessionId }).catch(() => undefined);
-            if (!isMirrorSessionChangeError(failure)) showToast(errorMessage(failure, "iPhone 输入发送失败。"), "error");
+            if (!isMirrorSessionChangeError(failure)) showToast(errorMessage(failure, "持续控制输入失败。"), "error");
           }
         }
       } finally { iosSendingRef.current = false; }
     })();
+    return iosDrainRef.current;
   }, [showToast]);
 
   const sendInput = useCallback(
@@ -511,12 +754,11 @@ export function MirrorWindow() {
       if (!request) {
         return;
       }
-      if (sessionRef.current?.deviceKind === "iphone") {
-        enqueueIOSRequest(request);
-        return;
+      if (continuousInput(sessionRef.current)) {
+        return enqueueIOSRequest(request);
       }
       try {
-        await window.desktop.sendMirrorInput(request);
+        await sendMirrorInputTimed(request);
         lastInputErrorRef.current = null;
       } catch (inputError) {
         if (isMirrorSessionChangeError(inputError)) {
@@ -540,22 +782,25 @@ export function MirrorWindow() {
   }, [buildInputRequest, enqueueIOSRequest]);
   iosTouchSenderRef.current = sendIOSTouch;
 
-  const toggleIOSControl = useCallback(async () => {
+  const toggleIOSControl = useCallback(async (transport: "coredevice" | "bluetooth_hid" = "coredevice", prepareImage = false) => {
     const current = sessionRef.current;
-    if (!current || current.deviceKind !== "iphone" || controlBusy) return;
+    if (!current || current.deviceKind !== "iphone" || controlBusyRef.current || clipboardBusy) return;
     cancelGesture();
+    controlBusyRef.current = true;
     setControlBusy(true);
     const control = latestStatusRef.current?.control;
-    const disconnect = control && ["starting", "pairing", "connecting", "connected"].includes(control.phase);
+    const disconnect = !prepareImage && control?.transport === transport && ["starting", "pairing", "connecting", "connected"].includes(control.phase);
     try {
-      const request = { deviceKey: current.deviceKey, sessionId: current.sessionId };
+      await iosDrainRef.current;
+      if (sessionRef.current?.sessionId !== current.sessionId) return;
+      const request = { deviceKey: current.deviceKey, sessionId: current.sessionId, transport, prepareImage };
       if (disconnect) await window.desktop.stopMirrorControl(request);
       else await window.desktop.startMirrorControl(request);
       await refreshStatus();
     } catch (failure) {
       showToast(errorMessage(failure, "连接 iPhone 控制失败。"), "error");
-    } finally { setControlBusy(false); }
-  }, [cancelGesture, controlBusy, refreshStatus, showToast]);
+    } finally { controlBusyRef.current = false; setControlBusy(false); }
+  }, [cancelGesture, clipboardBusy, refreshStatus, showToast]);
 
   const sendDragSegment = useCallback(
     (
@@ -592,21 +837,13 @@ export function MirrorWindow() {
       }
       startInFlightRef.current = true;
       lastInputErrorRef.current = null;
+      // 首帧耗时从点下启动开始算，包含 IPC 与设备侧建连。
+      streamStartedAtRef.current = performance.now();
+      firstFrameMsRef.current = null;
       cancelGesture();
-      const previousQuality = qualityRef.current;
-      const nextQuality = targetQuality ?? previousQuality;
-      const switchingQuality =
-        targetQuality !== undefined && targetQuality !== previousQuality;
-
-      qualityRef.current = nextQuality;
-      setQuality(nextQuality);
-      setStartingLabel(
-        switchingQuality
-          ? "正在切换画质…"
-          : retry
-            ? "正在重新连接…"
-            : "正在启动投屏…",
-      );
+      // 画质来自设置页偏好；每次启动/重连都重新读，改完设置无需重启应用。
+      const nextQuality = targetQuality ?? loadPreferences().mirrorQuality;
+      setStartingLabel(retry ? "正在重新连接…" : "正在启动投屏…");
       setError(null);
       setStatus(null);
       clearSession();
@@ -647,11 +884,10 @@ export function MirrorWindow() {
           return;
         }
         sessionRef.current = info;
+        deviceLostRoundsRef.current = 0;
         setSession(info);
         rememberInputSession(info.deviceKey, info.sessionId);
         setDeviceName(info.deviceName);
-        qualityRef.current = info.quality;
-        setQuality(info.quality);
         changePhase("connecting");
       } catch (startError) {
         if (closingRef.current) {
@@ -675,26 +911,6 @@ export function MirrorWindow() {
     },
     [cancelGesture, changePhase, clearSession, closeKeyboard, rememberInputSession, resetInputContext],
   );
-
-  const closeWindow = useCallback(() => {
-    if (closingRef.current) {
-      return;
-    }
-    closingRef.current = true;
-    cancelGesture();
-    startedRef.current = false;
-    closeKeyboard();
-    try {
-      void window.desktop.stopMirror().catch(() => undefined);
-    } catch {
-      /* 忽略关闭竞态。 */
-    }
-    try {
-      void window.desktop.closeMirrorWindow().catch(() => undefined);
-    } catch {
-      /* 忽略关闭竞态。 */
-    }
-  }, [cancelGesture, closeKeyboard]);
 
   const readWindowState = useCallback(async () => {
     try {
@@ -792,28 +1008,12 @@ export function MirrorWindow() {
     }
   }, [applyWindowState, readWindowState, showToast]);
 
-  const selectQuality = useCallback(
-    (next: MirrorQuality) => {
-      if (next === qualityRef.current) {
-        return;
-      }
-      if (
-        phaseRef.current === "starting" ||
-        phaseRef.current === "connecting"
-      ) {
-        return;
-      }
-      void start(true, next);
-    },
-    [start],
-  );
-
   const toggleKeyboard = useCallback(() => {
     if (keyboardOpenRef.current) {
       closeKeyboard();
       return;
     }
-    if (!canControl() || sessionRef.current?.deviceKind !== "android") {
+    if (!canControl() || (sessionRef.current?.deviceKind !== "android" && latestStatusRef.current?.control?.textInput !== true)) {
       return;
     }
     keyboardOpenRef.current = true;
@@ -825,19 +1025,23 @@ export function MirrorWindow() {
     if (!canControl()) {
       return;
     }
-    const problem = validateText(textValue);
+    const problem = sessionRef.current?.transport === "h264" ? unicodeTextProblem(textValue) : validateText(textValue);
     if (problem) {
       setTextError(problem);
       return;
     }
+    cancelGesture();
     setTextSending(true);
     setTextError(null);
     try {
+      // Flush the serialized release before a direct text RPC takes a new seq.
+      // Otherwise text could overtake cancel and leave a finger pressed.
+      await iosDrainRef.current;
       const request = buildInputRequest({ type: "text", text: textValue });
       if (!request) {
         return;
       }
-      await window.desktop.sendMirrorInput(request);
+      await sendMirrorInputTimed(request);
       setTextValue("");
       showToast("文字已发送。");
     } catch (textFailure) {
@@ -849,7 +1053,24 @@ export function MirrorWindow() {
     } finally {
       setTextSending(false);
     }
-  }, [buildInputRequest, canControl, resetInputContext, showToast, textValue]);
+  }, [buildInputRequest, canControl, resetInputContext, showToast, textValue, cancelGesture]);
+
+  const actClipboard = useCallback(async (action: MirrorClipboardRequest["action"]) => {
+    const current = sessionRef.current;
+    if (!current || !canUseClipboard() || clipboardBusy) return;
+    cancelGesture();
+    setClipboardBusy(true);
+    try {
+      await iosDrainRef.current;
+      if (sessionRef.current?.sessionId !== current.sessionId) return;
+      const next = await window.desktop.mirrorClipboard({ deviceKey: current.deviceKey, sessionId: current.sessionId, action });
+      if (sessionRef.current?.sessionId !== current.sessionId) return;
+      setStatus((previous) => previous ? { ...previous, clipboard: next } : previous);
+      showToast(action === "copy" ? "手机文字已复制到电脑。" : action === "paste" ? "电脑文字已粘贴到手机。" : next.message);
+    } catch (failure) {
+      if (sessionRef.current?.sessionId === current.sessionId) showToast(errorMessage(failure, "剪贴板操作失败。"), "error");
+    } finally { setClipboardBusy(false); }
+  }, [clipboardBusy, cancelGesture, showToast, canUseClipboard]);
 
   const capture = useCallback(async () => {
     const deviceKey = sessionRef.current?.deviceKey ?? null;
@@ -857,8 +1078,15 @@ export function MirrorWindow() {
       showToast("请先连接手机。", "error");
       return;
     }
+    capturingRef.current = true;
     setCapturing(true);
     try {
+      /* 投屏会话可能已对应断开/切换的设备；截屏前用当前 activeKey 复核，避免截到别的手机。 */
+      const snapshot = await window.desktop.listDevices();
+      if (snapshot.activeKey !== deviceKey) {
+        showToast("当前投屏设备已断开或切换，请重新连接后截屏。", "error");
+        return;
+      }
       const result = await window.desktop.captureScreen({ deviceKey });
       if (result.ok) {
         showToast("屏幕截图已复制到剪贴板。");
@@ -868,9 +1096,111 @@ export function MirrorWindow() {
     } catch (captureError) {
       showToast(errorMessage(captureError, "截屏失败。"), "error");
     } finally {
+      capturingRef.current = false;
       setCapturing(false);
     }
   }, [showToast]);
+
+  const canAcceptApk = useCallback(
+    () => sessionRef.current?.deviceKind === "android" && phaseRef.current === "streaming",
+    [],
+  );
+
+  const handleApkDragEnter = useCallback(
+    (event: ReactDragEvent<HTMLDivElement>) => {
+      if (!event.dataTransfer?.types.includes("Files")) {
+        return;
+      }
+      event.preventDefault();
+      apkDragDepthRef.current += 1;
+      /* 不能安装时也显示覆盖层：用中文文案说明原因，比拖进来毫无反馈更好理解。 */
+      setApkDragging(true);
+    },
+    [],
+  );
+
+  const handleApkDragOver = useCallback(
+    (event: ReactDragEvent<HTMLDivElement>) => {
+      if (!event.dataTransfer?.types.includes("Files")) {
+        return;
+      }
+      event.preventDefault();
+      event.dataTransfer.dropEffect = canAcceptApk() ? "copy" : "none";
+    },
+    [canAcceptApk],
+  );
+
+  const handleApkDragLeave = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.types.includes("Files")) {
+      return;
+    }
+    apkDragDepthRef.current = Math.max(0, apkDragDepthRef.current - 1);
+    if (apkDragDepthRef.current === 0) {
+      setApkDragging(false);
+    }
+  }, []);
+
+  /* 拖入 APK 安装：目标在 drop 时固定为当前投屏设备，安装结果由主进程 apk 事件回填。 */
+  const handleApkDrop = useCallback(
+    (event: ReactDragEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      apkDragDepthRef.current = 0;
+      setApkDragging(false);
+      const current = sessionRef.current;
+      const files = Array.from(event.dataTransfer?.files ?? []);
+      /* 设备、连接状态、文件数量与扩展名的判定集中在 mirror-ui，拖入提示与松手提示保持一致。 */
+      const decision = apkDropDecision({
+        deviceKind: current?.deviceKind ?? null,
+        streaming: phaseRef.current === "streaming",
+        fileCount: files.length,
+        fileName: files.length === 1 ? files[0].name : null,
+      });
+      if (!decision.accept) {
+        showToast(decision.message, "error");
+        return;
+      }
+      if (!current) {
+        return;
+      }
+      const file = files[0];
+      const path = window.desktop.getDroppedFilePath(file);
+      if (!path) {
+        showToast("无法读取拖入的 APK 文件路径。", "error");
+        return;
+      }
+      setApkInstalling(true);
+      void window.desktop
+        .installApk({ deviceKey: current.deviceKey, path })
+        .then((result) => {
+          if (!result.started) {
+            setApkInstalling(false);
+            showToast("已有 APK 正在安装，请稍候。", "error");
+          }
+        })
+        .catch((apkError: unknown) => {
+          setApkInstalling(false);
+          showToast(errorMessage(apkError, "安装 APK 失败，请重试。"), "error");
+        });
+    },
+    [showToast],
+  );
+
+  useEffect(
+    () =>
+      window.desktop.onApkEvent((event) => {
+        if (event.status === "installing") {
+          setApkInstalling(true);
+          return;
+        }
+        setApkInstalling(false);
+        if (event.status === "succeeded") {
+          showToast("APK 已安装。");
+        } else {
+          showToast(event.error ?? "APK 安装失败。", "error");
+        }
+      }),
+    [showToast],
+  );
 
   const handleKey = useCallback(
     (key: MirrorKey) => {
@@ -902,6 +1232,10 @@ export function MirrorWindow() {
   }, [refreshStatus, sendInput]);
 
   const handleImageLoad = useCallback(() => {
+    // 首帧只在第一次真正绘制时记录；H.264 与 MJPEG 两个通道都走这里。
+    if (firstFrameMsRef.current === null && streamStartedAtRef.current > 0) {
+      firstFrameMsRef.current = performance.now() - streamStartedAtRef.current;
+    }
     if (
       phaseRef.current === "connecting" ||
       phaseRef.current === "starting"
@@ -922,6 +1256,89 @@ export function MirrorWindow() {
       fail("无法接收投屏画面，请重新连接。", true);
     }
   }, [fail]);
+
+  // 探针必须早于 playH264 安装：playH264 在首个 await 之前同步创建解码器。
+  useLayoutEffect(() => {
+    if (session?.transport !== "h264") return;
+    const uninstall = installDecodeLatencyProbe((ms) => {
+      renderWindowRef.current?.noteDecode(ms);
+    });
+    return () => {
+      uninstall?.();
+    };
+  }, [session]);
+
+  useEffect(() => {
+    const canvas = imgRef.current;
+    if (session?.transport !== "h264" || !(canvas instanceof HTMLCanvasElement)) return;
+    return playH264(canvas, session.url, {
+      ready: handleImageLoad,
+      error: (message) => { if (!closingRef.current) fail(message, true); },
+      stats: (next) => {
+        perfRef.current?.feedVideoStats(next);
+        const previous = lastDisplayedRef.current;
+        lastDisplayedRef.current = next.displayed;
+        // H.264 每帧 stats 只在 displayed 增长时回调，这里按增量补齐渲染帧数。
+        perfRef.current?.noteFrame(Math.max(0, next.displayed - previous));
+        renderWindowRef.current?.noteFrame(Math.max(0, next.displayed - previous));
+        const previousDropped = lastDroppedRef.current;
+        lastDroppedRef.current = next.dropped;
+        renderWindowRef.current?.noteDrop(Math.max(0, next.dropped - previousDropped));
+      },
+    });
+  }, [session, handleImageLoad, fail]);
+
+  // 渲染层性能采样：会话/画质切换时重启窗口，窗口结束冲掉最后一行。
+  useEffect(() => {
+    if (!session) return;
+    const transport = session.transport ?? "mjpeg";
+    const sampler = installMirrorPerf();
+    perfRef.current = sampler;
+    lastDisplayedRef.current = 0;
+    lastDroppedRef.current = 0;
+    // 未声明 transport 的会话走 MJPEG <img> 路径，按 mjpeg 统计。
+    sampler.start(transport);
+
+    // 每 5 秒聚合一次实际显示帧率、掉帧与解码耗时；只在投屏中且有画面时上报。
+    const renderWindow = new MirrorRenderWindow(transport, performance.now());
+    renderWindowRef.current = renderWindow;
+    const report = (): void => {
+      if (phaseRef.current !== "streaming") {
+        // 连接/错误阶段丢弃本窗口并重置起点，恢复后的 fps 不会被停顿时长摊薄。
+        renderWindow.flush(performance.now(), { width: 0, height: 0 });
+        return;
+      }
+      const node = imgRef.current;
+      let width = 0;
+      let height = 0;
+      if (node instanceof HTMLCanvasElement) {
+        width = node.width;
+        height = node.height;
+      } else if (node instanceof HTMLImageElement) {
+        width = node.naturalWidth;
+        height = node.naturalHeight;
+      }
+      if (width <= 0 || height <= 0) {
+        width = session.width ?? 0;
+        height = session.height ?? 0;
+      }
+      const stats = renderWindow.flush(performance.now(), {
+        firstFrameMs: firstFrameMsRef.current,
+        width,
+        height,
+      });
+      if (stats) {
+        void window.desktop.logMirrorRenderStats(stats).catch(() => undefined);
+      }
+    };
+    const reportTimer = window.setInterval(report, MIRROR_RENDER_WINDOW_MS);
+    return () => {
+      window.clearInterval(reportTimer);
+      sampler.stop();
+      if (renderWindowRef.current === renderWindow) renderWindowRef.current = null;
+      if (perfRef.current === sampler) perfRef.current = null;
+    };
+  }, [session]);
 
   const normalizePoint = (
     clientX: number,
@@ -945,8 +1362,8 @@ export function MirrorWindow() {
     let x = (clientX - contentLeft) / contentWidth;
     let y = (clientY - contentTop) / contentHeight;
 
-    const naturalWidth = node.naturalWidth;
-    const naturalHeight = node.naturalHeight;
+    const naturalWidth = node instanceof HTMLCanvasElement ? node.width : node.naturalWidth;
+    const naturalHeight = node instanceof HTMLCanvasElement ? node.height : node.naturalHeight;
     if (naturalWidth > 0 && naturalHeight > 0) {
       const mediaRatio = naturalWidth / naturalHeight;
       const boxRatio = contentWidth / contentHeight;
@@ -967,7 +1384,7 @@ export function MirrorWindow() {
     return { x: clamp(x, 0, 1), y: clamp(y, 0, 1) };
   };
 
-  const handlePointerDown = (event: ReactPointerEvent<HTMLImageElement>) => {
+  const handlePointerDown = (event: ReactPointerEvent<HTMLImageElement | HTMLCanvasElement>) => {
     if (!canControl() || !event.isPrimary || event.button !== 0) {
       return;
     }
@@ -976,6 +1393,7 @@ export function MirrorWindow() {
       return;
     }
     cancelGesture();
+    event.currentTarget.focus();
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
@@ -998,7 +1416,7 @@ export function MirrorWindow() {
       longPressSent: false,
     };
     gestureRef.current = gesture;
-    if (sessionRef.current?.deviceKind === "iphone") {
+    if (continuousInput(sessionRef.current)) {
       sendIOSTouch("down", point.x, point.y);
       event.preventDefault();
       return;
@@ -1044,7 +1462,7 @@ export function MirrorWindow() {
     event.preventDefault();
   };
 
-  const handlePointerMove = (event: ReactPointerEvent<HTMLImageElement>) => {
+  const handlePointerMove = (event: ReactPointerEvent<HTMLImageElement | HTMLCanvasElement>) => {
     const gesture = gestureRef.current;
     if (
       !gesture ||
@@ -1059,7 +1477,7 @@ export function MirrorWindow() {
       cancelGesture();
       return;
     }
-    if (sessionRef.current?.deviceKind === "iphone") {
+    if (continuousInput(sessionRef.current)) {
       const point = normalizePoint(event.clientX, event.clientY, true);
       if (!point) return;
       gesture.lastX = point.x;
@@ -1124,7 +1542,7 @@ export function MirrorWindow() {
     sendDragSegment(fromX, fromY, point.x, point.y, durationMs);
   };
 
-  const handlePointerUp = (event: ReactPointerEvent<HTMLImageElement>) => {
+  const handlePointerUp = (event: ReactPointerEvent<HTMLImageElement | HTMLCanvasElement>) => {
     const gesture = gestureRef.current;
     if (!gesture || gesture.pointerId !== event.pointerId) {
       return;
@@ -1142,7 +1560,7 @@ export function MirrorWindow() {
       return;
     }
     const point = normalizePoint(event.clientX, event.clientY, true);
-    if (sessionRef.current?.deviceKind === "iphone") {
+    if (continuousInput(sessionRef.current)) {
       sendIOSTouch("up", point?.x ?? gesture.lastX, point?.y ?? gesture.lastY);
       event.preventDefault();
       return;
@@ -1229,7 +1647,7 @@ export function MirrorWindow() {
     if (
       event.key === "Enter" &&
       !event.shiftKey &&
-      !event.nativeEvent.isComposing
+      !isCompositionKeyEvent(event.nativeEvent.isComposing, event.nativeEvent.keyCode)
     ) {
       event.preventDefault();
       if (textValue.length > 0 && !textSending) {
@@ -1254,6 +1672,7 @@ export function MirrorWindow() {
       .then((info) => {
         if (!cancelled) {
           document.body.dataset.platform = info.platform;
+          setEnvironment(info);
         }
       })
       .catch(() => undefined);
@@ -1369,17 +1788,10 @@ export function MirrorWindow() {
         if (!current) {
           return;
         }
-        const stillThere = snapshot.devices.some(
-          (device) => device.key === current.deviceKey,
-        );
-        if (
-          snapshot.activeKey !== current.deviceKey ||
-          !stillThere
-        ) {
-          fail(
-            "当前设备已切换或断开，投屏已停止。请重新连接。",
-            true,
-          );
+        const rounds = nextDeviceLossRounds(deviceLostRoundsRef.current, snapshot, current.deviceKey);
+        deviceLostRoundsRef.current = rounds;
+        if (rounds >= DEVICE_LOSS_CLOSE_ROUNDS) {
+          closeForDeviceLoss("devices");
         }
       } catch {
         /* 设备轮询失败时保留现有画面，由状态轮询兜底。 */
@@ -1395,58 +1807,189 @@ export function MirrorWindow() {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [fail]);
+  }, [closeForDeviceLoss]);
 
   useEffect(() => {
-    const node = imgRef.current;
+    /* 与 canvas 共用 ref 的联合类型会让 addEventListener 退化成 EventListener；收窄到 HTMLElement 以保留 wheel 事件类型。 */
+    const node: HTMLElement | null = imgRef.current;
     if (!node || phase !== "streaming" || session?.deviceKind !== "android") {
       return;
     }
+    /* 只适配 macOS Android；iPhone 的 CoreDevice/蓝牙控制保持原有行为。 */
+    const platform = environment?.platform ?? document.body.dataset.platform;
+    const deviceKind = sessionRef.current?.deviceKind ?? session?.deviceKind;
+    const useTrackpad =
+      preferences.trackpadScroll && platform === "darwin" && deviceKind === "android";
+    let disposed = false;
+
+    const readViewport = (): TrackpadViewport => {
+      const rect = node.getBoundingClientRect();
+      return { width: rect.width, height: rect.height };
+    };
+
+    let scrollAnchor = { x: .5, y: .5 };
+    const pump = new TrackpadScrollPump({
+      transport: session?.transport,
+      now: () => performance.now(), viewport: readViewport,
+      canSend: () => !disposed && phaseRef.current === "streaming" && !document.hidden && document.hasFocus() && !settingsOpen && canControl(),
+      send: (step) => sendInput({ type: "scroll", ...step, ...scrollAnchor }),
+      setTimer: (callback, delay) => window.setTimeout(callback, delay),
+      clearTimer: (id) => window.clearTimeout(id),
+    });
+    trackpadPumpRef.current = pump;
+
+    const nativeEnabled = useTrackpad && session?.transport === "h264" && !settingsOpen;
+    const current = sessionRef.current;
+    let nativeWarned = false;
+    const syncNative = (enabled: boolean) => {
+      if (platform !== "darwin" || !current) return;
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      void window.desktop.setMirrorTrackpad({
+        deviceKey: current.deviceKey, sessionId: current.sessionId, enabled,
+        bounds: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+      }).catch((failure) => {
+        if (!disposed && enabled && !nativeWarned) {
+          nativeWarned = true;
+          showToast(errorMessage(failure, "原生触控板增强未加载。"), "error");
+        }
+      });
+    };
+    syncNative(nativeEnabled);
+    const nativeResize = new ResizeObserver(() => syncNative(nativeEnabled));
+    nativeResize.observe(node);
+
     const onWheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey || !document.hasFocus() || settingsOpen || !canControl()) return;
       event.preventDefault();
-      if (event.deltaY === 0) {
-        return;
-      }
-      const state = wheelRef.current;
-      state.deltaY = clamp(
-        state.deltaY + event.deltaY / WHEEL_STEP_PX,
-        -4,
-        4,
-      );
-      if (state.timer !== null) {
-        return;
-      }
-      state.timer = window.setTimeout(() => {
-        state.timer = null;
-        const deltaY = state.deltaY;
-        state.deltaY = 0;
-        if (phaseRef.current !== "streaming") {
+      if (!useTrackpad) {
+        if (event.deltaY === 0) {
           return;
         }
-        void sendInput({
-          type: "scroll",
-          deltaX: 0,
-          deltaY: Math.round(clamp(deltaY, -1, 1) * 1000) / 1000,
-        });
-      }, WHEEL_FLUSH_MS);
+        const state = wheelRef.current;
+        state.deltaY = clamp(
+          state.deltaY + event.deltaY / WHEEL_STEP_PX,
+          -4,
+          4,
+        );
+        if (state.timer !== null) {
+          return;
+        }
+        state.timer = window.setTimeout(() => {
+          state.timer = null;
+          const deltaY = state.deltaY;
+          state.deltaY = 0;
+          if (phaseRef.current !== "streaming") {
+            return;
+          }
+          void sendInput({
+            type: "scroll",
+            deltaX: 0,
+            deltaY: Math.round(clamp(deltaY, -1, 1) * 1000) / 1000,
+          });
+        }, WHEEL_FLUSH_MS);
+        return;
+      }
+      const viewport = readViewport();
+      if (viewport.width <= 0 || viewport.height <= 0) {
+        return;
+      }
+      const point = normalizePoint(event.clientX, event.clientY, false);
+      if (!point) return;
+      scrollAnchor = point;
+      pump.push(
+        wheelDeltaCss(event.deltaX, event.deltaMode, viewport.height),
+        wheelDeltaCss(event.deltaY, event.deltaMode, viewport.height),
+      );
     };
     node.addEventListener("wheel", onWheel, { passive: false });
     return () => {
+      disposed = true;
+      nativeResize.disconnect();
+      syncNative(false);
       node.removeEventListener("wheel", onWheel);
       if (wheelRef.current.timer !== null) {
         window.clearTimeout(wheelRef.current.timer);
         wheelRef.current.timer = null;
       }
       wheelRef.current.deltaY = 0;
+      pump.dispose();
+      if (trackpadPumpRef.current === pump) trackpadPumpRef.current = null;
     };
-  }, [phase, session?.deviceKind, sendInput]);
+  }, [canControl, environment?.platform, phase, preferences.trackpadScroll, sendInput, session?.deviceKind, session?.sessionId, session?.transport, settingsOpen, showToast]);
+
+  useEffect(() => {
+    const onClipboardKey = (event: KeyboardEvent) => {
+      const current = sessionRef.current;
+      if (event.defaultPrevented || !canControl() || !canUseClipboard() || !current
+        || event.isComposing || event.keyCode === 229) return;
+      if (event.target instanceof HTMLElement && event.target.closest("input, textarea, button, [contenteditable=true]")) return;
+      if (event.ctrlKey || event.metaKey) {
+        const key = event.key.toLowerCase();
+        if (key === "v" || key === "c") {
+          event.preventDefault();
+          void actClipboard(key === "v" ? "paste" : "copy");
+        } else if (key === "a") {
+          event.preventDefault();
+          void sendInput({ type: "key", key: "select_all" });
+        }
+      } else if (event.key === "Backspace" || event.key === "Enter") {
+        event.preventDefault();
+        void sendInput({ type: "key", key: event.key === "Enter" ? "enter" : "delete" });
+      }
+    };
+    window.addEventListener("keydown", onClipboardKey);
+    return () => window.removeEventListener("keydown", onClipboardKey);
+  }, [actClipboard, canControl, canUseClipboard, sendInput]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) {
+      if (event.defaultPrevented) {
+        return;
+      }
+      /*
+       * F3：截取当前 Android 屏幕并复制到剪贴板（默认快捷键）。输入框聚焦、
+       * 设置页打开、长按重复与已有截屏在飞行中都不触发，判定集中在
+       * mirror-ui 的 isCaptureShortcut。
+       */
+      if (event.key === "F3") {
+        const target = event.target;
+        const editableTarget =
+          target instanceof HTMLElement &&
+          (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
+        const deviceKind = sessionRef.current?.deviceKind ?? null;
+        if (
+          isCaptureShortcut({
+            key: event.key,
+            repeat: event.repeat,
+            dialogOpen: settingsOpen,
+            editableTarget,
+            deviceKind,
+            capturing: capturingRef.current,
+          })
+        ) {
+          event.preventDefault();
+          void capture();
+        } else if (
+          deviceKind !== null &&
+          deviceKind !== "android" &&
+          !event.repeat &&
+          !editableTarget &&
+          !settingsOpen
+        ) {
+          /* 截屏走 adb screencap，iPhone / 鸿蒙没有对应能力：明确说明，避免快捷键像失灵。 */
+          showToast("截屏到剪贴板目前仅支持 Android 设备。");
+        }
+        return;
+      }
+      if (event.key !== "Escape") {
         return;
       }
       event.preventDefault();
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        return;
+      }
       if (keyboardOpenRef.current) {
         closeKeyboard();
         return;
@@ -1466,7 +2009,7 @@ export function MirrorWindow() {
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [closeKeyboard, closeWindow, setFullscreen]);
+  }, [capture, closeKeyboard, closeWindow, setFullscreen, settingsOpen, showToast]);
 
   useEffect(() => {
     const onWindowBlur = () => {
@@ -1495,6 +2038,7 @@ export function MirrorWindow() {
         window.clearTimeout(wheelRef.current.timer);
         wheelRef.current.timer = null;
       }
+      trackpadPumpRef.current?.dispose();
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
         toastTimerRef.current = null;
@@ -1516,67 +2060,35 @@ export function MirrorWindow() {
   }, [cancelGesture]);
 
   const busy = phase === "starting" || phase === "connecting";
-  const controlsEnabled = phase === "streaming" && (session?.deviceKind === "android" ||
+  const controlsEnabled = !controlBusy && phase === "streaming" && ((session?.deviceKind === "android" && status?.control?.ready !== false) ||
     (session?.deviceKind === "iphone" && status?.control?.ready === true));
   const controlsHint =
     session === null
       ? "投屏尚未连接。"
       : session.deviceKind === "iphone"
-        ? status?.control?.message ?? "请先连接蓝牙控制。"
+        ? status?.control?.message ?? "请先连接 iPhone 控制。"
         : session.deviceKind === "android"
           ? "画面连接后才能操作手机。"
           : "当前设备暂不支持投屏控制。";
   const deviceLabel =
     session?.deviceName ?? deviceName ?? status?.deviceName ?? "当前设备";
-  const dotTone =
-    phase === "error"
-      ? "error"
-      : phase === "streaming"
-        ? "ok"
-        : busy
-          ? "busy"
-          : "idle";
-  const statusLabel =
-    phase === "error"
-      ? "连接失败"
-      : phase === "streaming"
-        ? controlsEnabled
-          ? "已连接 · 可控"
-          : "已连接 · 只读"
-        : phase === "connecting"
-          ? "正在接收画面"
-          : phase === "starting"
-            ? "正在启动"
-            : "准备中";
   const overlayLabel =
     phase === "connecting" ? "正在接收画面…" : startingLabel;
-
-  const width = status?.width ?? session?.width ?? null;
-  const height = status?.height ?? session?.height ?? null;
-  const fps = session?.fps ?? null;
-  const metaParts: string[] = [];
-  if (width && height) {
-    metaParts.push(width + "×" + height);
-  }
-  if (fps) {
-    metaParts.push(fps + " fps");
-  }
-  if (status) {
-    // 底栏展示实际送达的帧数：采集源可能一次吐出很多帧，节流器按 60Hz 发送后
-    // 这个数字才接近用户看到的画面节奏；旧 sidecar 没有该字段时回退到源帧数。
-    metaParts.push((status.sentFrames > 0 ? status.sentFrames : status.frames) + " 帧");
-  }
-  const footerMeta = metaParts.length > 0 ? metaParts.join(" · ") : "等待画面";
-  const footerHint = controlsEnabled
-    ? session?.deviceKind === "iphone" ? "USB 画面 · 蓝牙控制 · 点击、按住拖动或长按" : "拖动或滑动操作手机 · 滚轮滚动 · 右侧按钮发送按键"
-    : session?.deviceKind === "iphone" && phase === "streaming"
-      ? "USB 画面 · 点击连接控制后，通过蓝牙操作"
-      : "USB 有线 · 本机投屏";
+  /* 拖入覆盖层文案与可安装状态：不可安装时也说明原因。 */
+  const apkBanner = apkDragBanner({
+    deviceKind: session?.deviceKind ?? null,
+    streaming: phase === "streaming",
+    deviceLabel,
+  });
 
   return (
     <div
       className="mirror-shell"
       data-fullscreen={windowState.fullscreen ? "true" : "false"}
+      onDragEnter={handleApkDragEnter}
+      onDragOver={handleApkDragOver}
+      onDragLeave={handleApkDragLeave}
+      onDrop={handleApkDrop}
     >
       <header className="mirror-topbar">
         <div className="mirror-brand">
@@ -1585,46 +2097,17 @@ export function MirrorWindow() {
           </span>
           <span className="mirror-brand-title">投屏</span>
         </div>
-        <div className="mirror-device" title={deviceLabel}>
-          <span
-            className="mirror-status-dot"
-            data-tone={dotTone}
-            aria-hidden="true"
-          />
-          <span className="mirror-device-name">{deviceLabel}</span>
-        </div>
-        <span className="mirror-status-text" data-tone={dotTone}>
-          {statusLabel}
-        </span>
         <span className="mirror-topbar-spacer" />
-        <div className="mirror-quality" role="group" aria-label="投屏画质">
-          {QUALITY_OPTIONS.map((option) => (
-            <button
-              key={option}
-              type="button"
-              className="mirror-quality-option"
-              data-active={quality === option ? "true" : "false"}
-              aria-pressed={quality === option}
-              title={"切换画质到" + MIRROR_QUALITY_LABELS[option]}
-              disabled={busy || session === null}
-              onClick={() => selectQuality(option)}
-            >
-              {MIRROR_QUALITY_LABELS[option]}
-            </button>
-          ))}
-        </div>
         <div className="mirror-window-actions">
           <button
             type="button"
             className="mirror-window-button"
-            title="重新连接"
-            aria-label="重新连接"
-            disabled={busy}
-            onClick={() => {
-              void start(true);
-            }}
+            title={dockCollapsed ? "展开操作栏" : "收起操作栏"}
+            aria-label={dockCollapsed ? "展开操作栏" : "收起操作栏"}
+            aria-pressed={dockCollapsed}
+            onClick={() => setDockCollapsed((current) => !current)}
           >
-            <RefreshIcon />
+            {dockCollapsed ? <ExpandDockIcon /> : <CollapseDockIcon />}
           </button>
           <button
             type="button"
@@ -1639,11 +2122,17 @@ export function MirrorWindow() {
       </header>
 
       {session?.deviceKind === "iphone" && phase === "streaming" ? (
-        <div className="mirror-control-strip" role="region" aria-label="iPhone 蓝牙控制">
+        <div ref={controlStripRef} className="mirror-control-strip" role="region" aria-label="iPhone 控制">
           <button type="button" className="mirror-quality-option"
-            disabled={controlBusy || status?.control?.supported !== true}
+            disabled={controlBusy || clipboardBusy || status?.control?.supported !== true}
             onClick={() => { void toggleIOSControl(); }}>
-            {controlBusy ? "连接处理中…" : status?.control && ["starting", "pairing", "connecting", "connected"].includes(status.control.phase) ? "断开控制" : "连接控制"}
+            {controlBusy ? "连接处理中…" : status?.control?.transport === "coredevice" && ["starting", "connecting", "connected"].includes(status.control.phase) ? "断开 USB 控制" : "连接 USB 控制"}
+          </button>
+          {status?.control?.needsPreparation ? <button type="button" className="mirror-quality-option" disabled={controlBusy || clipboardBusy}
+            onClick={() => { void toggleIOSControl("coredevice", true); }}>准备 USB 控制</button> : null}
+          <button type="button" className="mirror-quality-option" disabled={controlBusy || clipboardBusy || status?.control?.supported !== true}
+            onClick={() => { void toggleIOSControl("bluetooth_hid"); }}>
+            {status?.control?.transport === "bluetooth_hid" && ["starting", "pairing", "connecting", "connected"].includes(status.control.phase) ? "断开蓝牙控制" : "蓝牙后备"}
           </button>
           <span role="status">
             {status?.control?.message ?? "正在读取控制状态…"}
@@ -1654,9 +2143,21 @@ export function MirrorWindow() {
 
       <div className="mirror-body">
         <main className="mirror-stage" aria-label="手机画面">
-          {session ? (
+          {session?.transport === "h264" ? (
+            <canvas
+              ref={(node) => { imgRef.current = node; }}
+              className={"mirror-image" + (controlsEnabled ? " is-interactive" : "")}
+              role="img"
+              tabIndex={0}
+              aria-label={deviceLabel + " 的投屏画面"}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerCancel}
+            />
+          ) : session ? (
             <img
-              ref={imgRef}
+              ref={(node) => { imgRef.current = node; }}
               className={
                 "mirror-image" +
                 (controlsEnabled ? " is-interactive" : "")
@@ -1664,7 +2165,11 @@ export function MirrorWindow() {
               src={session.url}
               alt={deviceLabel + " 的投屏画面"}
               draggable={false}
-              onLoad={handleImageLoad}
+              onLoad={() => {
+                handleImageLoad();
+                perfRef.current?.noteFrame();
+                renderWindowRef.current?.noteFrame();
+              }}
               onError={handleImageError}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
@@ -1725,7 +2230,7 @@ export function MirrorWindow() {
               <div className="mirror-keyboard-head">
                 <span className="mirror-keyboard-title">键盘输入</span>
                 <span className="mirror-keyboard-hint">
-                  ASCII · 最多 {TEXT_MAX_LENGTH} 字符 · Enter 发送
+                  {session?.transport === "h264" ? "中文 / Unicode · ≤64 KB · Enter 发送" : `ASCII · 最多 ${TEXT_MAX_LENGTH} 字符 · Enter 发送`}
                 </span>
                 <button
                   type="button"
@@ -1743,7 +2248,7 @@ export function MirrorWindow() {
                   className="mirror-keyboard-input"
                   type="text"
                   value={textValue}
-                  maxLength={TEXT_MAX_LENGTH}
+                  maxLength={session?.transport === "h264" ? 65536 : TEXT_MAX_LENGTH}
                   placeholder="输入文字后按 Enter 发送"
                   aria-label="要发送到手机的文字"
                   autoComplete="off"
@@ -1774,6 +2279,7 @@ export function MirrorWindow() {
           ) : null}
         </main>
 
+        {dockCollapsed ? null : (
         <MirrorDock
           deviceKind={session?.deviceKind ?? status?.deviceKind ?? null}
           controlsEnabled={controlsEnabled}
@@ -1782,7 +2288,13 @@ export function MirrorWindow() {
           alwaysOnTop={windowState.alwaysOnTop}
           fullscreen={windowState.fullscreen}
           keyboardOpen={keyboardOpen}
+          textInputSupported={session?.deviceKind === "android" || status?.control?.textInput === true}
           capturing={capturing}
+          captureDeviceMissing={session === null}
+          clipboardSupported={(session?.deviceKind === "android" && session.transport === "h264") || status?.control?.clipboard === true}
+          clipboardEnabled={status?.clipboard?.enabled ?? false}
+          clipboardBusy={clipboardBusy}
+          onClipboard={(action) => { void actClipboard(action); }}
           onTogglePin={() => {
             void togglePin();
           }}
@@ -1795,14 +2307,36 @@ export function MirrorWindow() {
             void capture();
           }}
           onToggleKeyboard={toggleKeyboard}
-          onClose={closeWindow}
+          onReconnect={() => {
+            void start(true);
+          }}
+          reconnectDisabled={busy}
+          settingsOpen={settingsOpen}
+          onOpenSettings={openSettings}
         />
+        )}
       </div>
 
-      <footer className="mirror-footer">
-        <span className="mirror-footer-hint">{footerHint}</span>
-        <span className="mirror-footer-meta">{footerMeta}</span>
-      </footer>
+      {apkDragging ? (
+        <div
+          className="apk-drop-overlay"
+          data-acceptable={apkBanner.acceptable ? "true" : "false"}
+          aria-hidden="true"
+        >
+          <div className="apk-drop-card">
+            <span className="apk-drop-icon">{apkBanner.acceptable ? "▣" : "✕"}</span>
+            <span className="apk-drop-title">{apkBanner.title}</span>
+            <span className="apk-drop-hint">{apkBanner.hint}</span>
+          </div>
+        </div>
+      ) : null}
+
+      {apkInstalling ? (
+        <div className="apk-install-banner" role="status" aria-live="polite">
+          <span className="apk-install-spinner" aria-hidden="true" />
+          <span className="apk-install-text">正在安装 APK 到 {deviceLabel}…</span>
+        </div>
+      ) : null}
 
       {toast ? (
         <div
@@ -1812,6 +2346,16 @@ export function MirrorWindow() {
         >
           {toast.message}
         </div>
+      ) : null}
+
+      {settingsOpen ? (
+        <SettingsPage
+          preferences={preferences}
+          environment={environment}
+          onChange={updatePreferences}
+          onReset={resetPreferences}
+          onClose={closeSettings}
+        />
       ) : null}
     </div>
   );

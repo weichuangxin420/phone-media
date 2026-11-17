@@ -12,6 +12,7 @@ import queue
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from dataclasses import FrozenInstanceError
@@ -1178,6 +1179,152 @@ class ManagerTests(unittest.TestCase):
                 )
         self.assertEqual(created, [])
         self.assertIsNone(manager.status()["quality"])
+
+    def test_status_and_stop_stay_responsive_while_start_blocks(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        created: list[object] = []
+
+        class BlockingSession:
+            def __init__(self, **kwargs: object) -> None:
+                self.stopped = 0
+                created.append(self)
+
+            def start(self) -> dict:
+                entered.set()
+                release.wait(5.0)
+                return {"sessionId": "fake"}
+
+            def stop(self) -> None:
+                self.stopped += 1
+
+            def status(self) -> dict:
+                return {"active": False}
+
+        errors: list[BaseException] = []
+
+        with mock.patch.object(mirror, "MirrorSession", BlockingSession):
+            manager = mirror.MirrorManager(log=lambda _message: None)
+
+            def run() -> None:
+                try:
+                    manager.start(
+                        device_key="android:a",
+                        device_kind="android",
+                        device_name="A",
+                        identifier="A",
+                    )
+                except BaseException as exc:  # noqa: BLE001 - 测试线程收集异常
+                    errors.append(exc)
+
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(5.0))
+            # 2026-11-16 设备切换失效事故：start 阻塞时不能占着管理器锁。
+            started_at = time.monotonic()
+            status = manager.status()
+            stop_result = manager.stop()
+            elapsed = time.monotonic() - started_at
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(status["active"], False)
+            self.assertTrue(stop_result)
+            self.assertIsNone(manager._session)
+            release.set()
+            worker.join(5.0)
+            self.assertFalse(worker.is_alive())
+
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], mirror.MirrorError)
+        self.assertIn("取消", str(errors[0]))
+        # 取消由启动线程自己收尾：只 stop 一次，且不会留下会话。
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].stopped, 1)
+        self.assertIsNone(manager._session)
+        self.assertFalse(manager.status()["active"])
+
+    def test_concurrent_start_is_rejected_while_starting(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        created: list[object] = []
+
+        class BlockingSession:
+            def __init__(self, **kwargs: object) -> None:
+                created.append(self)
+                self.stopped = 0
+
+            def start(self) -> dict:
+                entered.set()
+                release.wait(5.0)
+                return {"sessionId": "fake"}
+
+            def stop(self) -> None:
+                self.stopped += 1
+
+            def status(self) -> dict:
+                return {"active": True}
+
+        with mock.patch.object(mirror, "MirrorSession", BlockingSession):
+            manager = mirror.MirrorManager(log=lambda _message: None)
+            worker = threading.Thread(
+                target=lambda: manager.start(
+                    device_key="android:a",
+                    device_kind="android",
+                    device_name="A",
+                    identifier="A",
+                ),
+                daemon=True,
+            )
+            worker.start()
+            self.assertTrue(entered.wait(5.0))
+            with self.assertRaises(mirror.MirrorError) as caught:
+                manager.start(
+                    device_key="android:b",
+                    device_kind="android",
+                    device_name="B",
+                    identifier="B",
+                )
+            self.assertIn("正在启动", str(caught.exception))
+            self.assertEqual(len(created), 1)
+            release.set()
+            worker.join(5.0)
+            self.assertFalse(worker.is_alive())
+            self.assertTrue(manager.stop())
+
+    def test_start_failure_clears_starting_state(self) -> None:
+        class FailingSession:
+            def __init__(self, **kwargs: object) -> None:
+                self.stopped = 0
+
+            def start(self) -> dict:
+                raise mirror.MirrorError("采集失败")
+
+            def stop(self) -> None:
+                self.stopped += 1
+
+            def status(self) -> dict:
+                return {"active": False}
+
+        with mock.patch.object(mirror, "MirrorSession", FailingSession):
+            manager = mirror.MirrorManager(log=lambda _message: None)
+            with self.assertRaises(mirror.MirrorError):
+                manager.start(
+                    device_key="android:a",
+                    device_kind="android",
+                    device_name="A",
+                    identifier="A",
+                )
+            self.assertFalse(manager._starting)
+            self.assertIsNone(manager._session)
+            self.assertFalse(manager.status()["active"])
+            # 失败不能把 _starting 留在 True，否则之后再也启动不了。
+            with self.assertRaises(mirror.MirrorError):
+                manager.start(
+                    device_key="android:a",
+                    device_kind="android",
+                    device_name="A",
+                    identifier="A",
+                )
+            self.assertFalse(manager._starting)
 
 
 if __name__ == "__main__":

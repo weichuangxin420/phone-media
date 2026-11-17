@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { SIDECAR_METHODS, type SidecarEventFrame } from "../shared/contract";
+import { splitStderrLines } from "./stderr-lines";
 
 /** 各 sidecar 方法的超时时间（毫秒），未列出的方法使用默认值。 */
 const METHOD_TIMEOUTS: Readonly<Record<string, number>> = {
@@ -73,6 +74,8 @@ export interface SidecarOptions {
   maxRestarts?: number;
   /** 仅用于主进程控制台的诊断回调；不得传入设备信息。 */
   onLog?: (message: string) => void;
+  /** 逐行 stderr 回调：用于把投屏行复制到 mirror.log；行已去空白并截断，不得包含设备信息。 */
+  onStderrLine?: (line: string) => void;
   /** sidecar 主动推送的事件帧（automation.* / apk.event）。 */
   onEvent?: (frame: SidecarEventFrame) => void;
   /** sidecar 子进程意外退出（不含主动 shutdown）时的回调；用于兜底中断状态。 */
@@ -91,7 +94,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** 简易有界滚动日志；写失败时静默降级，绝不影响主流程。 */
-class BoundedLogFile {
+export class BoundedLogFile {
   private fd: number | null = null;
   private size = 0;
 
@@ -210,6 +213,9 @@ export class SidecarClient {
   private readonly onLog: (message: string) => void;
   private readonly onEvent: (frame: SidecarEventFrame) => void;
   private readonly onProcessGone: (detail: string) => void;
+  private readonly onStderrLine: ((line: string) => void) | undefined;
+  /** 上一块 stderr 末尾不完整的行，等下一块拼接后再回调。 */
+  private stderrRemainder = "";
 
   private child: ChildProcess | null = null;
   private readonly pending = new Map<number, PendingRequest>();
@@ -230,6 +236,7 @@ export class SidecarClient {
     this.onLog = options.onLog ?? (() => undefined);
     this.onEvent = options.onEvent ?? (() => undefined);
     this.onProcessGone = options.onProcessGone ?? (() => undefined);
+    this.onStderrLine = options.onStderrLine;
     this.stderrLog = new BoundedLogFile(
       options.stderrLogPath,
       Math.max(64 * 1024, options.stderrLogMaxBytes ?? DEFAULT_STDERR_LOG_MAX_BYTES),
@@ -259,6 +266,7 @@ export class SidecarClient {
           .filter((item) => item.length > 0)
           .join(path.delimiter);
       }
+      this.writeDiagnostic("正在启动 Python sidecar。");
       const child = spawn(this.pythonPath, [this.scriptPath], {
         cwd: this.workingDirectory,
         env,
@@ -267,6 +275,7 @@ export class SidecarClient {
       });
       this.child = child;
       this.stdoutBuffer = "";
+      this.writeDiagnostic("sidecar 进程已启动 pid=" + String(child.pid ?? "unknown") + "。");
 
       child.stdout?.setEncoding("utf8");
       child.stderr?.setEncoding("utf8");
@@ -317,6 +326,9 @@ export class SidecarClient {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!this.pending.delete(requestId)) return;
+        this.writeDiagnostic(
+          "请求超时 method=" + method + " timeoutMs=" + String(timeoutMs) + "。",
+        );
         reject(new Error("设备服务响应超时，请稍后重试。"));
       }, timeoutMs);
       timer.unref();
@@ -467,6 +479,17 @@ export class SidecarClient {
         ? chunk.slice(0, MAX_STDERR_CHUNK_CHARS) + "\n[stderr 单块过长已截断]\n"
         : chunk;
     this.stderrLog.write(text);
+    const handler = this.onStderrLine;
+    if (handler === undefined) return;
+    const split = splitStderrLines(this.stderrRemainder, text);
+    this.stderrRemainder = split.remainder;
+    for (const line of split.lines) {
+      try {
+        handler(line);
+      } catch {
+        // 回调异常绝不能影响 stderr 落盘与子进程读取。
+      }
+    }
   }
 
   private handleChildGone(child: ChildProcess | null, detail: string): void {
@@ -474,7 +497,10 @@ export class SidecarClient {
     this.child = null;
     this.stdoutBuffer = "";
     this.rejectAllPending("与设备服务的连接已中断，请稍后重试。");
-    if (this.shuttingDown || this.disposed) return;
+    if (this.shuttingDown || this.disposed) {
+      this.writeDiagnostic("sidecar 进程已退出（" + detail + "）。");
+      return;
+    }
     try {
       this.onProcessGone(detail);
     } catch {

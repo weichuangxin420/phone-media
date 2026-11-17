@@ -30,6 +30,9 @@ import { ApkDropLayer } from "./apk/ApkDropLayer";
 import { useApkDelivery } from "./apk/useApkDelivery";
 import { SettingsPage } from "./settings/SettingsPage";
 import { resolveMediaPollInterval } from "./mediaPolling";
+import { shouldApplyDeviceSnapshot, shouldApplyMediaSnapshot } from "./snapshotGuards";
+import { thumbnailCacheKey } from "./thumbnails";
+import { DEVICE_PENDING_TIMEOUT_MS, shouldShowDevicePending } from "./devicePending";
 import {
   DEFAULT_PREFERENCES,
   loadPreferences,
@@ -38,6 +41,7 @@ import {
 } from "./settings/preferences";
 import { TextTransferPanel } from "./text/TextTransferPanel";
 import { useDeviceText } from "./text/useDeviceText";
+import brandIcon from "./assets/brand-icon.png";
 
 function MirrorGlyph() {
   return (
@@ -134,14 +138,20 @@ function scheduleThumbnail<T>(task: () => Promise<T>): Promise<T> {
   });
 }
 
-function rememberThumbnail(id: string, dataUrl: string): void {
+function rememberThumbnail(cacheKey: string, mediaId: string, dataUrl: string): void {
+  // 缓存键包含内容指纹：同一个媒体 id 的内容变化后，旧键必须删除，避免旧图长期占位。
+  for (const key of thumbnailCache.keys()) {
+    if (key !== cacheKey && key.startsWith(mediaId + "\u0000")) {
+      thumbnailCache.delete(key);
+    }
+  }
   if (thumbnailCache.size >= THUMB_CACHE_LIMIT) {
     const oldest = thumbnailCache.keys().next().value;
     if (oldest !== undefined) {
       thumbnailCache.delete(oldest);
     }
   }
-  thumbnailCache.set(id, dataUrl);
+  thumbnailCache.set(cacheKey, dataUrl);
 }
 
 /* ---------- 格式化 ---------- */
@@ -400,13 +410,7 @@ function kindLabel(kind: DeviceKind): string {
 /* ---------- 图标 ---------- */
 
 function BrandGlyph() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect x="2.4" y="4.2" width="11.2" height="8" rx="2.4" stroke="currentColor" strokeWidth="1.3" />
-      <circle cx="8" cy="8.2" r="2.2" stroke="currentColor" strokeWidth="1.3" />
-      <path d="M6.1 4.2l.7-1.2h2.4l.7 1.2" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
-    </svg>
-  );
+  return <img className="brand-mark-image" src={brandIcon} alt="" aria-hidden="true" />;
 }
 
 function DeviceGlyph({ kind }: { kind: DeviceKind }) {
@@ -520,12 +524,26 @@ interface MediaCardProps {
 function MediaCard({ item, index, selected, epoch, onSelect, onOpen, onThumbResult }: MediaCardProps) {
   const cardRef = useRef<HTMLButtonElement | null>(null);
   const [visible, setVisible] = useState(false);
-  const cached = thumbnailCache.get(item.id) ?? null;
+  // 缓存键加入大小/时间/尺寸等内容指纹，同 id 内容变化时旧缩略图自动失效。
+  const cacheKey = thumbnailCacheKey(item);
+  const cached = thumbnailCache.get(cacheKey) ?? null;
   const [src, setSrc] = useState<string | null>(cached);
   const [failed, setFailed] = useState(false);
   const attemptsRef = useRef(0);
   const epochRef = useRef(epoch);
   epochRef.current = epoch;
+  const cacheKeyRef = useRef(cacheKey);
+
+  useEffect(() => {
+    if (cacheKeyRef.current === cacheKey) {
+      return;
+    }
+    cacheKeyRef.current = cacheKey;
+    // 内容指纹变化：丢弃旧图与失败计数，按新键重新加载。
+    setSrc(thumbnailCache.get(cacheKey) ?? null);
+    setFailed(false);
+    attemptsRef.current = 0;
+  }, [cacheKey]);
 
   useEffect(() => {
     if (src) {
@@ -553,6 +571,7 @@ function MediaCard({ item, index, selected, epoch, onSelect, onOpen, onThumbResu
     return () => observer.disconnect();
   }, [src]);
 
+  // cacheKey 变化代表同一 id 的内容已变，必须重新请求缩略图。
   useEffect(() => {
     if (!visible || src) {
       return;
@@ -570,7 +589,7 @@ function MediaCard({ item, index, selected, epoch, onSelect, onOpen, onThumbResu
             return;
           }
           const dataUrl = "data:" + payload.mime + ";base64," + payload.base64;
-          rememberThumbnail(item.id, dataUrl);
+          rememberThumbnail(cacheKey, item.id, dataUrl);
           setSrc(dataUrl);
           return;
         } catch {
@@ -588,7 +607,7 @@ function MediaCard({ item, index, selected, epoch, onSelect, onOpen, onThumbResu
     return () => {
       cancelled = true;
     };
-  }, [visible, src, item.id, onThumbResult, epoch]);
+  }, [visible, src, cacheKey, item.id, onThumbResult, epoch]);
 
   const duration = formatDuration(item.duration);
   const isVideo = item.kind === "video";
@@ -1098,8 +1117,16 @@ export function App() {
   const [clock, setClock] = useState(() => Date.now());
   const [preferences, setPreferences] = useState<AppPreferences>(() => loadPreferences());
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /* 设备已枚举但 activeKey 为空超过阈值时，骨架屏切换为可重试提示。 */
+  const [devicePendingTimedOut, setDevicePendingTimedOut] = useState(false);
 
   const activeKeyRef = useRef<string | null>(null);
+  /* 设备/媒体请求代际：并发响应只允许最新一次落地，旧快照直接丢弃。 */
+  const deviceRequestSeqRef = useRef(0);
+  const mediaRequestSeqRef = useRef(0);
+  /* 手动选择设备时等待的目标 key；确认前轮询不能把 activeKey 回退到旧设备。 */
+  const pendingDeviceKeyRef = useRef<string | null>(null);
+  const pendingDeviceTimerRef = useRef<number | undefined>(undefined);
   /* 复制/截图/APK 等非 React 回调里需要读取当前设备（kind / 名称 / key）。 */
   const activeDeviceRef = useRef<DeviceInfo | null>(null);
   const itemsRef = useRef<MediaItemInfo[]>([]);
@@ -1143,11 +1170,45 @@ export function App() {
     });
   }, [pushToast]);
 
-  const openMirrorWindow = useCallback(() => {
-    void window.desktop.openMirrorWindow().catch((error: unknown) => {
-      pushToast(sanitizeError(error), "error");
-    });
-  }, [pushToast]);
+  /* 投屏开关：开启后主进程会把首页藏起来，只留投屏窗口；关掉开关则回到首页。 */
+  const [mirrorOn, setMirrorOn] = useState(false);
+  const [mirrorBusy, setMirrorBusy] = useState(false);
+  const mirrorOnRef = useRef(false);
+
+  const toggleMirror = useCallback(() => {
+    if (mirrorOnRef.current) {
+      mirrorOnRef.current = false;
+      setMirrorOn(false);
+      void window.desktop.closeMirrorWindow().catch(() => undefined);
+      return;
+    }
+    if (mirrorBusy) {
+      return;
+    }
+    setMirrorBusy(true);
+    void window.desktop.openMirrorWindow()
+      .then(() => {
+        mirrorOnRef.current = true;
+        setMirrorOn(true);
+      })
+      .catch((error: unknown) => {
+        pushToast(sanitizeError(error), "error");
+      })
+      .finally(() => {
+        setMirrorBusy(false);
+      });
+  }, [mirrorBusy, pushToast]);
+
+  /* 投屏时首页被隐藏；首页重新可见说明投屏已经结束，把开关复位。 */
+  useEffect(() => {
+    const sync = () => {
+      if (document.visibilityState !== "visible") return;
+      mirrorOnRef.current = false;
+      setMirrorOn(false);
+    };
+    document.addEventListener("visibilitychange", sync);
+    return () => document.removeEventListener("visibilitychange", sync);
+  }, []);
 
   const releaseToken = useCallback((token: string) => {
     void window.desktop.releasePreview(token).catch(() => undefined);
@@ -1168,6 +1229,17 @@ export function App() {
     savePreferences(preferences);
   }, [preferences]);
 
+  /* Windows：把设置页选择的 iPhone 连接通道同步给 sidecar。
+     macOS/Linux 只有 AFC 一条通道，设置页也不显示这一行。 */
+  useEffect(() => {
+    if (environment?.platform !== "win32") {
+      return;
+    }
+    void window.desktop.setIphoneChannel(preferences.iphoneChannel).catch((error: unknown) => {
+      pushToast(sanitizeError(error), "error");
+    });
+  }, [environment?.platform, preferences.iphoneChannel, pushToast]);
+
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
 
   const updatePreferences = useCallback((patch: Partial<AppPreferences>) => {
@@ -1186,30 +1258,66 @@ export function App() {
     setSettingsOpen(true);
   }, [closePreview]);
 
-  const applyMediaSnapshot = useCallback((snapshot: MediaSnapshot) => {
-    /* 列表逐项一致时跳过 setMedia/setSelectedId：保持首次加载（mediaRef 为空）、
+  const applyMediaSnapshot = useCallback(
+    (snapshot: MediaSnapshot, requestSeq: number, requestedDeviceKey: string) => {
+      /* 旧代际或已切设备的响应直接丢弃：retryMedia 固定发起时的 deviceKey，
+         不能让旧设备的列表写进新设备，也不能让旧响应覆盖当前列表。 */
+      if (
+        !shouldApplyMediaSnapshot({
+          requestSeq,
+          latestSeq: mediaRequestSeqRef.current,
+          requestedDeviceKey,
+          currentDeviceKey: activeKeyRef.current,
+          snapshotDeviceKey: snapshot.deviceKey,
+        })
+      ) {
+        return;
+      }
+      /* 列表逐项一致时跳过 setMedia/setSelectedId：保持首次加载（mediaRef 为空）、
        设备切换（applyDevicesSnapshot 已清空 media）与增删项（长度/内容不同）都会
        走完整更新，不会漏掉默认选中第一项的语义；这里仅刷新时间戳与错误状态。 */
-    const applied = mediaRef.current;
-    if (!applied || !sameMediaItems(applied.items, snapshot.items)) {
-      /* 自动档根据这里的时间决定 3/5/10 秒节奏；手动刷新也走同一条路径。 */
-      mediaChangedAtRef.current = Date.now();
-      setMedia(snapshot);
-      const list = snapshot.items;
-      setSelectedId((current) => {
-        if (current && list.some((item) => item.id === current)) {
-          return current;
-        }
-        return list.length > 0 ? list[0].id : null;
-      });
-    }
-    setLastRefreshed(snapshot.refreshedAt);
-    setMediaError(null);
-    setMediaLoading(false);
-  }, []);
+      const applied = mediaRef.current;
+      if (!applied || !sameMediaItems(applied.items, snapshot.items)) {
+        /* 自动档根据这里的时间决定 3/5/10 秒节奏；手动刷新也走同一条路径。 */
+        mediaChangedAtRef.current = Date.now();
+        setMedia(snapshot);
+        const list = snapshot.items;
+        setSelectedId((current) => {
+          if (current && list.some((item) => item.id === current)) {
+            return current;
+          }
+          return list.length > 0 ? list[0].id : null;
+        });
+      }
+      setLastRefreshed(snapshot.refreshedAt);
+      setMediaError(null);
+      setMediaLoading(false);
+    },
+    [],
+  );
 
   const applyDevicesSnapshot = useCallback(
-    (snapshot: DevicesSnapshot) => {
+    (snapshot: DevicesSnapshot, requestSeq: number) => {
+      /* 旧代际或未完成的手动选择：轮询响应不能把 activeKey 回退到切换前的设备。 */
+      if (
+        !shouldApplyDeviceSnapshot({
+          requestSeq,
+          latestSeq: deviceRequestSeqRef.current,
+          pendingDeviceKey: pendingDeviceKeyRef.current,
+          snapshotActiveKey: snapshot.activeKey,
+          snapshotDeviceKeys: snapshot.devices.map((device) => device.key),
+        })
+      ) {
+        return;
+      }
+      const pending = pendingDeviceKeyRef.current;
+      if (
+        pending !== null &&
+        (snapshot.activeKey === pending || !snapshot.devices.some((device) => device.key === pending))
+      ) {
+        /* 选择已确认或目标设备已消失：解除门控，后续轮询按真实状态落地。 */
+        pendingDeviceKeyRef.current = null;
+      }
       const changed = activeKeyRef.current !== snapshot.activeKey;
       if (changed) {
         activeKeyRef.current = snapshot.activeKey;
@@ -1234,41 +1342,94 @@ export function App() {
       if (key === activeKeyRef.current) {
         return;
       }
+      const requestSeq = ++deviceRequestSeqRef.current;
+      /* 记下选择目标：在 activeKey 真正切到它之前，轮询里的旧快照一律丢弃。 */
+      pendingDeviceKeyRef.current = key;
+      setDevicePendingTimedOut(false);
+      if (pendingDeviceTimerRef.current !== undefined) {
+        window.clearTimeout(pendingDeviceTimerRef.current);
+      }
+      /* 选择请求长时间不返回时解除门控，避免所有设备快照被永久丢弃。 */
+      pendingDeviceTimerRef.current = window.setTimeout(() => {
+        if (pendingDeviceKeyRef.current === key) {
+          pendingDeviceKeyRef.current = null;
+        }
+      }, DEVICE_PENDING_TIMEOUT_MS);
       try {
         const snapshot = await window.desktop.selectDevice(key);
-        applyDevicesSnapshot(snapshot);
+        applyDevicesSnapshot(snapshot, requestSeq);
       } catch (error) {
         pushToast(sanitizeError(error), "error");
+      } finally {
+        if (deviceRequestSeqRef.current === requestSeq) {
+          /* 本次选择已是最新请求：结束等待，让后续快照按真实状态落地。 */
+          pendingDeviceKeyRef.current = null;
+          if (pendingDeviceTimerRef.current !== undefined) {
+            window.clearTimeout(pendingDeviceTimerRef.current);
+            pendingDeviceTimerRef.current = undefined;
+          }
+        }
       }
     },
     [applyDevicesSnapshot, pushToast],
   );
 
   const retryDevices = useCallback(async () => {
+    const requestSeq = ++deviceRequestSeqRef.current;
     setDevicesLoading(true);
     try {
       const snapshot = await window.desktop.listDevices();
-      applyDevicesSnapshot(snapshot);
+      applyDevicesSnapshot(snapshot, requestSeq);
+      /* 快照可能被更新的一次手动选择挡下；本次仍是最新请求时要收尾，避免 loading 永久为 true。 */
+      if (deviceRequestSeqRef.current === requestSeq) {
+        setDevicesLoading(false);
+      }
     } catch (error) {
-      setDevicesError(sanitizeError(error));
-      setDevicesLoading(false);
+      if (deviceRequestSeqRef.current === requestSeq) {
+        setDevicesError(sanitizeError(error));
+        setDevicesLoading(false);
+      }
     }
   }, [applyDevicesSnapshot]);
 
   const retryMedia = useCallback(async () => {
-    if (!activeKeyRef.current) {
+    const deviceKey = activeKeyRef.current;
+    if (!deviceKey) {
       return;
     }
+    const requestSeq = ++mediaRequestSeqRef.current;
     setMediaLoading(true);
     setMediaError(null);
     try {
       const snapshot = await window.desktop.listMedia();
-      applyMediaSnapshot(snapshot);
+      /* 落地前比对发起时固定的 deviceKey：切设备后旧响应不能写进新设备。 */
+      applyMediaSnapshot(snapshot, requestSeq, deviceKey);
     } catch (error) {
-      setMediaError(sanitizeError(error));
-      setMediaLoading(false);
+      /* 旧请求的错误同样丢弃，避免把上一个设备的失败显示到新设备。 */
+      if (mediaRequestSeqRef.current === requestSeq && activeKeyRef.current === deviceKey) {
+        setMediaError(sanitizeError(error));
+        setMediaLoading(false);
+      }
     }
   }, [applyMediaSnapshot]);
+
+  /* P3-1：设备已连接但迟迟没有 activeKey 时给出兜底提示与重试入口，不再永久骨架屏。 */
+  const retryPendingDevice = useCallback(() => {
+    setDevicePendingTimedOut(false);
+    void retryDevices();
+  }, [retryDevices]);
+
+  useEffect(() => {
+    const waiting = devices.length > 0 && activeKey === null && !devicesLoading && devicesError === null;
+    if (!waiting) {
+      setDevicePendingTimedOut(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDevicePendingTimedOut(true);
+    }, DEVICE_PENDING_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [devices.length, activeKey, devicesLoading, devicesError]);
 
   const registerThumbResult = useCallback((id: string, ok: boolean) => {
     setThumbStats((current) => {
@@ -1529,14 +1690,17 @@ export function App() {
     let cancelled = false;
     const stop = startVisiblePolling({
       request: async () => {
+        /* 每轮分配代际号；设备快照落地前由 applyDevicesSnapshot 统一校验。 */
+        const requestSeq = ++deviceRequestSeqRef.current;
         try {
           const snapshot = await window.desktop.listDevices();
           if (!cancelled) {
-            applyDevicesSnapshot(snapshot);
+            applyDevicesSnapshot(snapshot, requestSeq);
           }
           return true;
         } catch (error) {
-          if (!cancelled) {
+          /* 只让仍是最新代际的失败落地，避免旧错误覆盖刚完成的手动选择。 */
+          if (!cancelled && deviceRequestSeqRef.current === requestSeq) {
             setDevicesLoading(false);
             setDevicesError(sanitizeError(error));
           }
@@ -1563,19 +1727,22 @@ export function App() {
       return;
     }
     let cancelled = false;
+    /* 本轮轮询固定的设备 key：响应落地前必须与它和当前 activeKey 同时一致。 */
+    const requestedDeviceKey = activeKey;
     mediaChangedAtRef.current = Date.now();
     setMediaLoading(true);
     const stop = startVisiblePolling({
       request: async () => {
+        const requestSeq = ++mediaRequestSeqRef.current;
         try {
           const snapshot = await window.desktop.listMedia();
           if (cancelled) {
             return true;
           }
-          applyMediaSnapshot(snapshot);
+          applyMediaSnapshot(snapshot, requestSeq, requestedDeviceKey);
           return true;
         } catch (error) {
-          if (!cancelled) {
+          if (!cancelled && mediaRequestSeqRef.current === requestSeq) {
             setMediaError(sanitizeError(error));
             setMediaLoading(false);
           }
@@ -1650,22 +1817,15 @@ export function App() {
       if (settingsOpen) {
         return;
       }
-      /* 输入框内保留原生编辑/复制行为；焦点链的按键由 TextTransferPanel 处理。 */
-      if (isEditableEventTarget(event.target)) {
-        return;
-      }
       const modifier = event.metaKey || event.ctrlKey;
-      if (modifier && event.key.toLowerCase() === "c") {
-        event.preventDefault();
-        if (previewRef.current) {
-          copyPreview();
-        } else {
-          copySelected();
-        }
-        return;
-      }
+      const copyShortcut = modifier && event.key.toLowerCase() === "c";
+      /* 预览是模态层：Esc/方向键/复制必须先于可编辑元素判断，
+         否则焦点意外留在输入框时 Esc 无法关闭预览。 */
       if (previewRef.current) {
-        if (event.key === "Escape") {
+        if (copyShortcut) {
+          event.preventDefault();
+          copyPreview();
+        } else if (event.key === "Escape") {
           event.preventDefault();
           closePreview();
         } else if (event.key === "ArrowLeft") {
@@ -1675,6 +1835,15 @@ export function App() {
           event.preventDefault();
           navigatePreview(1);
         }
+        return;
+      }
+      /* 输入框内保留原生编辑/复制行为；焦点链的按键由 TextTransferPanel 处理。 */
+      if (isEditableEventTarget(event.target)) {
+        return;
+      }
+      if (copyShortcut) {
+        event.preventDefault();
+        copySelected();
         return;
       }
       if (event.key === "ArrowLeft") {
@@ -1766,7 +1935,7 @@ export function App() {
 
   const activeDevice = devices.find((device) => device.key === activeKey) ?? null;
   activeDeviceRef.current = activeDevice;
-  const text = useDeviceText(activeDevice, pushToast);
+  const text = useDeviceText(activeDevice, pushToast, preferences.textApiOrigin);
   const apk = useApkDelivery(activeDevice, pushToast);
   const previewIndex = preview ? items.findIndex((item) => item.id === preview.itemId) : -1;
   const previewItem = previewIndex >= 0 ? items[previewIndex] : null;
@@ -1795,6 +1964,13 @@ export function App() {
   const showEmpty =
     media !== null && items.length === 0 && !mediaLoading && mediaError === null;
   const showNoDevice = devices.length === 0 && !devicesLoading;
+  /* 设备已连接但 9 秒内仍未选中：给可重试提示，避免一直停在骨架屏。 */
+  const showDevicePending = shouldShowDevicePending({
+    deviceCount: devices.length,
+    activeKey,
+    devicesError,
+    timedOut: devicePendingTimedOut,
+  });
 
   return (
     <div className="app-shell" data-density={preferences.gridDensity} {...apk.dropHandlers}>
@@ -1810,12 +1986,19 @@ export function App() {
         {mirrorEntryVisible && preferences.experimentalFeatures ? (
           <button
             type="button"
-            className="topbar-action"
-            onClick={openMirrorWindow}
-            title="打开 USB 有线投屏窗口"
+            className="topbar-action topbar-switch"
+            role="switch"
+            aria-checked={mirrorOn}
+            aria-busy={mirrorBusy}
+            disabled={mirrorBusy}
+            onClick={toggleMirror}
+            title={mirrorOn ? "关闭投屏" : "开启投屏（会隐藏首页）"}
           >
             <MirrorGlyph />
             投屏
+            <span className="topbar-switch-track" aria-hidden="true">
+              <span className="topbar-switch-thumb" />
+            </span>
           </button>
         ) : null}
         {automationEntryVisible && preferences.experimentalFeatures ? (
@@ -1950,6 +2133,20 @@ export function App() {
                   用 USB 连接 iPhone 或 Android 手机；Android
                   需要先在开发者选项中打开 USB
                   调试，并在手机上允许本机调试。连接后这里会自动出现最近媒体。
+                </div>
+              </div>
+            ) : showDevicePending ? (
+              <div className="state">
+                <div className="state-display">Preparing</div>
+                <div className="state-title">设备已连接，正在准备媒体…</div>
+                <div className="state-text">
+                  已经识别到设备，但还没有选中可读取的媒体通道。请稍等片刻，或重试一次。
+                </div>
+                <div className="state-actions">
+                  <button type="button" className="button button-primary" onClick={retryPendingDevice}>
+                    <RetryGlyph />
+                    重试
+                  </button>
                 </div>
               </div>
             ) : showReadError ? (

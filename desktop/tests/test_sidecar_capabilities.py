@@ -53,21 +53,25 @@ ApkInstallCancelled = type("ApkInstallCancelled", (RuntimeError,), {})
 
 
 class ContractCapabilityTests(unittest.TestCase):
-    """协议 7 的静态契约：TS 侧与 sidecar 必须使用同一套方法/通道/事件名。"""
+    """协议 17 的静态契约：TS 侧与 sidecar 必须使用同一套方法/通道/事件名。"""
 
-    def test_protocol_bumped_to_7(self) -> None:
+    def test_protocol_bumped_to_17(self) -> None:
         contract = CONTRACT_PATH.read_text(encoding="utf-8")
-        self.assertIn("export const DESKTOP_PROTOCOL_VERSION = 7;", contract)
-        self.assertEqual(sidecar.SIDECAR_PROTOCOL, 7)
+        self.assertIn("export const DESKTOP_PROTOCOL_VERSION = 17;", contract)
+        self.assertEqual(sidecar.SIDECAR_PROTOCOL, 17)
 
     def test_contract_exposes_new_ipc_and_bridge(self) -> None:
         contract = CONTRACT_PATH.read_text(encoding="utf-8")
         for channel in (
+            '"pmd:set-iphone-channel"',
             '"pmd:copy-video"',
             '"pmd:capture-screen"',
             '"pmd:install-apk"',
             '"pmd:cancel-apk-install"',
             '"pmd:apk-event"',
+            '"pmd:upload-logs"',
+            '"pmd:mirror-clipboard"',
+            '"pmd:mirror-trackpad"',
         ):
             self.assertIn(channel, contract)
         for bridge_method in (
@@ -76,6 +80,8 @@ class ContractCapabilityTests(unittest.TestCase):
             "installApk(",
             "cancelApkInstall(",
             "onApkEvent(",
+            "uploadLogs(",
+            "mirrorClipboard(",
             "getDroppedFilePath(",
         ):
             self.assertIn(bridge_method, contract)
@@ -89,6 +95,8 @@ class ContractCapabilityTests(unittest.TestCase):
             "device.capture-screen",
             "apk.install",
             "apk.cancel",
+            "mirror.clipboard.get",
+            "mirror.clipboard.set",
         ):
             self.assertIn(method, methods)
             self.assertIn(method, sidecar.HANDLERS, "契约方法未在 sidecar 注册：" + method)
@@ -96,6 +104,8 @@ class ContractCapabilityTests(unittest.TestCase):
         self.assertEqual(sidecar.APK_EVENT, "apk.event")
         self.assertIn("mirror.input-error", contract)
         self.assertEqual(sidecar.MIRROR_INPUT_ERROR_EVENT, "mirror.input-error")
+        self.assertIn('mirrorWarning: "mirror.warning"', contract)
+        self.assertEqual(sidecar.MIRROR_WARNING_EVENT, "mirror.warning")
 
     def test_preload_exposes_new_capabilities(self) -> None:
         preload = PRELOAD_PATH.read_text(encoding="utf-8")
@@ -105,6 +115,7 @@ class ContractCapabilityTests(unittest.TestCase):
             "IPC.installApk",
             "IPC.cancelApkInstall",
             "IPC.apkEvent",
+            "IPC.uploadLogs",
             "webUtils.getPathForFile",
         ):
             self.assertIn(expected, preload)

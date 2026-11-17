@@ -1,0 +1,351 @@
+# Phone Media 桌面端更新服务 —— 发布与运维 Runbook
+
+版本：1.3（2026-11-17）
+接口契约：同目录 update-api.md
+服务实现：desktop/update-service/
+当前部署：http://hanshousang-hss.test.net/update/desktop/latest
+
+## 1. 架构与边界
+
+- 更新接口与「文案后端」共用同一个 origin，不新增 UPDATE_ORIGIN，不改客户端设置页。
+- 目前是内网 HTTP 测试阶段：SHA-256 只证明完整性，不证明来源；安装包未签名。不要对外宣称已具备安全更新能力。
+- 数据目录与前端静态目录分离：
+
+      /Users/anduyin/charles_goods_data/app/update-service-data/
+        manifests/          正式清单（platform-arch-stable.json）
+        assets/             不可变安装包（platform/arch/version/文件）
+        audit/publish-log.jsonl
+        locks/              发布互斥锁
+        withdrawn/          撤下清单归档
+        maintenance.flag    存在时接口返回 503
+
+- 更新接口由 frontend-server.mjs 先于静态 fallback 拦截；/phone-media/ 由同一服务直接返回文件，不经过 sirv。
+
+## 2. 部署服务
+
+本机（构建机）路径：/Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop/desktop/update-service
+
+1）上传代码（不要用 --delete）：
+
+    rsync -az --exclude node_modules \
+      /Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop/desktop/update-service/ \
+      anduyin@proxy.test.net:/Users/anduyin/charles_goods_data/app/frontend/update-service/
+
+SSH 端口 32128，当前用默认 key；命令：
+
+    ssh -p 32128 -o BatchMode=yes anduyin@proxy.test.net
+
+2）确认 frontend-server.mjs 已包含集成代码（首次部署时打补丁，之后升级服务代码不需要重打）：
+
+    import { createUpdateService, UPDATE_PATH } from './update-service/update-service.mjs';
+
+    const UPDATE_DATA_DIRECTORY = process.env.UPDATE_SERVICE_DATA_DIR
+      || resolve(ROOT_DIRECTORY, '..', 'update-service-data');
+    const UPDATE_PUBLIC_ORIGIN = process.env.UPDATE_PUBLIC_ORIGIN
+      || 'http://hanshousang-hss.test.net';
+    const updateService = createUpdateService({
+      rootDir: UPDATE_DATA_DIRECTORY,
+      publicOrigin: UPDATE_PUBLIC_ORIGIN
+    });
+
+并在 request 回调中、statically 处理之前：
+
+    if (requestPath === UPDATE_PATH || requestPath.startsWith('/phone-media/')) {
+      void updateService.handle(request, response);
+      return;
+    }
+
+2026-11-16 该文件曾被其他项目覆盖，update 路由整段丢失（线上接口 404）；按本节重新打补丁即可恢复，打补丁前先备份（如 `frontend-server.mjs.bak-update-restore-20261116-201544`）。当前实现是先取 `const requestPath = ...` 再比较。
+
+3）重启前端。supervisor 每 30 秒检查 3000 端口，kill 后会拉起；也可以直接执行：
+
+    kill <frontend-pid>
+    /Users/anduyin/charles_goods_data/runtime/node/node \
+      /Users/anduyin/charles_goods_data/app/frontend/frontend-server.mjs
+
+4）语法检查（服务器 PATH 没有 node）：
+
+    /Users/anduyin/charles_goods_data/runtime/node/node --check \
+      /Users/anduyin/charles_goods_data/app/frontend/update-service/update-service.mjs
+    /Users/anduyin/charles_goods_data/runtime/node/node --check \
+      /Users/anduyin/charles_goods_data/app/frontend/update-service/publish.mjs
+
+## 3. 发布前构建
+
+版本号只改 desktop/package.json 和 package-lock.json；客户端源码不动：
+
+    cd /Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop/desktop
+    npm version 0.1.17 --no-git-tag-version
+    npm run build
+
+### macOS
+
+    bash scripts/package_macos_app.sh --no-build
+    bash scripts/package_macos_dmg.sh
+
+产物：
+
+    build/Phone-Media-<version>-arm64.dmg
+    build/Phone-Media-<version>-arm64.dmg.sha256
+
+0.1.1 历史实测：130,774,941 bytes，sha256 e3dd082001beffcbf965890d9b0f071eb7dab52a3320fb51c357f1eded9d6d49。
+
+### Windows（本期重点）
+
+WPD 后备通道需要真实的 Windows helper，不能在 macOS 伪造。已有 helper：
+
+    desktop/artifacts/windows-desktop-20261103/wpd-helper/bin/wpd/
+      wpd-helper.exe
+      wpd-bridge.exe
+
+构建：
+
+    bash scripts/package_windows_app.sh --no-build \
+      --wpd-helper-dir /Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop/desktop/artifacts/windows-desktop-20261103/wpd-helper/bin/wpd
+
+产物：
+
+    desktop/artifacts/windows-desktop-20261103/build/installer/Phone Media Setup <version>.exe
+
+如果没有可用 helper，必须在 Windows 上运行 scripts/build_windows_wpd_helper.ps1，再把生成的 bin/wpd 通过 --wpd-helper-dir 传入；不要用空文件或 0.1.0 安装包冒充新版本。
+
+## 4. 发布 CLI
+
+在服务器上执行。务必显式传 --root：publish.mjs 的默认数据目录是 update-service/store，和运行时读取的 app/update-service-data 不是同一个；不传会把清单发到错误目录，线上仍然 404。
+
+    NODE=/Users/anduyin/charles_goods_data/runtime/node/node
+    PUB=/Users/anduyin/charles_goods_data/app/frontend/update-service/publish.mjs
+    ROOT=/Users/anduyin/charles_goods_data/app/update-service-data
+
+### 发布
+
+    $NODE $PUB publish --root "$ROOT" \
+      --platform windows --arch x64 --version 0.1.1 \
+      --file /path/Phone-Media-0.1.1-x64.exe \
+      --notes "新增 Windows 更新支持。" \
+      --operator hanshousang
+
+    $NODE $PUB publish --root "$ROOT" \
+      --platform macos --arch arm64 --version 0.1.1 \
+      --file /path/Phone-Media-0.1.1-arm64.dmg \
+      --notes "修复设备切换后的媒体列表刷新问题。" \
+      --operator hanshousang
+
+说明：
+- kind 由扩展名推断（.exe→exe，.dmg→dmg），也可以显式 --kind。
+- 发布顺序建议：先 Windows，再 macOS；两个平台各自独立，互不顶替。
+- 同一版本、同一文件重复发布是幂等复用；低版本拒绝；同一路径内容不同拒绝。
+- 发布成功后清单原子替换，旧清单在替换前始终可用。
+
+### 查看与校验
+
+    $NODE $PUB list --root "$ROOT"
+    $NODE $PUB list --root "$ROOT" --json
+    $NODE $PUB verify --root "$ROOT"
+
+### 撤下
+
+    $NODE $PUB withdraw --root "$ROOT" --platform windows --arch x64 --operator hanshousang
+
+撤下后该 platform/arch 返回 404，不会回退到旧版本冒充最新。重新发布更高版本即可恢复。
+
+### 维护窗口
+
+    $NODE $PUB maintenance on --root "$ROOT"
+    $NODE $PUB maintenance off --root "$ROOT"
+
+维护期间接口返回 503 + Retry-After: 120；静态页面和下载不受影响。
+
+## 5. 发布后验收（每次必做）
+
+    BASE=http://hanshousang-hss.test.net
+    curl --noproxy '*' -sS -D - "$BASE/update/desktop/latest?platform=windows&arch=x64&currentVersion=0.1.0&channel=stable"
+
+检查：
+- 200，Content-Type: application/json; charset=utf-8，Cache-Control: no-store
+- schema=1，channel=stable，latestVersion=0.1.1
+- asset.platform=windows、asset.arch=x64、asset.kind=exe/msi
+- asset.size 与真实文件 stat 一致，asset.sha256 与 shasum/Get-FileHash 一致
+- asset.url 可直接 GET，无登录、无 HTML 跳转、Content-Length 精确
+
+无更新：
+
+    currentVersion=0.1.1 → 200 且 asset=null
+
+未发布平台：
+
+    platform=macos&arch=x64 → 404（不能 200 + asset:null）
+
+错误路径：
+
+    platform=linux → 400
+    POST → 405，Allow: GET
+
+真实下载：
+
+    curl --noproxy '*' -L -o /tmp/Phone-Media.exe "<asset.url>"
+    shasum -a 256 /tmp/Phone-Media.exe
+    stat -f%z /tmp/Phone-Media.exe
+
+## 6. 原子性与故障演练
+
+发布流程的不可破坏约束：
+1. 先写临时文件并复核源/临时文件 SHA-256 与大小；
+2. rename 到版本化不可变路径；
+3. 再次复核目标文件；
+4. 最后才原子 rename 清单。
+
+演练方式（在测试数据目录）：
+- 把 --file 指向不存在的文件：清单不变，旧版本仍返回。
+- 发布中途 kill 进程：最多留下 assets 下的临时/未引用文件，清单不变；用 verify 检查，并人工清理未被清单引用的 upload-* 残留文件。
+- 手工把目标 asset 改坏：接口返回 500，不会把坏包当最新版。
+- 两个发布进程并发：第二个因 locks/<platform>-<arch>-stable.lock 直接失败。
+
+注意：不要用 rsync --delete 清理数据目录；不要手工编辑 manifests 下的 JSON。
+
+## 7. 发布流程示例（0.1.2，已于 2026-11-10 执行）
+
+1）在客户端仓库把 desktop/package.json 升到 0.1.2（npm version 0.1.2 --no-git-tag-version），重新 build。
+2）构建 Windows：
+
+    bash scripts/package_windows_app.sh --no-build \
+      --wpd-helper-dir .../wpd-helper/bin/wpd
+
+3）构建 macOS：
+
+    bash scripts/package_macos_app.sh --no-build
+    bash scripts/package_macos_dmg.sh
+
+4）记录两个产物的真实大小与 SHA-256：
+
+    stat -f%z "Phone Media Setup 0.1.2.exe"
+    shasum -a 256 "Phone Media Setup 0.1.2.exe"
+    shasum -a 256 build/Phone-Media-0.1.2-arm64.dmg
+
+5）上传安装包到服务器临时目录（不要直接放进 assets；由 publish 负责不可变落盘）：
+
+    scp -P 32128 "Phone Media Setup 0.1.2.exe" \
+      anduyin@proxy.test.net:/Users/anduyin/charles_goods_data/tmp/
+    scp -P 32128 build/Phone-Media-0.1.2-arm64.dmg \
+      anduyin@proxy.test.net:/Users/anduyin/charles_goods_data/tmp/
+
+6）执行 publish（Windows 优先），然后 verify 与第 5 节验收。
+7）在 Windows 11 x64（或 Arm64 上的 x64 模拟）真实安装 0.1.2，启动后在设置页确认版本；macOS 同样确认。
+8）若 0.1.2 有问题：不要复用旧 URL。发布 0.1.3 修复包，或 withdraw 对应 platform/arch。
+9）发布完成后清理临时目录中的安装包；assets 下的版本化文件保留，供已发布版本继续下载。
+
+### 0.1.6（2026-11-10 已执行）
+
+- 产物：macOS `Phone-Media-0.1.6-arm64.dmg`，129,574,119 B，sha256 `37e4d6d483d65997e7e14819960670202f6943fa048e8f652a3e04de904e70cb`；Windows `Phone Media Setup 0.1.6.exe`，209,177,794 B，sha256 `4d3a79f4e63ceca5cf79f8f4541922cddc9e290fea22f447af44f92bbe89fa3e`。
+- 发布：`publishedAt` 为 `2026-11-10T07:30:06Z`（windows/x64）与 `2026-11-10T07:30:12Z`（macos/arm64），release notes 为「修复 Windows 自动覆盖安装：下载后静默覆盖并自动重启；新增媒体刷新间隔自动档；补充启动、刷新、连接耗时日志。」。
+- 验收：两平台 `currentVersion=0.1.5` 均返回 0.1.6 且 asset size/sha256 正确，`currentVersion=0.1.6` 返回 `asset=null`；两个 asset 直链下载的 size/sha256 与清单一致；安装版 0.1.6 设置页检查显示「已是最新版本 v0.1.6。」。
+- 限制：更新通道仍为明文 HTTP；两平台仍未签名；Windows 客户端未在发布后重跑线上检查；0.1.3–0.1.5 未单独发布。
+
+### 0.1.7（2026-11-10 已执行）
+
+- 产物：macOS `Phone-Media-0.1.7-arm64.dmg`，**129,574,376 B**，sha256 `9e354a32c97c94dd7dde248bc872ae5f6f9db8ee2010ed636465f32710dfbd7d`；Windows `Phone Media Setup 0.1.7.exe`，**209,035,667 B**，sha256 `e59afbe1a808156dbeabd8091b13410a550673765339c7c2e44ff04d2e8ec233`。
+- 发布：`publishedAt` 为 `2026-11-10T08:33:45Z`（windows/x64）与 `2026-11-10T08:33:46Z`（macos/arm64），release notes 为「修复 Windows 端 iPhone（WPD）媒体列表加载慢与超时：无变更指纹的通道复用缓存，不再每轮触发整库扫描。」；`publish list` / `verify` 通过。
+- 验收：两平台 `currentVersion=0.1.6` 均返回 0.1.7 且 asset size/sha256 正确，`currentVersion=0.1.7` 返回 `asset=null`；两个 asset 直链下载的 size/sha256 与清单一致；0.1.6 安装版检查更新显示「发现新版本 v0.1.7（当前 v0.1.6），发布于 2026/11/10。」，安装版 0.1.7 显示「已是最新版本 v0.1.7。」。
+- 限制：更新通道仍为明文 HTTP；两平台仍未签名；Windows 客户端未在发布后重跑线上检查（VM 访问不到内网域名）；未在 0.1.6 上实际点击「下载并安装」，覆盖安装链路由此前 0.1.5→0.1.6 E2E 覆盖。
+
+### 0.1.8（2026-11-10 已执行）
+
+- 产物：macOS `Phone-Media-0.1.8-arm64.dmg`，**129,584,961 B**，sha256 `1d6f81d295e82495c22812a5c099cbe3dac536311becc5fb4dc7005ffc53cf31`；Windows `Phone Media Setup 0.1.8.exe`，**209,120,746 B**，sha256 `77af144a621270d4c9c0aa40c6b6845706ca6c214b19f3336fb93d2a96d0139c`（NSIS 0.1.8.0）。
+- 发布：服务器 SSH 主机 IP 变为 `10.89.36.28:32128`（首次连接需 `-o StrictHostKeyChecking=accept-new`），`publish.mjs` 必须显式 `--root`；顺序 Windows→macOS，`--operator hanshousang`，release notes 为「修复 Windows 端 iPhone（WPD）首次启动媒体列表要等数分钟：新增本地列表缓存首屏，启动先展示上次结果，再在后台核对最新媒体。」；两平台 `publishedAt` 均为 `2026-11-10T09:34:13Z`，asset URL 为 `…/windows/x64/0.1.8/Phone-Media-0.1.8-x64.exe` 与 `…/macos/arm64/0.1.8/Phone-Media-0.1.8-arm64.dmg`；`publish list` 显示两条 asset=ok。
+- 验收：两平台 `currentVersion=0.1.7` 均 200、latestVersion 0.1.8 且 asset size/sha256 正确，`currentVersion=0.1.8` 均 200 且 `asset=null`；两个 asset 直链重新下载后 size/sha256 与清单一致；0.1.7 安装版检查更新显示「发现新版本 v0.1.8（当前 v0.1.7），发布于 2026/11/10。」与完整更新说明，安装版 0.1.8 显示「已是最新版本 v0.1.8。」；异常 0、console error 0。
+- 限制：更新通道仍为明文 HTTP；两平台仍未签名；本轮只验证「发现新版本」未点击「下载并安装」（覆盖安装链路由 0.1.5→0.1.6 E2E 覆盖）；Windows 客户端未在发布后回连线上服务（VM 访问不到内网域名）。
+- 证据：`desktop/artifacts/manual-test/publish-018-20261110/`（report.md、api/、downloads/、results/、screenshots/、harness/）。
+
+### 0.1.16（2026-11-12 已执行）
+
+- 产物：macOS `Phone-Media-0.1.16-arm64.dmg`，**156,797,739 B**，sha256 `1f29bd8a739bcccb562f2188be76274f79ec102017363f988f9ecf7eaa6430db`；Windows `Phone Media Setup 0.1.16.exe`，**210,788,966 B**，sha256 `8f2b7f12d68afef6aa57728b7bf78c5dcea64c8f41763d749509a984bee140ab`（NSIS 0.1.16.0）。
+- 发布：`publishedAt` 为 `2026-11-12T14:16:08Z`（windows/x64）与 `2026-11-12T14:16:17Z`（macos/arm64），release notes 为「新增投屏性能日志（mirror.log 会话汇总、客户端进出与渲染统计），上传诊断日志包含投屏日志；投屏页删除画质快捷入口与底部信息栏，设置入口固定在右侧栏底部。」；`publish list` / `verify` 通过。
+- 验收：两平台 `currentVersion=0.1.15` 均返回 0.1.16 且 asset size/sha256 正确，`currentVersion=0.1.16` 返回 `asset=null`；错误路径 linux→400、macos/x64→404、POST→405；两个 asset 直链下载的 size/sha256 与清单一致；从该 dmg 覆盖安装的 0.1.16 在设置页检查更新显示「已是最新版本 v0.1.16。」；`codesign` 通过、`.pyc` 0。
+- 限制：更新通道仍为明文 HTTP；两平台仍未签名；本轮未做 0.1.15 安装版「下载并安装」的覆盖 E2E；Windows 安装器只重建并核对包内字节一致，未在 VM 重装，也未回连线上服务。
+- 证据：`desktop/artifacts/manual-test/publish-0116-20261112/`（report.md、api/、downloads/、results/、screenshots/、harness/、logs/）。
+
+## 8. 隐私与日志
+
+- 不收集设备 ID、设备名、手机型号、媒体文件名或用户标识。
+- 更新请求的访问日志把客户端地址记为 update-client，不长期保存完整 IP/User-Agent。
+- 审计日志只记录发布动作：时间、平台、架构、版本、大小、SHA-256、kind、操作者。
+- 安装包 URL 不含用户名/密码；asset.url 必须是绝对 http(s) URL。
+
+## 9. 当前已知限制
+
+- HTTP 明文：完整性有 SHA-256，来源认证没有；生产需 HTTPS。
+- Windows 安装包未签名，SmartScreen 可能提示；macOS 为 ad-hoc 签名，Gatekeeper 可能拦截。
+- 客户端只做检查→下载→校验→自动覆盖安装：macOS 把 dmg 内 `.app` 复制到当前应用旁（校验 bundle id 与版本），应用退出后由脚本换包并重启；Windows 由隐藏 cmd 脚本以 `/S` 覆盖安装并重启。自动安装无法启动时回退为打开安装包手动安装。不做后台自动检查或增量更新。
+- 清单未独立签名；二期可加签名清单。
+- 自定义安装目录后手动移动应用（Windows）：静默升级按注册表 `HKCU\Software\Phone Media\InstallDir` 安装，装完客户端又用当前运行位置的 `process.execPath` 重启。把安装目录整体移动或复制到别处再运行，升级会装回注册表记录的目录（可能是默认目录），移动后的副本停留在旧版本、也不会被卸载；需重新安装到目标位置，或先手动清理旧目录。
+
+
+## 10. 2026-11-10 0.1.2 发布记录（已执行）
+
+- 版本：macOS / Windows 均 0.1.2，renderer 与 0.1.1 相同（`index-0KL9eR5T.js` `2428c605…`、`index-Bp2pWvsH.css` `d1e34376…`），`app.py` `255f00b7…`、`sidecar.py` `91ff0bbc…`。
+- 产物：macOS `Phone-Media-0.1.2-arm64.dmg`，129,518,154 B，sha256 `e430be213974ea5a5ef55aa315d106de854868e25186cdb4a15dff7a0aca03e8`；Windows `Phone Media Setup 0.1.2.exe`，209,137,618 B，sha256 `82cff1e06c87b82a9a03e055b25d939af67fcec855d27f78c145641c8004762f`。
+- 发布：Windows 优先，`--operator hanshousang`；`publishedAt` 为 `2026-11-10T02:50:23Z`（windows/x64）与 `2026-11-10T02:50:43Z`（macos/arm64）。release notes：「新增应用图标与顶栏品牌图标；补充启动、刷新、连接耗时日志。」
+- 验收：两个平台 `currentVersion=0.1.1` 返回 200 + 0.1.2 + 正确 size/sha256；`currentVersion=0.1.2` 返回 200 且 `asset=null`；两个 asset 直链下载的大小与 sha256 与清单一致。macOS 安装版 0.1.1 在设置页真实检查到 v0.1.2 并显示更新说明，安装 0.1.2 后显示「已是最新版本 v0.1.2。」；Windows 安装器在 Windows 11 Arm64 VM 内 `INSTALL_EXIT=0`、`INSTALLED=yes`，启动后设置页显示「当前版本 v0.1.2」。
+- 限制：两平台仍未签名，更新通道仍是明文 HTTP；Windows 未重跑真实设备 `--self-check`，也未验证 Windows 客户端下载/安装链路。
+- 证据：`desktop/artifacts/manual-test/update-push-20261110/report.md` 与同目录 `screenshots/`、`results/`。
+
+
+## 11. 2026-11-10 0.1.9（CR 修复，已发布）
+
+- 内容：修复 0.1.8 WPD 冷启动磁盘缓存的「设备切换 × 读盘」竞态（`sidecar._bootstrap_media_cache()` 增加 epoch / active key 复核 + 3 项回归用例）。
+- 产物：macOS `desktop/build/Phone-Media-0.1.9-arm64.dmg` 129,585,225 B sha256 `a499229db1d04c75e3bbe3794224ac8093f296d27dd7042126c6e2e58e83b4cd`；Windows `Phone Media Setup 0.1.9.exe` 209,067,386 B sha256 `ea24d9a08fc714d84b70fa5f1d835995d980d55fc4c2f904d8d450e2d648fc00`（NSIS 0.1.9.0）。
+- 验证：desktop/tests 308 OK (skipped=3)、根 tests 146 OK (skipped=17)、typecheck rc=0、renderer 59/59；macOS 安装版已装并启动（无设备）、codesign 通过；Windows 11 Arm64 VM 静默安装 + 启动 + 设置页 v0.1.9。
+- **已发布**：2026-11-10T10:35:14Z 同时上线 windows/x64 与 macos/arm64；接口 0.1.8→0.1.9 返回 200 且 asset 校验通过，0.1.9 返回 `asset=null`；macOS 0.1.8 客户端检出 0.1.9、0.1.9 显示已最新。证据 `../artifacts/manual-test/publish-019-20261110/report.md`。
+
+## 12. 2026-11-10 0.1.10（iPhone 连接通道，已发布）
+
+- 内容：新增 Windows「iPhone 连接通道」设置（协议 9→10）：Windows 默认 `WPD`，设置页可切 `AFC`，重启保留；`auto` 保持历史 AFC 优先，Tk 行为不变。
+- 产物：macOS `desktop/build/Phone-Media-0.1.10-arm64.dmg`，**129,586,917 B**，sha256 `f748921dbd2354f52f2ef8557e019a1e3d44a015090b6cf4da7f3d9ffd68538a`；Windows `desktop/artifacts/windows-desktop-20261103/build/installer/Phone Media Setup 0.1.10.exe`，**209,171,454 B**，sha256 `c736b56ad8761df9484be8b6dce1d8fa7b0d6129db4e36d27ba87f6fa5f08623`（NSIS 0.1.10.0）。
+- 发布：Windows 优先，`--operator hanshousang`；release notes「新增 Windows「iPhone 连接通道」设置：默认使用 WPD，可在设置页切换为 AFC。」；`publishedAt` 为 `2026-11-10T11:51:11Z`（windows/x64）与 `2026-11-10T11:51:19Z`（macos/arm64）；asset URL 为 `http://hanshousang-hss.test.net/phone-media/windows/x64/0.1.10/Phone-Media-0.1.10-x64.exe` 与 `http://hanshousang-hss.test.net/phone-media/macos/arm64/0.1.10/Phone-Media-0.1.10-arm64.dmg`；`publish verify` 两条 OK，发布后已删除服务器 `tmp/` 中本轮两个包。
+- 验收：两平台 `currentVersion=0.1.9` 均 200、latestVersion 0.1.10 且 size/sha256 正确，`currentVersion=0.1.10` 均 200 且 `asset=null`；两个 asset 直链下载后 size/sha256 与清单一致；macOS 0.1.9 客户端（`--no-proxy-server`）检出「发现新版本 v0.1.10（当前 v0.1.9），发布于 2026/11/10。」与完整更新说明，0.1.10 客户端显示「已是最新版本 v0.1.10。」，两轮异常 0 / console error 0。
+- 限制：更新通道仍为明文 HTTP；两平台仍未签名；未点击「下载并安装」（覆盖安装链路由 0.1.5→0.1.6 E2E 覆盖）；Windows 客户端未在发布后回连线上服务（VM 访问不到内网域名）；WPD 实际通道效果未在真实 iPhone 验证。
+- 证据：`desktop/artifacts/manual-test/publish-0110-20261110/`（report.md、api/、results/、screenshots/、logs/、runtime-010/、runtime-01010/）。
+
+## 13. 2026-11-11 0.1.12 发布记录（已执行）
+
+- 内容：内置 HarmonyOS `hdc`（macOS 3.2.0b / Windows 3.1.0b）；修复 Windows 无设备时的「幻影鸿蒙设备」；Windows 安装包内置 Apple USB 538.0.0.0 驱动原始包并在设置页展示路径（不自动安装）。0.1.11 未发布，本次直接 0.1.10 → 0.1.12。
+- 产物：macOS `desktop/build/Phone-Media-0.1.12-arm64.dmg`，**132,070,019 B**，sha256 `f4c48d364eb20aff29ceb1875c524e1da56dc375afe1263e54163b99e484b90a`（`hdiutil verify` VALID）；Windows `desktop/artifacts/windows-desktop-20261103/build/installer/Phone Media Setup 0.1.12.exe`，**210,578,538 B**，sha256 `3898c53e59724773ed5df40f5ba996850ada174c03ad6ed7653faa1d26d20120`（NSIS 0.1.12.0）。
+- 上传：`scp -P 32128` 到 `/Users/anduyin/charles_goods_data/tmp/`，服务器复算 sha256 与本地一致；发布后删除服务器 tmp 中这两个包。
+- 发布：Windows 优先，`--operator hanshousang`；release notes「内置 HarmonyOS hdc，无需安装 DevEco；修复 Windows 无设备时误显示「幻影鸿蒙设备」；Windows 包内置 Apple USB 538 驱动包，设置页展示路径由用户手动安装。」；`publishedAt` 为 `2026-11-11T02:14:35Z`（windows/x64）与 `2026-11-11T02:14:36Z`（macos/arm64）；asset URL 为 `http://hanshousang-hss.test.net/phone-media/windows/x64/0.1.12/Phone-Media-0.1.12-x64.exe` 与 `http://hanshousang-hss.test.net/phone-media/macos/arm64/0.1.12/Phone-Media-0.1.12-arm64.dmg`；`publish verify` 两条 OK。
+- 验收：两平台 `currentVersion=0.1.11` 均 200、latestVersion 0.1.12 且 size/sha256 正确；`currentVersion=0.1.12` 均 200 且 `asset=null`；`platform=linux` 400、`macos&arch=x64` 404、POST 405 且 `Allow: GET`；两个 asset 直链下载后 size/sha256 与清单一致（大文件校验后删除）。macOS 安装版 0.1.11 检出「发现新版本 v0.1.12（当前 v0.1.11），发布于 2026/11/11。」与完整更新说明、按钮「下载并安装」；0.1.12 客户端显示「已是最新版本 v0.1.12。」；两轮 `document.hidden=false`、异常 0、console error 0。
+- 限制：更新通道仍为明文 HTTP；两平台仍未签名；本轮只验证「检查更新」检出与「已是最新」，未点「下载并安装」（覆盖安装链路由 0.1.5→0.1.6 与 0.1.0→0.1.1 E2E 覆盖）；Windows 客户端未在发布后回连线上（VM 访问不到内网域名）。
+- 证据：`desktop/artifacts/manual-test/publish-0112-20261111/`（report.md、api/、results/、screenshots/、harness/、logs/、runtime-0111/、runtime-0112/）。
+
+
+## 14. 2026-11-11 0.1.13 发布记录（已执行）
+
+- 内容：投屏窗口 7 项交互调整（画质默认原生 + 顶栏展开下拉、连接信息留顶栏、读数与 F3 截屏进底栏、重新连接移入右侧 Dock 并移除右下角关闭、画面贴边无留白、拖拽 APK 安装、F3 截屏）。只改渲染层与 Electron 主进程（APK 事件同时广播到投屏窗口），sidecar / mirror.py / app.py / 契约（协议 11）未变。
+- 产物：macOS `desktop/build/Phone-Media-0.1.13-arm64.dmg`，**132,225,114 B**，sha256 `d023ca2adc83c683e37859d5d419be6f0fead348140376b0214b556299b1c863`；Windows `desktop/artifacts/windows-desktop-20261103/build/installer/Phone Media Setup 0.1.13.exe`，**210,702,980 B**，sha256 `5a6decdaf5049c3d19058932496d79e5d8f093625f2967da810117242b70828a`（NSIS 0.1.13.0）。
+- renderer：`dist/assets/index-75BvMkGq.js` `f8b6a47b…`（351,232 B）、`index-BdPRmK-U.css` `69321339…`（71,534 B）；`sidecar.py` `96770e2f…`、`mirror.py` `2fe0f642…`、`app.py` `fbe0dcc0…` 与 0.1.12 相同。
+- 发布：Windows 优先，`--operator hanshousang`；release notes「投屏窗口：画质改为默认原生 + 展开选择；连接信息移到底栏并支持 F3 截屏；重新连接移入右侧 Dock；画面贴边无留白；支持拖拽 APK 安装。」；`publishedAt` 为 `2026-11-11T12:30:35Z`（windows/x64）与 `2026-11-11T12:30:35Z`（macos/arm64）；asset URL 为 `http://hanshousang-hss.test.net/phone-media/windows/x64/0.1.13/Phone-Media-0.1.13-x64.exe` 与 `http://hanshousang-hss.test.net/phone-media/macos/arm64/0.1.13/Phone-Media-0.1.13-arm64.dmg`；`publish verify` 两条 OK。
+- 验收：两平台 `currentVersion=0.1.12` 均 200、latestVersion 0.1.13 且 size/sha256 正确；`currentVersion=0.1.13` 均 200 且 `asset=null`；`platform=linux` 400、`macos&arch=x64` 404、POST 405；两个 asset 直链下载后 size/sha256 与清单一致。macOS 安装版 0.1.12 检出「发现新版本 v0.1.13（当前 v0.1.12），发布于 2026/11/11。」与完整更新说明、按钮「下载并安装」；0.1.13 客户端显示「已是最新版本 v0.1.13。」；两轮 `document.hidden=false`、异常 0、console error 0。安装版 `--self-check`（真实 Android `d490e50d`）PASS：`durationMs=4208`、协议 11、1 设备 / 100 项 / 28 缩略图 / 失败 0、10 项 checks 全 true、`lastError=null`。
+- Windows：0.1.13 安装器在 Windows 11 IoT Enterprise LTSC 2024 Arm64 VM（QEMU/HVF）静默安装，`COPY_EXIT=0`、`INSTALL_EXIT=0`、`INSTALLED=yes`；启动后设置页显示「当前版本 v0.1.13」。VM 无 USB 透传，未重跑真实设备 `--self-check`，也未验证 Windows 投屏窗口。
+- 限制：更新通道仍为明文 HTTP；两平台仍未签名；本轮只验证「检查更新」检出与「已是最新」，未点「下载并安装」（覆盖安装链路由 0.1.5→0.1.6 E2E 覆盖）；Windows 客户端未回连线上服务（VM 访问不到内网域名）；真实有效 APK 安装、Finder 真实鼠标拖入、iPhone 投屏未回归。
+- 证据：`desktop/artifacts/manual-test/mirror-ux-20261111/`（改版实现与真机布局/交互验证）、`desktop/artifacts/manual-test/publish-0113-20261111/`（report.md、api/ 待补、results/、screenshots/、selfcheck/、logs/）。
+
+## 15. 2026-11-16 0.1.17 发布记录（已执行）
+
+- 内容：修复「点击切换设备无效」：`desktop/python/mirror.py` 把阻塞的 `session.start()` 移出管理器锁（锁内只登记会话与 `_starting`，启动中 `status()` / `stop()` 立即返回，`stop()` 只登记取消），`desktop/python/sidecar.py` 新增单线程 `_MIRROR_EXECUTOR` 并把 `mirror.start` 移出 2 线程控制池；协议仍 16，main / preload / 契约 / 渲染层 / `app.py` 未改。
+- 产物：macOS `desktop/build/Phone-Media-0.1.17-arm64.dmg`，**156,803,642 B**，sha256 `bfeb2ef36abcfe3ec8cfac875ff946ee345af04a1db60e84cfe988cdce8f078a`（`hdiutil verify` VALID）；Windows `desktop/artifacts/windows-desktop-20261103/build/installer/Phone Media Setup 0.1.17.exe`，**210,779,626 B**，sha256 `2116adeb0a06573b4cf77fb1491455d17b8f1108e848166097cfe37dc9fcc433`（NSIS 0.1.17.0）。
+- 发布前恢复：线上 `frontend-server.mjs` 已被其他项目覆盖、update 路由整段丢失（接口 404）；按 §2 重新打补丁（备份 `frontend-server.mjs.bak-update-restore-20261116-201544`，重启后前端 PID 69608），接口恢复 200 后发布。
+- 上传与发布：`scp -P 32128` 到 `/Users/anduyin/charles_goods_data/tmp/pmd-0117/`，服务器复算 sha256 与本地一致；Windows 包在服务器改名 `Phone-Media-0.1.17-x64.exe`；Windows 优先，`--operator hanshousang`；release notes「修复投屏启动时阻塞设备切换：投屏启动移出设备锁、镜像启动使用独立执行池，启动中关闭投屏不再卡住设备切换。」；`publishedAt` 为 `2026-11-16T12:39:31Z`（windows/x64）与 `2026-11-16T12:39:58Z`（macos/arm64）。
+- 验收：`publish verify` 两条 OK；两平台 `currentVersion=0.1.16` 均 200、latestVersion 0.1.17 且 size/sha256 正确，`currentVersion=0.1.17` 均 200 且 `asset=null`；两个 asset URL HEAD 200 且 Content-Length 正确，服务器完整下载后 size/sha256 与清单一致（下载后已删除）。
+- CR：`desktop/artifacts/code-review-20261116/report-release.md`（发布就绪度，P0/P1=0，唯一 P2 为文档表述，已修）与 `report-python.md`（并发修复复核，P0/P1/P2=0）；本地 `desktop/tests` 521 OK (skipped=3)、`test:renderer` 191/191。
+- 限制：更新通道仍为明文 HTTP；两平台仍未签名；客户端只验证 macOS 安装版 0.1.17「检查更新」显示「已是最新版本 v0.1.17。」（未点「下载并安装」，覆盖安装链路由 0.1.5→0.1.6 等历史 E2E 覆盖），也未在 Windows 客户端回连线上服务。
+- 证据：`desktop/artifacts/code-review-20261116/`、`desktop/artifacts/manual-test/device-switch-20261116/`、`desktop/artifacts/manual-test/publish-0117-20261116/`（report.md、harness、results、screenshots）。
+
+## 16. 2026-11-17 0.1.18 发布记录（已执行）
+
+- 内容：协议 17；修复 Windows iPhone QuickTime USB 原型的普通读超时误断连、USB 恢复失败无可见提示和 `.pyc` 绕过依赖源码校验。恢复警告由主进程独立提示，不依赖已关闭的投屏窗口；不自动安装采集驱动，不挂载开发者镜像。
+- macOS arm64：`desktop/build/Phone-Media-0.1.18-arm64.dmg`，**156,780,083 B**，SHA-256 `e90cfbe05d9f2fbc00902bfad043bd0a014d10b001f7369cac2600fc99cafb27`；应用 ad-hoc 签名、dmg 校验与包内版本 0.1.18 通过。
+- Windows x64：`desktop/artifacts/windows-desktop-20261103/build/installer/Phone Media Setup 0.1.18.exe`，**210,741,706 B**，SHA-256 `009a7e4fa82f7f0447a0eb4dead2d3d0ab9f75a12a6dd1f68276379330b822ee`，NSIS 0.1.18.0；暂存目录包含经固定哈希校验的 PyUSB 用户态源码，不包含 libusb0 内核过滤驱动，`.pyc` 为 0。
+- 验证：两平台包内 Python、渲染层、主进程和共享 Provider 与源码逐字节一致；桌面 Python 离线套件 515 项（512 通过、3 跳过，另排除 13 项真机测试），根套件 180 项（163 通过、17 跳过），前端/主进程纯逻辑 196 项、更新服务 6 项、类型检查、生产构建、语法、Smoke、shell 与暂存区 `diff --check` 通过。
+- 发布：先核对两个上传文件的完整 SHA-256 和大小，再使用现有 `publish.mjs --root .../app/update-service-data` 原子发布；Windows `publishedAt=2026-11-17T03:58:21Z`，macOS `publishedAt=2026-11-17T03:58:22Z`。未重启或改写服务器业务代码。
+- 线上验收：两平台 `currentVersion=0.1.17` 返回 0.1.18 和正确元数据，`currentVersion=0.1.18` 返回 `asset=null`；HEAD Content-Length 正确；两条正式 HTTP 下载流的完整大小与 SHA-256 均与本地产物一致；linux→400、未发布 macos/x64→404、POST→405（Allow: GET）。
+- 限制：未覆盖安装或重启本机在用应用；未在 Windows 原生运行安装器、采集驱动或真实 iPhone 投屏；不能把离线协议/包验证当作 Windows 真机通过。Windows 安装器未签名、macOS 仅 ad-hoc 签名，更新接口仍为明文 HTTP 且清单未独立签名。
+- 旧 macOS 构建已保留在 `desktop/artifacts/manual-test/publish-0118-20261117/backup/macos-build-0117/`；正式旧版服务器资产保留不变。

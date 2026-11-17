@@ -1,6 +1,6 @@
 # iPhone USB 投屏：原生采集与权限
 
-当前支持 macOS 上的真实 iPhone USB 只读投屏，不要求安装手机 App。Windows 的 AFC/WPD 媒体读取与有线画面采集是不同通道，当前 Windows iPhone 投屏仍未实现。
+当前支持 macOS 上的真实 iPhone USB 投屏，不要求安装手机 App、开启开发者模式或挂载开发者镜像。画面默认由 VideoToolbox 编码 H.264，在 Electron 客户端解码，不再逐帧转 JPEG。Windows 的 AFC/WPD 媒体读取与有线画面采集是不同通道；2026-11-16 新增独立的 [QuickTime USB 原生 H.264 采集原型](ios-windows-quicktime.md)，需现成的可信采集过滤驱动、只支持原生画质，尚待 Windows 真机验证，不自动安装驱动或挂载镜像。
 
 ## 正常使用
 
@@ -14,7 +14,7 @@
 
 ## 原生会话
 
-入口为 `desktop/native/macos/pmd_ios_capture.swift`，Python 编排位于 `desktop/python/mirror.py`。
+入口为 `desktop/native/macos/pmd_ios_capture.swift`，Python 会话为 `desktop/python/ios_video.py`，生命周期与本机 HTTP 服务复用 `mirror.py`；H.264 分帧和背压在 `h264_transport.py`，与 Android 共用。
 
 ```text
 选中真实 iPhone
@@ -22,15 +22,31 @@
   → 设置 CMIO 屏幕采集属性并确认 Mac 摄像头权限
   → 显式枚举 muxed 通道，通过主 RunLoop 接收连接事件
   → 名称唯一匹配，在该进程内取得并绑定 uniqueID
-  → AVCaptureSession / AVCaptureVideoDataOutput → JPEG
-  → 有界最新帧 / 本机 MJPEG → 投屏窗口
+  → AVCaptureVideoDataOutput → VideoToolbox H.264（保留采集 PTS）
+  → 有界 GOP / 带随机令牌的 loopback 视频流
+  → Electron WebCodecs → canvas（仅保留一张待绘制帧）
 ```
 
 候选必须为 `modelID == "iOS Device"` 的已连接 muxed 屏幕设备。与 Continuity Camera 的 video 摄像头区分，不按顺序猜第一台；名称为空、找不到所选名称或同名多台时拒绝采集。名称匹配仍不能替代完整的 AFC UDID 与 AVFoundation 身份映射；多机/同名场景需要另外验证。
 
 `--list` 保留给手动诊断；生产启动不再调用它后立即退出，再把结果交给另一个进程采集。CMIO 屏幕通道会随发现进程退出而释放/重建，连续两次探测实测出现“第一次 1 台，第二次 0 台”；拆成两个进程会重新引入启动竞争。当前由同一原生进程拥有发现结果、采集设备和会话。
 
-这与 Wormhole 恢复材料中 `WiredAirPlayer::Start` 请求权限、`VideoSource::setupDevice:` 设置 CMIO 属性并在原生会话中 `deviceWithUniqueID`/添加输出的职责分配一致；反编译伪代码不是原始可编译源码，也不证明当前系统版本上的兼容性。本实现继续使用独立 helper 和现有 Electron/Python/MJPEG 展示，未复刻其完整原生渲染或音频/HID。
+这与 Wormhole 恢复材料中 `WiredAirPlayer::Start` 请求权限、`VideoSource::setupDevice:` 设置 CMIO 属性并在原生会话中 `deviceWithUniqueID`/添加输出的职责分配一致；反编译伪代码不是原始可编译源码，也不证明当前系统版本上的兼容性。当前使用独立 helper 与自有 H.264 展示链路，不复用第三方闭源二进制，不采集音频。
+
+### 画质与资源上限
+
+- 设置页选择原生画质、1080p、720p；重开投屏或重新连接后生效。两档缩放限制**短边**为 1080 / 720，长边按比例计算，不放大原始画面。
+- 采集目标上限 60 fps，实际帧率由手机 USB 通道和当前画面决定；不重复静态帧伪造 60 fps。
+- 编码器最多 3 张在途原始帧，缩放池最多 3 张缓冲；落后时丢新帧。禁止异步编码时反复覆盖同一块像素缓冲。
+- 每个编码包 ≤8 MiB；GOP ≤12 MiB / 120 包，每客户端 ≤8 包 / 12 MiB。慢客户端清空依赖并等关键帧，不把全部历史帧积压在内存。
+- 旧 helper 的 JPEG 模式仍可手动诊断，但桌面端默认使用 `--format h264`，不是 H.264 → JPEG → 浏览器的中转路径。
+- 单独启动画面不会启用控制。2026-11-12 起可显式连接独立 CoreDevice USB 控制（iOS 27+、开发者模式及镜像），支持中文与纯文本剪贴板；蓝牙 HID 仍为后备。见 [iPhone USB 高级控制](ios-coredevice-control.md)。
+
+### Windows 研究边界（2026-11-11）
+
+已用隔离虚拟环境只读探测当前 iOS 27.2 真机：USB / RSD 可连接、开发者模式已开，但未公布 `com.apple.coredevice.displayservice`。未挂载开发者镜像、未改 USB 驱动、未主动重启手机。
+
+本次检索的 [pymobiledevice3 v11.52.1 DisplayService](https://github.com/doronz88/pymobiledevice3/blob/v11.52.1/pymobiledevice3/remote/core_device/display_service.py) 明确将视频最低版本设为 iOS 27.0；[userspace RSD tunnel](https://github.com/doronz88/pymobiledevice3/blob/v11.52.1/pymobiledevice3/remote/rsd_tunnel.py) 可用于 Windows，但这不等于已有可用画面。该库为 GPL-3.0-or-later，Windows 本轮未打包它；后续 macOS 的可选隔离运行时见控制文档。用户选择先完成 macOS、Windows 暂不挂载镜像；不得把此研究写成 Windows 投屏已完成或已通过真机验证。
 
 ## 2026-11-04 定位与修复
 
@@ -42,6 +58,20 @@
 - 首次授权最多等待 60 秒；同进程采集首帧预算 90 秒，外层 `mirror.start` RPC 100 秒，避免默认 30 秒先结束界面等待。
 
 ## 验证与边界
+
+### 2026-11-11 H.264 真机复验
+
+在安装版 0.1.14 / macOS 27 / 真实 iOS 27.2 上目视确认主屏画面：原生 1206×2622、1080p 1080×2348、720p 720×1564，均为 H.264。720p 曾因浮点数向下对齐产生 718 短边，已改为整数比例并用最终安装版复验为 720。
+
+原生阶段后端 10 秒窗口采样约 48–56 fps；其他阶段也出现低帧窗口，不能宣称稳定 60 fps。此处是采集/编码包帧率，不是客户端绘制帧率或独立内容刷新率。本轮未获取最终客户端绘制统计，也未完成动态滚动、长时间运行或物理拔插验收。
+
+关闭投屏后 helper 为 0；重新打开与 1080p 重新连接成功。恢复原生时一次画面连接失败，同期 USB/AFC 探测也短暂异常，手动重试约 2.7 秒恢复；尚未确定根因，不能宣称所有重连稳定通过。最终恢复原生偏好并保持投屏打开。没有点击蓝牙连接或向手机注入触摸/文字。
+
+离线 Python **379 项通过**（含 3 项已编译 Swift helper 纯几何测试，排除 13 项会自动操作手机的集成用例），前端 **122 项通过**，typecheck / build、应用 deep strict 签名、包内 `.pyc` 0 与 6 个投屏 Python 文件逐字节一致性通过。证据记录在 `desktop/artifacts/manual-test/ios-mirror-20261111.CpOaMN/report.md`（Git 忽略）。
+
+用户随后要求保持最高画质/帧率并对齐 Android 的持续触控、中文输入和剪贴板。再次只读探测确认：RSD 可连接，但 display / universal HID / Indigo buttons / pasteboard 四项服务均未公布。当前画面仍使用原生尺寸、60 fps 目标；没有降档兜底。完整输入路线需要进一步验证开发者镜像相关通道；本机已有 Xcode 的 iOS DDI 文件，但尚未因本次要求而挂载、个性化或下载镜像，也没有把实验用 pymobiledevice3 加入产品依赖。
+
+以上是当时的只读探测结果。2026-11-12 用户随后批准 macOS 高级控制实现，本机 Xcode 镜像已通过 Apple HTTPS 个性化并请求临时安装；真实 USB 控制、中文及剪贴板验证见 [控制文档](ios-coredevice-control.md)。SDK 仅在可选隔离辅助进程中打包，原生画面不依赖它；Windows 暂不挂镜像的边界保持不变。
 
 证据目录为 `desktop/artifacts/manual-test/ios-mirror-fix-20261104/`（Git 忽略）。
 

@@ -15,6 +15,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable
@@ -41,6 +42,25 @@ def _default_runner(argv: list[str], **kwargs: object) -> object:
     """默认 runner：调用真实 adb，并在 Windows 上隐藏控制台窗口。"""
 
     return subprocess.run(argv, creationflags=_CREATION_FLAGS, **kwargs)
+
+
+def _command_label(command: list[str]) -> str:
+    """只保留前两个 token：text 事件带用户键入内容，坐标也不该进明细。"""
+    return ".".join(part for part in command[:2] if part) or "unknown"
+
+
+def _debug_adb(command: str, started_at: float, result: str) -> None:
+    """逐条 adb 明细只在 PHONE_MEDIA_SIDECAR_DEBUG=1 时输出。"""
+    if os.environ.get("PHONE_MEDIA_SIDECAR_DEBUG") != "1":
+        return
+    try:
+        sys.stderr.write(
+            "[mirror-control] adb cmd=%s ms=%.1f rc=%s\n"
+            % (command, (time.perf_counter() - started_at) * 1000.0, result)
+        )
+        sys.stderr.flush()
+    except OSError:
+        return
 
 # 除 notification / quick_settings 外的按键都走 input keyevent。
 SUPPORTED_KEYS: dict[str, str] = {
@@ -283,6 +303,8 @@ class AndroidInputController:
 
     def _execute_locked(self, command: list[str]) -> object:
         argv = [self._adb_path, "-s", self._identifier, "shell", *command]
+        label = _command_label(command)
+        started_at = time.perf_counter()
         try:
             completed = self._runner(
                 argv,
@@ -291,10 +313,13 @@ class AndroidInputController:
                 text=True,
             )
         except subprocess.TimeoutExpired as exc:
+            _debug_adb(label, started_at, "timeout")
             raise MirrorControlError("设备输入执行超时，请重试。") from exc
         except OSError as exc:
+            _debug_adb(label, started_at, "oserror")
             raise MirrorControlError("无法执行 ADB 命令，请确认 ADB 已安装。") from exc
         returncode = getattr(completed, "returncode", None)
+        _debug_adb(label, started_at, "ok" if returncode == 0 else str(returncode))
         if returncode != 0:
             raise MirrorControlError("设备输入执行失败，请重新连接后重试。")
         return completed

@@ -12,6 +12,7 @@ import type {
   KeyboardEvent as ReactKeyboardEvent,
   RefObject,
 } from "react";
+import { isCompositionKeyEvent } from "./composition";
 import { mergePastedText } from "./paste";
 
 export interface TextTransferPanelProps {
@@ -87,6 +88,12 @@ export function TextTransferPanel({
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     const input = event.currentTarget;
+    /* 输入法组合期间按键属于候选词选择：直接放行，不 preventDefault、不发送，
+       也不劫持方向键，否则会打断中文/日文输入法的组合。 */
+    if (isCompositionKeyEvent(event.nativeEvent.isComposing, event.nativeEvent.keyCode)) {
+      downArmedRef.current = false;
+      return;
+    }
     /* 组合键/Shift 选择不参与焦点链，按普通按键处理并重置连按状态。 */
     if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) {
       downArmedRef.current = false;

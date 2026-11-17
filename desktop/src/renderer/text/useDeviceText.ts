@@ -58,6 +58,7 @@ const BUSY_MESSAGE = "文字请求正在进行，请稍候。";
 export function useDeviceText(
   activeDevice: DeviceInfo | null,
   pushToast: DeviceTextPushToast,
+  apiOrigin: string,
 ): DeviceTextController {
   const [value, setValueState] = useState("");
   const [busy, setBusy] = useState(false);
@@ -97,7 +98,7 @@ export function useDeviceText(
     requestPendingRef.current = true;
     setBusy(true);
     void window.desktop
-      .getText({ deviceKey: target.key })
+      .getText({ deviceKey: target.key, apiOrigin })
       .then((result) => {
         const targetKey = result.deviceKey || target.key;
         draftsRef.current[targetKey] = result.text;
@@ -118,7 +119,7 @@ export function useDeviceText(
         requestPendingRef.current = false;
         setBusy(false);
       });
-  }, [pushToast]);
+  }, [pushToast, apiOrigin]);
 
   const sendText = useCallback(() => {
     if (requestPendingRef.current) {
@@ -142,7 +143,7 @@ export function useDeviceText(
     requestPendingRef.current = true;
     setBusy(true);
     void window.desktop
-      .sendText({ deviceKey: target.key, message })
+      .sendText({ deviceKey: target.key, message, apiOrigin })
       .then(() => {
         pushToast("已发送 " + target.name + " 的文字", "success");
       })
@@ -153,7 +154,7 @@ export function useDeviceText(
         requestPendingRef.current = false;
         setBusy(false);
       });
-  }, [pushToast]);
+  }, [pushToast, apiOrigin]);
 
   const canUse = targetOf(activeDevice) !== null;
 

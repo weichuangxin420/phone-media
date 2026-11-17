@@ -1,9 +1,13 @@
 /**
  * 桌面端本地偏好设置。
  *
- * 这些选项只影响渲染层表现，不需要 IPC：保存在 Electron userData 下的
- * localStorage 中，主进程、preload、契约和 Python sidecar 都不参与。
+ * 媒体/网格/视频/实验入口只影响渲染层表现；后端域名会随「传输文字」请求
+ * 交给主进程。偏好保存在 Electron userData 下的 localStorage 中，主进程与
+ * Python sidecar 不直接读写；涉及网络的请求仍由主进程发起。
  */
+
+import type { IphoneChannel, MirrorQuality } from "../../shared/contract.ts";
+import { DEFAULT_TEXT_API_ORIGIN, resolveTextApiOrigin } from "../../shared/text-api.ts";
 
 /** 固定媒体刷新间隔（毫秒）；设备状态仍固定 2 秒检测。 */
 export const MEDIA_POLL_OPTIONS = [3000, 5000, 10000] as const;
@@ -25,6 +29,23 @@ export interface AppPreferences {
   muteVideoPreview: boolean;
   /** 是否显示实验功能入口（投屏、自动化脚本）。 */
   experimentalFeatures: boolean;
+  /**
+   * Windows 上 iPhone 的优先连接通道：默认 WPD，也可切回 AFC。
+   * 只影响 Windows；macOS/Linux 忽略该值。
+   */
+  iphoneChannel: IphoneChannel;
+  /**
+   * 投屏画质：默认按手机原生分辨率采集；1080p / 720p 降分辨率省带宽。
+   * 修改后对下一次启动或重新连接的投屏会话生效。
+   */
+  mirrorQuality: MirrorQuality;
+  /**
+   * 投屏滚动是否按触控板适配：把 wheel 增量累计成按比例、有上限的滚动步。
+   * 目前只对 macOS 上的 Android 投屏生效；关闭后沿用逐次滚动的旧行为。
+   */
+  trackpadScroll: boolean;
+  /** 「传输文字」和诊断日志使用的后端域名（只含 origin）。 */
+  textApiOrigin: string;
 }
 
 export const DEFAULT_PREFERENCES: Readonly<AppPreferences> = Object.freeze({
@@ -33,9 +54,24 @@ export const DEFAULT_PREFERENCES: Readonly<AppPreferences> = Object.freeze({
   gridDensity: "standard",
   muteVideoPreview: false,
   experimentalFeatures: false,
+  iphoneChannel: "wpd",
+  mirrorQuality: "native",
+  trackpadScroll: true,
+  textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
 });
 
 const STORAGE_KEY = "phone-media.preferences.v1";
+
+/**
+ * 旧默认域名。历史版本可能把它写进 localStorage，升级时按默认值迁移，
+ * 避免继续向旧后端发送文案和诊断日志；用户自定义的域名仍原样保留。
+ */
+const LEGACY_DEFAULT_TEXT_API_ORIGIN = "http://hanshousang-charles_goods_data.test.net";
+
+function resolveStoredTextApiOrigin(value: unknown): string {
+  const origin = resolveTextApiOrigin(value);
+  return origin === LEGACY_DEFAULT_TEXT_API_ORIGIN ? DEFAULT_TEXT_API_ORIGIN : origin;
+}
 
 function isMediaPollInterval(value: unknown): value is MediaPollIntervalMs {
   return value === 3000 || value === 5000 || value === 10000;
@@ -43,6 +79,14 @@ function isMediaPollInterval(value: unknown): value is MediaPollIntervalMs {
 
 function isGridDensity(value: unknown): value is GridDensity {
   return value === "standard" || value === "compact";
+}
+
+function isIphoneChannel(value: unknown): value is IphoneChannel {
+  return value === "wpd" || value === "afc";
+}
+
+function isMirrorQuality(value: unknown): value is MirrorQuality {
+  return value === "native" || value === "1080p" || value === "720p";
 }
 
 /**
@@ -78,6 +122,17 @@ export function normalizePreferences(value: unknown): AppPreferences {
       typeof source.experimentalFeatures === "boolean"
         ? source.experimentalFeatures
         : DEFAULT_PREFERENCES.experimentalFeatures,
+    iphoneChannel: isIphoneChannel(source.iphoneChannel)
+      ? source.iphoneChannel
+      : DEFAULT_PREFERENCES.iphoneChannel,
+    mirrorQuality: isMirrorQuality(source.mirrorQuality)
+      ? source.mirrorQuality
+      : DEFAULT_PREFERENCES.mirrorQuality,
+    trackpadScroll:
+      typeof source.trackpadScroll === "boolean"
+        ? source.trackpadScroll
+        : DEFAULT_PREFERENCES.trackpadScroll,
+    textApiOrigin: resolveStoredTextApiOrigin(source.textApiOrigin),
   };
 }
 

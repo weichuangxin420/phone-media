@@ -1,18 +1,19 @@
-"""USB 有线投屏：把当前 Android / iPhone 的屏幕转成本地 MJPEG 流。
+"""USB 有线投屏会话与 MJPEG 兼容通道。
 
 设计约束：
 - 只监听 127.0.0.1 的随机端口，每条流用随机 token 做路径校验；token 只交给
   主进程和投屏窗口，不写日志。
 - 画质档位：native（默认，不缩放、不限帧、q3 / 50Mbps）、1080p（1080 高 / 30fps /
   q4 / 20Mbps）、720p（720 高 / 30fps / q5 / 10Mbps）；只影响输出，不改变只读边界。
-- Android：adb exec-out screenrecord --output-format=h264 - 产生 H.264，再由 ffmpeg
+- Android 首选 android_video.py 的 MediaCodec/H.264 直连，浏览器 WebCodecs 解码；
+  此处保留组件缺失时的 screenrecord/MJPEG 兼容通道。该通道由 ffmpeg
   解码；native 保持**原生分辨率**（不 scale、不 -r），发送侧按 60Hz 重定时，把 adb
   成簇交付的帧平滑后只发最新帧；1080p/720p 按档位缩放并限帧。静态画面下 screenrecord
   可能迟迟不吐完整帧，此时用一次 screencap 截图兜底首帧。
 - iPhone：ffmpeg avfoundation 采集有线投屏设备（需在手机上信任本机），
   不缩小分辨率、不额外限帧后编码成 MJPEG；不实现无线 AirPlay 接收端。
 - 画面只在 127.0.0.1 上传输；Android 的触控/按键由 mirror_control.py 经 adb 注入，
-  iPhone 仍只读。不读取媒体、不上传任何画面。
+  iPhone 控制另由 iphone_control.py 负责。本模块不上传任何画面。
 - 不引入第三方 Python 依赖，HTTP/JPEG 分帧都用标准库完成。
 """
 from __future__ import annotations
@@ -31,7 +32,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Callable, Literal
+from typing import Callable, Literal, Sequence
 
 JPEG_SOI = b"\xff\xd8"
 JPEG_EOI = b"\xff\xd9"
@@ -174,6 +175,199 @@ def _quality_output_args(profile: MirrorQualityProfile) -> list[str]:
 def _log(message: str) -> None:
     sys.stderr.write("[mirror] " + message + "\n")
     sys.stderr.flush()
+
+
+# ---------- 性能日志窗口 ----------
+# 投屏性能日志常开、按窗口聚合：默认每 5 秒收口一次，start/stop/画质切换/
+# 旋转重启也收口。只保留最近 300 个耗时样本计算分位数，不累积无界列表；
+# 字段里不写设备 ID、设备名或媒体文件名。逐帧明细只在前 30 帧输出。
+MIRROR_STATS_WINDOW_SECONDS = 5.0
+MIRROR_STATS_MAX_SAMPLES = 300
+MIRROR_FRAME_DETAIL_LIMIT = 30
+# 源端超过该时长没有新画面就标记 stalled=1。屏幕长时间静止时 screenrecord
+# 本身就可能不吐完整帧，所以它只是诊断信号，不代表投屏故障。
+MIRROR_STALL_SECONDS = 2.0
+# stop 日志的固定原因词表；未知值一律回落，避免日志出现任意文本。
+MIRROR_STOP_REASONS: tuple[str, ...] = (
+    "user",
+    "device",
+    "error",
+    "rotate",
+    "quality-change",
+)
+
+
+def debug_logging_enabled() -> bool:
+    """沿用 sidecar 的调试开关；默认 info 级只输出窗口汇总。"""
+    return os.environ.get("PHONE_MEDIA_SIDECAR_DEBUG") == "1"
+
+
+def percentile_nearest_rank(values: Sequence[float], ratio: float) -> float:
+    """最近秩分位数（ratio 取 0–1）；空样本返回 0。"""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = int(round((len(ordered) - 1) * float(ratio)))
+    return float(ordered[max(0, min(len(ordered) - 1, index))])
+
+
+def _format_ms(value: float) -> str:
+    return "%.1f" % float(value)
+
+
+def _format_max(value: float) -> str:
+    number = float(value)
+    return str(int(number)) if number.is_integer() else _format_ms(number)
+
+
+def sanitize_log_text(
+    text: object, *, identifiers: Sequence[str] = (), limit: int = MAX_ERROR_CHARS
+) -> str:
+    """把错误文本压成单行、替换设备标识并截断；纯函数便于单测。"""
+    collapsed = " ".join(str(text or "").split())
+    for identifier in identifiers:
+        if identifier:
+            collapsed = collapsed.replace(str(identifier), "<device>")
+    if len(collapsed) > int(limit):
+        collapsed = collapsed[: max(0, int(limit))] + "…"
+    return collapsed
+
+
+def average_rate(frames: int, elapsed_ms: float) -> float:
+    """按总时长折算平均 fps；时长为 0 时返回 0，避免除零。"""
+    seconds = max(0.0, float(elapsed_ms)) / 1000.0
+    return max(0, int(frames)) / seconds if seconds > 0.0 else 0.0
+
+
+def average_kbps(byte_count: int, elapsed_ms: float) -> float:
+    """按总时长折算平均码率（kbps）；时长为 0 时返回 0。"""
+    seconds = max(0.0, float(elapsed_ms)) / 1000.0
+    return max(0, int(byte_count)) * 8.0 / seconds / 1000.0 if seconds > 0.0 else 0.0
+
+
+def normalize_stop_reason(reason: object, *, fallback: str = "user") -> str:
+    """把停止原因规范成固定词表之一；未知值回落，避免日志出现任意文本。"""
+    text = str(reason or "").strip().lower()
+    return text if text in MIRROR_STOP_REASONS else fallback
+
+
+def tag_stop_reason(session: object, reason: str) -> None:
+    """给会话打上仅用于日志的停止原因。
+
+    管理器的停止路径必须继续用无参 stop()（测试替身也按这个契约实现），
+    所以这里只写私有字段，不改变调用方式。
+    """
+    try:
+        setattr(session, "_stop_reason", normalize_stop_reason(reason))
+    except Exception:  # noqa: BLE001 - 日志标记失败不能影响会话管理
+        pass
+
+
+class WindowStats:
+    """固定窗口计数器 + 有界耗时样本，flush 时输出一行 key=value。
+
+    采集线程、发送节流线程和每个客户端线程都会写入；所有状态由自身锁保护。
+    flush 后窗口清空并重新计时，因此不会跨窗口累积，也不会无限增长。
+    """
+
+    def __init__(
+        self,
+        log: Callable[[str], None],
+        *,
+        window_seconds: float = MIRROR_STATS_WINDOW_SECONDS,
+        max_samples: int = MIRROR_STATS_MAX_SAMPLES,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._log = log
+        self._window_seconds = max(0.1, float(window_seconds))
+        self._max_samples = max(1, int(max_samples))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._counters: dict[str, int] = {}
+        self._maxima: dict[str, float] = {}
+        self._samples: dict[str, deque[float]] = {}
+        self._started_at = clock()
+        self._seq = 0
+
+    def count(self, name: str, amount: int = 1) -> None:
+        with self._lock:
+            self._counters[name] = self._counters.get(name, 0) + int(amount)
+
+    def observe(self, name: str, value_ms: float) -> None:
+        value = float(value_ms)
+        if value < 0.0 or value != value:
+            return
+        with self._lock:
+            series = self._samples.get(name)
+            if series is None:
+                series = deque(maxlen=self._max_samples)
+                self._samples[name] = series
+            series.append(value)
+
+    def maximum(self, name: str, value: float) -> None:
+        number = float(value)
+        with self._lock:
+            current = self._maxima.get(name)
+            if current is None or number > current:
+                self._maxima[name] = number
+
+    def maybe_flush(
+        self,
+        *,
+        derive: Callable[[dict[str, int], float], list[tuple[str, object]]] | None = None,
+        counter_order: tuple[str, ...] = (),
+    ) -> bool:
+        with self._lock:
+            due = self._clock() - self._started_at >= self._window_seconds
+        if not due:
+            return False
+        return self.flush(derive=derive, counter_order=counter_order)
+
+    def flush(
+        self,
+        *,
+        reason: str = "",
+        derive: Callable[[dict[str, int], float], list[tuple[str, object]]] | None = None,
+        counter_order: tuple[str, ...] = (),
+    ) -> bool:
+        """收口当前窗口；没有样本时返回 False（不输出空行）。"""
+        with self._lock:
+            now = self._clock()
+            elapsed_ms = max(0.0, (now - self._started_at) * 1000.0)
+            counters = dict(self._counters)
+            maxima = dict(self._maxima)
+            samples = {name: list(series) for name, series in self._samples.items()}
+            self._counters.clear()
+            self._maxima.clear()
+            self._samples.clear()
+            self._started_at = now
+            if not counters and not maxima and not samples:
+                return False
+            self._seq += 1
+            seq = self._seq
+        fields: list[tuple[str, object]] = [
+            ("seq", seq),
+            ("windowMs", int(round(elapsed_ms))),
+        ]
+        if reason and reason != "window":
+            fields.append(("reason", reason))
+        if derive is not None:
+            try:
+                fields.extend(derive(dict(counters), elapsed_ms))
+            except Exception:  # noqa: BLE001 - 派生字段失败不能影响投屏
+                pass
+        ordered = [name for name in counter_order if name in counters]
+        ordered.extend(name for name in sorted(counters) if name not in ordered)
+        for name in ordered:
+            fields.append((name, counters[name]))
+        for name in sorted(maxima):
+            fields.append((name + "Max", _format_max(maxima[name])))
+        for name in sorted(samples):
+            values = samples[name]
+            fields.append((name + "P50", _format_ms(percentile_nearest_rank(values, 0.5))))
+            fields.append((name + "P95", _format_ms(percentile_nearest_rank(values, 0.95))))
+        self._log("stats " + " ".join(str(key) + "=" + str(value) for key, value in fields))
+        return True
 
 
 def _which(name: str) -> str | None:
@@ -384,7 +578,7 @@ def select_iphone_capture_device(
 
 
 def iphone_mirror_supported() -> bool:
-    """iPhone 投屏依赖 macOS AVFoundation；Windows/Linux 宿主暂不支持。"""
+    """旧 AVFoundation/MJPEG 通道门禁；Windows 使用独立 QuickTime 会话。"""
     return sys.platform == "darwin"
 
 
@@ -675,10 +869,15 @@ class MirrorSession:
         self._latest: bytes | None = None
         self._frames = 0
         self._sent_frames = 0
+        # 发送给客户端的字节数，用于 stop 时给出平均码率；只做日志统计。
+        self._sent_bytes = 0
         self._last_publish_at = 0.0
         self._width: int | None = None
         self._height: int | None = None
         self._error: str | None = None
+        # 仅用于 stop 日志的停止原因（user/device/error/rotate/quality-change）；
+        # 管理器和重启流程只写这个字段，不改变 stop() 的调用方式。
+        self._stop_reason = ""
         self._server: _MirrorHTTPServer | None = None
         self._port: int | None = None
         self._procs: list[subprocess.Popen[bytes]] = []
@@ -690,6 +889,18 @@ class MirrorSession:
         # 当成新采集失败。
         self._capture_lock = threading.Lock()
         self._capture_generation = 0
+        # 性能统计：start 时重置窗口；stop/重启/每 5 秒收口。
+        self._started_at = 0.0
+        self._stats = WindowStats(self._log)
+
+    _STATS_COUNTER_ORDER = (
+        "captured",
+        "encoded",
+        "sent",
+        "dropped",
+        "rejected",
+        "bytes",
+    )
 
     # ---------- 状态 ----------
 
@@ -707,12 +918,7 @@ class MirrorSession:
         return self._profile
 
     def _sanitize(self, message: str) -> str:
-        text = " ".join(str(message or "").split())
-        if self.identifier:
-            text = text.replace(self.identifier, "<device>")
-        if len(text) > MAX_ERROR_CHARS:
-            text = text[:MAX_ERROR_CHARS] + "…"
-        return text
+        return sanitize_log_text(message, identifiers=(self.identifier,))
 
     def status(self) -> dict:
         return {
@@ -727,6 +933,7 @@ class MirrorSession:
             "sentFrames": self._sent_frames,
             "error": self._error,
             "quality": self.quality,
+            "transport": "mjpeg",
         }
 
     # ---------- 启停 ----------
@@ -833,16 +1040,143 @@ class MirrorSession:
         reader.start()
         self._threads.append(reader)
 
+    def _target_fields(self) -> str:
+        """start 日志里的目标参数：native 没有目标高度/帧率时只记码率。"""
+        fields: list[str] = []
+        if self._profile.height is not None:
+            fields.append("targetHeight=%d" % self._profile.height)
+        if self._profile.fps is not None:
+            fields.append("targetFps=%d" % self._profile.fps)
+        fields.append("targetKbps=%d" % max(0, int(self._profile.bitrate) // 1000))
+        return "".join(" " + field for field in fields)
+
+    def _phase(self, name: str, started_at: float, **fields: object) -> None:
+        """输出一条阶段耗时；每个启动阶段只记一行。"""
+        parts = [
+            "phase",
+            "name=" + name,
+            "ms=" + _format_ms((time.perf_counter() - started_at) * 1000.0),
+        ]
+        parts.extend("%s=%s" % (key, value) for key, value in fields.items())
+        self._log(" ".join(parts))
+
+    def _tag_stop_reason(self, reason: str) -> None:
+        """记录停止原因；只影响 stop 日志，不改变停止流程。"""
+        self._stop_reason = normalize_stop_reason(reason)
+
+    def _log_failure(self, phase: str, exc: BaseException) -> None:
+        """失败只记阶段、异常类名与脱敏消息，避免命令/路径/设备信息。"""
+        self._log(
+            "failed phase=%s class=%s msg=%s"
+            % (phase, type(exc).__name__, self._sanitize(str(exc)))
+        )
+
     def start(self) -> dict:
+        started_at = time.perf_counter()
+        self._started_at = started_at
+        self._stop_reason = ""
+        self._log(
+            "session start kind=%s quality=%s transport=mjpeg%s"
+            % (self.device_kind, self.quality, self._target_fields())
+        )
         # 平台门禁放在最前面：Windows 上根本不应该去查 avfoundation 设备或
         # 启动 ffmpeg，否则用户会看到一个与平台无关的“找不到设备”错误。
         if self.device_kind == "iphone" and not iphone_mirror_supported():
-            raise MirrorError(
+            error = MirrorError(
                 "Windows 版暂不支持 iPhone 投屏（iPhone 采集依赖 macOS AVFoundation），"
                 "请改用 Android 设备。"
             )
-        adb, producer_cmd, encoder_cmd = self._capture_commands()
+            self._log_failure("platform", error)
+            raise error
+        phase_started = time.perf_counter()
+        try:
+            adb, producer_cmd, encoder_cmd = self._capture_commands()
+        except MirrorError as exc:
+            self._log_failure("prepare", exc)
+            raise
+        self._phase("prepare", phase_started)
 
+        phase_started = time.perf_counter()
+        try:
+            self._start_http_server()
+            self._start_pacer()
+        except MirrorError as exc:
+            self._log_failure("bind", exc)
+            raise
+        self._phase("bind", phase_started)
+
+        self._started = True
+        with self._capture_lock:
+            self._capture_generation += 1
+        phase_started = time.perf_counter()
+        try:
+            self._launch_capture(producer_cmd, encoder_cmd)
+        except MirrorError as exc:
+            self._log_failure("spawn", exc)
+            self._tag_stop_reason("error")
+            self.stop()
+            raise
+        self._phase("spawn", phase_started)
+
+        first_frame_timeout = (
+            IPHONE_FIRST_FRAME_TIMEOUT_SECONDS
+            if self.device_kind == "iphone"
+            else FIRST_FRAME_TIMEOUT_SECONDS
+        )
+        deadline = time.monotonic() + first_frame_timeout
+        bootstrap_published = False
+        if self.device_kind == "android" and not self._first_frame.wait(
+            BOOTSTRAP_FRAME_WAIT_SECONDS
+        ):
+            phase_started = time.perf_counter()
+            bootstrap = self._capture_bootstrap_frame(adb)
+            if bootstrap is not None and not self._first_frame.is_set():
+                frames_before = self._frames
+                self._publish(bootstrap)
+                bootstrap_published = self._frames > frames_before
+                if bootstrap_published:
+                    self._log("bootstrap frame size=%d" % len(bootstrap))
+            self._phase("bootstrap", phase_started, ok=int(bootstrap_published))
+        remaining = max(0.0, deadline - time.monotonic())
+        if not self._first_frame.wait(remaining):
+            error = self._error or self._stderr_message() or "投屏画面启动超时，请重新连接。"
+            self._log_failure("firstFrame", MirrorError(error))
+            self._tag_stop_reason("error")
+            self.stop()
+            raise MirrorError(error)
+        if self._error is not None:
+            error = self._error
+            self._log_failure("firstFrame", MirrorError(error))
+            self._tag_stop_reason("error")
+            self.stop()
+            raise MirrorError(error)
+        first_frame_ms = (time.perf_counter() - started_at) * 1000.0
+        self._log(
+            "phase name=firstFrame ms=%s source=%s"
+            % (
+                _format_ms(first_frame_ms),
+                "bootstrap" if bootstrap_published else "encoder",
+            )
+        )
+        self._log(
+            "started kind=%s quality=%s transport=mjpeg size=%sx%s frames=%d totalMs=%s"
+            % (
+                self.device_kind,
+                self.quality,
+                self._width,
+                self._height,
+                self._frames,
+                _format_ms((time.perf_counter() - started_at) * 1000.0),
+            )
+        )
+        return self._session_payload(f"http://127.0.0.1:{self._port}/stream/{self.token}")
+
+    def _start_http_server(self) -> None:
+        """Both video transports share the same authenticated loopback server."""
+        # H.264 子类不经过 start()，也在这里记录统一会话起点，stop() 才能给出
+        # totalMs；镜像通道的 start() 会更早写入自己的起点。
+        if not self._started_at:
+            self._started_at = time.perf_counter()
         try:
             self._server = _MirrorHTTPServer(("127.0.0.1", 0), _MirrorRequestHandler)
         except OSError as exc:
@@ -856,49 +1190,10 @@ class MirrorSession:
         )
         server_thread.start()
         self._threads.append(server_thread)
-        self._start_pacer()
-
-        self._started = True
-        with self._capture_lock:
-            self._capture_generation += 1
-        try:
-            self._launch_capture(producer_cmd, encoder_cmd)
-        except MirrorError:
-            self.stop()
-            raise
-
-        first_frame_timeout = (
-            IPHONE_FIRST_FRAME_TIMEOUT_SECONDS
-            if self.device_kind == "iphone"
-            else FIRST_FRAME_TIMEOUT_SECONDS
-        )
-        deadline = time.monotonic() + first_frame_timeout
-        if self.device_kind == "android" and not self._first_frame.wait(
-            BOOTSTRAP_FRAME_WAIT_SECONDS
-        ):
-            bootstrap = self._capture_bootstrap_frame(adb)
-            # 截图期间可能已经等来真实帧；那时不要再补一张稍旧的首帧。
-            if bootstrap is not None and not self._first_frame.is_set():
-                self._publish(bootstrap)
-                self._log("bootstrap frame size=%d" % len(bootstrap))
-        remaining = max(0.0, deadline - time.monotonic())
-        if not self._first_frame.wait(remaining):
-            error = self._error or self._stderr_message() or "投屏画面启动超时，请重新连接。"
-            self.stop()
-            raise MirrorError(error)
-        if self._error is not None:
-            error = self._error
-            self.stop()
-            raise MirrorError(error)
-        self._log(
-            "started kind=%s quality=%s size=%sx%s frames=%d"
-            % (self.device_kind, self.quality, self._width, self._height, self._frames)
-        )
-        return self._session_payload(f"http://127.0.0.1:{self._port}/stream/{self.token}")
 
     def _session_payload(self, url: str) -> dict:
         """start() 返回给主进程的会话信息；保留在方法里便于单测字段。"""
-        # native Android 由 Python 节流器按 60Hz 发送（源帧率高于 60 时丢多余帧，
+        # MJPEG 兼容通道由 Python 节流器按 60Hz 发送（源帧率高于 60 时丢多余帧，
         # 低于 60 时重复最新帧），所以这里返回实际发送上限；iPhone 采集固定 30 fps。
         if self._profile.fps is not None:
             fps = self._profile.fps
@@ -914,6 +1209,7 @@ class MirrorSession:
             "height": self._height,
             "fps": fps,
             "quality": self.quality,
+            "transport": "mjpeg",
         }
 
     def restart_capture(self) -> bool:
@@ -923,6 +1219,7 @@ class MirrorSession:
         按旧尺寸输出，必须重启采集才能拿到新方向。HTTP server 与 token 不变，
         已连接客户端不用重连，新帧到达时 naturalWidth/naturalHeight 会更新。
         """
+        started_at = time.perf_counter()
         with self._capture_lock:
             if not self._started or self._stop.is_set() or self._error is not None:
                 return False
@@ -934,7 +1231,7 @@ class MirrorSession:
         try:
             adb, producer_cmd, encoder_cmd = self._capture_commands()
         except MirrorError as exc:
-            self._fail(str(exc))
+            self._fail(str(exc), phase="restart", error_class=type(exc).__name__)
             return False
         with self._capture_lock:
             if self._stop.is_set() or self._error is not None:
@@ -942,7 +1239,7 @@ class MirrorSession:
             try:
                 self._launch_capture(producer_cmd, encoder_cmd)
             except MirrorError as exc:
-                self._fail(str(exc))
+                self._fail(str(exc), phase="restart", error_class=type(exc).__name__)
                 return False
         # 静态画面下新采集可能迟迟没有完整帧，补一张当前方向的首帧，
         # 让窗口比例与画面在旋转后立刻更新。
@@ -965,15 +1262,29 @@ class MirrorSession:
                     self._log("bootstrap frame size=%d" % len(bootstrap))
         if self._error is not None:
             return False
+        self._stats.flush(
+            reason="rotate",
+            derive=self._stats_fields,
+            counter_order=self._STATS_COUNTER_ORDER,
+        )
         self._log(
-            "capture restarted size=%sx%s frames=%d"
-            % (self._width, self._height, self._frames)
+            "capture restarted reason=rotate size=%sx%s frames=%d restartMs=%s"
+            % (
+                self._width,
+                self._height,
+                self._frames,
+                _format_ms((time.perf_counter() - started_at) * 1000.0),
+            )
         )
         return True
 
-    def stop(self) -> None:
+    def stop(self, reason: str = "") -> None:
         if self._stop.is_set() and not self._started:
             return
+        # 优先级：显式参数 > 启动失败/采集失败/管理器标记 > 用户主动停止。
+        reason_text = normalize_stop_reason(
+            reason or self._stop_reason or ("error" if self._error else "user")
+        )
         self._stop.set()
         self._first_frame.set()
         with self._capture_lock:
@@ -1000,7 +1311,33 @@ class MirrorSession:
                 pass
         _terminate_processes(procs)
         self._started = False
-        self._log("stopped frames=%d" % self._frames)
+        # 收口日志带 reason，便于区分用户关闭、设备切换、旋转重启与错误；
+        # 窗口内没有样本时 flush 不输出空行。
+        self._stats.flush(
+            reason=reason_text,
+            derive=self._stats_fields,
+            counter_order=self._STATS_COUNTER_ORDER,
+        )
+        total_ms = (
+            (time.perf_counter() - self._started_at) * 1000.0
+            if self._started_at
+            else 0.0
+        )
+        with self._lock:
+            frames = self._frames
+        # H.264 通道没有逐客户端写 socket 的字节计数，用编码字节兜底；平均
+        # fps/码率只是会话级观测值，不参与任何控制流程。
+        sent_bytes = max(self._sent_bytes, int(getattr(self, "_encoded_bytes", 0) or 0))
+        self._log(
+            "stopped reason=%s frames=%d totalMs=%s avgFps=%s avgKbps=%s"
+            % (
+                reason_text,
+                frames,
+                _format_ms(total_ms),
+                _format_ms(average_rate(frames, total_ms)),
+                _format_ms(average_kbps(sent_bytes, total_ms)),
+            )
+        )
 
     # ---------- 采集 ----------
 
@@ -1069,7 +1406,7 @@ class MirrorSession:
     def _read_frames(self, process: subprocess.Popen[bytes], generation: int) -> None:
         stream = process.stdout
         if stream is None:
-            self._fail("投屏采集进程没有输出。")
+            self._fail("投屏采集进程没有输出。", phase="stream", error_class="no-output")
             return
         buffer = b""
         try:
@@ -1089,19 +1426,78 @@ class MirrorSession:
         finally:
             # 旋转重启会先递增 generation 再结束旧进程，旧线程的 EOF 不是故障。
             if generation == self._capture_generation and not self._stop.is_set():
-                self._fail(self._stderr_message() or "投屏采集已停止，请重新连接。")
+                self._fail(
+                    self._stderr_message() or "投屏采集已停止，请重新连接。",
+                    phase="capture",
+                    error_class="eof",
+                )
 
     def _publish(self, frame: bytes) -> None:
-        if self._stop.is_set() or len(frame) < 128 or len(frame) > MAX_JPEG_BYTES:
+        if self._stop.is_set():
+            return
+        started_at = time.perf_counter()
+        self._stats.count("captured")
+        if len(frame) < 128 or len(frame) > MAX_JPEG_BYTES:
+            self._stats.count("rejected")
             return
         dimensions = jpeg_dimensions(frame)
+        now = time.monotonic()
         with self._lock:
+            previous_publish_at = self._last_publish_at
             self._latest = frame
             self._frames += 1
+            frame_seq = self._frames
             if dimensions is not None:
                 self._width, self._height = dimensions
-            self._last_publish_at = time.monotonic()
+            self._last_publish_at = now
         self._first_frame.set()
+        self._stats.count("encoded")
+        publish_ms = (time.perf_counter() - started_at) * 1000.0
+        self._stats.observe("capMs", publish_ms)
+        # 帧间隔只保留有界样本（首帧或重启后的第一帧没有前值，跳过）；
+        # 异常长空档不作为分位样本，避免一次卡顿污染整窗 p50/p95。
+        if previous_publish_at > 0.0:
+            interval_ms = (now - previous_publish_at) * 1000.0
+            if 0.0 < interval_ms <= 60_000.0:
+                self._stats.observe("intervalMs", interval_ms)
+                self._stats.maximum("intervalMs", interval_ms)
+        # 逐帧明细只在前 30 帧或显式 debug 时输出，稳态只留 5 秒窗口汇总。
+        if frame_seq <= MIRROR_FRAME_DETAIL_LIMIT or debug_logging_enabled():
+            size = "%dx%d" % dimensions if dimensions is not None else "unknown"
+            self._log(
+                "frame seq=%d bytes=%d size=%s publishMs=%.2f"
+                % (frame_seq, len(frame), size, publish_ms)
+            )
+
+    def _stats_fields(
+        self, counters: dict[str, int], elapsed_ms: float
+    ) -> list[tuple[str, object]]:
+        """窗口派生字段：保持固定顺序，便于日志检索与对比。"""
+        seconds = max(0.001, elapsed_ms / 1000.0)
+        last_publish_at = self._last_publish_at
+        idle_ms = (
+            max(0.0, (time.monotonic() - last_publish_at) * 1000.0)
+            if last_publish_at
+            else 0.0
+        )
+        # 停止流程中的最后一次收口不算停滞；stalled 只是窗口快照，用于区分
+        # “客户端没收到帧”与“采集端停了”。
+        stalled = int(
+            idle_ms >= MIRROR_STALL_SECONDS * 1000.0 and not self._stop.is_set()
+        )
+        return [
+            ("transport", "mjpeg"),
+            ("size", "%sx%s" % (self._width, self._height)),
+            ("clients", len(self._clients)),
+            ("avgFps", "%.1f" % (counters.get("sent", 0) / seconds)),
+            ("srcFps", "%.1f" % (counters.get("captured", 0) / seconds)),
+            (
+                "bitrateKbps",
+                str(int(round(counters.get("bytes", 0) * 8 / max(1.0, elapsed_ms)))),
+            ),
+            ("lastFrameMs", int(round(idle_ms))),
+            ("stalled", stalled),
+        ]
 
     def _target_fps(self) -> int:
         """客户端发送节奏：native Android 60Hz，其余按档位或 iPhone 30Hz。"""
@@ -1149,28 +1545,46 @@ class MirrorSession:
                     self._sent_frames += 1
             if clients and frame is not None:
                 last_seq = seq
+                delivered = False
                 for client in clients:
                     while True:
                         try:
                             client.put_nowait(frame)
+                            delivered = True
+                            self._stats.maximum("queue", client.qsize())
                             break
                         except queue.Full:
                             # 客户端写不动时只保留最新帧，避免旧帧排队放大延迟。
+                            self._stats.count("dropped")
                             try:
                                 client.get_nowait()
                             except queue.Empty:
                                 break
+                # 仅当至少一个客户端真的入队成功才计 sent；全部队列满只计 dropped。
+                if delivered:
+                    self._stats.count("sent")
+            self._stats.maybe_flush(
+                derive=self._stats_fields,
+                counter_order=self._STATS_COUNTER_ORDER,
+            )
             next_tick += interval
             if next_tick < now:
                 # 线程被长时间抢占时不要补发一串旧 tick，直接从现在重新对齐。
                 next_tick = now + interval
 
-    def _fail(self, message: str) -> None:
+    def _fail(
+        self, message: str, *, phase: str = "capture", error_class: str = "process"
+    ) -> None:
         if self._stop.is_set():
             return
         self._error = self._sanitize(message)
         self._first_frame.set()
-        self._log("failed: " + self._error)
+        self._stop_reason = "error"
+        # 只记阶段与异常类名；msg 已脱敏（替换设备标识并截断）。
+        self._log(
+            "failed phase=%s class=%s msg=%s"
+            % (phase, error_class or "process", self._error)
+        )
         with self._lock:
             clients = list(self._clients)
             self._clients.clear()
@@ -1189,18 +1603,28 @@ class MirrorSession:
 
     def serve_client(self, handler: http.server.BaseHTTPRequestHandler) -> None:
         if not self._first_frame.wait(FIRST_FRAME_TIMEOUT_SECONDS):
+            # 首帧前超时：Chromium 会重连，记一行便于把重连归因到启动慢。
+            self._log("client rejected reason=not-ready")
             handler.send_error(503, "mirror is not ready")
             return
         if self._error is not None or self._latest is None:
+            self._log("client rejected reason=unavailable")
             handler.send_error(503, "mirror is not available")
             return
         client: queue.Queue[bytes | None] = queue.Queue(maxsize=CLIENT_QUEUE_SIZE)
         with self._lock:
             if len(self._clients) >= 4:
+                self._log("client rejected reason=busy clients=%d" % len(self._clients))
                 handler.send_error(503, "too many mirror clients")
                 return
             self._clients.add(client)
+            client_count = len(self._clients)
             latest = self._latest
+        # 每个客户端的进出都记一行：重连次数、存活时长和实际发出帧数能直接对上
+        # 渲染层的 "image 重新加载"，不需要再猜是服务端断流还是解码端重建。
+        started_at = time.perf_counter()
+        sent_frames = 0
+        self._log("client joined clients=%d" % client_count)
         try:
             handler.send_response(200)
             handler.send_header(
@@ -1217,6 +1641,7 @@ class MirrorSession:
             # 否则客户端会一直停在“等待第一帧”。
             self._write_frame(handler, latest)
             self._write_frame(handler, latest)
+            sent_frames += 2
             while not self._stop.is_set():
                 try:
                     frame = client.get(timeout=1.0)
@@ -1227,14 +1652,23 @@ class MirrorSession:
                 if frame is None:
                     break
                 self._write_frame(handler, frame)
+                sent_frames += 1
         except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
             return
         finally:
             with self._lock:
                 self._clients.discard(client)
+                client_count = len(self._clients)
+            self._log(
+                "client left clients=%d frames=%d totalMs=%.0f"
+                % (client_count, sent_frames, (time.perf_counter() - started_at) * 1000.0)
+            )
 
-    @staticmethod
-    def _write_frame(handler: http.server.BaseHTTPRequestHandler, frame: bytes) -> None:
+    def _write_frame(
+        self, handler: http.server.BaseHTTPRequestHandler, frame: bytes
+    ) -> None:
+        started_at = time.perf_counter()
+        written = False
         header = (
             "--"
             + BOUNDARY
@@ -1242,10 +1676,18 @@ class MirrorSession:
             + str(len(frame))
             + "\r\n\r\n"
         ).encode("ascii")
-        handler.wfile.write(header)
-        handler.wfile.write(frame)
-        handler.wfile.write(b"\r\n")
-        handler.wfile.flush()
+        try:
+            handler.wfile.write(header)
+            handler.wfile.write(frame)
+            handler.wfile.write(b"\r\n")
+            handler.wfile.flush()
+            written = True
+        finally:
+            self._stats.observe("writeMs", (time.perf_counter() - started_at) * 1000.0)
+            if written:
+                self._stats.count("bytes", len(frame))
+                with self._lock:
+                    self._sent_bytes += len(frame)
 
 
 class _MirrorHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -1271,10 +1713,35 @@ class _MirrorRequestHandler(http.server.BaseHTTPRequestHandler):
 class MirrorManager:
     """全局单会话管理：同一时间只允许一个投屏窗口。"""
 
-    def __init__(self, log: Callable[[str], None] = _log) -> None:
+    def __init__(self, log: Callable[[str], None] = _log,
+                 on_warning: Callable[[str, str], None] | None = None) -> None:
         self._lock = threading.RLock()
         self._session: MirrorSession | None = None
+        # session.start() 可能要等设备握手/采集进程拉起，持续数十秒。锁内只登记
+        # 会话，真正的启动放到锁外，否则 status()、stop() 以及共用控制池的
+        # devices.select 会一起排队（2026-11-16：iPhone 投屏卡 88 秒，期间点击
+        # 切换设备全部 30 秒超时）。_start_cancelled 记录启动期间的取消请求，
+        # 由启动线程自己在结束后收尾，避免两个线程同时操作半初始化的会话。
+        self._starting = False
+        self._start_cancelled = False
         self._log = log
+        self._on_warning = on_warning
+
+    def android_session(self, session_id: str, device_key: str):
+        """只返回请求所属的真实 H.264 会话；不从当前选中设备猜测控制目标。"""
+        with self._lock:
+            session = self._session
+            if session is None or not session.active:
+                raise MirrorError("投屏尚未启动。")
+            state = session.status()
+            if state.get("sessionId") != session_id or state.get("deviceKey") != device_key:
+                raise MirrorError("投屏会话已变化，请重新操作。")
+            if state.get("deviceKind") != "android" or state.get("transport") != "h264":
+                raise MirrorError("当前投屏通道不支持持续控制或剪贴板。")
+            return session
+
+    def create_input_controller(self, session_id: str, device_key: str):
+        return self.android_session(session_id, device_key).create_input_controller()
 
     def start(
         self,
@@ -1286,14 +1753,51 @@ class MirrorManager:
         adb_path: str | None = None,
         ffmpeg_path: str | None = None,
         quality: str | None = "native",
+        prefer_h264: bool = False,
+        prefer_ios_h264: bool = False,
     ) -> dict:
         # 非法档位在停掉现有会话之前就拒绝，避免一次错误请求中断正在看的流。
         resolved_quality = normalize_quality(quality)
+        if device_kind == "iphone" and sys.platform == "win32" and resolved_quality != "native":
+            from ios_quicktime_runtime import ERRORS
+
+            raise MirrorError(ERRORS[22])
         with self._lock:
+            if self._starting:
+                raise MirrorError("投屏正在启动，请稍候再试。")
             if self._session is not None:
-                self._session.stop()
+                previous = self._session
+                # 画质变化与设备/通道切换用不同 reason，方便日志区分；测试
+                # 替身没有 quality 属性时按设备切换处理。
+                previous_quality = getattr(previous, "quality", resolved_quality)
+                tag_stop_reason(
+                    previous,
+                    "device"
+                    if previous_quality == resolved_quality
+                    else "quality-change",
+                )
+                previous.stop()
                 self._session = None
-            session = MirrorSession(
+            session_type = MirrorSession
+            if device_kind == "android" and prefer_h264:
+                # Load lazily: android_video subclasses MirrorSession and reuses
+                # the same lifecycle and token-protected HTTP endpoint.
+                from android_video import AndroidVideoSession, scrcpy_server_path
+
+                if scrcpy_server_path() is not None:
+                    session_type = AndroidVideoSession
+            if device_kind == "iphone" and prefer_ios_h264 and sys.platform == "darwin":
+                from ios_video import IOSVideoSession
+
+                session_type = IOSVideoSession
+            if device_kind == "iphone" and sys.platform == "win32":
+                # Explicit start only. No USB probe, DLL load or driver changes
+                # happen during device discovery or normal media access.
+                from ios_quicktime import WindowsIOSVideoSession
+
+                session_type = WindowsIOSVideoSession
+            warning_options = {"on_warning": self._on_warning} if device_kind == "iphone" and sys.platform == "win32" else {}
+            session = session_type(
                 device_key=device_key,
                 device_kind=device_kind,
                 device_name=device_name,
@@ -1302,27 +1806,54 @@ class MirrorManager:
                 ffmpeg_path=ffmpeg_path,
                 quality=resolved_quality,
                 log=self._log,
+                **warning_options,
             )
             self._session = session
-            try:
-                result = session.start()
-            except Exception:
-                session.stop()
-                self._session = None
-                raise
-            # 真实 MirrorSession.start 已带 quality；这里兜底保证管理器的返回
-            # 契约稳定（旧会话实现或测试替身不返回时也不会少字段）。
-            if isinstance(result, dict) and "quality" not in result:
-                result = dict(result)
-                result["quality"] = resolved_quality
-            return result
+            self._starting = True
+            self._start_cancelled = False
+        # 锁外启动：见 __init__ 里的说明。status()/stop() 不再被启动阻塞。
+        try:
+            result = session.start()
+        except Exception:
+            with self._lock:
+                self._starting = False
+                self._start_cancelled = False
+                if self._session is session:
+                    self._session = None
+            tag_stop_reason(session, "error")
+            session.stop()
+            raise
+        with self._lock:
+            self._starting = False
+            cancelled = self._start_cancelled or self._session is not session
+            self._start_cancelled = False
+        if cancelled:
+            # 启动期间窗口已关闭或已切换设备：由启动线程自己收尾，避免另一个
+            # 线程与还在初始化的会话并发 stop（会漏掉刚拉起的采集进程）。
+            tag_stop_reason(session, "user")
+            session.stop()
+            raise MirrorError("投屏已取消。")
+        # 真实 MirrorSession.start 已带 quality；这里兜底保证管理器的返回
+        # 契约稳定（旧会话实现或测试替身不返回时也不会少字段）。
+        if isinstance(result, dict) and "quality" not in result:
+            result = dict(result)
+            result["quality"] = resolved_quality
+        return result
 
-    def stop(self) -> bool:
+    def stop(self, reason: str = "") -> bool:
         with self._lock:
             session = self._session
             self._session = None
+            if session is not None and self._starting:
+                # 启动尚未结束：只登记取消，立即返回。真正的 stop() 由启动线程
+                # 在 session.start() 返回后执行，避免并发操作半初始化的会话。
+                self._start_cancelled = True
+                return True
         if session is None:
             return False
+        if reason:
+            # 只接管日志原因；测试替身仍按无参 stop() 契约实现。
+            tag_stop_reason(session, reason)
         session.stop()
         return True
 

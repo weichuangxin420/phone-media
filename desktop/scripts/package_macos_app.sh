@@ -5,15 +5,20 @@
 # 用法:
 #   bash scripts/package_macos_app.sh                     # 只构建 desktop/build/Phone Media.app
 #   bash scripts/package_macos_app.sh --no-build          # 跳过 npm run build，直接用现有产物
+#   bash scripts/package_macos_app.sh --hdc-dir <目录>     # 指定 hdc + libusb_shared.dylib 所在目录
 #   bash scripts/package_macos_app.sh /Volumes/ExtSSD/Applications
 #
 # 产物布局（Contents/Resources）:
 #   app/                     # Electron 应用：dist、dist-electron、python/sidecar.py、runtime.json
 #   app.py 等 Provider 文件   # sidecar 的 REPO_ROOT（Resources）里直接 import
+#   hdc/hdc + libusb_shared.dylib + NOTICE.txt
+#                            # 内置鸿蒙 HDC，命中 app.py 的「应用目录/hdc/hdc」查找路径
 #   AppIcon.icns
 #
 # 说明：
 # - 复用本机已安装的 Python 3 + Pillow，不把 Python 运行时打进包内；
+# - 内置 OpenHarmony hdc（默认从 DevEco Studio 的 toolchains 目录复制，
+#   可用 --hdc-dir 或 PHONE_MEDIA_HDC_DIR 覆盖），不再要求用户安装 DevEco；
 # - runtime.json 记录打包时的 Python 解释器与 adb/idevice/ffmpeg 目录，
 #   否则从 Finder 启动时 PATH 很短、找不到这些命令；
 # - 未做 Developer ID 签名/公证，只适用于本机或开发机。
@@ -27,19 +32,51 @@ APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 ELECTRON_APP="$DESKTOP_DIR/node_modules/electron/dist/Electron.app"
 SKIP_BUILD=0
 TARGET_DIR=""
-
-for argument in "$@"; do
-  case "$argument" in
-    --no-build) SKIP_BUILD=1 ;;
-    -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}"; exit 0 ;;
-    *) TARGET_DIR="$argument" ;;
-  esac
-done
+HDC_DIR_ARG=""
+DIST_DIR="$DESKTOP_DIR/dist"
+DIST_ELECTRON_DIR="$DESKTOP_DIR/dist-electron"
 
 fail() {
   printf '构建失败：%s\n' "$1" >&2
   exit 1
 }
+
+# 带值的选项必须真的拿到值：`--hdc-dir --no-build` 不能把后者当成目录，
+# 否则最终只会报「目录里没有 hdc」这类误导性错误，还悄悄吞掉一个开关。
+need_value() {
+  [ "$#" -ge 2 ] || fail "$1 缺少参数"
+  case "$2" in
+    -*) fail "$1 缺少参数（下一个参数 $2 看起来是另一个选项，不是路径）" ;;
+  esac
+}
+
+# 打印脚本头部注释块（shebang 之后连续的 # 行），不写死行号：
+# 改注释行数不会截断帮助，也不会把 set -euo pipefail 当成帮助内容。
+print_usage() {
+  awk 'NR == 1 { next } /^#/ { print; next } /^[[:space:]]*$/ { next } { exit }' "${BASH_SOURCE[0]}"
+}
+
+# 应用包里出现 .pyc/__pycache__ 说明打包机上运行过源码；清掉并断言为 0。
+assert_no_pyc() {
+  local hit
+  hit="$(find "$1" \( -name '*.pyc' -o -name '*.pyo' -o -name '__pycache__' \) -print -quit 2>/dev/null || true)"
+  [ -z "$hit" ] || fail "应用包内仍残留 Python 缓存：$hit"
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --no-build) SKIP_BUILD=1 ;;
+    --hdc-dir)
+      need_value "$@"
+      HDC_DIR_ARG="$2"
+      shift
+      ;;
+    -h|--help) print_usage; exit 0 ;;
+    -*) fail "未知参数：$1（使用 --help 查看用法）" ;;
+    *) TARGET_DIR="$1" ;;
+  esac
+  shift
+done
 
 command -v npm >/dev/null 2>&1 || fail "未找到 npm"
 command -v node >/dev/null 2>&1 || fail "未找到 node"
@@ -56,8 +93,18 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   npm run build
 fi
 
-[ -f "$DESKTOP_DIR/dist/index.html" ] || fail "缺少 dist/index.html"
-[ -f "$DESKTOP_DIR/dist-electron/electron/main.js" ] || fail "缺少 dist-electron/electron/main.js"
+[ -f "$DIST_DIR/index.html" ] || fail "缺少 dist/index.html"
+[ -f "$DIST_ELECTRON_DIR/electron/main.js" ] || fail "缺少 dist-electron/electron/main.js"
+
+# 与 package_windows_app.sh 相同的门禁：--no-build 复用现有产物时，dist 不能比
+# 源码旧，否则会把旧渲染层/主进程静默打进包（2026-11-04 的 Windows 旧包事故）。
+if [ "$SKIP_BUILD" -eq 1 ]; then
+  STALE_RENDERER="$(find "$DESKTOP_DIR/src" -type f -newer "$DIST_DIR/index.html" -print -quit 2>/dev/null || true)"
+  STALE_MAIN="$(find "$DESKTOP_DIR/src/electron" "$DESKTOP_DIR/src/shared" -type f -newer "$DIST_ELECTRON_DIR/electron/main.js" -print -quit 2>/dev/null || true)"
+  if [ -n "$STALE_RENDERER" ] || [ -n "$STALE_MAIN" ]; then
+    fail "--no-build 检测到源码比现有 dist 新（${STALE_RENDERER:-$STALE_MAIN}）。请先执行 npm run build，或去掉 --no-build 重新构建后再打包。"
+  fi
+fi
 
 VERSION="$(node -p "require('./package.json').version")"
 echo "==> 组装 ${APP_NAME}.app（版本 ${VERSION}）"
@@ -67,6 +114,7 @@ mkdir -p "$BUILD_DIR"
 echo "==> 编译 iPhone USB 投屏采集 helper"
 bash "$DESKTOP_DIR/scripts/build_ios_capture.sh" "$BUILD_DIR/native"
 bash "$DESKTOP_DIR/scripts/build_ios_hid.sh" "$BUILD_DIR/native"
+bash "$DESKTOP_DIR/scripts/build_macos_trackpad.sh" "$BUILD_DIR/native"
 
 ditto "$ELECTRON_APP" "$APP_BUNDLE"
 
@@ -81,8 +129,36 @@ ditto "$DESKTOP_DIR/dist" "$APP_DIR/dist"
 ditto "$DESKTOP_DIR/dist-electron" "$APP_DIR/dist-electron"
 ditto "$DESKTOP_DIR/python" "$APP_DIR/python"
 ditto "$BUILD_DIR/native" "$APP_DIR/native"
-find "$APP_DIR/python" -name '__pycache__' -type d -prune -exec rm -rf {} +
-find "$APP_DIR/python" -name '*.pyc' -delete
+ditto "$DESKTOP_DIR/coredevice_helper" "$APP_DIR/coredevice_helper"
+mkdir -p "$APP_DIR/coredevice_helper/source-tools"
+cp "$DESKTOP_DIR/scripts/prepare_coredevice_runtime.py" "$APP_DIR/coredevice_helper/source-tools/prepare_coredevice_runtime.py"
+COREDEVICE_BUNDLE="${PMD_COREDEVICE_BUNDLE:-$DESKTOP_DIR/artifacts/coredevice-runtime}"
+if [ -f "$COREDEVICE_BUNDLE/manifest.json" ]; then
+  echo "==> 内置独立 iPhone USB 控制运行时与对应源码"
+  "$PYTHON_BIN" - "$COREDEVICE_BUNDLE/manifest.json" <<'PY'
+import json, platform, sys
+from pathlib import Path
+m = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if (m.get("pymobiledevice3") != "11.52.1" or m.get("python") != f"{sys.version_info.major}.{sys.version_info.minor}"
+        or m.get("platform") != sys.platform or m.get("arch") != platform.machine()):
+    raise SystemExit("CoreDevice 运行时版本/架构与打包 Python 不匹配，请重新准备。")
+for item in m.get("correspondingSources", []):
+    import hashlib
+    source = Path(sys.argv[1]).parent / "sources" / item["file"]
+    if not source.is_file() or source.stat().st_size != item["size"] or hashlib.file_digest(source.open("rb"), "sha256").hexdigest() != item["sha256"]:
+        raise SystemExit("CoreDevice 对应源码缺失或哈希不一致。")
+if len(m.get("correspondingSources", [])) < 9:
+    raise SystemExit("CoreDevice 对应源码清单不完整。")
+PY
+  ditto "$COREDEVICE_BUNDLE" "$APP_DIR/native/coredevice-runtime"
+else
+  echo "    未准备 CoreDevice 可选运行时：仍可投屏及使用蓝牙后备控制。详见 docs/ios-coredevice-control.md。"
+fi
+"$PYTHON_BIN" "$DESKTOP_DIR/scripts/prepare_android_video.py" "$APP_DIR/native"
+# 清掉源码树里可能带进来的 Python 缓存；打包结束前还会对整包再断言一次 0。
+find "$APP_BUNDLE" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+find "$APP_BUNDLE" \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
+assert_no_pyc "$APP_BUNDLE"
 
 cat > "$APP_DIR/package.json" <<EOF
 {
@@ -99,6 +175,41 @@ for provider_file in app.py afc_backend.py automation_backend.py memory_diagnost
   [ -f "$REPO_ROOT/$provider_file" ] || fail "缺少 Provider 文件：$provider_file"
   cp "$REPO_ROOT/$provider_file" "$APP_RES/$provider_file"
 done
+
+echo "==> 内置鸿蒙 HDC"
+HDC_SOURCE_DIR="${HDC_DIR_ARG:-${PHONE_MEDIA_HDC_DIR:-}}"
+if [ -z "$HDC_SOURCE_DIR" ]; then
+  for candidate in \
+    "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains" \
+    "/Volumes/ExtSSD/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains"; do
+    if [ -x "$candidate/hdc" ]; then
+      HDC_SOURCE_DIR="$candidate"
+      break
+    fi
+  done
+fi
+[ -n "$HDC_SOURCE_DIR" ] || fail "未找到 hdc。请用 --hdc-dir 或 PHONE_MEDIA_HDC_DIR 指定 DevEco Studio / HarmonyOS SDK 的 toolchains 目录（其中应包含 hdc 与 libusb_shared.dylib）。"
+[ -x "$HDC_SOURCE_DIR/hdc" ] || fail "目录里没有可执行的 hdc：$HDC_SOURCE_DIR"
+mkdir -p "$APP_RES/hdc"
+cp "$HDC_SOURCE_DIR/hdc" "$APP_RES/hdc/hdc"
+chmod 755 "$APP_RES/hdc/hdc"
+if otool -L "$HDC_SOURCE_DIR/hdc" 2>/dev/null | grep -q 'libusb_shared\.dylib'; then
+  [ -f "$HDC_SOURCE_DIR/libusb_shared.dylib" ] || fail "hdc 依赖 libusb_shared.dylib，但目录里没有：$HDC_SOURCE_DIR"
+  cp "$HDC_SOURCE_DIR/libusb_shared.dylib" "$APP_RES/hdc/libusb_shared.dylib"
+  chmod 755 "$APP_RES/hdc/libusb_shared.dylib"
+fi
+if [ -f "$HDC_SOURCE_DIR/NOTICE.txt" ]; then
+  cp "$HDC_SOURCE_DIR/NOTICE.txt" "$APP_RES/hdc/NOTICE.txt"
+  # cp 会保留源文件权限，SDK 里的 NOTICE.txt 常带可执行位，进包后统一成 644。
+  chmod 644 "$APP_RES/hdc/NOTICE.txt"
+fi
+HDC_ARCHS="$(lipo -archs "$APP_RES/hdc/hdc" 2>/dev/null || true)"
+HOST_ARCH="$(uname -m)"
+case " $HDC_ARCHS " in
+  *" $HOST_ARCH "*) ;;
+  *) echo "    警告：hdc 架构（${HDC_ARCHS:-未知}）与本机 $HOST_ARCH 不一致，可能无法运行" ;;
+esac
+echo "    已内置 hdc：$APP_RES/hdc/hdc"
 
 echo "==> 写入 runtime.json（Python 与工具目录）"
 "$PYTHON_BIN" - "$APP_DIR" <<'PY'
@@ -173,6 +284,10 @@ if command -v codesign >/dev/null 2>&1; then
 else
   echo "    警告：未找到 codesign，跳过签名"
 fi
+
+# 打包后（签名完成）再断言一次：交付物里不能有任何 .pyc/__pycache__。
+assert_no_pyc "$APP_BUNDLE"
+echo "    已确认应用包内无 Python 缓存（.pyc 0 个）"
 
 BUNDLE_SIZE="$(du -sh "$APP_BUNDLE" | awk '{print $1}')"
 echo "==> 完成：${APP_BUNDLE}（${BUNDLE_SIZE}）"

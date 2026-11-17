@@ -24,6 +24,7 @@ import traceback
 import tkinter as tk
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -58,7 +59,12 @@ from automation_backend import (
     validate_script_path,
 )
 from memory_diagnostics import MemoryDiagnostics
-from wpd_backend import WpdError, WpdHelper, system_channel_status
+from wpd_backend import (
+    WpdAccessDeniedError,
+    WpdError,
+    WpdHelper,
+    system_channel_status,
+)
 
 
 APP_NAME = "Phone Media"
@@ -91,7 +97,7 @@ DEVICE_DISCONNECT_GRACE_SECONDS = 15.0
 RECENT_IMAGE_CACHE_COUNT = 5
 THUMBNAIL_RENDER_BATCH_SIZE = 6
 DEVICE_MESSAGE_API_BASE_URL = (
-    "http://hanshousang-charles_goods_data.test.net/msg"
+    "http://hanshousang-hss.test.net/msg"
 )
 DEVICE_MESSAGE_TIMEOUT_SECONDS = 15
 MAX_DEVICE_MESSAGE_BYTES = 64 * 1024
@@ -101,6 +107,31 @@ AUTOMATION_LOG_MAX_CHARS = 256 * 1024
 AUTOMATION_LOG_TRIM_LINES = 100
 AUTOMATION_POLL_INTERVAL_MS = 150
 AUTOMATION_DEVICE_REFRESH_INTERVAL_MS = 2000
+
+# 诊断日志钩子：Tk 默认不安装，只有桌面端 sidecar 启动时注入一个写
+# connection.log 的脱敏函数。用于记录「磁盘列表缓存读失败」这类不致命、
+# 也不该弹到界面上的问题；钩子本身失败时静默，不能影响主流程。
+_DIAGNOSTIC_LOGGER = None
+_DIAGNOSTIC_LOCK = threading.Lock()
+
+
+def set_diagnostic_logger(logger) -> None:
+    """安装上层诊断日志函数（传入 None 可卸载）。"""
+    global _DIAGNOSTIC_LOGGER
+    with _DIAGNOSTIC_LOCK:
+        _DIAGNOSTIC_LOGGER = logger
+
+
+def _diagnose(message: str) -> None:
+    with _DIAGNOSTIC_LOCK:
+        logger = _DIAGNOSTIC_LOGGER
+    if logger is None:
+        return
+    try:
+        logger(message)
+    except Exception:  # noqa: BLE001 - 诊断失败不能影响业务流程
+        pass
+
 
 def find_media_tool(name: str) -> str | None:
     executable = f"{name}.exe" if platform.system() == "Windows" else name
@@ -433,8 +464,9 @@ class MediaProvider:
     def media_revision(self) -> str | None:
         """返回当前媒体列表的轻量变更指纹（供桌面端轮询跳过完整查询）。
 
-        默认适配器不提供指纹，返回 None；调用方必须退化为完整列表刷新，
-        不能把 None 当作“列表未变化”。
+        默认适配器不提供指纹，返回 None。桌面端允许按设备 key 短暂复用
+        上次列表（15 秒兜底周期），再由后台整库核对补上变化；不能把 None
+        当作“列表未变化”长期不查，也不该每次轮询都阻塞整库查询。
         """
         return None
 
@@ -2460,6 +2492,24 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
     def _parse_devices(output: str) -> list[HarmonyDevice]:
         devices: list[HarmonyDevice] = []
         states = {"unknown", "ready", "connected", "offline", "unauthorized"}
+        # Windows 版 hdc 在无设备时会输出两行：`[Empty]` 和缩进的 `hdc`。
+        # 前者按前缀跳过，后者只有可执行名；hdc 的报错/聊天行都不能当成设备。
+        noise_markers = (
+            "[fail]",
+            "not match target",
+            "connect-key",
+            "please confirm",
+            "need connect",
+        )
+        noise_identifiers = {
+            "connectkey",
+            "connect",
+            "device",
+            "hdc",
+            "hdc.exe",
+            "hdc_std",
+            "empty",
+        }
         for raw_line in output.splitlines():
             line = raw_line.strip()
             if (
@@ -2469,12 +2519,15 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
                 or line.startswith("[")
             ):
                 continue
+            lowered = line.lower()
+            if any(marker in lowered for marker in noise_markers):
+                continue
             parts = line.split()
             if not parts:
                 continue
             key_match = re.search(r"(?:connectkey|key)[:=](\S+)", line, re.I)
             identifier = key_match.group(1) if key_match else parts[0]
-            if identifier.lower() in {"connectkey", "connect", "device"}:
+            if identifier.lower() in noise_identifiers:
                 continue
             state_match = re.search(r"(?:connstatus|status)[:=](\w+)", line, re.I)
             if state_match:
@@ -2484,6 +2537,24 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
                     (part.lower() for part in parts[1:] if part.lower() in states),
                     "connected" if len(parts) == 1 else "unknown",
                 )
+            if len(parts) == 1:
+                # 单列输出可能是 USB 序列号（允许纯字母）或 TCP 的 host:port。
+                # 只按噪声词与形态丢弃：device:abc123、key:xxx 这类带冒号的
+                # 字段不是设备（真正的 TCP 目标必须形如 IPv4:端口）。
+                if key_match is not None:
+                    # 单列里出现 connectkey:/key: 是 hdc 的诊断/回显行（例如
+                    # connectkey:19d2f3），不是设备序列号。
+                    continue
+                if ":" in identifier:
+                    host, _, port = identifier.partition(":")
+                    if not (
+                        port.isdigit()
+                        and host.count(".") == 3
+                        and all(part.isdigit() for part in host.split("."))
+                    ):
+                        continue
+                if identifier.lower() in noise_identifiers:
+                    continue
             name_match = re.search(
                 r"(?:devicename|model)[:=]([^\t,]+)", line, re.I
             )
@@ -3072,7 +3143,33 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             identifier=identifier,
             timeout=8,
         )
-        return result.stdout.strip().strip('"')
+        value = result.stdout.strip().strip('"')
+        # hdc 出错时会把报错写到 stdout，例如
+        # "[Fail]ExecuteCommand need connect-key? please confirm a device"。
+        # 这些文本不能被当成设备型号/名称显示到界面上。
+        if not value or len(value) > 96:
+            return ""
+        lowered = value.lower()
+        # 只拒绝「已知的整行报错」或「已知前缀」：合法参数值里出现 error 等
+        # 字样（例如厂商自定义型号）不能一律丢弃，否则界面会显示空名称。
+        if lowered.startswith(
+            (
+                "[fail]",
+                "[error]",
+                "[empty]",
+                "error:",
+                "fail:",
+                "executecommand",
+                "connect server",
+            )
+        ):
+            return ""
+        if lowered in {"empty", "hdc", "hdc.exe", "hdc_std", "unknown"}:
+            return ""
+        # hdc 的「请确认设备」整句（不以 [ 开头）仍按完整句式拒绝。
+        if "connect-key" in lowered and ("please" in lowered or "?" in lowered):
+            return ""
+        return value
 
     def list_media(self) -> list[MediaItem]:
         with self.hdc_lock:
@@ -3527,6 +3624,34 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         )
 
 
+# Windows 非管理员读不到 WPD 媒体时，系统/助手会给出下面这些形态的错误；
+# 命中任意一个才自动改走 AFC，避免把网络抖动、设备拔出之类误判成权限问题。
+_WPD_ACCESS_DENIED_MARKERS = (
+    "access_denied",
+    "accessdenied",
+    "access is denied",
+    "e_accessdenied",
+    "0x80070005",
+    "拒绝访问",
+)
+
+
+def _is_wpd_access_denied(error: object) -> bool:
+    """判断异常是否属于 WPD 权限拒绝（含助手结构化错误与系统错误文本）。"""
+    if isinstance(error, WpdAccessDeniedError):
+        return True
+    if str(getattr(error, "code", "") or "").lower() in {
+        "access_denied",
+        "e_accessdenied",
+    }:
+        return True
+    # wpd_backend.EXIT_ACCESS_DENIED = 4（与 native/windows/WpdHelper.cs 约定一致）
+    if getattr(error, "exit_code", None) == 4:
+        return True
+    text = str(error).lower()
+    return any(marker in text for marker in _WPD_ACCESS_DENIED_MARKERS)
+
+
 class AutoMediaProvider(MediaProvider):
     # 在线设备优先：当前选中的设备仍然出现在发现结果里、但状态已经不可用
     # （鸿蒙 HDC Offline、ADB unauthorized 等）时，连续这么多轮发现都不可用
@@ -3545,6 +3670,12 @@ class AutoMediaProvider(MediaProvider):
         self._active_key: str | None = None
         self._connected_devices: list[ConnectedDevice] = []
         self._active_unavailable_rounds = 0
+        # Windows 上 iPhone 的优先通道：auto 保持历史行为（AFC 优先、WPD 后备），
+        # wpd / afc 由桌面端设置页切换；Tk 不调用设置接口，因此仍是 auto。
+        self._iphone_channel = "auto"
+        # 上一轮 WPD 枚举里是否有 Apple 设备。WPD 也会列出 U 盘/移动硬盘，
+        # 只有它认出 iPhone 时才值得让 WPD 优先，否则应回退到 AFC。
+        self._wpd_apple_present = False
         self.discovery_lock = threading.RLock()
 
     @property
@@ -3569,6 +3700,95 @@ class AutoMediaProvider(MediaProvider):
             return self.active
         raise RuntimeError("媒体所属设备已经断开。")
 
+    def set_iphone_channel(self, channel: str) -> None:
+        """设置 Windows 上 iPhone 的连接通道优先级。
+
+        auto 保持历史行为（AFC 优先、看不到设备时再试 WPD）；wpd 先读 WPD、
+        失败再回 AFC；afc 先读 AFC、失败再回 WPD。非 Windows 上只记录不生效。
+        """
+        if channel not in {"auto", "wpd", "afc"}:
+            raise ValueError("iPhone 连接通道参数不正确。")
+        with self.discovery_lock:
+            self._iphone_channel = channel
+
+    def iphone_channel(self) -> str:
+        """当前 iPhone 通道优先级（auto / wpd / afc）。"""
+        with self.discovery_lock:
+            return self._iphone_channel
+
+    def fallback_from_wpd_access_denied(self, error: object) -> bool:
+        """WPD 读媒体/缩略图被系统拒绝时，自动把通道切到 AFC。
+
+        只在 Windows、用户选择 wpd、且当前设备确实由 WPD 承载时生效。切换后
+        重新发现一次设备：AFC 能接上就返回 True（调用方重试一次读媒体）；
+        接不上则恢复用户原来的 wpd 选择并返回 False，不能把设备列表卡死在
+        AFC 上。Tk 默认通道是 auto，不受这里影响。
+        """
+        if platform.system() != "Windows":
+            return False
+        if not _is_wpd_access_denied(error):
+            return False
+        with self.discovery_lock:
+            if self._iphone_channel != "wpd":
+                return False
+            if not isinstance(self.active, WpdMediaProvider):
+                return False
+            self._iphone_channel = "afc"
+        try:
+            self._discover_devices()
+        except Exception:  # noqa: BLE001 - 回退失败按原错误上报
+            with self.discovery_lock:
+                self._iphone_channel = "wpd"
+            return False
+        with self.discovery_lock:
+            if isinstance(self.active, AfcMediaProvider):
+                return True
+            # AFC 枚举不到设备（或只看到别的设备）：恢复原选择，由上层报原错误。
+            self._iphone_channel = "wpd"
+            return False
+
+    def _discover_afc_devices(self) -> list[ConnectedDevice]:
+        try:
+            iphone_ids = connected_device_ids()
+        except Exception:
+            iphone_ids = []
+        descriptors: list[ConnectedDevice] = []
+        for device_id in iphone_ids:
+            key = f"iphone:{device_id}"
+            provider = self.providers.get(key)
+            if not isinstance(provider, AfcMediaProvider):
+                device_name = read_device_name(device_id)
+                provider = AfcMediaProvider(device_id, device_name)
+                self.providers[key] = provider
+            descriptors.append(
+                ConnectedDevice(
+                    key=key,
+                    kind="iphone",
+                    identifier=device_id,
+                    name=provider.name,
+                    detail="iPhone · USB 已信任",
+                )
+            )
+        return descriptors
+
+    def _discover_iphone_descriptors(self) -> list[ConnectedDevice]:
+        """按当前通道优先级发现 iPhone（只有 Windows 才有第二条通道）。"""
+        windows = platform.system() == "Windows"
+        if windows and self._iphone_channel == "wpd":
+            wpd = self._discover_wpd_devices()
+            if wpd and self._wpd_apple_present:
+                return wpd
+            # WPD 只看到 U 盘/移动硬盘时，不能让它们把 AFC 上的 iPhone 挤掉。
+            afc = self._discover_afc_devices()
+            if afc:
+                return afc
+            return wpd
+        afc = self._discover_afc_devices()
+        if windows and not afc:
+            # 历史行为：AFC 一个设备都看不到时才用 WPD 后备。
+            return self._discover_wpd_devices()
+        return afc
+
     def _discover_devices(self) -> list[ConnectedDevice]:
         with self.discovery_lock:
             descriptors: list[ConnectedDevice] = []
@@ -3576,32 +3796,9 @@ class AutoMediaProvider(MediaProvider):
             # Android unauthorized/offline 等）。iPhone 不在此列：它只要被
             # libimobiledevice 列出来就算在线，读写失败由 AFC 会话自己判定。
             unavailable_keys: set[str] = set()
-            try:
-                iphone_ids = connected_device_ids()
-            except Exception:
-                iphone_ids = []
-            for device_id in iphone_ids:
-                key = f"iphone:{device_id}"
-                provider = self.providers.get(key)
-                if not isinstance(provider, AfcMediaProvider):
-                    device_name = read_device_name(device_id)
-                    provider = AfcMediaProvider(device_id, device_name)
-                    self.providers[key] = provider
-                descriptors.append(
-                    ConnectedDevice(
-                        key=key,
-                        kind="iphone",
-                        identifier=device_id,
-                        name=provider.name,
-                        detail="iPhone · USB 已信任",
-                    )
-                )
-
-            # Windows 后备通道：libimobiledevice 一个设备都没看到时才试 WPD。
-            # AFC 能看到设备时仍然优先走 AFC，那条通道已通过真机验证。
-            # macOS 不进入这个分支，发现路径完全不变。
-            if platform.system() == "Windows" and not iphone_ids:
-                descriptors.extend(self._discover_wpd_devices())
+            # iPhone 的通道优先级由桌面端设置（auto/wpd/afc）。macOS/Linux 上
+            # 只有 AFC 一条路径，发现结果与历史行为完全一致。
+            descriptors.extend(self._discover_iphone_descriptors())
 
             # Clear the cached Android descriptor before each discovery pass.
             # Providers found below receive the fresh descriptor; a missing
@@ -3753,18 +3950,36 @@ class AutoMediaProvider(MediaProvider):
             return list(descriptors)
 
     def _discover_wpd_devices(self) -> list[ConnectedDevice]:
-        """通过 Windows WPD 枚举 iPhone，作为 AFC 看不到设备时的后备。
+        """通过 Windows WPD 枚举 iPhone（可作为默认通道或 AFC 的后备）。
 
         只枚举，不读媒体：设备枚举在任何身份下都能成功，读取媒体才需要
         SYSTEM。所以这里能发现设备却仍然在刷新照片时报权限错误，是本机的
         真实状况，不是这条通道坏了。
+
+        WPD 不区分手机与存储盘，会把 U 盘/移动硬盘一起列出来。这里把 Apple
+        设备排在前面并记录本轮是否认出了 Apple 设备，调用方据此决定是否让
+        WPD 优先；provider 的 device_index 仍使用助手原始枚举序号。
         """
         try:
-            devices = self.wpd_scanner.devices()
+            devices = list(self.wpd_scanner.devices())
         except WpdError:
+            self._wpd_apple_present = False
             return []
+
+        def apple_rank(device: object) -> int:
+            label = " ".join(
+                (
+                    getattr(device, "name", "") or "",
+                    getattr(device, "description", "") or "",
+                    getattr(device, "manufacturer", "") or "",
+                )
+            ).lower()
+            return 0 if ("apple" in label or "iphone" in label or "ipad" in label) else 1
+
+        ordered = sorted(enumerate(devices), key=lambda pair: apple_rank(pair[1]))
+        self._wpd_apple_present = bool(ordered) and apple_rank(ordered[0][1]) == 0
         descriptors: list[ConnectedDevice] = []
-        for index, device in enumerate(devices):
+        for index, device in ordered:
             key = f"wpd:{device.pnp_id}"
             provider = self.providers.get(key)
             if not isinstance(provider, WpdMediaProvider):
@@ -3836,6 +4051,25 @@ class AutoMediaProvider(MediaProvider):
         if isinstance(provider, WpdMediaProvider):
             return provider.list_media_fast()
         return None
+
+    def load_cached_media(self) -> list[MediaItem]:
+        """Last successful listing of the active channel, for a fast first paint.
+
+        Only the WPD (Windows iPhone) provider keeps a listing on disk today;
+        every other channel returns an empty list. The sidecar uses this to
+        avoid blocking the first media.list on a 30-200 s cold WPD enumeration.
+        """
+        provider = self.active
+        loader = getattr(provider, "load_cached_media", None)
+        if not callable(loader):
+            return []
+        try:
+            return list(loader())
+        except Exception as exc:  # noqa: BLE001 - 缓存只是首屏优化
+            # 缓存文件损坏/读取被拒时退回一次完整枚举；只记异常类型，不写路径、
+            # 设备 ID 或媒体名。
+            _diagnose("wpd listing cache read failed type=" + type(exc).__name__)
+            return []
 
     def media_refresh_interval_seconds(self) -> float:
         if self.active is None:
@@ -6169,6 +6403,7 @@ class IPhoneMediaApp:
 
     def __init__(self, root: tk.Tk, provider: MediaProvider | None = None, *, auto_refresh: bool = True) -> None:
         self.root = root
+        self.started_at = time.monotonic()
         self.provider: MediaProvider = provider or build_provider()
         self.force_progressive_refresh = False
         self.current_device_key: str | None = None
@@ -6206,6 +6441,11 @@ class IPhoneMediaApp:
         self.device_last_seen_at: float | None = None
         self.last_media_refresh_started_at: float | None = None
         self.last_media_refresh_finished_at: float | None = None
+        self.media_refresh_samples: deque[float] = deque(maxlen=512)
+        self.media_refresh_metrics_started_at = self.started_at
+        self.media_refresh_failures = 0
+        self.first_media_logged = False
+        self.first_device_logged = False
         self.device_generation = 0
         self.last_columns = 0
         self.last_card_width = 0
@@ -6268,6 +6508,10 @@ class IPhoneMediaApp:
         except Exception as exc:
             self.memory_diagnostics = None
             print(f"无法启动内存诊断日志：{exc}", file=sys.stderr)
+        self._log_memory_event(
+            "startup_ready",
+            elapsed_ms=round((time.monotonic() - self.started_at) * 1000),
+        )
 
     def _configure_window_icon(self) -> None:
         icon_path = find_app_icon()
@@ -6404,6 +6648,29 @@ class IPhoneMediaApp:
         diagnostics = self.memory_diagnostics
         if diagnostics is not None:
             diagnostics.event(name, **fields)
+
+    def _record_media_refresh_metrics(self, elapsed_ms: float, success: bool) -> None:
+        """每 60 秒汇总一次媒体刷新耗时，避免每 3 秒写一行撑大 memory.jsonl。"""
+        self.media_refresh_samples.append(max(0.0, float(elapsed_ms)))
+        if not success:
+            self.media_refresh_failures += 1
+        now = time.monotonic()
+        if now - self.media_refresh_metrics_started_at < 60.0:
+            return
+        values = sorted(self.media_refresh_samples)
+        count = len(values)
+        self._log_memory_event(
+            "media_refresh_metrics",
+            count=count,
+            avg_ms=round(sum(values) / count),
+            p95_ms=round(values[min(count - 1, int(round((count - 1) * 0.95)))]),
+            max_ms=round(values[-1]),
+            failures=self.media_refresh_failures,
+            window_seconds=60,
+        )
+        self.media_refresh_samples.clear()
+        self.media_refresh_failures = 0
+        self.media_refresh_metrics_started_at = now
 
     def _drain_ui_callbacks(self) -> None:
         self.ui_queue_job = None
@@ -7400,6 +7667,7 @@ class IPhoneMediaApp:
         if self.closed or self.device_polling:
             return
         self.device_polling = True
+        started = time.monotonic()
 
         def worker() -> None:
             try:
@@ -7408,14 +7676,20 @@ class IPhoneMediaApp:
             except Exception as exc:
                 connected = False
                 error = str(exc)
+            elapsed_ms = (time.monotonic() - started) * 1000
             if not self._post_to_ui(
-                lambda: self._finish_device_poll(connected, error)
+                lambda: self._finish_device_poll(connected, error, elapsed_ms)
             ):
                 self.device_polling = False
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finish_device_poll(self, connected: bool, error: str | None = None) -> None:
+    def _finish_device_poll(
+        self,
+        connected: bool,
+        error: str | None = None,
+        elapsed_ms: float = 0.0,
+    ) -> None:
         self.device_polling = False
         if self.closed:
             return
@@ -7443,6 +7717,13 @@ class IPhoneMediaApp:
             if previous is not True:
                 self.device_generation += 1
                 self._log_memory_event("device_connected")
+                if not self.first_device_logged:
+                    self._log_memory_event(
+                        "startup_first_device",
+                        elapsed_ms=round((now - self.started_at) * 1000),
+                        poll_ms=round(elapsed_ms),
+                    )
+                    self.first_device_logged = True
             elif recovered_misses:
                 self._log_memory_event(
                     "device_detection_recovered",
@@ -7634,7 +7915,27 @@ class IPhoneMediaApp:
         self.loading = False
         if self.closed:
             return
-        self.last_media_refresh_finished_at = time.monotonic()
+        finished_at = time.monotonic()
+        self.last_media_refresh_finished_at = finished_at
+        started_at = self.last_media_refresh_started_at
+        # 没有起点（例如刷新不是由 start 流程发起）时跳过耗时指标：记 0 ms 会
+        # 拉低平均值，也会把一次「无起点刷新」误报成启动首屏。
+        elapsed_ms: float | None = None
+        if started_at is not None:
+            elapsed_ms = max(0.0, (finished_at - started_at) * 1000)
+            self._record_media_refresh_metrics(elapsed_ms, error is None)
+        if (
+            elapsed_ms is not None
+            and not self.first_media_logged
+            and error is None
+            and items
+        ):
+            self._log_memory_event(
+                "startup_first_media",
+                elapsed_ms=round(elapsed_ms),
+                item_count=len(items),
+            )
+            self.first_media_logged = True
         if automatic and error and self.items:
             self._log_memory_event(
                 "media_refresh_error",

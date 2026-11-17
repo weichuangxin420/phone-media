@@ -74,8 +74,7 @@ app.py  WpdMediaProvider（BoundedDiskCacheMediaProvider 子类）
 中间再夹一层 `wpd-bridge.exe` 的原因见"提权"一节：计划任务的命令行里不能有任何
 随调用变化的东西，否则 SYSTEM 执行的就成了调用方写出来的内容。
 
-`WpdMediaProvider` 只在 Windows 上、且 `libimobiledevice` 一台设备都没看到时才接入。
-AFC 能看见设备时仍然优先走 AFC。
+`WpdMediaProvider` 只在 Windows 上接入。桌面端（Electron）在 Windows 建好 Provider 后默认把 iPhone 通道设为 `WPD`，因此即使 `libimobiledevice` 能看到设备也优先 WPD；设置页「iPhone 连接通道」可以切回 `AFC`。为避免把 U 盘、共享盘这类 WPD 设备当成 iPhone，`WPD` 模式只有在枚举结果里认出 Apple 设备（名称 / 描述 / 厂商含 apple / iphone / ipad）时才使用 WPD，否则回落到 AFC。`afc` 模式先走 AFC，AFC 为空时再尝试 WPD；`auto`（Tk 主应用与未设置偏好的路径）保持历史行为：AFC 能看见设备时优先 AFC，看不到才接 WPD。macOS 不涉及这条分支。
 
 ### 关键实现细节
 

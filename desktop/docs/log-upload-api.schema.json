@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:phone-media:diagnostic-log-upload:v1",
+  "title": "Phone Media diagnostic log upload v1",
+  "description": "POST /logs request body. Unknown fields are allowed for forward compatibility; unknown schema values must be rejected with HTTP 415.",
+  "type": "object",
+  "required": [
+    "schema",
+    "meta",
+    "logs"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "schema": {
+      "const": 1,
+      "description": "Request body schema version. This is not the desktop IPC protocol version."
+    },
+    "meta": {
+      "type": "object",
+      "required": [
+        "generatedAt",
+        "appVersion",
+        "electronVersion",
+        "platform",
+        "arch",
+        "protocolVersion"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "generatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Client clock, ISO 8601 UTC with milliseconds. Do not trust for ordering; record server receive time separately."
+        },
+        "appVersion": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Electron application version, e.g. 0.1.0 (not the Tk app version)."
+        },
+        "electronVersion": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Electron version, e.g. 45.0.0."
+        },
+        "platform": {
+          "enum": [
+            "darwin",
+            "win32",
+            "linux"
+          ]
+        },
+        "arch": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Process architecture, e.g. arm64 or x64."
+        },
+        "protocolVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Desktop IPC contract protocol, currently 8; diagnostic only."
+        },
+        "activeDeviceKind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "iphone",
+            "android",
+            "harmony",
+            "wpd",
+            "unsupported",
+            null
+          ],
+          "description": "Current device kind at upload time; null or absent when no device is active."
+        }
+      }
+    },
+    "logs": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2,
+      "description": "Current order is sidecar.log then connection.log; servers must not rely on order.",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "text"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "name": {
+            "enum": [
+              "sidecar.log",
+              "connection.log"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Redacted UTF-8 text with original newlines. May start with the truncation marker '[日志仅保留最后 1 MB]\\n'. Each source file is capped at 1 MiB before upload; the serialized request body is capped at 2 MiB."
+          }
+        }
+      }
+    }
+  }
+}

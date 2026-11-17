@@ -157,14 +157,18 @@ color-scheme: light;
 ## 5.1 投屏窗口（2026-11-03，同日晚复刻 Wormhole 布局）
 
 - 独立 BrowserWindow：页面 `?panel=mirror`，hiddenInset 标题栏，与主窗口/控制台共用同一套
-  浅色终端 tokens，不共享 DOM。默认内容宽 480（竖屏）/ 720（横屏），高度按流宽高比 +
-  固定 chrome 计算；1200×2670 → **480×1013**，2670×1200 → **720×407**；宽夹 360–720、
-  高最小 280，并夹在当前显示器工作区内。启动与每 2 秒状态刷新都会检查，只有
-  `width x height` 变化才重设（幂等 key），不覆盖用户手动缩放；全屏时不自动改尺寸。
-- 顶栏 52px：左侧品牌方块 + 「投屏」+ 设备名；右侧「已连接 · 可控」（Android）/
-  「已连接 · 只读」（iPhone）、三档画质选择、状态点、「重新连接」「关闭」。顶栏是
-  window drag 区（darwin 左内边距 92px），所有按钮 `-webkit-app-region: no-drag`；
-  480 宽仍显示状态文字（隐藏断点 460px），设备名 nowrap + 省略号。
+  浅色终端 tokens，不共享 DOM。内容区宽 = 舞台 + 右侧 Dock，舞台按流的宽高比铺满：
+  Android 1200×2664 → 展开 480×1004（舞台 436）、收起 Dock 480×1102（舞台 480）；
+  舞台不再有左右留白和上下 chrome，画面与舞台同尺寸，从根上消除两侧黑边；宽夹
+  360–720、高最小 280，并夹在当前显示器工作区内。启动、每 2 秒状态刷新、Dock 折叠/
+  展开、设置页开关都会重算，key 为 `流宽 x 高 : Dock 宽 : 是否设置页`（幂等，不覆盖
+  用户手动缩放）；全屏时不自动改尺寸。
+- 顶栏 36px（2026-11-11 由 52/46px 收窄）：左侧品牌方块 + 「投屏」，右侧是「收起操作栏」
+  折叠按钮和 24px 关闭按钮（折叠按钮在关闭按钮左边，2026-11-12）。设备 chip（两行小字
+  设备名/状态）与三档画质控件均已删除：画质改由「投屏设置」打开的主设置页统一管理，
+  连接状态与失败原因改由画面区错误卡片、toast 表达。macOS 交通灯位置随 36px 顶栏收到
+  y=12（原 22 是 52/46px 时代的取值）。顶栏仍是 window drag 区（darwin 左内边距 84px），
+  所有按钮 `-webkit-app-region: no-drag`。
 - 画面区：`--surface-2` 底、flex 居中 contain；`<img>` 用
   `width:100%; height:100%; object-fit:contain` 撑满舞台（不能只写 max-width/max-height：
   自动行轨道上百分比 max-height 会退化成 auto，图片按自然高度撑出窗口并被
@@ -173,10 +177,16 @@ color-scheme: light;
 - 交互映射：指针按下/移动按 naturalWidth/Height 与 letterbox 换算成 0–1 坐标，位移
   <8px 视为 tap，否则 swipe；滚轮 80ms 累积后发 scroll；坐标由 AndroidInputController
   按当前 rotation 还原成物理像素。画质切换先 stop 再 start。
-- Dock 44px（竖向）：置顶、全屏、home、back、recent、音量±、电源、旋转、通知栏、
-  快捷设置、截屏到剪贴板、键盘、关闭；短窗口（max-height 620px）切 26px 紧凑并保留
-  4px 可见滚动条；全屏时 opacity .35。iPhone 除置顶/全屏/关闭外均 disabled，
-  title 说明「iPhone 控制需要蓝牙 HID，尚未实现」。
+- Dock 44px（竖向，贴右列、不侵占舞台）：置顶、全屏、home、back、recent、音量±、
+  电源、旋转、通知栏、快捷设置、截屏到剪贴板、键盘；末尾固定「开启剪贴板互通」
+  「投屏设置」，最底部是「投屏开关」（34×34 Dock 按钮里放 24×12 轨道 + 8px 圆滑块，
+  `role="switch"`，关闭后滑块回左、轨道转中性灰）。「投屏设置」弹出与主窗口同一个
+  SettingsPage（改完立即写入 `phone-media.preferences.v1`，画质改动重开投屏生效）；
+  设置页打开时窗口临时撑到 608（560 面板 + 两侧 12 留白），与首页同宽，遮罩用不透明
+  `--bg` 且顶部留 44px 让开 macOS 交通灯。Dock 折叠由顶栏按钮控制：整列收起后舞台
+  占满整宽、没有边缘把手，再次点顶栏按钮恢复。短窗口（max-height 620px）切 26px
+  紧凑并保留 4px 可见滚动条；全屏时 opacity .35。
+  iPhone 除置顶/全屏/关闭外均 disabled，title 说明「iPhone 控制需要蓝牙 HID，尚未实现」。
 - 三档画质：`native` 不缩放、不锁 30、`-q:v 3`、50 Mbps（发送侧 60Hz pacer）；`1080p` 1080/30/`q:v 4`/
   20 Mbps；`720p` 720/30/`q:v 5`/10 Mbps。底栏 Android 为「USB 有线 · 本机投屏 · 原生画质」、
   iPhone 为「USB 有线 · 只读画面（控制需蓝牙 HID）」，后接
@@ -204,7 +214,7 @@ color-scheme: light;
   60Hz 是把最新帧按固定节奏重发，不是提高源帧率；要稳定原生 60 fps 仍需 Wormhole 那种
   注入 APK / 直接 MediaCodec 的采集路径，当前未复刻。
 
-## 5.2 设置页与实验功能（2026-11-05）
+## 5.2 设置页、实验功能与软件更新（2026-11-05，2026-11-09 增补更新）
 
 - 顶栏「设置」打开整窗模态：遮罩 `rgba(29,28,25,0.3)`（无 blur），面板宽 `min(560px, 100%)`、最大高 760px，`--surface-1` 底、1px `--line-strong` 实边、6px 方角；`--shadow-overlay` 是界面里少数允许的投影，用于把模态与纸面分开。
 - 头部：`❯ Preferences` eyebrow（10px accent、大写、0.16em）、标题「设置」20px 600、副标题 11.5px `--text-2`；右上角关闭按钮 28px 方角、`--surface-2` 底，hover 只变 accent 边框与字色。
@@ -212,9 +222,14 @@ color-scheme: light;
 - 分段控件（刷新间隔、密度）：外层 1px `--line`、4px 方角、`--surface-2` 底；每段 11px mono、只留 1px 右分隔；选中段为 accent 实底 + `--on-accent` 白字，不做滑块或胶囊。
 - 开关：30×16 轨道、2px 方角、1px `--line-strong` 边，滑块 10×10 方角；开启时轨道与滑块变 accent / `--on-accent`，只做 120ms 颜色与 12px 位移，不弹跳；`prefers-reduced-motion` 下瞬时。
 - 实验说明条：`--surface-2` 底 + 左侧 2px `--line-strong` 竖线，11px `--text-3`，不使用警告色大块。
-- 底部：`--surface-2` 底、1px 顶边；左侧「恢复默认设置」描边小按钮，中间版本信息 10px mono `--text-3` 单行省略（`v0.1.0 · Electron 45.0.0 · 协议 7`），右侧「完成」为 accent 实底主按钮。
+- 底部：`--surface-2` 底、1px 顶边；左侧「恢复默认设置」描边小按钮，中间版本信息 10px mono `--text-3` 单行省略（`v0.1.0 · Electron 45.0.0 · 协议 10`），右侧「完成」为 accent 实底主按钮。
 - 媒体刷新间隔为四段：自动 / 3 秒 / 5 秒 / 10 秒，自动为默认。自动档按距上次媒体列表变化的空闲时长放慢：<15 秒 3 秒、15–60 秒 5 秒、≥60 秒 10 秒；预览打开时不低于 7 秒。分段控件仍用同一套方角选中态，自动段与固定段互斥。
 - 实验功能默认关闭：关闭时顶栏只有「设置」；打开后出现「投屏」「自动化脚本」。只改变入口可见性，不关闭已经打开的窗口。
+- 「iPhone 连接通道」行**只在 Windows 显示**，排在「网格密度」之后：与刷新间隔、密度共用同一套方角分段控件（`WPD` / `AFC`，默认 `WPD`，选中段 accent 实底），说明为「Windows 默认走 WPD；AFC 需要 Apple Mobile Device 支持。切换后约 2 秒生效。」；macOS 不渲染该行，也不出现空占位。
+- 「文案后端域名」行：输入框沿用 4px 方角、`--surface-2` 底、1px `--line-strong` 边，等宽 11px；聚焦时 1px accent 边框而不是外发光；非法 URL 时边框转 `--danger`，下方 10.5px 错误行以 `role="alert"` 呈现，不写入偏好。说明文案写明只接受 `http`/`https` origin、默认域名与 `/msg`、`/logs` 两个路径。
+- 「软件更新」组在「诊断」之前：组标题「软件更新」+ accent 方角 `UPDATE` 小标签；第一行显示当前版本与 28px 方角描边「检查更新」按钮；发现新版本后显示最新版本、发布时间、等宽换行的纯文本更新说明（左侧 2px accent 竖线、`--surface-2` 底、保留换行）与 accent 实底「下载更新」按钮；检查中/下载中按钮禁用并换文案；结果用 `role="status"`（成功/无更新）或 `role="alert"`（错误）的行内状态，不弹窗、不使用进度条或胶囊。
+- 「诊断」组放在更新组之后：组标题 `❯ Diagnostics`，一行说明（脱敏设备 ID/设备名/媒体文件名、单文件上限 1 MiB、总上限 2 MiB、只上传 `sidecar.log` 与连接日志），右侧是 28px 方角描边「上传日志」按钮；上传中禁用并显示进行时文案，成功用 `is-success` 的 `--success` 文本显示字节数，失败用 `--danger` 文本 + `role="alert"`。不使用进度条、弹窗或胶囊。
+- 「Apple USB 驱动包」行**只在 Windows 安装版显示**，排在「iPhone 连接通道」之后：左侧是标题与手动安装说明（「手动安装用。在资源管理器打开下面目录，右键「安装USB驱动.cmd」以管理员身份运行；「检查USB驱动包.cmd」只做校验、不改系统。」），右侧是路径框 `.settings-driver-path`（1px `--line-strong` 方角边框、`--bg` 底、等宽 10.5px、`overflow-wrap: anywhere` 允许折行、`user-select: all` 点击即全选），下方提示「点击路径可全选，复制后粘贴到资源管理器地址栏。」。这一行**只读**：没有按钮、不发起安装、不弹 UAC；路径来自主进程 `environment.appleUsbDriverPath`，为 `null` 时显示「未找到内置驱动包（仅安装版提供）」。macOS 不渲染该行。
 - 窄窗（≤620px）：设置行改为纵向排列、底部版本信息换行到下一行；设置页不引入新的字体、颜色或圆角 token。
 - 紧凑网格（设置项生效时）：`.app-shell[data-density="compact"]` 把列宽改为 104px、gap 6px，卡片内边距 6/7px，文件名 10.5px、meta 9.5px；缩略图比例与卡片结构不变。
 

@@ -53,6 +53,8 @@ const BUSY_MESSAGE = "已有 APK 正在安装，请稍候。";
 const MULTIPLE_MESSAGE = "一次只能安装一个 APK 安装包。";
 const NOT_APK_MESSAGE = "请拖入 .apk 安装包。";
 const PATH_MESSAGE = "无法读取拖入的 APK 文件路径。";
+/* 主进程若丢失安装终态事件，界面不能永久停在「安装中」；超时后落失败态并允许重试。 */
+const APK_RESULT_TIMEOUT_MS = 180000;
 
 /** 去掉 Electron IPC 包装，保留主进程给出的中文错误；end 为空时给兜底文案。 */
 function sanitizeApkError(error: unknown): string {
@@ -97,16 +99,26 @@ export function useApkDelivery(
   const dragDepthRef = useRef(0);
   const pendingRef = useRef<PendingInstall | null>(null);
   const switchNotifiedRef = useRef(false);
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const deviceRef = useRef<DeviceInfo | null>(activeDevice);
   deviceRef.current = activeDevice;
   const activeKeyRef = useRef<string | null>(activeDevice?.key ?? null);
   activeKeyRef.current = activeDevice?.key ?? null;
 
+  /** 安装终态或启动失败时清理超时计时器，避免残留定时器误报超时。 */
+  const clearResultTimeout = useCallback(() => {
+    if (timeoutRef.current !== null) {
+      clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+  }, []);
+
   const resetInstall = useCallback(() => {
+    clearResultTimeout();
     pendingRef.current = null;
     switchNotifiedRef.current = false;
     setInstall(null);
-  }, []);
+  }, [clearResultTimeout]);
 
   /* 主进程推送安装状态；installing 可能早于 installApk promise resolve。 */
   useEffect(() => {
@@ -118,6 +130,7 @@ export function useApkDelivery(
         }
         return;
       }
+      clearResultTimeout();
       const pending = pendingRef.current;
       pendingRef.current = null;
       switchNotifiedRef.current = false;
@@ -132,7 +145,10 @@ export function useApkDelivery(
       }
     });
     return unsubscribe;
-  }, [pushToast]);
+  }, [pushToast, clearResultTimeout]);
+
+  /* 卸载时清掉计时器，避免在已卸载组件上更新状态。 */
+  useEffect(() => () => clearResultTimeout(), [clearResultTimeout]);
 
   /* 拖放期间阻止 Electron 把文件当作导航目标打开（app-shell 之外也兜底）。 */
   useEffect(() => {
@@ -169,6 +185,18 @@ export function useApkDelivery(
       pendingRef.current = { deviceKey: target.key, deviceName: target.name };
       switchNotifiedRef.current = false;
       setInstall({ deviceName: target.name });
+      clearResultTimeout();
+      /* 终态事件可能丢失；超时后主动结束等待并提示重试，而不是永久「安装中」。 */
+      timeoutRef.current = setTimeout(() => {
+        timeoutRef.current = null;
+        if (pendingRef.current === null) {
+          return;
+        }
+        pendingRef.current = null;
+        switchNotifiedRef.current = false;
+        setInstall(null);
+        pushToast("安装结果未返回，已停止等待；请重新拖入 APK 重试。", "error");
+      }, APK_RESULT_TIMEOUT_MS);
       void window.desktop
         .installApk({ deviceKey: target.key, path: filePath })
         .then((result) => {
@@ -183,7 +211,7 @@ export function useApkDelivery(
           pushToast(sanitizeApkError(error), "error");
         });
     },
-    [pushToast, resetInstall],
+    [pushToast, resetInstall, clearResultTimeout],
   );
 
   const handleDragEnter = useCallback(

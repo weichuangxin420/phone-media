@@ -1,17 +1,25 @@
 /**
- * 设置页：常用偏好与实验功能开关。
+ * 设置页：常用偏好、后端域名与实验功能开关。
  *
- * 只读写渲染层 localStorage（见 preferences.ts），不调用 IPC。
+ * 普通偏好只读写渲染层 localStorage（见 preferences.ts）；「传输文字」域名会
+ * 随请求交给主进程，上传诊断日志通过 window.desktop.uploadLogs 完成。
  * 关闭实验功能只隐藏入口，不会中断已经打开的投屏/自动化窗口。
  */
-import { useEffect, useRef } from "react";
-import type { EnvironmentInfo } from "../../shared/contract";
+import { useEffect, useRef, useState } from "react";
+import {
+  MIRROR_QUALITY_LABELS,
+  type EnvironmentInfo,
+  type MirrorQuality,
+} from "../../shared/contract";
+import { DEFAULT_TEXT_API_ORIGIN, normalizeTextApiOrigin } from "../../shared/text-api";
+import type { UpdateCheckResult } from "../../shared/update";
 import {
   MEDIA_POLL_OPTIONS,
   type AppPreferences,
   type GridDensity,
   type MediaPollIntervalMs,
 } from "./preferences";
+import { resolveUpdateReadyStatus, type UpdateReadyStatus } from "./updateStatus";
 
 interface SettingsPageProps {
   preferences: AppPreferences;
@@ -26,8 +34,42 @@ const DENSITY_OPTIONS: Array<{ value: GridDensity; label: string }> = [
   { value: "compact", label: "紧凑" },
 ];
 
+const MIRROR_QUALITY_OPTIONS: readonly MirrorQuality[] = ["native", "1080p", "720p"];
+
+/**
+ * 触控板适配目前只在 macOS 上接了 Android 投屏。投屏窗口/主窗口都会在
+ * environment() 返回前先把平台写到 body.dataset.platform，这里两处都读，
+ * 避免设置页早于环境信息打开时暂时少一行。
+ */
+function resolveIsMacPlatform(environment: EnvironmentInfo | null): boolean {
+  if (environment !== null) return environment.platform === "darwin";
+  return typeof document !== "undefined" && document.body.dataset.platform === "darwin";
+}
+
 function pollLabel(value: MediaPollIntervalMs): string {
   return value / 1000 + " 秒";
+}
+
+function readableError(error: unknown, fallback = "上传失败，请稍后重试。"): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const cleaned = raw
+    .replace(/^Error invoking remote method '[^']*':\s*/u, "")
+    .replace(/^Error:\s*/u, "")
+    .trim();
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function formatPublishedAt(value: string): string {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return value;
+  return date.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
+}
+
+function formatUploadBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(2) + " MB";
+  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + " KB";
+  return Math.round(bytes) + " B";
 }
 
 function focusableElements(root: HTMLElement): HTMLElement[] {
@@ -44,7 +86,172 @@ export function SettingsPage({
   onReset,
   onClose,
 }: SettingsPageProps) {
+  const isMacPlatform = resolveIsMacPlatform(environment);
   const dialogRef = useRef<HTMLElement | null>(null);
+  const [originDraft, setOriginDraft] = useState(preferences.textApiOrigin);
+  const [originError, setOriginError] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadState, setUploadState] = useState<{
+    tone: "info" | "success" | "error";
+    text: string;
+  } | null>(null);
+  const [updatePhase, setUpdatePhase] = useState<
+    "idle" | "checking" | "latest" | "available" | "downloading" | "ready" | "error"
+  >("idle");
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateReady, setUpdateReady] = useState<UpdateReadyStatus | null>(null);
+  /** 域名变更或重复点击时丢弃旧请求结果，避免把旧版本写进新状态。 */
+  const updateRequestSeq = useRef(0);
+  const updateBusy = updatePhase === "checking" || updatePhase === "downloading";
+  /* 安装包已就绪时同样锁定域名：更新流程尚未结束，不能静默清空已下载状态。 */
+  const updateLocked = updateBusy || updatePhase === "ready";
+
+  useEffect(() => {
+    setOriginDraft(preferences.textApiOrigin);
+    setOriginError(null);
+  }, [preferences.textApiOrigin]);
+
+  useEffect(() => {
+    updateRequestSeq.current += 1;
+    setUpdatePhase("idle");
+    setUpdateResult(null);
+    setUpdateError(null);
+    setUpdateReady(null);
+  }, [preferences.textApiOrigin]);
+
+  function commitOrigin(): string | null {
+    /* 更新/下载/安装准备期间域名参与请求归属；此时改域名会让进行中的流程
+       失去归属或被下面的 effect 静默清空，因此直接拒绝并提示。 */
+    if (updateLocked && originDraft.trim() !== preferences.textApiOrigin) {
+      setOriginError("更新进行中，暂不能修改后端域名；请等待完成后再试。");
+      return null;
+    }
+    try {
+      const normalized = normalizeTextApiOrigin(originDraft);
+      setOriginError(null);
+      setOriginDraft(normalized);
+      if (normalized !== preferences.textApiOrigin) {
+        onChange({ textApiOrigin: normalized });
+      }
+      return normalized;
+    } catch (error) {
+      setOriginError(error instanceof Error ? error.message : "后端域名格式不正确。");
+      return null;
+    }
+  }
+
+  function uploadLogs(): void {
+    if (uploading) return;
+    const origin = commitOrigin();
+    if (origin === null) {
+      setUploadState({ tone: "error", text: "请先修正后端域名。" });
+      return;
+    }
+    setUploading(true);
+    setUploadState({ tone: "info", text: "正在上传日志…" });
+    void window.desktop
+      .uploadLogs({ apiOrigin: origin })
+      .then((result) => {
+        setUploadState({
+          tone: "success",
+          text: "已上传 " + formatUploadBytes(result.bytes) + " 诊断日志",
+        });
+      })
+      .catch((error: unknown) => {
+        setUploadState({ tone: "error", text: readableError(error) });
+      })
+      .finally(() => {
+        setUploading(false);
+      });
+  }
+
+
+  function checkForUpdate(): void {
+    if (updatePhase === "checking" || updatePhase === "downloading") return;
+    const origin = commitOrigin();
+    if (origin === null) {
+      setUpdatePhase("error");
+      setUpdateError("请先修正后端域名。");
+      return;
+    }
+    const seq = updateRequestSeq.current + 1;
+    updateRequestSeq.current = seq;
+    setUpdatePhase("checking");
+    setUpdateResult(null);
+    setUpdateError(null);
+    setUpdateReady(null);
+    void window.desktop
+      .checkUpdate({ apiOrigin: origin })
+      .then((result) => {
+        if (seq !== updateRequestSeq.current) return;
+        setUpdateResult(result);
+        setUpdatePhase(result.updateAvailable ? "available" : "latest");
+      })
+      .catch((error: unknown) => {
+        if (seq !== updateRequestSeq.current) return;
+        setUpdatePhase("error");
+        setUpdateError(readableError(error, "检查更新失败，请稍后重试。"));
+      });
+  }
+
+  function downloadAvailableUpdate(): void {
+    if (updatePhase !== "available") return;
+    const origin = commitOrigin();
+    if (origin === null) {
+      setUpdatePhase("error");
+      setUpdateError("请先修正后端域名。");
+      return;
+    }
+    const seq = updateRequestSeq.current + 1;
+    updateRequestSeq.current = seq;
+    setUpdatePhase("downloading");
+    setUpdateError(null);
+    void window.desktop
+      .downloadUpdate({ apiOrigin: origin })
+      .then((result) => {
+        if (seq !== updateRequestSeq.current) return;
+        /* installMode=none 表示安装器没有打开、需要用户手动运行，不能用成功语气。 */
+        setUpdateReady(resolveUpdateReadyStatus(result.installMode));
+        setUpdatePhase("ready");
+      })
+      .catch((error: unknown) => {
+        if (seq !== updateRequestSeq.current) return;
+        setUpdatePhase("error");
+        setUpdateError(readableError(error, "下载更新失败，请稍后重试。"));
+      });
+  }
+
+  const currentVersion = environment === null ? "读取中…" : "v" + environment.appVersion;
+  const updateStatus: { tone: "info" | "success" | "error"; text: string } =
+    updatePhase === "checking"
+      ? { tone: "info", text: "正在检查更新…" }
+      : updatePhase === "available" && updateResult !== null
+        ? {
+            tone: "info",
+            text:
+              "发现新版本 v" +
+              updateResult.latestVersion +
+              "（当前 " +
+              currentVersion +
+              "），发布于 " +
+              formatPublishedAt(updateResult.publishedAt) +
+              "。",
+          }
+        : updatePhase === "latest"
+          ? { tone: "success", text: "已是最新版本 " + currentVersion + "。" }
+          : updatePhase === "downloading"
+            ? { tone: "info", text: "正在下载并校验安装包，最多需要几分钟…" }
+            : updatePhase === "ready"
+              ? {
+                  tone: updateReady?.tone ?? "success",
+                  text:
+                    updateReady?.text ??
+                    "安装包已下载并通过校验，正在准备覆盖安装。",
+                }
+              : updatePhase === "error"
+                ? { tone: "error", text: updateError ?? "更新失败，请稍后重试。" }
+                : { tone: "info", text: "检查只发送平台、架构和当前版本，不包含设备信息。" };
 
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -207,6 +414,58 @@ export function SettingsPage({
               </div>
             </div>
 
+            {environment?.platform === "win32" ? (
+              <div className="settings-row">
+                <div className="settings-label">
+                  <span className="settings-label-text">iPhone 连接通道</span>
+                  <span className="settings-help">
+                    Windows 默认走 WPD；AFC 需要 Apple Mobile Device 支持。切换后约 2 秒生效。
+                  </span>
+                </div>
+                <div className="settings-segmented" role="group" aria-label="iPhone 连接通道">
+                  {(["wpd", "afc"] as const).map((channel) => {
+                    const active = preferences.iphoneChannel === channel;
+                    return (
+                      <button
+                        key={channel}
+                        type="button"
+                        className={"settings-segment" + (active ? " is-active" : "")}
+                        aria-pressed={active}
+                        onClick={() => onChange({ iphoneChannel: channel })}
+                      >
+                        {channel === "wpd" ? "WPD" : "AFC"}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {environment?.platform === "win32" ? (
+              <div className="settings-row settings-row-field">
+                <div className="settings-label">
+                  <span className="settings-label-text">Apple USB 驱动包</span>
+                  <span className="settings-help">
+                    手动安装用。在资源管理器打开下面目录，右键「安装USB驱动.cmd」以管理员身份运行；「检查USB驱动包.cmd」只做校验、不改系统。
+                  </span>
+                </div>
+                <div className="settings-field settings-field-driver">
+                  {environment.appleUsbDriverPath ? (
+                    <>
+                      <code className="settings-driver-path" title={environment.appleUsbDriverPath}>
+                        {environment.appleUsbDriverPath}
+                      </code>
+                      <span className="settings-input-hint">
+                        点击路径可全选，复制后粘贴到资源管理器地址栏。
+                      </span>
+                    </>
+                  ) : (
+                    <span className="settings-input-hint">未找到内置驱动包（仅安装版提供）。</span>
+                  )}
+                </div>
+              </div>
+            ) : null}
+
             <div className="settings-row">
               <div className="settings-label">
                 <span className="settings-label-text">视频预览默认静音</span>
@@ -227,6 +486,78 @@ export function SettingsPage({
                   {preferences.muteVideoPreview ? "已开启" : "已关闭"}
                 </span>
               </button>
+            </div>
+            {isMacPlatform ? (
+              <div className="settings-row">
+                <div className="settings-label">
+                  <span className="settings-label-text">适配触控板</span>
+                  <span className="settings-help">
+                    投屏时把滚轮与触控板滑动按比例汇成有界的滚动步，更接近原生跟手；
+                    关闭后沿用逐次滚动的旧行为。当前对 macOS 上的 Android 投屏生效。
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="settings-switch"
+                  role="switch"
+                  aria-checked={preferences.trackpadScroll}
+                  aria-label="适配触控板"
+                  onClick={() => onChange({ trackpadScroll: !preferences.trackpadScroll })}
+                >
+                  <span className="settings-switch-track" aria-hidden="true">
+                    <span className="settings-switch-thumb" />
+                  </span>
+                  <span className="settings-switch-state">
+                    {preferences.trackpadScroll ? "已开启" : "已关闭"}
+                  </span>
+                </button>
+              </div>
+            ) : null}
+            <div className="settings-row settings-row-field">
+              <label className="settings-label" htmlFor="settings-api-origin">
+                <span className="settings-label-text">文案后端域名</span>
+                <span className="settings-help">
+                  「传输文字」与诊断日志使用；只填 http 或 https 域名和端口。
+                </span>
+              </label>
+              <div className="settings-field">
+                <input
+                  id="settings-api-origin"
+                  className={"settings-input" + (originError === null ? "" : " is-invalid")}
+                  type="text"
+                  value={originDraft}
+                  disabled={updateLocked}
+                  placeholder={DEFAULT_TEXT_API_ORIGIN}
+                  spellCheck={false}
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  aria-invalid={originError !== null}
+                  aria-describedby={
+                    originError === null ? "settings-api-origin-help" : "settings-api-origin-error"
+                  }
+                  onChange={(event) => {
+                    setOriginDraft(event.target.value);
+                    if (originError !== null) setOriginError(null);
+                  }}
+                  onBlur={commitOrigin}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      event.currentTarget.blur();
+                    }
+                  }}
+                />
+                {originError === null ? (
+                  <span className="settings-input-hint" id="settings-api-origin-help">
+                    {updateLocked ? "更新进行中，域名暂不可修改。" : `默认 ${DEFAULT_TEXT_API_ORIGIN}`}
+                  </span>
+                ) : (
+                  <span className="settings-input-error" id="settings-api-origin-error" role="alert">
+                    {originError}
+                  </span>
+                )}
+              </div>
             </div>
           </section>
 
@@ -264,14 +595,136 @@ export function SettingsPage({
               </button>
             </div>
 
+            <div className="settings-row">
+              <div className="settings-label">
+                <span className="settings-label-text">投屏画质</span>
+                <span className="settings-help">
+                  仅影响投屏窗口：原生画质按手机分辨率采集，1080p / 720p 更省带宽。修改后重开投屏或重新连接生效。
+                </span>
+              </div>
+              <div className="settings-segmented" role="group" aria-label="投屏画质">
+                {MIRROR_QUALITY_OPTIONS.map((option) => {
+                  const active = preferences.mirrorQuality === option;
+                  return (
+                    <button
+                      key={option}
+                      type="button"
+                      className={"settings-segment" + (active ? " is-active" : "")}
+                      aria-pressed={active}
+                      onClick={() => onChange({ mirrorQuality: option })}
+                    >
+                      {MIRROR_QUALITY_LABELS[option]}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <p className="settings-note">
               实验功能仍在验证中，可能随设备或系统不同而不稳定。关闭开关不会停止正在运行的脚本或投屏。
             </p>
           </section>
+
+          <section className="settings-group" aria-labelledby="settings-update-title">
+            <div className="settings-group-heading">
+              <h3 className="settings-group-title" id="settings-update-title">
+                软件更新
+              </h3>
+              <span className="settings-experimental-badge">UPDATE</span>
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-label">
+                <span className="settings-label-text">桌面端更新</span>
+                <span className="settings-help">
+                  当前版本 {currentVersion}；安装包下载后会先校验 SHA-256，再自动退出并覆盖安装。
+                </span>
+              </div>
+              <div className="settings-field settings-update">
+                <button
+                  type="button"
+                  className={
+                    "settings-update-button" +
+                    (updatePhase === "available" ? " is-primary" : "")
+                  }
+                  onClick={
+                    updatePhase === "available" ? downloadAvailableUpdate : checkForUpdate
+                  }
+                  disabled={updateBusy}
+                >
+                  {updatePhase === "checking"
+                    ? "正在检查…"
+                    : updatePhase === "downloading"
+                      ? "正在下载…"
+                      : updatePhase === "available"
+                        ? "下载并安装"
+                        : "检查更新"}
+                </button>
+                <span
+                  className={"settings-upload-state is-" + updateStatus.tone}
+                  role={updateStatus.tone === "error" ? "alert" : "status"}
+                >
+                  {updateStatus.text}
+                </span>
+              </div>
+            </div>
+
+            {updatePhase === "available" &&
+            updateResult !== null &&
+            updateResult.releaseNotes.trim().length > 0 ? (
+              <div className="settings-release-notes">
+                <span className="settings-release-notes-title">更新说明</span>
+                {updateResult.releaseNotes}
+              </div>
+            ) : null}
+          </section>
+
+          <section className="settings-group" aria-labelledby="settings-diagnostics-title">
+            <div className="settings-group-heading">
+              <h3 className="settings-group-title" id="settings-diagnostics-title">
+                诊断
+              </h3>
+              <span className="settings-experimental-badge">LOGS</span>
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-label">
+                <span className="settings-label-text">上传诊断日志</span>
+                <span className="settings-help">
+                  上传 sidecar 与连接日志；设备 ID、设备名和媒体文件名会先脱敏。只会上传到上面的后端域名 /logs，不包含媒体文件。
+                </span>
+              </div>
+              <div className="settings-field settings-upload">
+                <button
+                  type="button"
+                  className="settings-upload-button"
+                  onClick={uploadLogs}
+                  disabled={uploading}
+                >
+                  {uploading ? "正在上传…" : "上传日志"}
+                </button>
+                {uploadState === null ? (
+                  <span className="settings-upload-state">不会上传媒体文件。</span>
+                ) : (
+                  <span
+                    className={"settings-upload-state is-" + uploadState.tone}
+                    role={uploadState.tone === "error" ? "alert" : "status"}
+                  >
+                    {uploadState.text}
+                  </span>
+                )}
+              </div>
+            </div>
+          </section>
         </div>
 
         <footer className="settings-footer">
-          <button type="button" className="settings-reset" onClick={onReset}>
+          <button
+            type="button"
+            className="settings-reset"
+            onClick={onReset}
+            disabled={updateLocked}
+          >
             恢复默认设置
           </button>
           <span className="settings-version">{versionText}</span>

@@ -454,6 +454,10 @@ class SidecarMediaListCacheTests(unittest.TestCase):
         sidecar._ITEMS.clear()
         sidecar._ITEMS.update(self.saved_items)
         sidecar._MEDIA_CACHE = self.saved_cache
+        with sidecar._MEDIA_BOOTSTRAP_LOCK:
+            sidecar._MEDIA_BOOTSTRAP_ATTEMPTED.clear()
+            sidecar._MEDIA_BOOTSTRAP_INFLIGHT.clear()
+            sidecar._MEDIA_BOOTSTRAP_FAILURES.clear()
 
     def setUp(self) -> None:
         super().setUp()
@@ -464,6 +468,10 @@ class SidecarMediaListCacheTests(unittest.TestCase):
         sidecar._MEDIA_REBUILD_ACTIVE = False
         sidecar._MEDIA_RECONCILE_ACTIVE = False
         sidecar._MEDIA_RECONCILE_FAILED_AT = 0.0
+        with sidecar._MEDIA_BOOTSTRAP_LOCK:
+            sidecar._MEDIA_BOOTSTRAP_ATTEMPTED.clear()
+            sidecar._MEDIA_BOOTSTRAP_INFLIGHT.clear()
+            sidecar._MEDIA_BOOTSTRAP_FAILURES.clear()
 
     @staticmethod
     def _items(count: int = 2) -> list[object]:
@@ -561,6 +569,249 @@ class SidecarMediaListCacheTests(unittest.TestCase):
         sidecar.handle_media_list({})
         self.assertEqual(provider.list_calls, 2)
 
+    def _disk_provider(self, cached: list[object], *, disk_error=None):
+        """带磁盘列表缓存的 fake：load_cached_media() 返回上次成功列表。"""
+        live_items = self._items()
+
+        class FakeProvider:
+            def __init__(self) -> None:
+                self.list_calls = 0
+                self.load_calls = 0
+                self.scan_started = threading.Event()
+                self.list_delay = 0.0
+                self.revision = None
+                self.disk_error = disk_error
+                self.live_items = live_items
+
+            def active_device_key(self) -> str:
+                return "android:fake"
+
+            def connected_devices(self) -> list[object]:
+                return []
+
+            def select_device(self, key: str) -> bool:
+                return key == "android:fake"
+
+            def load_cached_media(self) -> list[object]:
+                self.load_calls += 1
+                if self.disk_error is not None:
+                    raise self.disk_error
+                return list(cached)
+
+            def media_revision(self) -> str | None:
+                return self.revision
+
+            def list_media(self) -> list[object]:
+                self.list_calls += 1
+                self.scan_started.set()
+                if self.list_delay:
+                    time.sleep(self.list_delay)
+                return list(self.live_items)
+
+        return FakeProvider()
+
+    def test_cold_start_returns_disk_cache_before_enumeration(self) -> None:
+        """冷启动时先用上次落盘的列表，首屏不再等整库枚举。"""
+        provider = self._disk_provider(self._items(3))
+        provider.list_delay = 0.2
+        sidecar._PROVIDER = provider
+
+        started = time.monotonic()
+        result = sidecar.handle_media_list({})
+        elapsed = time.monotonic() - started
+
+        # 相对断言：必须在这次整库查询（0.2 秒）返回之前给出首屏，
+        # 不依赖宿主机的绝对耗时，避免慢机器/CI 上偶发失败。
+        self.assertLess(elapsed, provider.list_delay)
+        self.assertEqual(provider.load_calls, 1)
+        self.assertEqual(
+            [item["id"] for item in result["items"]],
+            ["android:fake:0", "android:fake:1", "android:fake:2"],
+        )
+        # 缩略图查找表也要恢复，否则首屏卡片会一直显示占位图。
+        self.assertIn("android:fake:2", sidecar._ITEMS)
+        # fullAt=0：15 秒兜底立即在后台核对，不阻塞这次响应。
+        self.assertTrue(
+            self._wait_until(lambda: provider.list_calls == 1),
+            "后台核对没有在磁盘列表之后执行",
+        )
+        self.assertTrue(
+            self._wait_until(lambda: not sidecar._MEDIA_RECONCILE_ACTIVE),
+        )
+        assert sidecar._MEDIA_CACHE is not None
+        self.assertEqual(
+            [item.id for item in sidecar._MEDIA_CACHE["items"]],
+            ["android:fake:0", "android:fake:1"],
+        )
+
+    def test_disk_cache_is_read_once_per_device(self) -> None:
+        provider = self._disk_provider(self._items(2))
+        sidecar._PROVIDER = provider
+
+        sidecar.handle_media_list({})
+        sidecar.handle_media_list({})
+
+        self.assertEqual(provider.load_calls, 1)
+        # 第二次轮询直接用内存缓存；后台核对可能已在跑，但不能再读一次磁盘。
+        self.assertEqual(sidecar._MEDIA_BOOTSTRAP_ATTEMPTED, {"android:fake"})
+
+    def test_disk_cache_is_read_again_after_device_switch(self) -> None:
+        provider = self._disk_provider(self._items(2))
+        sidecar._PROVIDER = provider
+        sidecar.handle_media_list({})
+        self.assertEqual(provider.load_calls, 1)
+
+        sidecar._bump_media_device_epoch()
+        sidecar._invalidate_media_cache()
+        sidecar.handle_media_list({})
+
+        self.assertEqual(provider.load_calls, 2)
+
+    def test_disk_cache_failure_falls_back_to_full_scan(self) -> None:
+        provider = self._disk_provider([], disk_error=OSError("坏缓存"))
+        sidecar._PROVIDER = provider
+
+        result = sidecar.handle_media_list({})
+
+        self.assertEqual(provider.load_calls, 1)
+        self.assertEqual(provider.list_calls, 1)
+        self.assertEqual(len(result["items"]), 2)
+
+    def test_empty_disk_cache_falls_back_to_full_scan(self) -> None:
+        provider = self._disk_provider([])
+        sidecar._PROVIDER = provider
+
+        result = sidecar.handle_media_list({})
+
+        self.assertEqual(provider.load_calls, 1)
+        self.assertEqual(provider.list_calls, 1)
+        self.assertEqual(len(result["items"]), 2)
+
+    def test_empty_disk_cache_is_read_once_per_device(self) -> None:
+        """空缓存不写内存，attempted 仍要拦住后续轮询的重复读盘。"""
+        provider = self._disk_provider([])
+        sidecar._PROVIDER = provider
+
+        sidecar._bootstrap_media_cache(provider, "android:fake")
+        sidecar._bootstrap_media_cache(provider, "android:fake")
+
+        self.assertEqual(provider.load_calls, 1)
+
+    def test_bootstrap_never_returns_another_device_listing(self) -> None:
+        """读盘期间切设备：旧 key 不得配上新设备的列表。
+
+        渲染层只按 deviceKey 取列表、不校验条目归属，一旦错配就会短暂显示
+        另一台设备的媒体；这里让 loader 在返回前切换设备并递增代次。
+        """
+        other = [
+            SimpleNamespace(
+                id="android:other:0",
+                filename="b0.jpg",
+                kind="image",
+                created_at=None,
+                size=1,
+                width=None,
+                height=None,
+                duration=None,
+            )
+        ]
+        state = {"key": "android:fake"}
+
+        class SwitchingProvider:
+            def __init__(self) -> None:
+                self.load_calls = 0
+                self.list_calls = 0
+
+            def active_device_key(self) -> str:
+                return state["key"]
+
+            def connected_devices(self) -> list[object]:
+                return []
+
+            def select_device(self, key: str) -> bool:
+                return key in {"android:fake", "android:other"}
+
+            def load_cached_media(self) -> list[object]:
+                self.load_calls += 1
+                state["key"] = "android:other"
+                sidecar._bump_media_device_epoch()
+                return list(other)
+
+            def media_revision(self) -> str | None:
+                return None
+
+            def list_media(self) -> list[object]:
+                self.list_calls += 1
+                return list(other)
+
+        provider = SwitchingProvider()
+        sidecar._PROVIDER = provider
+
+        result = sidecar.handle_media_list({})
+
+        # 第一次读盘属于 android:fake，读盘期间切到 android:other，列表被丢弃；
+        # 随后 _media_list_impl 复核到新 key，为 android:other 再读一次磁盘首屏，
+        # 因此 load_calls 为 2，但整库查询只有 1 次。
+        self.assertEqual(provider.load_calls, 2)
+        self.assertEqual(provider.list_calls, 1)
+        self.assertEqual(result["deviceKey"], "android:other")
+        for item in result["items"]:
+            self.assertTrue(item["id"].startswith(result["deviceKey"] + ":"))
+        cache = sidecar._MEDIA_CACHE
+        if cache is not None:
+            for item in cache["items"]:
+                self.assertTrue(item.id.startswith(cache["deviceKey"] + ":"))
+
+    def test_bootstrap_discards_listing_when_device_epoch_changes(self) -> None:
+        """代次变化（切走再切回）也不能把旧列表写进缓存。"""
+        cached = self._items(3)
+
+        class EpochProvider:
+            def __init__(self) -> None:
+                self.load_calls = 0
+                self.list_calls = 0
+
+            def active_device_key(self) -> str:
+                return "android:fake"
+
+            def connected_devices(self) -> list[object]:
+                return []
+
+            def select_device(self, key: str) -> bool:
+                return key == "android:fake"
+
+            def load_cached_media(self) -> list[object]:
+                self.load_calls += 1
+                sidecar._bump_media_device_epoch()
+                return list(cached)
+
+            def media_revision(self) -> str | None:
+                return None
+
+            def list_media(self) -> list[object]:
+                self.list_calls += 1
+                return [
+                    SimpleNamespace(
+                        id="android:fake:live",
+                        filename="live.jpg",
+                        kind="image",
+                        created_at=None,
+                        size=2,
+                        width=None,
+                        height=None,
+                        duration=None,
+                    )
+                ]
+
+        provider = EpochProvider()
+        sidecar._PROVIDER = provider
+
+        result = sidecar.handle_media_list({})
+
+        self.assertEqual(provider.load_calls, 1)
+        self.assertEqual(provider.list_calls, 1)
+        self.assertEqual([item["id"] for item in result["items"]], ["android:fake:live"])
+
     @staticmethod
     def _wait_until(predicate, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + timeout
@@ -579,14 +830,14 @@ class SidecarMediaListCacheTests(unittest.TestCase):
         first = sidecar.handle_media_list({})
         assert sidecar._MEDIA_CACHE is not None
         sidecar._MEDIA_CACHE["fullAt"] = time.monotonic() - 16.0
-        provider.list_delay = 0.1
+        provider.list_delay = 0.4
 
         started = time.monotonic()
         second = sidecar.handle_media_list({})
         elapsed = time.monotonic() - started
 
-        # 立即返回旧列表，不等待整库扫描。
-        self.assertLess(elapsed, 0.1)
+        # 立即返回旧列表，不等待整库扫描；用后台查询耗时作相对阈值。
+        self.assertLess(elapsed, provider.list_delay)
         self.assertEqual(second["items"], first["items"])
         # 后台核对完成后刷新缓存：下一次轮询拿到新列表、列表查询次数 +1。
         self.assertTrue(
@@ -675,7 +926,9 @@ class SidecarMediaListCacheTests(unittest.TestCase):
             started = time.monotonic()
             polled = sidecar.handle_media_list({})
             elapsed = time.monotonic() - started
-            self.assertLess(elapsed, 0.1)
+            # 在飞整库查询被事件卡住，轮询必须立即返回旧列表；0.5 秒只
+            # 用于排除「等整库查询」的量级，不承诺宿主机绝对性能。
+            self.assertLess(elapsed, 0.5)
             self.assertEqual(provider.probe_calls, probes_before)
             self.assertEqual(polled["items"], first["items"])
         finally:
@@ -684,24 +937,70 @@ class SidecarMediaListCacheTests(unittest.TestCase):
             provider.scan_release = None
         self.assertTrue(self._wait_until(lambda: not sidecar._MEDIA_REBUILD_ACTIVE))
 
-    def test_without_revision_probe_always_refreshes(self) -> None:
+    def test_without_revision_reuses_cache_then_reconciles(self) -> None:
+        """无指纹通道（AFC / WPD）不能每次轮询都整库扫描。
+
+        WPD 实测整库查询约 6.5 秒；3 秒轮询每次都排队扫描时，45 秒客户端
+        超时后的重试会继续堆在锁后面（线上日志单次等到 218 秒）。
+        """
         provider = self._provider()
         # 实例属性遮蔽类方法：getattr 得到 None，等价于适配器不提供指纹。
         provider.media_revision = None
         sidecar._PROVIDER = provider
-        sidecar.handle_media_list({})
-        sidecar.handle_media_list({})
-        self.assertEqual(provider.list_calls, 2)
+        first = sidecar.handle_media_list({})
+        second = sidecar.handle_media_list({})
+        self.assertEqual(provider.list_calls, 1)
+        self.assertEqual(first["items"], second["items"])
+        assert sidecar._MEDIA_CACHE is not None
+        self.assertIsNone(sidecar._MEDIA_CACHE["revision"])
 
-    def test_probe_failure_falls_back_to_full_refresh(self) -> None:
+        # 15 秒兜底到期：立即返回旧列表，后台补一次整库查询。
+        sidecar._MEDIA_CACHE["fullAt"] = time.monotonic() - 16.0
+        provider.list_delay = 0.4
+        started = time.monotonic()
+        third = sidecar.handle_media_list({})
+        # 相对阈值：必须早于被打断的后台整库查询返回。
+        self.assertLess(time.monotonic() - started, provider.list_delay)
+        self.assertEqual(third["items"], first["items"])
+        self.assertTrue(
+            self._wait_until(lambda: provider.list_calls == 2),
+            "无指纹通道的后台兜底核对没有执行",
+        )
+        self.assertTrue(self._wait_until(lambda: not sidecar._MEDIA_RECONCILE_ACTIVE))
+
+    def test_revisionless_waiting_polls_reuse_first_scan(self) -> None:
+        """首次整库查询期间排队的轮询拿到结果后不再重复扫描。"""
+        provider = self._provider()
+        provider.media_revision = None
+        provider.list_delay = 0.3
+        sidecar._PROVIDER = provider
+        results: list[dict] = []
+
+        def worker() -> None:
+            results.append(sidecar.handle_media_list({}))
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(len(results), 4)
+        self.assertEqual(provider.list_calls, 1)
+        self.assertTrue(all(result["items"] == results[0]["items"] for result in results))
+
+    def test_probe_failure_reuses_cache_for_fallback_window(self) -> None:
         provider = self._provider(raises=True)
         sidecar._PROVIDER = provider
         stderr = StringIO()
         with redirect_stderr(stderr):
-            sidecar.handle_media_list({})
-            sidecar.handle_media_list({})
-        self.assertEqual(provider.list_calls, 2)
-        self.assertIsNone(sidecar._MEDIA_CACHE)
+            first = sidecar.handle_media_list({})
+            second = sidecar.handle_media_list({})
+        # 指纹探测失败与“无指纹”一样退化为按设备复用，15 秒兜底再核对；
+        # 不能因为一次探测失败就每次轮询阻塞整库查询。
+        self.assertEqual(provider.list_calls, 1)
+        self.assertEqual(first["items"], second["items"])
+        assert sidecar._MEDIA_CACHE is not None
+        self.assertIsNone(sidecar._MEDIA_CACHE["revision"])
         self.assertIn('media revision probe failed: RuntimeError', stderr.getvalue())
 
     def test_select_device_invalidates_cache(self) -> None:
@@ -862,6 +1161,24 @@ class SidecarMediaListCacheTests(unittest.TestCase):
         self.assertEqual(provider.calls, ["A"])
 
 
+class SidecarScrollAnchorTests(unittest.TestCase):
+    def request(self, **point):
+        return {"event": {"type": "scroll", "deltaX": .1, "deltaY": 0, **point},
+                "deviceKey": "android:unit", "sessionId": "unit", "seq": 1}
+
+    def test_scroll_anchor_survives_sidecar_validation_and_legacy_is_accepted(self):
+        for point in ({}, {"x": .6, "y": .2}):
+            request = self.request(**point)
+            event, *_ = sidecar._validate_mirror_input_params(request)
+            self.assertEqual(event, request["event"])
+
+    def test_partial_nonfinite_or_out_of_bounds_anchor_is_rejected(self):
+        for point in ({"x": .5}, {"y": .5}, {"x": True, "y": .5}, {"x": float("nan"), "y": .5},
+                      {"x": .5, "y": float("inf")}, {"x": -1, "y": .5}, {"x": .5, "y": 2}):
+            with self.subTest(point=point), self.assertRaisesRegex(RuntimeError, "起点"):
+                sidecar._validate_mirror_input_params(self.request(**point))
+
+
 class SidecarReconcileLockTests(unittest.TestCase):
     """兜底核对拿不到 rebuild 锁时不能误报失败并退避 5 秒。"""
 
@@ -938,15 +1255,119 @@ class SidecarControlChannelTests(unittest.TestCase):
     def test_shutdown_executors_is_idempotent(self) -> None:
         control = mock.Mock()
         media = mock.Mock()
+        mirror_pool = mock.Mock()
         with (
             mock.patch.object(sidecar, "_CONTROL_EXECUTOR", control),
             mock.patch.object(sidecar, "_EXECUTOR", media),
+            mock.patch.object(sidecar, "_MIRROR_EXECUTOR", mirror_pool),
             mock.patch.object(sidecar, "_EXECUTORS_SHUTDOWN", False),
         ):
             sidecar._shutdown_executors()
             sidecar._shutdown_executors()
         control.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
         media.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+        mirror_pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+
+    def test_mirror_start_routes_to_its_own_executor(self) -> None:
+        # 2026-11-16 设备切换失效事故：mirror.start 会阻塞数十秒，必须单独成池，
+        # 否则投屏窗口的 mirror.status 会占满控制池、devices.select 排队超时。
+        control = mock.Mock()
+        media = mock.Mock()
+        mirror_pool = mock.Mock()
+        with (
+            mock.patch.object(sidecar, "_CONTROL_EXECUTOR", control),
+            mock.patch.object(sidecar, "_EXECUTOR", media),
+            mock.patch.object(sidecar, "_MIRROR_EXECUTOR", mirror_pool),
+        ):
+            sidecar._dispatch_line(
+                json.dumps({"id": 3, "method": "mirror.start", "params": {}})
+            )
+        mirror_pool.submit.assert_called_once()
+        control.submit.assert_not_called()
+        media.submit.assert_not_called()
+        self.assertNotIn("mirror.start", sidecar._CONTROL_METHODS)
+        self.assertIn("mirror.stop", sidecar._CONTROL_METHODS)
+        self.assertIn("devices.select", sidecar._CONTROL_METHODS)
+
+    def test_blocked_mirror_start_does_not_starve_device_select(self) -> None:
+        # 复现 2026-11-16 事故：投屏窗口的 mirror.status 占住一个控制线程、
+        # mirror.start 阻塞数十秒时，点击切换设备必须仍然立即生效。
+        # 控制池只有 2 个线程：把 mirror.start 放回控制池会让 devices.select
+        # 无线程可用（回归即失败），只有路由到独立镜像池才能通过。
+        start_gate = threading.Event()
+        status_gate = threading.Event()
+        start_entered = threading.Event()
+        status_entered = threading.Event()
+        select_done = threading.Event()
+        frames: list[dict] = []
+
+        def blocked_mirror_start(params: dict) -> dict:
+            start_entered.set()
+            start_gate.wait(5.0)
+            return {}
+
+        def blocked_mirror_status(params: dict) -> dict:
+            status_entered.set()
+            status_gate.wait(5.0)
+            return {}
+
+        def capture(payload: dict) -> None:
+            frames.append(payload)
+            if payload.get("id") == 700:
+                select_done.set()
+
+        original_start = sidecar.HANDLERS["mirror.start"]
+        original_status = sidecar.HANDLERS["mirror.status"]
+        original_select = sidecar.HANDLERS["devices.select"]
+        sidecar.HANDLERS["mirror.start"] = blocked_mirror_start
+        sidecar.HANDLERS["mirror.status"] = blocked_mirror_status
+        sidecar.HANDLERS["devices.select"] = lambda params: {
+            "devices": [],
+            "activeKey": None,
+        }
+        try:
+            with mock.patch.object(sidecar, "_write_frame", capture):
+                # 事故现场：投屏窗口每 2 秒一次的 mirror.status 先占住一个控制线程。
+                sidecar._dispatch_line(
+                    json.dumps({"id": 500, "method": "mirror.status", "params": {}})
+                )
+                self.assertTrue(status_entered.wait(5.0), "mirror.status 未进入执行")
+                sidecar._dispatch_line(
+                    json.dumps({"id": 600, "method": "mirror.start", "params": {}})
+                )
+                self.assertTrue(start_entered.wait(5.0), "mirror.start 未进入执行")
+                started = time.monotonic()
+                sidecar._dispatch_line(
+                    json.dumps(
+                        {
+                            "id": 700,
+                            "method": "devices.select",
+                            "params": {"key": "android:test"},
+                        }
+                    )
+                )
+                self.assertTrue(
+                    select_done.wait(2.0),
+                    "devices.select 被阻塞的 mirror.start 饿死",
+                )
+                self.assertLess(time.monotonic() - started, 2.0)
+                # 放开两个阻塞请求并等它们收尾，再撤掉 _write_frame 替身，
+                # 避免响应帧打到测试输出。
+                start_gate.set()
+                status_gate.set()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if any(frame.get("id") == 600 for frame in frames) and any(
+                        frame.get("id") == 500 for frame in frames
+                    ):
+                        break
+                    time.sleep(0.01)
+        finally:
+            start_gate.set()
+            status_gate.set()
+            sidecar.HANDLERS["mirror.start"] = original_start
+            sidecar.HANDLERS["mirror.status"] = original_status
+            sidecar.HANDLERS["devices.select"] = original_select
 
     def test_control_response_not_starved_by_four_blocked_media_handlers(
         self,
@@ -1022,6 +1443,405 @@ class SidecarControlChannelTests(unittest.TestCase):
                 write_patcher.stop()
                 submit_patcher.stop()
                 sidecar.HANDLERS["media.list"] = original
+
+
+class SidecarIphoneChannelTests(unittest.TestCase):
+    """settings.set-iphone-channel：校验参数、委托 Provider、失效设备级缓存。"""
+
+    def setUp(self) -> None:
+        self.saved_provider = sidecar._PROVIDER
+        self.saved_fallback_allowed = sidecar._WPD_FALLBACK_ALLOWED
+        sidecar._WPD_FALLBACK_ALLOWED = True
+        self.addCleanup(self._restore)
+
+    def _restore(self) -> None:
+        sidecar._PROVIDER = self.saved_provider
+        sidecar._WPD_FALLBACK_ALLOWED = self.saved_fallback_allowed
+
+    def test_rejects_unknown_channel_before_touching_provider(self) -> None:
+        class Provider:
+            def set_iphone_channel(self, channel: str) -> None:
+                raise AssertionError("非法参数不应到达 Provider")
+
+        sidecar._PROVIDER = Provider()
+        for value in (None, "", "AFC", "auto", 1):
+            with self.assertRaises(RuntimeError) as context:
+                sidecar.handle_set_iphone_channel({"channel": value})
+            self.assertEqual(str(context.exception), "iPhone 连接通道参数不正确。")
+
+    def test_reports_unsupported_when_provider_has_no_channel(self) -> None:
+        sidecar._PROVIDER = SimpleNamespace()
+        result = sidecar.handle_set_iphone_channel({"channel": "afc"})
+        self.assertEqual(result, {"channel": "afc", "supported": False})
+
+    def test_applies_channel_and_invalidates_media_state(self) -> None:
+        calls: list[str] = []
+
+        class Provider:
+            def set_iphone_channel(self, channel: str) -> None:
+                calls.append(channel)
+
+        provider = Provider()
+        sidecar._PROVIDER = provider
+        sidecar._MEDIA_CACHE = {"deviceKey": "wpd:old", "items": [], "payload": {}}
+        before = sidecar._media_device_epoch()
+
+        # 连接通道只在 Windows 生效；测试宿主是 macOS，显式模拟 Windows。
+        with mock.patch.object(sidecar.host_platform, "system", return_value="Windows"):
+            result = sidecar.handle_set_iphone_channel({"channel": "afc"})
+
+        self.assertEqual(result, {"channel": "afc", "supported": True})
+        self.assertEqual(calls, ["afc"])
+        self.assertEqual(sidecar._media_device_epoch(), before + 1)
+        self.assertIsNone(sidecar._MEDIA_CACHE)
+
+    def test_reports_unsupported_on_non_windows_host(self) -> None:
+        calls: list[str] = []
+
+        class Provider:
+            def set_iphone_channel(self, channel: str) -> None:
+                calls.append(channel)
+
+        sidecar._PROVIDER = Provider()
+        with mock.patch.object(sidecar.host_platform, "system", return_value="Darwin"):
+            result = sidecar.handle_set_iphone_channel({"channel": "wpd"})
+
+        # macOS/Linux 只有 AFC 一条通道：如实返回不支持，且不碰 Provider。
+        self.assertEqual(result, {"channel": "wpd", "supported": False})
+        self.assertEqual(calls, [])
+
+    def test_setting_wpd_rearms_automatic_fallback(self) -> None:
+        class Provider:
+            def set_iphone_channel(self, channel: str) -> None:
+                pass
+
+        sidecar._PROVIDER = Provider()
+        sidecar._WPD_FALLBACK_ALLOWED = False
+        with mock.patch.object(sidecar.host_platform, "system", return_value="Windows"):
+            result = sidecar.handle_set_iphone_channel({"channel": "wpd"})
+
+        # 用户显式重新选择 WPD 是新的用户意图，允许再自动回退一次。
+        self.assertEqual(result, {"channel": "wpd", "supported": True})
+        self.assertTrue(sidecar._WPD_FALLBACK_ALLOWED)
+
+
+class SidecarWpdFallbackTests(unittest.TestCase):
+    """WPD 权限拒绝后的自动回退、启动耗时标记与缓存细节回归。"""
+
+    def setUp(self) -> None:
+        self.saved_provider = sidecar._PROVIDER
+        self.saved_items = dict(sidecar._ITEMS)
+        self.saved_cache = sidecar._MEDIA_CACHE
+        self.saved_allowed = sidecar._WPD_FALLBACK_ALLOWED
+        self.saved_first_media = sidecar._FIRST_MEDIA_LOGGED
+        self.saved_first_devices = sidecar._FIRST_DEVICES_LOGGED
+        sidecar._PROVIDER = None
+        sidecar._MEDIA_CACHE = None
+        sidecar._MEDIA_REBUILD_ACTIVE = False
+        sidecar._MEDIA_RECONCILE_ACTIVE = False
+        sidecar._MEDIA_RECONCILE_FAILED_AT = 0.0
+        sidecar._WPD_FALLBACK_ALLOWED = True
+        sidecar._FIRST_MEDIA_LOGGED = False
+        sidecar._FIRST_DEVICES_LOGGED = False
+        with sidecar._MEDIA_BOOTSTRAP_LOCK:
+            sidecar._MEDIA_BOOTSTRAP_ATTEMPTED.clear()
+            sidecar._MEDIA_BOOTSTRAP_INFLIGHT.clear()
+            sidecar._MEDIA_BOOTSTRAP_FAILURES.clear()
+
+    def tearDown(self) -> None:
+        sidecar._PROVIDER = self.saved_provider
+        sidecar._ITEMS.clear()
+        sidecar._ITEMS.update(self.saved_items)
+        sidecar._MEDIA_CACHE = self.saved_cache
+        sidecar._WPD_FALLBACK_ALLOWED = self.saved_allowed
+        sidecar._FIRST_MEDIA_LOGGED = self.saved_first_media
+        sidecar._FIRST_DEVICES_LOGGED = self.saved_first_devices
+        sidecar._MEDIA_REBUILD_ACTIVE = False
+        sidecar._MEDIA_RECONCILE_ACTIVE = False
+        sidecar._MEDIA_RECONCILE_FAILED_AT = 0.0
+        with sidecar._MEDIA_BOOTSTRAP_LOCK:
+            sidecar._MEDIA_BOOTSTRAP_ATTEMPTED.clear()
+            sidecar._MEDIA_BOOTSTRAP_INFLIGHT.clear()
+            sidecar._MEDIA_BOOTSTRAP_FAILURES.clear()
+
+    @staticmethod
+    def _items(count: int = 2) -> list[object]:
+        return [
+            SimpleNamespace(
+                id="fake:item:%d" % index,
+                filename="a%d.jpg" % index,
+                kind="image",
+                created_at=None,
+                size=100 + index,
+                width=None,
+                height=None,
+                duration=None,
+            )
+            for index in range(count)
+        ]
+
+    class _FallbackProvider:
+        """WPD 首次读媒体被权限拒绝，回退后 AFC 可用的假 Provider。"""
+
+        def __init__(self, items: list[object], *, afc_works: bool = True) -> None:
+            self.items = items
+            self.afc_works = afc_works
+            self.list_calls = 0
+            self.fallback_calls = 0
+            self.device = "wpd:apple"
+            self.connected: list[object] = []
+
+        def active_device_key(self):
+            return self.device
+
+        def connected_devices(self):
+            return self.connected
+
+        def select_device(self, key: str) -> bool:
+            return True
+
+        def media_revision(self):
+            return None
+
+        def list_media(self):
+            self.list_calls += 1
+            if self.device.startswith("wpd:"):
+                raise RuntimeError("access_denied 0x80070005 Access is denied")
+            if not self.afc_works:
+                raise RuntimeError("AFC 会话打开失败")
+            return self.items
+
+        def ensure_thumbnails(self, items: list[object]):
+            if self.device.startswith("wpd:"):
+                raise RuntimeError("access_denied 0x80070005")
+            return None
+
+        def fallback_from_wpd_access_denied(self, error: BaseException) -> bool:
+            self.fallback_calls += 1
+            # 切到 AFC 后设备 key 变化，与真实 AutoMediaProvider 一致。
+            self.device = "iphone:afc"
+            return True
+
+    def test_access_denied_switches_to_afc_and_retries_once(self) -> None:
+        provider = self._FallbackProvider(self._items())
+        sidecar._PROVIDER = provider
+        lines: list[str] = []
+        with (
+            mock.patch.object(sidecar.host_platform, "system", return_value="Windows"),
+            mock.patch.object(sidecar, "_connection_log", lines.append),
+        ):
+            result = sidecar.handle_media_list({})
+
+        self.assertEqual(result["deviceKey"], "iphone:afc")
+        self.assertEqual(len(result["items"]), 2)
+        # 首次 WPD 失败 + 回退后重试一次成功。
+        self.assertEqual(provider.list_calls, 2)
+        self.assertEqual(provider.fallback_calls, 1)
+        self.assertIn(
+            "iphone channel fallback wpd-to-afc reason=access_denied", lines
+        )
+
+    def test_access_denied_does_not_retry_forever_when_afc_also_fails(self) -> None:
+        provider = self._FallbackProvider(self._items(), afc_works=False)
+        sidecar._PROVIDER = provider
+        with mock.patch.object(sidecar.host_platform, "system", return_value="Windows"):
+            with self.assertRaises(RuntimeError):
+                sidecar.handle_media_list({})
+            first_calls = provider.list_calls
+            with self.assertRaises(RuntimeError):
+                sidecar.handle_media_list({})
+
+        # 第一次已用掉唯一一次自动回退；AFC 重试仍失败，第二次不得再试。
+        self.assertEqual(first_calls, 2)
+        self.assertEqual(provider.list_calls, 3)
+        self.assertEqual(provider.fallback_calls, 1)
+        self.assertFalse(sidecar._WPD_FALLBACK_ALLOWED)
+
+    def test_thumbnail_access_denied_returns_placeholder(self) -> None:
+        provider = self._FallbackProvider(self._items())
+        sidecar._PROVIDER = provider
+        item = self._items(1)[0]
+        with sidecar._ITEMS_LOCK:
+            sidecar._ITEMS[item.id] = item
+        with mock.patch.object(sidecar.host_platform, "system", return_value="Windows"):
+            result = sidecar.handle_media_thumbnail(
+                {"id": item.id, "width": 160, "height": 120}
+            )
+
+        self.assertEqual(result["mime"], "image/jpeg")
+        self.assertEqual((result["width"], result["height"]), (160, 120))
+        self.assertTrue(result["base64"])
+        self.assertEqual(provider.fallback_calls, 1)
+
+    def test_disk_cache_first_screen_does_not_log_startup_media(self) -> None:
+        items = self._items()
+
+        class DiskProvider:
+            def load_cached_media(self):
+                return items
+
+            def active_device_key(self) -> str:
+                return "wpd:cached"
+
+            def media_revision(self):
+                return None
+
+            def list_media(self):
+                return items
+
+        sidecar._PROVIDER = DiskProvider()
+        startup = mock.Mock()
+        with mock.patch.object(sidecar, "_log_startup_first", startup), mock.patch.object(
+            sidecar, "_schedule_media_reconcile"
+        ):
+            result = sidecar.handle_media_list({})
+
+        self.assertEqual(len(result["items"]), 2)
+        # 磁盘缓存首屏只是上次结果，不代表本次真的查到设备媒体。
+        startup.assert_not_called()
+
+    def test_live_list_logs_startup_media_with_source(self) -> None:
+        items = self._items()
+        provider = SimpleNamespace(
+            active_device_key=lambda: "android:live",
+            media_revision=lambda: None,
+            list_media=lambda: items,
+        )
+        sidecar._PROVIDER = provider
+        startup = mock.Mock()
+        with mock.patch.object(sidecar, "_log_startup_first", startup):
+            result = sidecar.handle_media_list({})
+
+        self.assertEqual(len(result["items"]), 2)
+        startup.assert_called_once()
+        self.assertEqual(startup.call_args.args[0], "media")
+        self.assertIn("source=live", startup.call_args.args[2])
+
+    def test_disk_cache_failure_is_retried_once_per_device(self) -> None:
+        class RetryProvider:
+            def __init__(self) -> None:
+                self.load_calls = 0
+                self.fail = True
+                self.items = SidecarWpdFallbackTests._items()
+
+            def load_cached_media(self):
+                self.load_calls += 1
+                if self.fail:
+                    self.fail = False
+                    raise OSError("磁盘缓存读取失败")
+                return self.items
+
+            def active_device_key(self) -> str:
+                return "android:retry"
+
+        provider = RetryProvider()
+        sidecar._bootstrap_media_cache(provider, "android:retry")
+        sidecar._MEDIA_CACHE = None
+        sidecar._bootstrap_media_cache(provider, "android:retry")
+
+        self.assertEqual(provider.load_calls, 2)
+        self.assertIsNotNone(sidecar._MEDIA_CACHE)
+        self.assertIn("android:retry", sidecar._MEDIA_BOOTSTRAP_ATTEMPTED)
+
+        # 达到重试上限后不再反复读盘。
+        sidecar._MEDIA_CACHE = None
+        sidecar._bootstrap_media_cache(provider, "android:retry")
+        self.assertEqual(provider.load_calls, 2)
+
+    def test_disk_read_runs_outside_bootstrap_lock(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        class SlowProvider:
+            def load_cached_media(self):
+                entered.set()
+                release.wait(5.0)
+                return []
+
+            def active_device_key(self) -> str:
+                return "android:slow"
+
+        class FastProvider:
+            def load_cached_media(self):
+                return []
+
+            def active_device_key(self) -> str:
+                return "android:fast"
+
+        thread = threading.Thread(
+            target=sidecar._bootstrap_media_cache,
+            args=(SlowProvider(), "android:slow"),
+            daemon=True,
+        )
+        try:
+            thread.start()
+            self.assertTrue(entered.wait(2.0))
+            started = time.monotonic()
+            sidecar._bootstrap_media_cache(FastProvider(), "android:fast")
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+            thread.join(5.0)
+
+        # 读盘在锁外：另一台设备的读盘不必等第一台读完。
+        self.assertLess(elapsed, 0.5)
+
+    def test_devices_snapshot_failure_is_logged_and_reraised(self) -> None:
+        class BrokenProvider:
+            def device_connected(self) -> bool:
+                return True
+
+            def active_device_key(self):
+                return "wpd:apple"
+
+            def connected_devices(self):
+                raise RuntimeError("设备枚举失败 ID=00008120-000A")
+
+        sidecar._PROVIDER = BrokenProvider()
+        lines: list[str] = []
+        with mock.patch.object(sidecar, "_connection_log", lines.append):
+            with self.assertRaises(RuntimeError):
+                sidecar.handle_devices_refresh({})
+
+        self.assertEqual(len(lines), 1)
+        self.assertIn("devices snapshot failed type=RuntimeError", lines[0])
+        self.assertNotIn("00008120", lines[0])
+
+    def test_auto_select_invalidates_media_cache(self) -> None:
+        device = SimpleNamespace(
+            key="wpd:auto",
+            kind="iphone",
+            identifier="00008120-000A",
+            name="iPhone",
+            detail="WPD",
+        )
+
+        class AutoProvider:
+            def __init__(self) -> None:
+                self.active = None
+
+            def active_device_key(self):
+                return self.active
+
+            def connected_devices(self):
+                return [device]
+
+            def select_device(self, key: str) -> bool:
+                self.active = key
+                return True
+
+        sidecar._PROVIDER = AutoProvider()
+        sidecar._MEDIA_CACHE = {"deviceKey": "wpd:old", "items": []}
+        with sidecar._MEDIA_BOOTSTRAP_LOCK:
+            sidecar._MEDIA_BOOTSTRAP_ATTEMPTED.add("wpd:old")
+        lines: list[str] = []
+        with mock.patch.object(sidecar, "_connection_log", lines.append):
+            snapshot = sidecar._devices_snapshot()
+
+        self.assertEqual(snapshot["activeKey"], "wpd:auto")
+        self.assertIsNone(sidecar._MEDIA_CACHE)
+        self.assertNotIn("wpd:old", sidecar._MEDIA_BOOTSTRAP_ATTEMPTED)
+        self.assertTrue(any("devices auto-select" in line for line in lines))
 
 
 if __name__ == "__main__":

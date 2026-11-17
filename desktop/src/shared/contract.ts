@@ -7,7 +7,14 @@
  * - Python sidecar（desktop/python/sidecar.py）
  */
 
-export const DESKTOP_PROTOCOL_VERSION = 7;
+import type {
+  UpdateCheckRequest,
+  UpdateCheckResult,
+  UpdateDownloadRequest,
+  UpdateDownloadResult,
+} from "./update";
+
+export const DESKTOP_PROTOCOL_VERSION = 17;
 export const PREVIEW_SCHEME = "media-preview";
 export const PREVIEW_URL_PREFIX = PREVIEW_SCHEME + "://preview/";
 
@@ -16,6 +23,8 @@ export const IPC = {
   environment: "pmd:environment",
   listDevices: "pmd:list-devices",
   selectDevice: "pmd:select-device",
+  /** Windows 上 iPhone 的首选连接通道（wpd / afc）；macOS 忽略。 */
+  setIphoneChannel: "pmd:set-iphone-channel",
   listMedia: "pmd:list-media",
   loadThumbnail: "pmd:load-thumbnail",
   openPreview: "pmd:open-preview",
@@ -34,6 +43,12 @@ export const IPC = {
   textTransferGet: "pmd:text-transfer-get",
   /** 传输文字：把输入框文案发送到当前手机（POST）。 */
   textTransferSend: "pmd:text-transfer-send",
+  /** 诊断日志：把本机已脱敏的运行日志上传到设置里的后端域名。 */
+  uploadLogs: "pmd:upload-logs",
+  /** 桌面端更新：读取更新清单；只发送平台、架构和当前版本。 */
+  checkUpdate: "pmd:check-update",
+  /** 桌面端更新：下载并校验安装包，然后交给系统打开。 */
+  downloadUpdate: "pmd:download-update",
   /** 复制视频：主进程把完整原文件写入系统文件剪贴板（体积受限，不读入内存）。 */
   copyVideo: "pmd:copy-video",
   /** 复制 Android 当前屏幕：sidecar 真实 adb 截图，主进程写图片剪贴板。 */
@@ -58,6 +73,8 @@ export const IPC = {
   mirrorCloseWindow: "pmd:mirror-close-window",
   /** 投屏：向当前会话注入输入，能力由设备及控制连接状态决定。 */
   mirrorInput: "pmd:mirror-input",
+  /** 用户显式开启的 USB 纯文本互通、手动复制或粘贴；不经业务后端。 */
+  mirrorClipboard: "pmd:mirror-clipboard",
   /** 主进程 -> 投屏窗口：一次已经受理的输入在设备侧执行失败（事件推送）。 */
   mirrorInputError: "pmd:mirror-input-error",
   /** 投屏：设置投屏窗口是否置顶，返回窗口最新状态。 */
@@ -66,6 +83,11 @@ export const IPC = {
   mirrorSetFullscreen: "pmd:mirror-set-fullscreen",
   /** 投屏：读取投屏窗口的置顶/全屏状态。 */
   mirrorWindowState: "pmd:mirror-window-state",
+  mirrorChrome: "pmd:mirror-chrome",
+  /** macOS Android：仅在本应用投屏画面内过滤系统惯性滚轮。 */
+  mirrorTrackpad: "pmd:mirror-trackpad",
+  /** 投屏：渲染层每 5 秒上报一次窗口性能统计（掉帧、解码耗时、显示帧率）。 */
+  mirrorLog: "pmd:mirror-log",
 } as const;
 
 /** sidecar JSON Lines 协议的方法名。 */
@@ -73,6 +95,8 @@ export const SIDECAR_METHODS = {
   ping: "ping",
   devicesRefresh: "devices.refresh",
   devicesSelect: "devices.select",
+  /** Windows 上 iPhone 的首选连接通道；handler 会清空列表缓存。 */
+  setIphoneChannel: "settings.set-iphone-channel",
   mediaList: "media.list",
   mediaThumbnail: "media.thumbnail",
   mediaPreview: "media.preview",
@@ -95,6 +119,8 @@ export const SIDECAR_METHODS = {
   mirrorControlStop: "mirror.control.stop",
   /** 投屏：Android 经 ADB；iPhone 需显式连接蓝牙 HID。 */
   mirrorInput: "mirror.input",
+  mirrorClipboardGet: "mirror.clipboard.get",
+  mirrorClipboardSet: "mirror.clipboard.set",
   shutdown: "shutdown",
 } as const;
 
@@ -107,6 +133,8 @@ export const SIDECAR_EVENTS = {
   apkEvent: "apk.event",
   /** 投屏输入入队成功但设备侧执行失败；带 deviceKey/sessionId/seq 供窗口过滤。 */
   mirrorInputError: "mirror.input-error",
+  /** USB 恢复警告不依赖当前会话/窗口；仅含固定 code 与随机 warningId，由主进程展示。 */
+  mirrorWarning: "mirror.warning",
 } as const;
 
 export type DeviceKind = "iphone" | "android" | "harmony" | "wpd" | "unsupported";
@@ -181,6 +209,12 @@ export interface EnvironmentInfo {
   sidecarProtocol: number;
   /** 当前宿主平台允许执行的自动化脚本后缀（含点）。 */
   automationSuffixes: string[];
+  /**
+   * 安装包内置的 Apple USB 驱动包目录（仅 Windows 安装版提供）。
+   * 目录里是原始驱动 driver/ 与手动安装脚本；设置页只展示路径，不自动安装。
+   * 开发态（electron .）或未打包时为 null。
+   */
+  appleUsbDriverPath: string | null;
 }
 
 export interface CopyResult {
@@ -188,10 +222,9 @@ export interface CopyResult {
 }
 
 /**
- * 传输文字 HTTP 接口（与 app.py 的 DEVICE_MESSAGE_API_BASE_URL 保持一致）。
- * 当前为明文 HTTP，后端迁移 HTTPS 前不得宣称传输加密。
+ * 传输文字 HTTP 接口。默认域名与 app.py 的 DEVICE_MESSAGE_API_BASE_URL 保持一致，
+ * 用户可在设置页改成自建后端；当前默认仍为明文 HTTP，后端迁移 HTTPS 前不得宣称传输加密。
  */
-export const DEVICE_TEXT_API_BASE_URL = "http://hanshousang-charles_goods_data.test.net/msg";
 export const DEVICE_TEXT_TIMEOUT_MS = 15_000;
 /** 单次发送文字（UTF-8 字节数）上限。 */
 export const DEVICE_TEXT_MAX_MESSAGE_BYTES = 64 * 1024;
@@ -201,6 +234,8 @@ export const DEVICE_TEXT_MAX_RESPONSE_BYTES = 256 * 1024;
 /** 传输文字请求：deviceKey 固定发起请求时的设备，响应带回同一 key 供渲染层丢弃过期结果。 */
 export interface DeviceTextRequest {
   deviceKey: string;
+  /** 设置页选择的后端域名（origin）；主进程会再次校验。 */
+  apiOrigin: string;
 }
 
 export interface DeviceTextResult {
@@ -213,11 +248,25 @@ export interface DeviceTextResult {
 export interface DeviceTextSendRequest {
   deviceKey: string;
   message: string;
+  /** 设置页选择的后端域名（origin）；主进程会再次校验。 */
+  apiOrigin: string;
   /** 发送接口的响应内容不展示（与 Tk 版一致），只回传绑定的设备 key。 */
 }
 
 export interface DeviceTextSendResult {
   deviceKey: string;
+}
+
+/** 上传诊断日志：只允许 http/https 域名；主进程会再次校验。 */
+export interface UploadLogsRequest {
+  apiOrigin: string;
+}
+
+export interface UploadLogsResult {
+  /** 实际上传的 JSON 请求体字节数。 */
+  bytes: number;
+  /** 上传完成时间（epoch milliseconds）。 */
+  uploadedAt: number;
 }
 
 /** 视频复制上限：与 app.py 的 MAX_CLIPBOARD_VIDEO_SIZE 一致。 */
@@ -335,7 +384,7 @@ export interface RendererState {
 }
 
 
-/** 投屏画质档位：native 保留手机原生分辨率与源帧率；1080p/720p 降采样并锁 30fps。 */
+/** Android 原生分辨率或短边 1080/720，采集目标上限 60fps；iPhone 保持原采集档位。 */
 export type MirrorQuality = "native" | "1080p" | "720p";
 
 export const MIRROR_QUALITY_LABELS: Record<MirrorQuality, string> = {
@@ -351,7 +400,7 @@ export interface MirrorStartRequest {
   quality?: MirrorQuality;
 }
 
-/** 主进程返回给投屏窗口的本地 MJPEG 会话信息。 */
+/** 主进程返回给投屏窗口的本地视频会话信息。 */
 export interface MirrorSessionInfo {
   sessionId: string;
   /** http://127.0.0.1:<随机端口>/stream/<随机 token>，只在本机可访问。 */
@@ -361,9 +410,11 @@ export interface MirrorSessionInfo {
   deviceKind: DeviceKind;
   width: number | null;
   height: number | null;
-  /** 采集帧率；null 表示未限帧，按源节奏输出。 */
+  /** 采集目标或上限；实际绘制帧率由渲染层独立统计。 */
   fps: number | null;
   quality: MirrorQuality;
+  /** 省略时兼容旧版 MJPEG；H.264 保留设备编码和 PTS，不重新压缩。 */
+  transport?: "mjpeg" | "h264";
 }
 
 /** 投屏状态；error 为中文，不含设备 ID。 */
@@ -377,30 +428,42 @@ export interface MirrorStatus {
   height: number | null;
   /** 采集到的源帧数。 */
   frames: number;
-  /** 实际通过 MJPEG 写给客户端的帧数（含节流器重复的最新帧）。 */
+  /** 已转发视频包数；MJPEG 兼容通道可能包含节流器重复发送。 */
   sentFrames: number;
   error: string | null;
   quality: MirrorQuality | null;
+  transport?: "mjpeg" | "h264";
+  sourceFps?: number;
   control?: MirrorControlState;
+  clipboard?: MirrorClipboardState;
 }
 
 export interface MirrorControlRequest {
   deviceKey: string;
   sessionId: string;
+  /** iPhone 默认 USB 高级控制；蓝牙只作为用户显式选择的后备。 */
+  transport?: "coredevice" | "bluetooth_hid";
+  /** 主进程仍须弹出原生确认，不能仅信任渲染层传来的布尔值。 */
+  prepareImage?: boolean;
 }
 
 export interface MirrorControlState {
   supported: boolean;
   ready: boolean;
   phase: "idle" | "starting" | "pairing" | "connecting" | "connected" | "error" | "stopped" | "unsupported";
-  transport: "adb" | "bluetooth_hid" | null;
+  transport: "adb" | "scrcpy" | "bluetooth_hid" | "coredevice" | null;
   message: string;
   hostName: string;
   supportedKeys: MirrorKey[];
+  textInput?: boolean;
+  clipboard?: boolean;
+  needsPreparation?: boolean;
 }
 
 /** 投屏窗口可注入的 Android 按键。 */
 export type MirrorKey =
+  | "copy"
+  | "select_all"
   | "home"
   | "back"
   | "recent"
@@ -433,7 +496,7 @@ export type MirrorInputEvent =
       /** 手势时长（毫秒），省略时后端用 180ms。 */
       durationMs?: number;
     }
-  | { type: "scroll"; deltaX: number; deltaY: number }
+  | { type: "scroll"; deltaX: number; deltaY: number; /** 归一化起手点，必须成对提供。 */ x?: number; y?: number }
   | { type: "key"; key: MirrorKey }
   | { type: "text"; text: string }
   | { type: "rotate" };
@@ -465,11 +528,60 @@ export interface MirrorWindowState {
   fullscreen: boolean;
 }
 
+/** 投屏窗口的界面状态：右下角开关收起 Dock、打开设置页都需要主进程调整窗口宽度。 */
+export interface MirrorChromeState {
+  dockCollapsed: boolean;
+  settingsOpen: boolean;
+  /** iPhone 控制条实测高度，含窄窗换行；主进程限制为 0..160。 */
+  controlHeight?: number;
+}
+
+export interface MirrorTrackpadBounds { x: number; y: number; width: number; height: number; }
+export interface MirrorTrackpadRequest {
+  deviceKey: string;
+  sessionId: string;
+  enabled: boolean;
+  /** Chromium client 坐标，只接受当前投屏窗口的画面区域。 */
+  bounds: MirrorTrackpadBounds;
+}
+
+/**
+ * 投屏窗口每 5 秒上报一次的渲染统计。
+ * 解码耗时为 null 表示本窗口没有可用采样（例如探针不可用），主进程日志里显示为 '-'。
+ */
+export interface MirrorRenderStats {
+  /** 实际显示帧率（最近 5 秒窗口）。 */
+  fps: number;
+  /** 从开始投屏到首帧的耗时；没有首帧时为 null。 */
+  firstFrameMs: number | null;
+  decodeP50Ms: number | null;
+  decodeP95Ms: number | null;
+  /** 最近 5 秒丢弃/覆盖的帧数。 */
+  drops: number;
+  /** 画布实际显示尺寸。 */
+  width: number;
+  height: number;
+  transport: "mjpeg" | "h264";
+}
+
+export interface MirrorClipboardRequest extends MirrorControlRequest {
+  action: "enable" | "disable" | "copy" | "paste" | "status";
+}
+export interface MirrorClipboardState {
+  enabled: boolean;
+  message: string;
+}
+
 /** preload 暴露给渲染层的 window.desktop 接口。 */
+/** Windows 上 iPhone 的首选连接通道；AFC 与 WPD 互为后备。 */
+export type IphoneChannel = "wpd" | "afc";
+
 export interface DesktopBridge {
   environment(): Promise<EnvironmentInfo>;
   listDevices(): Promise<DevicesSnapshot>;
   selectDevice(deviceKey: string): Promise<DevicesSnapshot>;
+  /** 设置 Windows 上 iPhone 的首选连接通道；其它平台是 no-op。 */
+  setIphoneChannel(channel: IphoneChannel): Promise<void>;
   listMedia(): Promise<MediaSnapshot>;
   loadThumbnail(request: ThumbnailRequest): Promise<ThumbnailPayload>;
   openPreview(itemId: string): Promise<PreviewPayload>;
@@ -494,6 +606,12 @@ export interface DesktopBridge {
   getText(request: DeviceTextRequest): Promise<DeviceTextResult>;
   /** 把输入框文案发送到当前手机；失败时 reject 中文错误。 */
   sendText(request: DeviceTextSendRequest): Promise<DeviceTextSendResult>;
+  /** 上传已脱敏的诊断日志；失败时 reject 中文错误。 */
+  uploadLogs(request: UploadLogsRequest): Promise<UploadLogsResult>;
+  /** 检查桌面端更新；没有更新时 updateAvailable=false。 */
+  checkUpdate(request: UpdateCheckRequest): Promise<UpdateCheckResult>;
+  /** 下载并校验安装包，随后交给系统打开；失败时 reject 中文错误。 */
+  downloadUpdate(request: UpdateDownloadRequest): Promise<UpdateDownloadResult>;
   /** 复制当前单选/预览视频的完整原文件到系统剪贴板；失败时 reject 中文错误。 */
   copyVideo(request: VideoCopyRequest): Promise<CopyResult>;
   /** 复制当前 Android 屏幕截图到系统剪贴板；失败时 reject 中文错误。 */
@@ -518,6 +636,7 @@ export interface DesktopBridge {
   closeMirrorWindow(): Promise<void>;
   /** 向当前投屏会话注入一次输入；未连接控制时 reject 中文错误。 */
   sendMirrorInput(request: MirrorInputRequest): Promise<void>;
+  mirrorClipboard(request: MirrorClipboardRequest): Promise<MirrorClipboardState>;
   /** 订阅投屏输入执行失败事件；返回退订函数。 */
   onMirrorInputError(listener: (event: MirrorInputErrorEvent) => void): () => void;
   /** 设置投屏窗口置顶，返回窗口最新状态。 */
@@ -526,6 +645,11 @@ export interface DesktopBridge {
   setMirrorFullscreen(enabled: boolean): Promise<MirrorWindowState>;
   /** 读取投屏窗口的置顶/全屏状态。 */
   getMirrorWindowState(): Promise<MirrorWindowState>;
+  /** 同步投屏窗口的 Dock 收起与设置页状态，主进程据此调整窗口宽度、避免画面两侧黑边。 */
+  setMirrorChrome(state: MirrorChromeState): Promise<void>;
+  setMirrorTrackpad(request: MirrorTrackpadRequest): Promise<boolean>;
+  /** 上报投屏窗口的渲染统计；主进程只写一行结构化日志，不改变投屏状态。 */
+  logMirrorRenderStats(stats: MirrorRenderStats): Promise<void>;
   /**
    * 把拖入的 File 解析为本地绝对路径（preload 内调用 webUtils.getPathForFile）。
    * 渲染层不能用它读取文件内容，只用于把路径交给主进程安装 APK。

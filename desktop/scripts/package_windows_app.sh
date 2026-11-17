@@ -16,6 +16,9 @@ EXPECTED_ELECTRON_SHA256="ae53887a23bb640369c93dbd38c408a2af5c0deb86f2fa76c6c244
 ELECTRON_ZIP="$DEFAULT_ELECTRON_ZIP"
 WINDOWS_RUNTIME="$DEFAULT_WINDOWS_RUNTIME"
 WPD_HELPER_DIR=""
+HDC_DIR=""
+DEFAULT_APPLE_USB_DRIVER="$REPO_ROOT/dist/windows/apple-usb-driver-x64-538.0.0.0"
+APPLE_USB_DRIVER_DIR=""
 # 安装器必须放在 desktop/dist 之外：npm run build 的 Vite 构建会先清空 dist，
 # 把安装器写在 dist/windows 下会被下一次前端构建误删。
 OUT_DIR="$BUILD_DIR/installer"
@@ -34,6 +37,13 @@ usage() {
   --wpd-helper-dir <目录>    WPD 助手目录，必须包含 wpd-helper.exe、wpd-bridge.exe 与 Interop.*.dll；
                              默认接受 <windows-runtime>/bin/wpd。WPD 后备通道只能在 Windows 上用
                              scripts/build_windows_wpd_helper.ps1 构建，macOS 不能自行伪造
+  --hdc-dir <目录>           鸿蒙 hdc.exe 所在目录（可含同目录 DLL/NOTICE）；默认
+                             desktop/artifacts/toolchains/hdc-windows，也可用 PHONE_MEDIA_HDC_DIR
+  --apple-usb-driver-dir <目录>
+                             Apple USB 驱动原始包目录（需含 driver/appleusb.inf 等 5 个文件）；
+                             默认 dist/windows/apple-usb-driver-x64-538.0.0.0，也可用
+                             PHONE_MEDIA_APPLE_USB_DRIVER_DIR。该目录会被放进安装包
+                             resources/apple-usb-driver，设置页只展示路径，不自动安装
   --out <目录>               安装器输出目录（默认 desktop/artifacts/windows-desktop-20261103/build/installer；不要用 desktop/dist/windows）
   --dist-dir <目录>          自定义渲染层产物目录（仅配合 --no-build）
   --dist-electron-dir <目录> 自定义 Electron 主进程产物目录（仅配合 --no-build）
@@ -51,6 +61,15 @@ EOF
 fail() {
   printf '错误: %s\n' "$*" >&2
   exit 1
+}
+
+# 带值的选项必须真的拿到值：`--hdc-dir --no-build` 不能把后者当成目录，
+# 否则后面只会报「目录里没有 hdc.exe」这类误导性错误，还悄悄吞掉一个开关。
+need_value() {
+  [ "$#" -ge 2 ] || fail "$1 缺少参数"
+  case "$2" in
+    -*) fail "$1 缺少参数（下一个参数 $2 看起来是另一个选项，不是路径）" ;;
+  esac
 }
 
 resolve_file() {
@@ -76,32 +95,42 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --electron-zip)
-      [ "$#" -ge 2 ] || fail "--electron-zip 缺少参数"
+      need_value "$@"
       ELECTRON_ZIP="$2"
       shift 2
       ;;
     --windows-runtime)
-      [ "$#" -ge 2 ] || fail "--windows-runtime 缺少参数"
+      need_value "$@"
       WINDOWS_RUNTIME="$2"
       shift 2
       ;;
     --wpd-helper-dir)
-      [ "$#" -ge 2 ] || fail "--wpd-helper-dir 缺少参数"
+      need_value "$@"
       WPD_HELPER_DIR="$2"
       shift 2
       ;;
+    --hdc-dir)
+      need_value "$@"
+      HDC_DIR="$2"
+      shift 2
+      ;;
+    --apple-usb-driver-dir)
+      need_value "$@"
+      APPLE_USB_DRIVER_DIR="$2"
+      shift 2
+      ;;
     --out)
-      [ "$#" -ge 2 ] || fail "--out 缺少参数"
+      need_value "$@"
       OUT_DIR="$2"
       shift 2
       ;;
     --dist-dir)
-      [ "$#" -ge 2 ] || fail "--dist-dir 缺少参数"
+      need_value "$@"
       DIST_DIR="$2"
       shift 2
       ;;
     --dist-electron-dir)
-      [ "$#" -ge 2 ] || fail "--dist-electron-dir 缺少参数"
+      need_value "$@"
       DIST_ELECTRON_DIR="$2"
       shift 2
       ;;
@@ -160,6 +189,37 @@ fi
 for rel in wpd-helper.exe wpd-bridge.exe Interop.PortableDeviceApiLib.dll; do
   [ -s "$WPD_HELPER_DIR/$rel" ] || fail "WPD 助手目录缺少必需文件或文件为空：$WPD_HELPER_DIR/${rel}（需要先在 Windows 上构建 WPD 助手）"
 done
+
+# Apple USB 驱动：安装包里带原始驱动包，设置页只把目录路径展示给用户，
+# 由用户自己右键「安装USB驱动.cmd」手动安装。macOS 构建不能伪造驱动，
+# 所以这里先按 driver-manifest.json 逐文件校验 SHA-256，再开始组装。
+if [ -z "$APPLE_USB_DRIVER_DIR" ] && [ -n "${PHONE_MEDIA_APPLE_USB_DRIVER_DIR:-}" ]; then
+  APPLE_USB_DRIVER_DIR="$PHONE_MEDIA_APPLE_USB_DRIVER_DIR"
+fi
+if [ -z "$APPLE_USB_DRIVER_DIR" ]; then
+  APPLE_USB_DRIVER_DIR="$DEFAULT_APPLE_USB_DRIVER"
+fi
+[ -d "$APPLE_USB_DRIVER_DIR" ] || fail "未找到 Apple USB 驱动包目录：$APPLE_USB_DRIVER_DIR。请放入 dist/windows/apple-usb-driver-x64-538.0.0.0，或用 --apple-usb-driver-dir / PHONE_MEDIA_APPLE_USB_DRIVER_DIR 指定。"
+APPLE_USB_DRIVER_DIR="$(resolve_dir "$APPLE_USB_DRIVER_DIR")"
+[ -f "$APPLE_USB_DRIVER_DIR/driver/appleusb.inf" ] || fail "Apple USB 驱动目录缺少 driver/appleusb.inf：$APPLE_USB_DRIVER_DIR"
+[ -f "$REPO_ROOT/packaging/windows/apple-usb-driver/driver-manifest.json" ] || fail "缺少驱动清单：packaging/windows/apple-usb-driver/driver-manifest.json"
+python3 - "$APPLE_USB_DRIVER_DIR" "$REPO_ROOT/packaging/windows/apple-usb-driver/driver-manifest.json" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+for entry in manifest["files"]:
+    path = root / entry["file"]
+    if not path.is_file():
+        raise SystemExit("驱动包缺少文件: %s" % path)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != entry["sha256"] or path.stat().st_size != entry["bytes"]:
+        raise SystemExit("驱动包文件校验失败: %s" % path)
+print("    Apple USB 驱动包校验通过（%d 个文件）" % len(manifest["files"]))
+PY
 
 ELECTRON_ZIP="$(resolve_file "$ELECTRON_ZIP")"
 ACTUAL_ELECTRON_SHA256="$(python3 - "$ELECTRON_ZIP" <<'PY'
@@ -250,6 +310,7 @@ cp -R "$DIST_DIR"/. "$APP_DIR/dist"/
 cp -R "$DIST_ELECTRON_DIR"/. "$APP_DIR/dist-electron"/
 cp -R "$DESKTOP_DIR/python"/. "$APP_DIR/python"/
 cp "$DESKTOP_DIR/package.json" "$APP_DIR/package.json"
+python3 "$DESKTOP_DIR/scripts/prepare_android_video.py" "$APP_DIR/native"
 cp "$BUILD_DIR/icon.png" "$APP_DIR/icon.png"
 cp "$BUILD_DIR/installer.ico" "$STAGING_DIR/installer.ico"
 # Provider .py 在 resources/ 下，AFC DLL 与 WPD 助手必须与它同级放在
@@ -274,11 +335,60 @@ for provider in app.py afc_backend.py automation_backend.py memory_diagnostics.p
   cp "$REPO_ROOT/$provider" "$RESOURCES_DIR/$provider"
 done
 
-find "$APP_DIR" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
-find "$APP_DIR" -type f -name '*.pyc' -delete 2>/dev/null || true
+# Windows iPhone 原生 H.264 原型只内置已验哈希的 PyUSB 用户态代码和许可证。
+# 不携带/安装 libusb0 内核驱动，不替换 Apple 驱动，不挂开发者镜像。
+python3 "$SCRIPT_DIR/prepare_ios_quicktime.py" "$APP_DIR/vendor/ios-quicktime"
+
+# 鸿蒙 HDC：app.py 位于 resources/ 根，_find_hdc() 首先查「应用目录/hdc/hdc.exe」，
+# 所以必须放在 resources/hdc（不是 resources/app/hdc）。hdc.exe 来自官方 Windows SDK，
+# macOS 无法编译；缺失时直接失败，避免产出没有鸿蒙能力的安装包。
+if [ -z "$HDC_DIR" ] && [ -n "${PHONE_MEDIA_HDC_DIR:-}" ]; then
+  HDC_DIR="$PHONE_MEDIA_HDC_DIR"
+fi
+if [ -z "$HDC_DIR" ]; then
+  HDC_DIR="$DESKTOP_DIR/artifacts/toolchains/hdc-windows"
+fi
+[ -d "$HDC_DIR" ] || fail "未找到 Windows hdc 目录：$HDC_DIR。请把 OpenHarmony/DevEco Windows SDK 的 hdc.exe 放进该目录，或用 --hdc-dir / PHONE_MEDIA_HDC_DIR 指定。"
+HDC_DIR="$(resolve_dir "$HDC_DIR")"
+[ -f "$HDC_DIR/hdc.exe" ] || fail "目录里没有 hdc.exe：$HDC_DIR"
+mkdir -p "$RESOURCES_DIR/hdc"
+cp "$HDC_DIR/hdc.exe" "$RESOURCES_DIR/hdc/hdc.exe"
+for extra in "$HDC_DIR"/*.dll "$HDC_DIR"/NOTICE* "$HDC_DIR"/LICENSE*; do
+  [ -e "$extra" ] || continue
+  cp "$extra" "$RESOURCES_DIR/hdc/"
+  # cp 保留源权限，Windows SDK 里的 NOTICE/LICENSE 常带可执行位；进包后统一 644。
+  case "$(basename "$extra")" in
+    NOTICE*|LICENSE*) chmod 644 "$RESOURCES_DIR/hdc/$(basename "$extra")" ;;
+  esac
+done
+echo "    已内置 hdc.exe：$RESOURCES_DIR/hdc/hdc.exe"
+shasum -a 256 "$RESOURCES_DIR/hdc/hdc.exe" | awk '{print "    hdc.exe sha256:", $1}'
+
+# Apple USB 驱动包放到 resources/apple-usb-driver（与 hdc 同级，不在 app 内），
+# 设置页拿到的是这个绝对路径；用户手动运行目录里的 .cmd 即可，应用不会自动安装。
+mkdir -p "$RESOURCES_DIR/apple-usb-driver"
+cp -R "$APPLE_USB_DRIVER_DIR/driver" "$RESOURCES_DIR/apple-usb-driver/driver"
+for doc in driver-manifest.json 使用说明.txt 安装USB驱动.cmd 检查USB驱动包.cmd install.ps1; do
+  [ -s "$REPO_ROOT/packaging/windows/apple-usb-driver/$doc" ] || fail "缺少驱动包说明/脚本：packaging/windows/apple-usb-driver/$doc"
+  cp "$REPO_ROOT/packaging/windows/apple-usb-driver/$doc" "$RESOURCES_DIR/apple-usb-driver/$doc"
+done
+# 先收集再截取：直接 find | sort | head 时 head 提前退出会让 find 收到 SIGPIPE，
+# 在 pipefail + set -e 下整条流水线失败并中断构建。这里让 find 的失败立即暴露
+# （命令替换的退出状态就是 find 的退出状态），再用 sed 截取前 12 行；sed 读完
+# 全部输入，不会提前关闭管道。
+APPLE_DRIVER_FILE_LIST="$(find "$RESOURCES_DIR/apple-usb-driver" -type f -print)"
+[ -n "$APPLE_DRIVER_FILE_LIST" ] || fail "内置 Apple USB 驱动包没有任何文件：$RESOURCES_DIR/apple-usb-driver"
+APPLE_DRIVER_FILE_LIST="$(printf '%s\n' "$APPLE_DRIVER_FILE_LIST" | LC_ALL=C sort)"
+printf '%s\n' "$APPLE_DRIVER_FILE_LIST" | sed -e 's/^/    /' -e '1,12!d'
+echo "    已内置 Apple USB 驱动包：$RESOURCES_DIR/apple-usb-driver（共 $(printf '%s\n' "$APPLE_DRIVER_FILE_LIST" | wc -l | tr -d ' ') 个文件，上面最多列 12 个）"
+
+# 整个 staging 都清一遍：resources/app/python 之外，resources 根下的 Provider
+# 也可能带进 __pycache__；[6/6] 再对 staging 全量断言为 0。
+find "$STAGING_DIR" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
+find "$STAGING_DIR" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
 
 echo "[5/6] 编译 NSIS 安装器（LZMA 压缩，可能需要几分钟）..."
-if ! makensis -V2 -INPUTCHARSET UTF8 -DAPP_VERSION="$VERSION" -DSTAGING_DIR="$STAGING_DIR" -DOUT_FILE="$INSTALLER_PATH" -DICON_FILE="$BUILD_DIR/installer.ico" "$SCRIPT_DIR/windows/installer.nsi" > "$MAKENSIS_LOG" 2>&1; then
+if ! makensis -V2 -INPUTCHARSET UTF8 -DAPP_VERSION="$VERSION" -DRESIDENT_PS="$SCRIPT_DIR/windows/pmd-stop-resident.ps1" -DSTAGING_DIR="$STAGING_DIR" -DOUT_FILE="$INSTALLER_PATH" -DICON_FILE="$BUILD_DIR/installer.ico" "$SCRIPT_DIR/windows/installer.nsi" > "$MAKENSIS_LOG" 2>&1; then
   tail -n 50 "$MAKENSIS_LOG" >&2 || true
   fail "NSIS 构建失败，完整日志：$MAKENSIS_LOG"
 fi
@@ -323,24 +433,47 @@ check_required "resources/app/dist/index.html"
 check_required "resources/app/dist-electron/electron/main.js"
 check_required "resources/app/dist-electron/electron/preload.js"
 check_required "resources/app/python/sidecar.py"
+check_required "resources/app/python/android_video.py"
+check_required "resources/app/python/android_control.py"
+check_required "resources/app/python/h264_transport.py"
+check_required "resources/app/python/ios_video.py"
+check_required "resources/app/native/scrcpy-server.jar"
+check_required "resources/app/native/scrcpy-LICENSE.txt"
+check_required "resources/app/native/scrcpy-NOTICE.txt"
 check_required "resources/app/package.json"
 check_required "resources/app/icon.png"
 check_required "resources/app/runtime.json"
 check_required "resources/app/runtime/python.exe"
 check_required "resources/app/ffmpeg/bin/ffmpeg.exe"
 check_required "resources/app/platform-tools/adb.exe"
+check_required "resources/hdc/hdc.exe"
+# 内置 Apple USB 驱动包：设置页会把这个目录原样展示给用户手动安装。
+check_required "resources/apple-usb-driver/driver/appleusb.inf"
+check_required "resources/apple-usb-driver/driver/AppleUSB.cat"
+check_required "resources/apple-usb-driver/driver/AppleLowerFilter.sys"
+check_required "resources/apple-usb-driver/driver/AppleKmdfFilter.sys"
+check_required "resources/apple-usb-driver/driver/AppleUsbFilter.dll"
+check_required "resources/apple-usb-driver/driver-manifest.json"
+check_required "resources/apple-usb-driver/使用说明.txt"
+check_required "resources/apple-usb-driver/install.ps1"
+check_required "resources/apple-usb-driver/安装USB驱动.cmd"
+check_required "resources/apple-usb-driver/检查USB驱动包.cmd"
 [ -d "$APP_DIR/dist/assets" ] || fail "staging 缺少渲染层 assets 目录"
 [ ! -f "$STAGING_DIR/electron.exe" ] || fail "staging 仍包含未改名的 electron.exe"
 
 if ! assert_pe "$STAGING_DIR/Phone Media.exe"; then
   fail "Phone Media.exe 不是有效 PE 文件"
 fi
+if ! assert_pe "$RESOURCES_DIR/hdc/hdc.exe"; then
+  fail "内置的 hdc.exe 不是有效 PE 文件"
+fi
 if ! assert_pe "$INSTALLER_PATH"; then
   fail "生成的安装器不是有效 PE 文件"
 fi
 
-PYC_HIT="$(find "$STAGING_DIR" \( -name '*.pyc' -o -name '__pycache__' \) -print -quit)"
+PYC_HIT="$(find "$STAGING_DIR" \( -name '*.pyc' -o -name '*.pyo' -o -name '__pycache__' \) -print -quit)"
 [ -z "$PYC_HIT" ] || fail "staging 仍包含 Python 缓存：$PYC_HIT"
+echo "    Python 缓存检查：0 个（staging 全量，含 resources/app 与 resources 根）"
 # 构建会主动复制 FFmpeg-LICENSE.txt 等许可证文件，校验时一并放行。
 FFMPEG_EXTRA="$(find "$APP_DIR/ffmpeg" -type f ! -name 'ffmpeg.exe' ! -iname '*LICENSE*' ! -iname 'COPYING*' -print -quit)"
 [ -z "$FFMPEG_EXTRA" ] || fail "ffmpeg 目录含多余文件：$FFMPEG_EXTRA"

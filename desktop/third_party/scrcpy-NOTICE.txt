@@ -1,0 +1,10 @@
+Phone Media includes the unmodified scrcpy Android server v3.3.4.
+Copyright (C) 2018-2025 Genymobile and scrcpy contributors.
+Licensed under the Apache License, Version 2.0 (see scrcpy-LICENSE.txt).
+
+Source: https://github.com/Genymobile/scrcpy/tree/v3.3.4
+Binary: https://github.com/Genymobile/scrcpy/releases/download/v3.3.4/scrcpy-server-v3.3.4
+SHA-256: 8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e
+
+The server is run temporarily through adb/app_process. Phone Media does not
+install an Android application package or include any Wormhole binary/code.

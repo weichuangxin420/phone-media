@@ -5,14 +5,14 @@
 // ffmpeg 的 avfoundation 输入只枚举 video 设备，拿不到它，所以用这个原生小工具：
 //   --list                 输出 JSON 设备列表后退出
 //   --device-name <name>   在同一进程内唯一选中屏幕、绑定 uniqueID 并持续采集
-// 参数：--max-height <px>（可选）、--fps <n>（默认 30）、--jpeg-quality <0..1>（默认 0.72）。
-// stderr 只输出不含设备名的状态；stdout 只写 JPEG 字节，由 sidecar 的
-// extract_jpeg_frames 分帧。
+// 默认兼容 JPEG；--format h264 使用 VideoToolbox 输出带 PTS 的有界 Annex-B。
+// --max-short-edge 用于 H.264 的 1080p/720p；不放大、不通过 JPEG 中转。
 import Foundation
 import AVFoundation
 import CoreMediaIO
 import CoreImage
 import CoreGraphics
+import VideoToolbox
 
 let listOnly = CommandLine.arguments.contains("--list")
 
@@ -20,6 +20,25 @@ func argumentValue(_ name: String) -> String? {
     let args = CommandLine.arguments
     guard let index = args.firstIndex(of: name), index + 1 < args.count else { return nil }
     return args[index + 1]
+}
+
+func scaledCaptureSize(width: Int, height: Int, shortEdge: Int) -> (Int, Int) {
+    guard shortEdge > 0 && min(width, height) > shortEdge else { return (width, height) }
+    // 短边先固定成整数，再计算长边，避免 720/1206*1206 的浮点误差
+    // 被偶数向下取整成 718。两边对齐 2 像素，不放大源画面。
+    let edge = max(2, shortEdge / 2 * 2)
+    if width <= height { return (edge, max(2, height * edge / width / 2 * 2)) }
+    return (max(2, width * edge / height / 2 * 2), edge)
+}
+
+// 纯几何诊断，不请求权限、不枚举设备，供跨档位回归使用。
+if CommandLine.arguments.contains("--check-geometry") {
+    guard let width = Int(argumentValue("--width") ?? ""), (1...16384).contains(width),
+          let height = Int(argumentValue("--height") ?? ""), (1...16384).contains(height),
+          let edge = Int(argumentValue("--max-short-edge") ?? ""), (0...16384).contains(edge) else { exit(2) }
+    let size = scaledCaptureSize(width: width, height: height, shortEdge: edge)
+    print("{\"width\":\(size.0),\"height\":\(size.1)}")
+    exit(0)
 }
 
 func enableScreenCaptureDevices() -> OSStatus {
@@ -152,12 +171,12 @@ func waitForTargetDevice(name: String, timeout: TimeInterval = 8.0) -> AVCapture
     repeat {
         let matches = iosScreenDevices().filter { deviceNameKey($0.localizedName) == wanted }
         if matches.count > 1 {
-            fail("检测到同名的多台 iPhone，无法唯一确认投屏目标。请断开其他同名设备后重试。")
+            fail("检测到同名的多台 iPhone，无法唯一确认投屏目标。请断开其他同名设备后重试。", code: 13)
         }
         if let selected = matches.first { return selected }
         RunLoop.current.run(until: Date().addingTimeInterval(0.15))
     } while Date() < deadline
-    fail("没有找到所选 iPhone 的 USB 屏幕通道。请保持手机解锁且屏幕点亮，确认已信任此电脑后重试。")
+    fail("没有找到所选 iPhone 的 USB 屏幕通道。请保持手机解锁且屏幕点亮，确认已信任此电脑后重试。", code: 13)
 }
 
 // CMIO 屏幕发现进程退出后，通道会被释放；不能把一次 --list 的结果
@@ -166,20 +185,147 @@ let device = waitForTargetDevice(name: deviceName)
 let uniqueID = device.uniqueID
 
 let maxHeight = Int(argumentValue("--max-height") ?? "") ?? 0
-let targetFPS = max(1.0, Double(argumentValue("--fps") ?? "") ?? 30.0)
+let targetFPS = min(60.0, max(1.0, Double(argumentValue("--fps") ?? "") ?? 30.0))
 let jpegQuality = min(1.0, max(0.2, Double(argumentValue("--jpeg-quality") ?? "") ?? 0.72))
+let h264Output = argumentValue("--format") == "h264"
+let maxShortEdge = max(0, Int(argumentValue("--max-short-edge") ?? "") ?? 0)
+let videoBitrate = max(1_000_000, min(80_000_000, Int(argumentValue("--bitrate") ?? "") ?? 30_000_000))
+
+// stdout: 与 Android H.264 相同的有界帧协议；保留采集 PTS，不转 JPEG。
+final class H264Writer: @unchecked Sendable {
+    private var encoder: VTCompressionSession?
+    private var dimensions = (0, 0)
+    private var wroteHeader = false
+    private let lock = NSLock()
+    private let bitrate: Int
+    private let fps: Double
+    private let inFlight = DispatchSemaphore(value: 3)
+
+    init(bitrate: Int, fps: Double) { self.bitrate = bitrate; self.fps = fps }
+
+    private func integer<T: FixedWidthInteger>(_ value: T) -> Data {
+        var encoded = value.bigEndian
+        return withUnsafeBytes(of: &encoded) { Data($0) }
+    }
+
+    private func packet(_ data: Data, flags: UInt64) {
+        guard !data.isEmpty && data.count <= 8 * 1024 * 1024 else { return }
+        do {
+            try FileHandle.standardOutput.write(contentsOf: integer(flags) + integer(UInt32(data.count)) + data)
+        } catch { exit(0) } // 消费者关闭即退出，不留硬件编码器/USB 会话。
+    }
+
+    private func receive(_ sample: CMSampleBuffer) {
+        guard CMSampleBufferDataIsReady(sample), let format = CMSampleBufferGetFormatDescription(sample),
+              let block = CMSampleBufferGetDataBuffer(sample) else { return }
+        let size = CMBlockBufferGetDataLength(block)
+        guard size > 0 && size <= 8 * 1024 * 1024 else { return }
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+        let key = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) != true
+        lock.lock()
+        defer { lock.unlock() }
+        if !wroteHeader {
+            let dims = CMVideoFormatDescriptionGetDimensions(format)
+            do {
+                try FileHandle.standardOutput.write(contentsOf: integer(UInt32(0x68323634)) + integer(UInt32(dims.width)) + integer(UInt32(dims.height)))
+            } catch { exit(0) }
+            wroteHeader = true
+        }
+        if key {
+            var config = Data()
+            for index in 0..<2 {
+                var parameter: UnsafePointer<UInt8>?
+                var length = 0
+                var count = 0
+                var nalLength: Int32 = 0
+                let result = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: index,
+                    parameterSetPointerOut: &parameter, parameterSetSizeOut: &length,
+                    parameterSetCountOut: &count, nalUnitHeaderLengthOut: &nalLength)
+                guard result == noErr, let bytes = parameter, length > 0 && length < 65536 else { return }
+                config.append(contentsOf: [0, 0, 0, 1])
+                config.append(bytes, count: length)
+            }
+            packet(config, flags: 1 << 63)
+        }
+        var avcc = Data(count: size)
+        let copied = avcc.withUnsafeMutableBytes { bytes in
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: bytes.baseAddress!)
+        }
+        guard copied == noErr else { return }
+        var annex = Data()
+        var offset = 0
+        while offset + 4 <= avcc.count {
+            let length = avcc[offset..<offset+4].reduce(0) { ($0 << 8) | Int($1) }
+            offset += 4
+            guard length > 0 && length <= avcc.count - offset else { return }
+            annex.append(contentsOf: [0, 0, 0, 1])
+            annex.append(avcc[offset..<offset+length])
+            offset += length
+        }
+        guard offset == avcc.count else { return }
+        let seconds = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
+        guard seconds.isFinite && seconds >= 0 && seconds < Double(1 << 52) / 1_000_000 else { return }
+        packet(annex, flags: UInt64(seconds * 1_000_000) | (key ? 1 << 62 : 0))
+    }
+
+    func encode(_ buffer: CVPixelBuffer, pts: CMTime) {
+        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+        if encoder == nil || dimensions.0 != width || dimensions.1 != height {
+            close()
+            dimensions = (width, height)
+            let callback: VTCompressionOutputCallback = { owner, _, status, _, sample in
+                guard let owner = owner else { return }
+                let writer = Unmanaged<H264Writer>.fromOpaque(owner).takeUnretainedValue()
+                defer { writer.inFlight.signal() }
+                if status == noErr, let sample = sample { writer.receive(sample) }
+            }
+            let result = VTCompressionSessionCreate(allocator: kCFAllocatorDefault, width: Int32(width), height: Int32(height),
+                codecType: kCMVideoCodecType_H264,
+                encoderSpecification: [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true] as CFDictionary,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil, outputCallback: callback,
+                refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &encoder)
+            guard result == noErr, let session = encoder else { fail("无法创建 H.264 编码器。", code: 12) }
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: max(1, Int(fps)) as CFNumber)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+            guard VTCompressionSessionPrepareToEncodeFrames(session) == noErr else { fail("H.264 编码器初始化失败。", code: 12) }
+        }
+        guard let session = encoder else { return }
+        // 编码器落后时直接丢弃新帧，不排队占用任意数量的手机原始像素缓冲。
+        guard inFlight.wait(timeout: .now()) == .success else { return }
+        let result = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: pts,
+            duration: CMTime(value: 1, timescale: Int32(max(1, fps))), frameProperties: nil, sourceFrameRefcon: nil, infoFlagsOut: nil)
+        if result != noErr { inFlight.signal(); fail("H.264 帧编码失败。", code: 12) }
+    }
+
+    func close() {
+        if let session = encoder {
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(session)
+            encoder = nil
+        }
+    }
+}
 
 final class FrameWriter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let session = AVCaptureSession()
     private let output = AVCaptureVideoDataOutput()
     private let context = CIContext(options: [.useSoftwareRenderer: false])
     private let writeLock = NSLock()
+    private let frameQueue = DispatchQueue(label: "pmd.ios.frames")
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
     private let maxHeight: Int
     private let interval: Double
     private let quality: Double
-    private var lastEmit: Double = 0
+    private var nextEmit: Double = 0
     private var stopped = false
+    private let h264: H264Writer? = h264Output ? H264Writer(bitrate: videoBitrate, fps: targetFPS) : nil
+    private var scaledPool: CVPixelBufferPool?
+    private var scaledSize = (0, 0)
 
     init(maxHeight: Int, targetFPS: Double, quality: Double) {
         self.maxHeight = maxHeight
@@ -191,6 +337,7 @@ final class FrameWriter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         do {
             let input = try AVCaptureDeviceInput(device: device)
             session.beginConfiguration()
+            // macOS 不提供 .inputPriority；保留 CMIO 屏幕通道的实际输入尺寸。
             guard session.canAddInput(input) else {
                 fail("无法添加投屏输入。")
             }
@@ -200,7 +347,7 @@ final class FrameWriter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
             ]
             output.alwaysDiscardsLateVideoFrames = true
-            output.setSampleBufferDelegate(self, queue: DispatchQueue(label: "pmd.ios.frames"))
+            output.setSampleBufferDelegate(self, queue: frameQueue)
             guard session.canAddOutput(output) else {
                 fail("无法添加投屏输出。")
             }
@@ -229,10 +376,13 @@ final class FrameWriter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     }
 
     func stop() {
-        guard !stopped else { return }
-        stopped = true
         if session.isRunning {
             session.stopRunning()
+        }
+        frameQueue.sync {
+            stopped = true
+            h264?.close()
+            scaledPool = nil
         }
     }
 
@@ -243,11 +393,40 @@ final class FrameWriter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     ) {
         if stopped { return }
         let now = CACurrentMediaTime()
-        if lastEmit > 0 && now - lastEmit < interval {
+        if now < nextEmit - 0.002 {
             return
         }
-        lastEmit = now
+        nextEmit = max(nextEmit + interval, now)
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if let encoder = h264 {
+            let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+            let scale = maxShortEdge > 0 ? min(1.0, Double(maxShortEdge) / Double(min(width, height))) : 1.0
+            if scale < 1.0 {
+                let (targetWidth, targetHeight) = scaledCaptureSize(width: width, height: height, shortEdge: maxShortEdge)
+                if scaledPool == nil || scaledSize.0 != targetWidth || scaledSize.1 != targetHeight {
+                    scaledPool = nil
+                    scaledSize = (targetWidth, targetHeight)
+                    let attributes: [String: Any] = [
+                        kCVPixelBufferWidthKey as String: targetWidth,
+                        kCVPixelBufferHeightKey as String: targetHeight,
+                        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                        kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                    ]
+                    guard CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attributes as CFDictionary, &scaledPool) == kCVReturnSuccess else { return }
+                }
+                guard let pool = scaledPool else { return }
+                var scaledBuffer: CVPixelBuffer?
+                let bounds = [kCVPixelBufferPoolAllocationThresholdKey as String: 3] as CFDictionary
+                guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool, bounds, &scaledBuffer) == kCVReturnSuccess,
+                      let scaled = scaledBuffer else { return }
+                let image = CIImage(cvPixelBuffer: buffer).transformed(by: CGAffineTransform(scaleX: CGFloat(targetWidth) / CGFloat(width), y: CGFloat(targetHeight) / CGFloat(height)))
+                context.render(image, to: scaled, bounds: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight), colorSpace: colorSpace)
+                encoder.encode(scaled, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+            } else {
+                encoder.encode(buffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+            }
+            return
+        }
         var image = CIImage(cvPixelBuffer: buffer)
         if maxHeight > 0 && image.extent.height > CGFloat(maxHeight) {
             let scale = CGFloat(maxHeight) / image.extent.height
@@ -268,7 +447,7 @@ final class FrameWriter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         do {
             try FileHandle.standardOutput.write(contentsOf: jpeg)
         } catch {
-            stop()
+            exit(0)
         }
     }
 }

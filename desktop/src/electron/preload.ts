@@ -3,6 +3,7 @@
  *
  * 渲染层无法拿到 ipcRenderer、Node API 或任何本地文件路径；
  * 全部能力都是 ipcRenderer.invoke 的薄封装，参数校验与错误转换在主进程完成。
+ * 协议 17 的 mirror.warning 仅供主进程显示系统提示，不新增渲染层权限。
  */
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import {
@@ -23,11 +24,17 @@ import {
   type DeviceTextSendResult,
   type DevicesSnapshot,
   type EnvironmentInfo,
+  type IphoneChannel,
   type MediaSnapshot,
   type MirrorInputErrorEvent,
+  type MirrorChromeState,
+  type MirrorTrackpadRequest,
+  type MirrorClipboardRequest,
+  type MirrorClipboardState,
   type MirrorControlRequest,
   type MirrorControlState,
   type MirrorInputRequest,
+  type MirrorRenderStats,
   type MirrorSessionInfo,
   type MirrorStartRequest,
   type MirrorStatus,
@@ -35,8 +42,16 @@ import {
   type PreviewPayload,
   type ThumbnailPayload,
   type ThumbnailRequest,
+  type UploadLogsRequest,
+  type UploadLogsResult,
   type VideoCopyRequest,
 } from "../shared/contract";
+import type {
+  UpdateCheckRequest,
+  UpdateCheckResult,
+  UpdateDownloadRequest,
+  UpdateDownloadResult,
+} from "../shared/update";
 
 const bridge: DesktopBridge = {
   environment: (): Promise<EnvironmentInfo> =>
@@ -45,6 +60,8 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.listDevices) as Promise<DevicesSnapshot>,
   selectDevice: (deviceKey: string): Promise<DevicesSnapshot> =>
     ipcRenderer.invoke(IPC.selectDevice, deviceKey) as Promise<DevicesSnapshot>,
+  setIphoneChannel: (channel: IphoneChannel): Promise<void> =>
+    ipcRenderer.invoke(IPC.setIphoneChannel, channel) as Promise<void>,
   listMedia: (): Promise<MediaSnapshot> => ipcRenderer.invoke(IPC.listMedia) as Promise<MediaSnapshot>,
   loadThumbnail: (request: ThumbnailRequest): Promise<ThumbnailPayload> =>
     ipcRenderer.invoke(IPC.loadThumbnail, request) as Promise<ThumbnailPayload>,
@@ -80,6 +97,12 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.textTransferGet, request) as Promise<DeviceTextResult>,
   sendText: (request: DeviceTextSendRequest): Promise<DeviceTextSendResult> =>
     ipcRenderer.invoke(IPC.textTransferSend, request) as Promise<DeviceTextSendResult>,
+  uploadLogs: (request: UploadLogsRequest): Promise<UploadLogsResult> =>
+    ipcRenderer.invoke(IPC.uploadLogs, request) as Promise<UploadLogsResult>,
+  checkUpdate: (request: UpdateCheckRequest): Promise<UpdateCheckResult> =>
+    ipcRenderer.invoke(IPC.checkUpdate, request) as Promise<UpdateCheckResult>,
+  downloadUpdate: (request: UpdateDownloadRequest): Promise<UpdateDownloadResult> =>
+    ipcRenderer.invoke(IPC.downloadUpdate, request) as Promise<UpdateDownloadResult>,
   copyVideo: (request: VideoCopyRequest): Promise<CopyResult> =>
     ipcRenderer.invoke(IPC.copyVideo, request) as Promise<CopyResult>,
   captureScreen: (request: CaptureScreenRequest): Promise<CopyResult> =>
@@ -103,12 +126,14 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.mirrorStart, request) as Promise<MirrorSessionInfo>,
   stopMirror: (): Promise<void> => ipcRenderer.invoke(IPC.mirrorStop) as Promise<void>,
   getMirrorStatus: (): Promise<MirrorStatus> => ipcRenderer.invoke(IPC.mirrorStatus) as Promise<MirrorStatus>,
+  mirrorClipboard: (request: MirrorClipboardRequest): Promise<MirrorClipboardState> =>
+    ipcRenderer.invoke(IPC.mirrorClipboard, request) as Promise<MirrorClipboardState>,
   startMirrorControl: (request: MirrorControlRequest): Promise<MirrorControlState> =>
     ipcRenderer.invoke(IPC.mirrorControlStart, request) as Promise<MirrorControlState>,
   stopMirrorControl: (request: MirrorControlRequest): Promise<MirrorControlState> =>
     ipcRenderer.invoke(IPC.mirrorControlStop, request) as Promise<MirrorControlState>,
   closeMirrorWindow: (): Promise<void> => ipcRenderer.invoke(IPC.mirrorCloseWindow) as Promise<void>,
-  // 整个 request 原样转发：event/deviceKey/sessionId/seq 都是主进程校验的一部分。
+  // 整个 request 原样转发（含 scroll 的可选 x/y 起点）；主进程统一校验。
   sendMirrorInput: (request: MirrorInputRequest): Promise<void> =>
     ipcRenderer.invoke(IPC.mirrorInput, request) as Promise<void>,
   onMirrorInputError: (listener: (event: MirrorInputErrorEvent) => void): (() => void) => {
@@ -126,6 +151,13 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.mirrorSetFullscreen, enabled) as Promise<MirrorWindowState>,
   getMirrorWindowState: (): Promise<MirrorWindowState> =>
     ipcRenderer.invoke(IPC.mirrorWindowState) as Promise<MirrorWindowState>,
+  setMirrorChrome: (state: MirrorChromeState): Promise<void> =>
+    ipcRenderer.invoke(IPC.mirrorChrome, state) as Promise<void>,
+  setMirrorTrackpad: (request: MirrorTrackpadRequest): Promise<boolean> =>
+    ipcRenderer.invoke(IPC.mirrorTrackpad, request) as Promise<boolean>,
+  // 统计只用于性能日志：主进程会丢弃非法字段，不把它当成控制指令。
+  logMirrorRenderStats: (stats: MirrorRenderStats): Promise<void> =>
+    ipcRenderer.invoke(IPC.mirrorLog, stats) as Promise<void>,
   // webUtils 只能从 preload 使用；渲染层只拿到路径字符串，拿不到文件内容。
   getDroppedFilePath: (file: File): string => webUtils.getPathForFile(file),
 };

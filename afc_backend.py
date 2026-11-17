@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -27,6 +28,16 @@ class AfcError(RuntimeError):
 # 这类子进程探测的返回码、耗时和是否为空写进连接日志，用于区分「USB/usbmuxd
 # 层掉线」与「应用层 AFC 会话失败」。回调可选，未注入时行为完全不变。
 _DIAGNOSTIC_LOGGER = None
+# idevice_id 看不到设备是常态（每 2 秒轮询一次）。空结果和失败返回码都在
+# 首次、每 60 秒或设备重新出现时写日志，避免 1MB 连接日志在十几分钟内被刷掉；
+# 中间的探测次数累计到下一行 repeats= 里，仍能判断轮询是否还在跑。
+_IDEVICE_EMPTY_LOG_INTERVAL_SECONDS = 60.0
+_IDEVICE_EMPTY = False
+_IDEVICE_EMPTY_REPEATS = 0
+_IDEVICE_EMPTY_LOG_AT = 0.0
+# 上面三个状态由本锁保护：设备探测跑在多个线程里，并发轮询不能把节流窗口
+# 和 repeats 计数改乱（否则同一秒可能出现两行诊断，或计数丢失）。
+_IDEVICE_STATE_LOCK = threading.Lock()
 # 日志里绝不能出现完整设备 UDID，也不记录媒体文件名。
 _DEVICE_ID_PATTERN = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16,}|[0-9A-Fa-f]{40,}")
 _MEDIA_NAME_PATTERN = re.compile(
@@ -72,6 +83,9 @@ class AfcClient:
     ) -> None:
         resolved_library = library_path or self.find_library()
         self.device_id = device_id
+        self._session_started = time.monotonic()
+        self._opened = False
+        self._closed = False
         self._dll_directory = None
         if platform.system() == "Windows" and hasattr(os, "add_dll_directory"):
             self._dll_directory = os.add_dll_directory(
@@ -88,6 +102,10 @@ class AfcClient:
             self._IDEVICE_LOOKUP_USBMUX,
         )
         if result != 0 or not self._device:
+            _diagnose(
+                "afc session open failed stage=usbmux ms=%.0f"
+                % ((time.monotonic() - self._session_started) * 1000,)
+            )
             self.close()
             raise AfcError("没有发现通过 USB 连接的 iPhone。")
 
@@ -95,10 +113,19 @@ class AfcClient:
             self._device, ctypes.byref(self._client), b"iphone-media-desktop"
         )
         if result != 0 or not self._client:
+            _diagnose(
+                "afc session open failed stage=service ms=%.0f"
+                % ((time.monotonic() - self._session_started) * 1000,)
+            )
             self.close()
             raise AfcError(
                 "iPhone 已连接，但 AFC 媒体服务无法启动。请解锁手机并确认信任这台电脑。"
             )
+        self._opened = True
+        _diagnose(
+            "afc session open ok ms=%.0f"
+            % ((time.monotonic() - self._session_started) * 1000,)
+        )
 
     @staticmethod
     def find_library() -> str:
@@ -211,6 +238,9 @@ class AfcClient:
         library.afc_file_close.restype = ctypes.c_int
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         if self._client:
             self._library.afc_client_free(self._client)
             self._client = ctypes.c_void_p()
@@ -220,6 +250,11 @@ class AfcClient:
         if self._dll_directory is not None:
             self._dll_directory.close()
             self._dll_directory = None
+        if self._opened:
+            _diagnose(
+                "afc session close ms=%.0f"
+                % ((time.monotonic() - self._session_started) * 1000,)
+            )
 
     def __enter__(self) -> "AfcClient":
         return self
@@ -390,11 +425,59 @@ def connected_device_ids() -> list[str]:
         line.strip() for line in result.stdout.splitlines() if line.strip()
     ]
     elapsed_ms = (time.monotonic() - started) * 1000
-    # 正常情况（能看到设备、返回码 0、耗时短）不写日志，避免每 2 秒一次
-    # 设备轮询把连接日志刷满；只有“看不到设备/失败/明显变慢”才留下证据。
-    if result.returncode != 0 or not device_ids or elapsed_ms >= 500:
-        _diagnose(
-            "idevice_id rc=%d count=%d ms=%.0f %s"
-            % (result.returncode, len(device_ids), elapsed_ms, result.stderr)
-        )
+    # 正常情况（能看到设备、返回码 0、耗时短）不写日志；失败返回码和空结果
+    # 共用同一个 60 秒节流窗口，避免每 2 秒一次的失败探测把连接日志刷满。
+    # 中间的探测次数累计到 repeats=，仍能看出轮询有没有停；设备恢复时写
+    # 一行 recovered。
+    global _IDEVICE_EMPTY, _IDEVICE_EMPTY_REPEATS, _IDEVICE_EMPTY_LOG_AT
+    # 时钟只取一次（elapsed），节流用的 now 由 started + elapsed 推出：这样
+    # 诊断状态机在最常见的失败/空结果路径上不额外调用 monotonic，也避免
+    # 「记录时间」和「测量耗时」取自不同瞬间造成的窗口抖动。
+    now = started + elapsed_ms / 1000.0
+    message: str | None = None
+    slow_message: str | None = None
+    with _IDEVICE_STATE_LOCK:
+        if result.returncode != 0 or not device_ids:
+            _IDEVICE_EMPTY_REPEATS += 1
+            if (
+                not _IDEVICE_EMPTY
+                or now - _IDEVICE_EMPTY_LOG_AT
+                >= _IDEVICE_EMPTY_LOG_INTERVAL_SECONDS
+            ):
+                if result.returncode != 0:
+                    message = "idevice_id rc=%d count=%d repeats=%d ms=%.0f %s" % (
+                        result.returncode,
+                        len(device_ids),
+                        _IDEVICE_EMPTY_REPEATS,
+                        elapsed_ms,
+                        result.stderr,
+                    )
+                else:
+                    message = "idevice_id empty rc=0 count=0 repeats=%d ms=%.0f %s" % (
+                        _IDEVICE_EMPTY_REPEATS,
+                        elapsed_ms,
+                        result.stderr,
+                    )
+                _IDEVICE_EMPTY_LOG_AT = now
+                _IDEVICE_EMPTY_REPEATS = 0
+            _IDEVICE_EMPTY = True
+        else:
+            if _IDEVICE_EMPTY:
+                message = "idevice_id recovered count=%d ms=%.0f" % (
+                    len(device_ids),
+                    elapsed_ms,
+                )
+            _IDEVICE_EMPTY = False
+            _IDEVICE_EMPTY_REPEATS = 0
+            _IDEVICE_EMPTY_LOG_AT = 0.0
+            if elapsed_ms >= 500:
+                slow_message = "idevice_id slow count=%d ms=%.0f" % (
+                    len(device_ids),
+                    elapsed_ms,
+                )
+    # 回调在锁外执行：日志写入磁盘可能慢，不能阻塞其它线程的设备探测。
+    if message is not None:
+        _diagnose(message)
+    if slow_message is not None:
+        _diagnose(slow_message)
     return device_ids

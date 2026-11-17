@@ -1,6 +1,6 @@
 # Phone Media
 
-通过 USB 读取真实 iPhone、Android 或 HarmonyOS 设备中最近的图片和视频，并可在本机对当前选中的 Android 或 iPhone 运行本地自动化脚本。程序不使用演示数据，也不会上传媒体文件；只有用户主动通过“传输文字”发送的内容及当前手机 ID 会请求指定后端。
+通过 USB 读取真实 iPhone、Android 或 HarmonyOS 设备中最近的图片和视频，并可在本机对当前选中的 Android 或 iPhone 运行本地自动化脚本。程序不使用演示数据，也不会上传媒体文件。“传输文字”由用户主动发送文字及当前手机 ID；桌面端另有用户主动的诊断日志/更新请求，以及单独确认后向 Apple 申请开发者镜像授权（ECID、芯片参数、nonce，不发送媒体）。
 
 > 2026-10-25：产品显示名由「手机最近媒体」改为 **Phone Media**，macOS 应用包为 `Phone Media.app`，安装位置 `/Volumes/ExtSSD/Applications/Phone Media.app`；下文历史验证记录里的旧名称与旧路径是改名前的产物；验证证据见 [改名验证报告](desktop/artifacts/manual-test/rename-to-phone-media-20261025/report.md)。
 
@@ -37,7 +37,7 @@
 - 顶栏“自动化脚本”会打开本机脚本控制台：选择本地 `.py`/`.sh` 等脚本，运行时固定当前选中的 Android 或 iPhone，实时显示输出并支持停止；脚本以当前用户权限在本机执行，输出不写入内存诊断日志；
 - HarmonyOS 支持最近媒体、缩略图、高清预览、复制和导出，不显示投屏按钮；
 - HarmonyOS 会区分“真实空相册”和 HDC/`mediatool` 查询失败，读取失败不会伪装成空列表；
-- Tk 主应用不提供 Android 屏幕镜像、鼠标控制或键盘注入；未选择媒体时仍可通过复制快捷键获取当前手机屏幕截图；TypeScript 桌面端另提供 Android / iPhone 的 USB 有线投屏（Android USB 控制、macOS iPhone 可另接蓝牙 HID 控制（真机点击/滑动待配对验证），见「TypeScript 桌面前端」）。
+- Tk 主应用不提供 Android 屏幕镜像、鼠标控制或键盘注入；未选择媒体时仍可通过复制快捷键获取当前手机屏幕截图；TypeScript 桌面端另提供 Android / macOS iPhone 的 USB 有线投屏。macOS iPhone 可显式连接 CoreDevice 高级控制（当前要求 iOS 27+、开发者模式/镜像），支持持续触控、中文输入与纯文本剪贴板；保留蓝牙后备。详见 [iPhone USB 高级控制](desktop/docs/ios-coredevice-control.md)。
 - 本机安装 FFmpeg 时同步播放视频声音；
 - 高清预览与缩略图缓存有容量和文件数上限，启动及运行中自动淘汰旧文件；鸿蒙缓存额外校验来源大小和修改时间，同路径媒体更新后不会继续展示旧内容；
 - 默认每 5 秒记录一次进程、子进程和界面状态内存，日志自动轮转；
@@ -52,8 +52,8 @@
 
 当前前端约定如下，后端完成时需与此契约保持一致：
 
-- 获取：`GET http://hanshousang-charles_goods_data.test.net/msg/{device_id}`；
-- 发送：`POST http://hanshousang-charles_goods_data.test.net/msg/{device_id}`；
+- 获取：`GET http://hanshousang-hss.test.net/msg/{device_id}`；
+- 发送：`POST http://hanshousang-hss.test.net/msg/{device_id}`；
 - 发送请求体：`{"message":"用户输入的文案"}`，编码为 UTF-8 JSON；
 - 获取响应可为 UTF-8 纯文本，或包含 `message`、`msg`、`text`、`data` 字符串字段的 JSON；
 - 单次发送文案上限为 64 KB，响应上限为 256 KB，请求超时为 15 秒。
@@ -97,7 +97,7 @@ python3 app.py
 
 程序会通过 MediaStore 精确读取最近 100 个图片和视频。首次显示某个缩略图或打开预览时，才会通过 ADB 将对应文件缓存到电脑；体积较大的视频不会为了生成卡片封面而自动下载。
 
-连接 Android 后，有选中媒体时，`Command+C` 或 `Ctrl+C` 复制该媒体；没有选中媒体时，则通过 ADB 获取此刻的完整手机屏幕并复制。Tk 主应用不提供 Android 屏幕镜像、鼠标控制或键盘注入；TypeScript 桌面端（`desktop/`）另提供 USB 有线投屏：Android 可触控/按键/旋转，iPhone 只读；不含电脑剪贴板粘贴到手机或无线投屏。
+连接 Android 后，有选中媒体时，`Command+C` 或 `Ctrl+C` 复制该媒体；没有选中媒体时，则通过 ADB 获取此刻的完整手机屏幕并复制。Tk 主应用不提供 Android 屏幕镜像、鼠标控制或键盘注入；TypeScript 桌面端（`desktop/`）另提供 USB 有线投屏及 Android 持续控制、文字剪贴板互通（默认关闭，中文注入兼容性仍在验证）；macOS iPhone 原生画面与 CoreDevice USB 控制、蓝牙后备分别使用独立通道。不提供无线投屏。
 
 需要安装 Android 应用时，先在左侧选择目标 Android 设备，再把一个 `.apk` 文件拖入应用主窗口。程序会使用 `adb install -r` 在后台自动安装并保留已有应用数据；一次只接受一个 APK。拖入时选中的设备会被固定为本次安装目标，即使安装过程中切换到其他设备，也不会改变目标。安装失败时界面会显示 ADB 返回的失败原因。
 
@@ -142,11 +142,11 @@ python3 app.py
 
 ## TypeScript 桌面前端（实验，desktop/）
 
-iPhone USB 投屏的 macOS 原生采集与首次授权说明见 [iPhone USB 投屏说明](desktop/docs/ios-usb-capture.md)。摄像头授权在 Mac 上完成，iPhone 不会弹出这项授权；Windows iPhone 投屏仍未实现。
+iPhone USB 投屏的 macOS 原生采集与首次授权说明见 [iPhone USB 投屏说明](desktop/docs/ios-usb-capture.md)。摄像头授权在 Mac 上完成，iPhone 不会弹出这项授权。Windows 另有 [QuickTime USB 原生 H.264 采集原型](desktop/docs/ios-windows-quicktime.md)：需要现成的可信设备级采集过滤驱动，只支持原生画质，不自动安装驱动或挂载镜像，尚待 Windows 真机验证。
 
 仓库内另有独立的 TypeScript 桌面前端原型 `desktop/`：Electron 45 + React 19 + TypeScript 5.9，Electron 主进程通过 stdin/stdout JSON Lines 驱动 `desktop/python/sidecar.py`，sidecar 复用本文档描述的同一套真实设备 Provider（AFC/ADB/HDC/WPD）。它不改变 `app.py`/Tk 主应用的界面与行为，也不进入 Tk 的 Windows 便携包流程；它有自己的 macOS `.app` 与 Windows 安装器（见下文命令）。不要同时启动两个实例去抢同一台手机连接。
 
-界面为 Claude Code 终端风格的浅色（白底）设备栏 + 媒体墙：真实设备列表、最近媒体卡片（4:3 缩略图、单行省略的文件名、相对时间/大小/时长）、懒加载缩略图、自动刷新、图片/视频大图预览（缩放、拖动、左右切换、视频倍速）、`⌘C`/`Ctrl+C` 复制图片与键盘操作；另有 Android / iPhone 的 USB 有线投屏独立窗口：Android 支持触控/滑动/滚轮/按键/旋转/通知栏/快捷设置与三档画质（native 原生分辨率 + 60Hz 平滑发送，1080p/720p 为 30 fps），iPhone 只读、采集目标 30 fps；窗口高度按画面比例自适应（1200×2670 竖屏 480×1013、2670×1200 横屏 720×407），不提供电脑剪贴板粘贴到手机或无线投屏。不使用 mock 数据，渲染层拿不到本地文件路径，媒体只通过 `media-preview://` 令牌地址访问。
+界面为 Claude Code 终端风格的浅色（白底）设备栏 + 媒体墙：真实设备列表、最近媒体卡片（4:3 缩略图、单行省略的文件名、相对时间/大小/时长）、懒加载缩略图、自动刷新、图片/视频大图预览（缩放、拖动、左右切换、视频倍速）、`⌘C`/`Ctrl+C` 复制图片与键盘操作。Android / macOS iPhone 的 USB 投屏使用独立窗口，分别经 MediaCodec / VideoToolbox 输出 H.264，在客户端直接解码；设置页提供原生尺寸、短边 1080p / 720p 三档，采集目标上限 60 fps（不是稳定帧率承诺）。详见 [Android 视频链路](desktop/docs/android-video.md) 与 [iPhone USB 采集](desktop/docs/ios-usb-capture.md)。窗口按画面比例自适应。不使用 mock 数据，渲染层拿不到本地文件路径，媒体只通过 `media-preview://` 令牌地址访问。
 
 ```bash
 cd desktop

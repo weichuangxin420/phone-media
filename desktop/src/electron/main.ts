@@ -28,13 +28,16 @@ import {
   nativeImage,
   net,
   session,
+  shell,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
   type OpenDialogOptions,
 } from "electron";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   closeSync,
+  constants as fsConstants,
   existsSync,
   mkdirSync,
   openSync,
@@ -49,7 +52,6 @@ import { pathToFileURL } from "node:url";
 import {
   AUTOMATION_MAX_LINE_CHARS,
   DESKTOP_PROTOCOL_VERSION,
-  DEVICE_TEXT_API_BASE_URL,
   DEVICE_TEXT_MAX_MESSAGE_BYTES,
   DEVICE_TEXT_MAX_RESPONSE_BYTES,
   DEVICE_TEXT_TIMEOUT_MS,
@@ -75,12 +77,14 @@ import {
   type MediaItemInfo,
   type MediaKind,
   type MediaSnapshot,
+  type MirrorChromeState,
   type MirrorInputErrorEvent,
   type MirrorControlState,
   type MirrorInputEvent,
   type MirrorInputRequest,
   type MirrorKey,
   type MirrorQuality,
+  type MirrorRenderStats,
   type MirrorSessionInfo,
   type MirrorStatus,
   type MirrorWindowState,
@@ -91,14 +95,54 @@ import {
   type SidecarScreenCaptureResult,
   type SidecarVideoCopySource,
   type ThumbnailPayload,
+  type UploadLogsResult,
 } from "../shared/contract";
+import { buildDiagnosticPayload, type DiagnosticLogFile } from "../shared/diagnostics";
+import { MirrorClipboard, checkedClipboardText, type ClipboardContext } from "./mirror-clipboard";
+import { MacosTrackpadFilter, normalizeTrackpadBounds } from "./macos-trackpad";
+import { normalizeTextApiOrigin, textApiLogsUrl, textApiMessageUrl } from "../shared/text-api";
+import {
+  UPDATE_ASSET_MAX_BYTES,
+  UPDATE_CHECK_TIMEOUT_MS,
+  UPDATE_DOWNLOAD_TIMEOUT_MS,
+  UPDATE_MANIFEST_MAX_BYTES,
+  buildUpdateLatestUrl,
+  isNewerVersion,
+  parseUpdateManifest,
+  updateArchForNode,
+  updatePlatformForNode,
+  type UpdateArch,
+  type UpdateAsset,
+  type UpdateCheckResult,
+  type UpdateDownloadResult,
+  type UpdateInstallMode,
+  type UpdateManifest,
+  type UpdatePlatform,
+} from "../shared/update";
+import {
+  buildMacInstallScript,
+  buildWindowsInstallCommand,
+  buildWindowsLauncherScript,
+  buildWindowsUpdateEnvironment,
+} from "../shared/update-install";
 import { PreviewProtocol, isPreviewToken, registerPreviewScheme } from "./preview-protocol";
-import { SidecarClient } from "./sidecar";
+import { BoundedLogFile, SidecarClient } from "./sidecar";
+import { MirrorWarningNotifier } from "./mirror-warning";
+import {
+  createMirrorSessionTrace,
+  formatMirrorSessionSummary,
+  noteMirrorTraceFirstFrame,
+  noteMirrorTraceRender,
+  noteMirrorTraceStatus,
+  type MirrorSessionTrace,
+} from "./mirror-trace";
 
 const APP_TITLE = "Phone Media";
 const SELF_CHECK_ARG = "--self-check";
 const IS_SELF_CHECK = process.argv.includes(SELF_CHECK_ARG);
 const WINDOW_BACKGROUND = "#ffffff";
+/** 主进程从模块加载起算，用于性能日志；只记耗时，不记设备 ID 或媒体名。 */
+const PROCESS_STARTED_AT = Date.now();
 
 const SELF_CHECK_READY_TIMEOUT_MS = 15_000;
 const SELF_CHECK_MEDIA_TIMEOUT_MS = 30_000;
@@ -111,6 +155,11 @@ const SELF_CHECK_PREVIEW_TIMEOUT_MS = 20_000;
 const SELF_CHECK_RELEASE_TIMEOUT_MS = 8_000;
 const SELF_CHECK_COPY_TIMEOUT_MS = 6_000;
 const SELF_CHECK_POLL_MS = 200;
+/** 单次上传最多读取并发送 2 MB 诊断日志；日志本身在主进程内已有滚动上限。 */
+const MAX_LOG_UPLOAD_BYTES = 2 * 1024 * 1024;
+const LOG_UPLOAD_TIMEOUT_MS = 30_000;
+/** 单个日志文件最多读取 1 MB，超过时只发送尾部。 */
+const MAX_DIAGNOSTIC_LOG_FILE_BYTES = 1024 * 1024;
 
 const MAX_DEVICES = 64;
 const MAX_MEDIA_ITEMS = 1_000;
@@ -127,17 +176,17 @@ const AUTOMATION_WINDOW_TITLE = "自动化脚本 · Phone Media";
 const MIRROR_WINDOW_TITLE = "屏幕投屏 · Phone Media";
 // 投屏画面只允许来自本机回环地址；端口由 sidecar 随机分配，token 至少 16 字符。
 const MIRROR_STREAM_URL_PATTERN = /^http:\/\/127\.0\.0\.1:(\d{2,5})\/stream\/[A-Za-z0-9_-]{16,128}$/;
-// 投屏窗口按手机画面比例布局：窗口内容高度 = 顶栏 52 + 底栏 32 + 画面上下留白 32 + 画面本身；
-// 画面宽度 = 内容宽度 - 左右留白 32（包含 1px 边框，box-sizing 为 border-box）。
+// 投屏窗口按手机画面比例布局：窗口内容高度 = 顶栏 36 + 画面本身；
+// 画面宽度 = 内容宽度 - 右侧 Dock 宽度（收起时为 0），不再额外留白或加边框。
 const MIRROR_WINDOW_DEFAULT_CONTENT_WIDTH = 480;
 const MIRROR_WINDOW_MIN_CONTENT_WIDTH = 360;
 const MIRROR_WINDOW_MAX_CONTENT_WIDTH = 720;
 const MIRROR_WINDOW_MIN_CONTENT_HEIGHT = 280;
-const MIRROR_WINDOW_STAGE_PADDING_X = 32;
+const MIRROR_WINDOW_TOPBAR_HEIGHT = 36;
 // 右侧 Wormhole 风格 Dock 占 44px 固定宽度，画面区域要扣掉它再按比例计算。
 const MIRROR_WINDOW_DOCK_WIDTH = 44;
-const MIRROR_WINDOW_CHROME_HEIGHT = 52 + 32 + 32;
-const MIRROR_WINDOW_IMAGE_BORDER = 2;
+// 设置页沿用主窗口 560px 面板：遮罩左右各 24px 留白，内容宽度至少 608px。
+const MIRROR_WINDOW_SETTINGS_CONTENT_WIDTH = 608;
 const MIRROR_WINDOW_SCREEN_MARGIN = 24;
 const AUTOMATION_MAX_SCRIPT_PATH_LENGTH = 4096;
 const AUTOMATION_MAX_DEVICE_NAME_LENGTH = 200;
@@ -231,6 +280,36 @@ const ARTIFACTS_DIR = path.resolve(
 const APP_DATA_DIR = path.join(ARTIFACTS_DIR, "app-data");
 const LOGS_DIR = path.join(ARTIFACTS_DIR, "logs");
 const CRASH_DUMPS_DIR = path.join(APP_DATA_DIR, "crash-dumps");
+/** 启动/首帧耗时日志：1 MiB 滚动，字段尽量短，禁止写入设备序列号与媒体名。 */
+const PERFORMANCE_LOG = new BoundedLogFile(path.join(LOGS_DIR, "performance.log"), 1024 * 1024);
+/** 投屏专项日志：主进程事件、sidecar 的 mirror 行与渲染层性能行汇到一处，1 MiB 滚动。 */
+const MIRROR_LOG = new BoundedLogFile(path.join(LOGS_DIR, "mirror.log"), 1024 * 1024);
+/** 外部文本（stderr / console）不可信：压成一行后截断，避免把多行或超长内容写进日志。 */
+const MIRROR_LOG_MAX_LINE_CHARS = 400;
+const loggedPerformanceEvents = new Set<string>();
+
+function logPerformance(event: string, detail = ""): void {
+  const elapsedMs = Date.now() - PROCESS_STARTED_AT;
+  const line = new Date().toISOString() + " +" + String(elapsedMs) + "ms " + event + (detail ? " " + detail : "") + "\n";
+  PERFORMANCE_LOG.write(line);
+  // 投屏事件同时进 mirror.log：排查投屏时只看一个文件，不必在两份日志间对齐时间戳。
+  if (event.startsWith("mirror")) MIRROR_LOG.write(line);
+}
+
+/** 写一行投屏日志；source 标明来源（sidecar / renderer），文本压成一行并截断。 */
+function writeMirrorText(source: "sidecar" | "renderer", message: string): void {
+  const line = message.replace(/[\r\n]+/g, " ").trim();
+  if (line.length === 0) return;
+  MIRROR_LOG.write(
+    new Date().toISOString() + " " + source + " " + line.slice(0, MIRROR_LOG_MAX_LINE_CHARS) + "\n",
+  );
+}
+
+function logPerformanceOnce(event: string, detail = ""): void {
+  if (loggedPerformanceEvents.has(event)) return;
+  loggedPerformanceEvents.add(event);
+  logPerformance(event, detail);
+}
 const RENDERER_INDEX_PATH = path.join(DESKTOP_ROOT, "dist", "index.html");
 const SIDECAR_SCRIPT_PATH = path.join(DESKTOP_ROOT, "python", "sidecar.py");
 const REPOSITORY_ROOT = path.resolve(DESKTOP_ROOT, "..");
@@ -315,6 +394,11 @@ let sidecar: SidecarClient | null = null;
 let appStarted = false;
 let ipcRegistered = false;
 let quitting = false;
+const mirrorWarnings = new MirrorWarningNotifier(async (warning) => {
+    // No session/window dependency: this also runs after close/cancel and
+    // while shutdown is waiting for USB restoration. Never echo sidecar text.
+    await dialog.showMessageBox({ ...warning, type: "warning", buttons: ["知道了"], noLink: true });
+}, (message) => console.error(message));
 let rendererReady = false;
 let rendererReadyResolver: (() => void) | null = null;
 let lastRendererState: RendererState | null = null;
@@ -323,14 +407,65 @@ let selfCheckWatchdog: NodeJS.Timeout | null = null;
 
 let automationWindow: BrowserWindow | null = null;
 let mirrorWindow: BrowserWindow | null = null;
+let activeMirrorContext: MirrorSessionInfo | null = null;
+let activeMirrorControl: MirrorControlState | null = null;
+const mirrorClipboard = new MirrorClipboard({
+  readLocal: async () => {
+    // Electron 45 使用异步 ClipboardItem；先看 MIME，不解码图片/文件载荷。
+    const items = await clipboard.read();
+    const formats = items.flatMap((item) => item.types);
+    if (formats.some((format) => /image\/|public[./](png|tiff|file-url)|text\/uri-list|file[-_/ ]?(url|list|name)|CF_HDROP/i.test(format))) return null;
+    const item = items.find((entry) => entry.types.includes("text/plain"));
+    if (!item) return null;
+    const blob = await item.getType("text/plain");
+    if (!(blob instanceof Blob)) return null;
+    if (blob.size > 64 * 1024) throw new Error("剪贴板文字不能超过 64 KB。");
+    return checkedClipboardText(await blob.text());
+  },
+  writeLocal: (text) => clipboard.writeText(checkedClipboardText(text)),
+  readRemote: async (context, copy = false) => {
+    const raw = await requireSidecar().request<{ text: unknown }>(SIDECAR_METHODS.mirrorClipboardGet, { ...context, copy }, 5_000);
+    return raw.text === null ? null : checkedClipboardText(raw.text);
+  },
+  writeRemote: async (context, text, paste) => {
+    await requireSidecar().request(SIDECAR_METHODS.mirrorClipboardSet, { ...context, text: checkedClipboardText(text), paste }, 5_000);
+  },
+  isCurrent: (context) => activeMirrorContext?.sessionId === context.sessionId && activeMirrorContext?.deviceKey === context.deviceKey
+    && ((activeMirrorContext?.deviceKind === "android" && activeMirrorContext?.transport === "h264")
+      || (activeMirrorContext?.deviceKind === "iphone" && activeMirrorControl?.transport === "coredevice" && activeMirrorControl.ready === true && activeMirrorControl.clipboard === true))
+    && sidecar?.isRunning === true,
+  isFocused: () => mirrorWindow !== null && !mirrorWindow.isDestroyed() && mirrorWindow.isFocused() && mirrorWindow.isVisible(),
+});
 /** 已按哪组画面尺寸调整过投屏窗口；避免每次状态轮询都跟用户手动缩放打架。 */
 let mirrorWindowStreamKey: string | null = null;
+/** 投屏窗口的界面状态：Dock 是否收起、设置页是否打开；两者都会改变窗口内容宽度。 */
+let mirrorChromeState: MirrorChromeState = { dockCollapsed: false, settingsOpen: false };
+const mirrorTrackpad = new MacosTrackpadFilter(process.platform, () => {
+  const packaged = path.join(DESKTOP_ROOT, "native", "pmd-trackpad-filter.node");
+  const development = path.join(DESKTOP_ROOT, "build", "native", "pmd-trackpad-filter.node");
+  return require(existsSync(packaged) ? packaged : development);
+});
+let mirrorTrackpadStatsKey = "";
+/** 最近一次拿到的手机画面尺寸；界面状态变化时用它重新贴合窗口。 */
+let mirrorStreamSize: { width: number; height: number } | null = null;
+/** 投屏首帧耗时：start 请求发起时记起点，第一次在 status 里看到 frames>0 时写一行。 */
+let mirrorStartedAt: number | null = null;
+let mirrorFirstFrameLogged = false;
+/** 当前投屏会话的性能汇总；null 既表示没有会话，也用作 mirror-summary 的防重复标记。 */
+let mirrorTrace: MirrorSessionTrace | null = null;
+/** 投屏窗口的关闭来源：渲染层请求关闭、加载失败或用户直接关闭窗口。 */
+let mirrorWindowCloseReason: "user" | "ipc" | "load-failed" = "user";
 let automationState: AutomationState = createIdleAutomationState();
 let automationCloseApproved = false;
 let automationFallbackSeq = 0;
 let lastDevicesSnapshot: DevicesSnapshot | null = null;
+/** 最近一次真实媒体列表，仅用于上传日志前替换媒体文件名。 */
+let lastMediaSnapshot: MediaSnapshot | null = null;
 /** 传输文字同一时间只处理一个请求，避免连点造成并发写剪贴板或跨设备串台。 */
 let deviceTextRequestInFlight = false;
+let logUploadInFlight = false;
+/** 更新包同一时间只下载一次，避免重复下载和并发写同一文件。 */
+let updateDownloadInFlight: Promise<UpdateDownloadResult> | null = null;
 let videoCopyInFlight = false;
 let screenCaptureInFlight = false;
 /** APK 安装是否处于进行中（由 sidecar 事件驱动，进程中断时兜底为失败）。 */
@@ -380,6 +515,17 @@ async function invokeWithChineseError<T>(fallback: string, action: () => Promise
   }
 }
 
+/**
+ * 内置 Apple USB 驱动包只随 Windows 安装包分发（打包脚本放进
+ * resources/apple-usb-driver）。开发态没有该目录，返回 null，设置页据此
+ * 显示「仅安装版提供」，而不是给出一个不存在的路径。
+ */
+function resolveAppleUsbDriverPath(): string | null {
+  if (!app.isPackaged) return null;
+  const driverDir = path.join(process.resourcesPath, "apple-usb-driver");
+  return existsSync(driverDir) ? driverDir : null;
+}
+
 function buildEnvironmentInfo(): EnvironmentInfo {
   return {
     appVersion: app.getVersion(),
@@ -389,6 +535,7 @@ function buildEnvironmentInfo(): EnvironmentInfo {
     python: PYTHON_COMMAND,
     sidecarProtocol: DESKTOP_PROTOCOL_VERSION,
     automationSuffixes: automationScriptSuffixes(),
+    appleUsbDriverPath: resolveAppleUsbDriverPath(),
   };
 }
 
@@ -467,13 +614,14 @@ function createMainWindow(): BrowserWindow {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       webviewTag: false,
       spellcheck: false,
       devTools: allowDevTools,
     },
   });
   window.once("ready-to-show", () => {
+    logPerformance("window-shown");
     if (!window.isDestroyed() && !window.isVisible()) window.show();
   });
   window.on("close", (event) => {
@@ -487,6 +635,7 @@ function createMainWindow(): BrowserWindow {
     if (mainWindow === window) mainWindow = null;
   });
   installWindowDiagnostics(window, allowDevTools);
+  trustRendererWindow(window);
   return window;
 }
 
@@ -536,6 +685,12 @@ async function loadRenderer(window: BrowserWindow, query?: Record<string, string
   await window.loadFile(RENDERER_INDEX_PATH, { query });
 }
 
+/** 打开投屏时把首页让出来：只隐藏不销毁，关闭投屏后原样回到前台。 */
+function hideMainWindowForMirror(): void {
+  if (mainWindow === null || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
+  mainWindow.hide();
+}
+
 function focusMainWindow(): void {
   if (mainWindow === null || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
@@ -554,6 +709,12 @@ function createSidecarClient(): SidecarClient {
     stderrLogPath: path.join(LOGS_DIR, "sidecar.log"),
     // 诊断信息走 stderr，保证 --self-check 的标准输出只有 OK/FAIL 标记行。
     onLog: (message: string) => console.error(message),
+    // 只把投屏相关的 stderr 行复制进 mirror.log；启动/设备日志仍留在 sidecar.log，避免重复膨胀。
+    onStderrLine: (line: string) => {
+      if (line.startsWith("[mirror]") || line.startsWith("[sidecar] mirror")) {
+        writeMirrorText("sidecar", line);
+      }
+    },
     onEvent: (frame: SidecarEventFrame) => handleSidecarEvent(frame),
     onProcessGone: (detail: string) => handleSidecarProcessGone(detail),
   });
@@ -736,6 +897,40 @@ function assertAutomationConsoleSender(event: IpcMainInvokeEvent): void {
   }
 }
 
+/**
+ * 受信任的渲染进程：只有本进程创建的三个窗口（主窗口、控制台、投屏）的主框架
+ * 可以调用 IPC。webContents 销毁时自动移除，避免 id 复用留下后门。
+ */
+const trustedRendererIds = new Set<number>();
+
+function trustRendererWindow(window: BrowserWindow): void {
+  const contentsId = window.webContents.id;
+  trustedRendererIds.add(contentsId);
+  window.webContents.once("destroyed", () => {
+    trustedRendererIds.delete(contentsId);
+  });
+}
+
+/** 拒绝来自非本进程窗口、或来自子框架（iframe/webview）的 invoke。 */
+function assertTrustedRendererSender(event: IpcMainInvokeEvent): void {
+  const contents = event.sender;
+  const frame = event.senderFrame;
+  if (!trustedRendererIds.has(contents.id) || frame === null || frame !== contents.mainFrame) {
+    throw new Error("请求来源不受信任，已拒绝。");
+  }
+}
+
+/** 统一注册 invoke 处理器：先验证来源，再交给具体实现。 */
+function handleIpc(
+  channel: string,
+  listener: (event: IpcMainInvokeEvent, ...args: any[]) => unknown,
+): void {
+  ipcMain.handle(channel, (event, ...args) => {
+    assertTrustedRendererSender(event);
+    return listener(event, ...args);
+  });
+}
+
 /** 主窗口的 listDevices / selectDevice 结果缓存，供控制台读取当前选中设备。 */
 function rememberDevicesSnapshot(snapshot: DevicesSnapshot): DevicesSnapshot {
   lastDevicesSnapshot = snapshot;
@@ -876,7 +1071,7 @@ function handleSidecarAutomationEvent(frame: SidecarEventFrame): void {
 
 /** APK 安装事件广播：主窗口和（已打开的）自动化控制台都能收到。 */
 function broadcastApkEvent(event: ApkInstallEvent): void {
-  for (const window of [mainWindow, automationWindow]) {
+  for (const window of [mainWindow, automationWindow, mirrorWindow]) {
     if (window === null || window.isDestroyed() || window.webContents.isDestroyed()) continue;
     try {
       window.webContents.send(IPC.apkEvent, event);
@@ -938,7 +1133,7 @@ function handleSidecarMirrorInputError(frame: SidecarEventFrame): void {
   }
 }
 
-/** sidecar 事件总入口：automation.* 交给控制台，apk.event / 输入失败广播给窗口。 */
+/** sidecar 事件总入口；USB 恢复警告由主进程展示，不依赖已经关闭的窗口。 */
 function handleSidecarEvent(frame: SidecarEventFrame): void {
   if (frame.event === SIDECAR_EVENTS.apkEvent) {
     handleSidecarApkEvent(frame);
@@ -946,6 +1141,10 @@ function handleSidecarEvent(frame: SidecarEventFrame): void {
   }
   if (frame.event === SIDECAR_EVENTS.mirrorInputError) {
     handleSidecarMirrorInputError(frame);
+    return;
+  }
+  if (frame.event === SIDECAR_EVENTS.mirrorWarning) {
+    mirrorWarnings.handle(frame.data);
     return;
   }
   handleSidecarAutomationEvent(frame);
@@ -998,7 +1197,7 @@ function createAutomationWindow(): BrowserWindow {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       webviewTag: false,
       spellcheck: false,
       devTools: allowDevTools,
@@ -1033,6 +1232,7 @@ function createAutomationWindow(): BrowserWindow {
     console.error("自动化控制台加载失败：" + describeError(error));
     if (!window.isDestroyed()) window.destroy();
   });
+  trustRendererWindow(window);
   return window;
 }
 
@@ -1111,18 +1311,26 @@ async function handleCloseAutomationConsole(forceValue: unknown): Promise<void> 
 }
 
 async function openMirrorWindow(): Promise<void> {
+  const startedAt = Date.now();
   const existing = mirrorWindow;
   if (existing !== null && !existing.isDestroyed()) {
     if (existing.isMinimized()) existing.restore();
     existing.show();
     existing.focus();
+    hideMainWindowForMirror();
+    logPerformance("mirror-window-open", "ms=" + (Date.now() - startedAt) + " reused=1");
     return;
   }
   mirrorWindow = createMirrorWindow();
+  logPerformance("mirror-window-open", "ms=" + (Date.now() - startedAt) + " reused=0");
 }
 
 function createMirrorWindow(): BrowserWindow {
+  const createdAt = Date.now();
   mirrorWindowStreamKey = null;
+  mirrorChromeState = { dockCollapsed: false, settingsOpen: false };
+  mirrorStreamSize = null;
+  mirrorWindowCloseReason = "user";
   const isMac = process.platform === "darwin";
   const allowDevTools = IS_SELF_CHECK || !app.isPackaged;
   const window = new BrowserWindow({
@@ -1136,49 +1344,91 @@ function createMirrorWindow(): BrowserWindow {
     backgroundColor: WINDOW_BACKGROUND,
     ...windowIconOptions(),
     titleBarStyle: isMac ? "hiddenInset" : "default",
-    trafficLightPosition: isMac ? { x: 18, y: 22 } : undefined,
+    trafficLightPosition: isMac ? { x: 18, y: 12 } : undefined,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       webviewTag: false,
       spellcheck: false,
       devTools: allowDevTools,
     },
   });
   window.once("ready-to-show", () => {
-    if (!window.isDestroyed() && !window.isVisible()) window.show();
+    if (window.isDestroyed() || window.isVisible()) return;
+    window.show();
+    // 首页让位给投屏：隐藏而不是销毁，关闭投屏后原样回到前台。
+    hideMainWindowForMirror();
+    logPerformance("mirror-window-ready", "ms=" + (Date.now() - createdAt));
   });
-  // 投屏窗口标题固定，页面 <title> 不覆盖。
+  // 渲染层的 mirror.render stats 只走 console；发行版没有 DevTools，落盘才能用于诊断。
+window.webContents.on("console-message", (details) => {
+  const message = (details as unknown as { message?: unknown }).message;
+  if (typeof message !== "string" || !message.startsWith("mirror.")) return;
+  writeMirrorText("renderer", message);
+});
+// 投屏窗口标题固定，页面 <title> 不覆盖。
   window.on("page-title-updated", (event) => {
     event.preventDefault();
   });
   window.on("closed", () => {
+    // 关闭原因在清空会话前算好：quitting 优先，其余按触发来源记录。
+    const closeReason = quitting ? "quit" : mirrorWindowCloseReason;
+    const hadSession = activeMirrorContext !== null || mirrorStartedAt !== null;
     if (mirrorWindow === window) mirrorWindow = null;
+    mirrorWindowCloseReason = "user";
     mirrorWindowStreamKey = null;
+    mirrorChromeState = { dockCollapsed: false, settingsOpen: false };
+    mirrorStreamSize = null;
+    logPerformance("mirror-window-closed", "reason=" + closeReason + " had_session=" + (hadSession ? 1 : 0));
     // 窗口关闭后立即停止采集，绝不让 adb/ffmpeg 留在后台。
     void stopMirrorSession();
+    // 投屏窗口被关闭（右上角、右下角开关或系统关闭）后，把首页还回来。
+    if (!quitting) focusMainWindow();
   });
   installWindowDiagnostics(window, allowDevTools);
   window.webContents.on("did-fail-load", (_event, errorCode, errorDescription, _url, isMainFrame) => {
     if (!isMainFrame || window.isDestroyed()) return;
     console.error("投屏窗口加载失败（" + errorCode + "）：" + errorDescription);
+    mirrorWindowCloseReason = "load-failed";
     window.destroy();
   });
   void loadRenderer(window, { panel: "mirror" }).catch((error: unknown) => {
     console.error("投屏窗口加载失败：" + describeError(error));
     if (!window.isDestroyed()) window.destroy();
   });
+  trustRendererWindow(window);
+  logPerformance("mirror-window-create", "ms=" + (Date.now() - createdAt) + " devtools=" + (allowDevTools ? 1 : 0));
   return window;
 }
 
+/** 给当前投屏会话写一行 mirror-summary 并清空；trace 为 null 时是 no-op，天然防重复。 */
+function finalizeMirrorTrace(reason: string): void {
+  const trace = mirrorTrace;
+  if (trace === null) return;
+  mirrorTrace = null;
+  logPerformance("mirror-summary", formatMirrorSessionSummary(trace, Date.now(), reason));
+}
+
 async function stopMirrorSession(): Promise<void> {
+  mirrorClipboard.stop();
+  mirrorTrackpad.stop();
+  // 渲染层 unmount 与窗口 closed 可能各调一次 stop；只有确实有会话时才记耗时，
+  // 避免关闭窗口时写两行重复的 mirror-stop。
+  const hadSession = activeMirrorContext !== null || mirrorStartedAt !== null;
+  finalizeMirrorTrace("stop");
+  activeMirrorContext = null;
+  mirrorStartedAt = null;
+  mirrorFirstFrameLogged = false;
   const client = sidecar;
   if (client === null || !client.isRunning) return;
+  const startedAt = Date.now();
   try {
     await client.request(SIDECAR_METHODS.mirrorStop);
+    if (hadSession) logPerformance("mirror-stop", "ms=" + (Date.now() - startedAt) + " ok=1");
   } catch (error) {
+    if (hadSession) logPerformance("mirror-stop", "ms=" + (Date.now() - startedAt) + " ok=0");
     console.error("停止投屏失败：" + describeError(error));
   }
 }
@@ -1207,6 +1457,7 @@ function normalizeMirrorSession(raw: unknown): MirrorSessionInfo {
         ? record.fps
         : null,
     quality: normalizeMirrorQuality(record.quality),
+    transport: record.transport === "h264" ? "h264" : "mjpeg",
   };
 }
 
@@ -1230,6 +1481,8 @@ function normalizeMirrorQuality(value: unknown): MirrorQuality {
 }
 
 const MIRROR_KEYS: readonly MirrorKey[] = [
+  "copy",
+  "select_all",
   "home",
   "back",
   "recent",
@@ -1302,6 +1555,10 @@ function normalizeMirrorInputEvent(raw: unknown): MirrorInputEvent {
         type: "scroll",
         deltaX: Math.max(-4_000, Math.min(4_000, expectFiniteNumber(record.deltaX, "投屏滚动参数不正确。"))),
         deltaY: Math.max(-4_000, Math.min(4_000, expectFiniteNumber(record.deltaY, "投屏滚动参数不正确。"))),
+        ...(record.x !== undefined || record.y !== undefined ? {
+          x: expectUnitNumber(record.x, "投屏滚动起点不正确。"),
+          y: expectUnitNumber(record.y, "投屏滚动起点不正确。"),
+        } : {}),
       };
     case "key": {
       const key = record.key;
@@ -1312,10 +1569,10 @@ function normalizeMirrorInputEvent(raw: unknown): MirrorInputEvent {
     }
     case "text": {
       const text = record.text;
-      if (typeof text !== "string" || text.length === 0 || text.length > 512) {
+      if (typeof text !== "string" || text.length === 0) {
         throw new Error("投屏文字长度不正确。");
       }
-      return { type: "text", text };
+      return { type: "text", text: checkedClipboardText(text) };
     }
     case "rotate":
       return { type: "rotate" };
@@ -1359,11 +1616,14 @@ function normalizeMirrorControlState(raw: unknown): MirrorControlState {
     supported: record.supported === true,
     ready: record.ready === true && phase === "connected",
     phase,
-    transport: record.transport === "adb" || record.transport === "bluetooth_hid" ? record.transport : null,
+    transport: record.transport === "adb" || record.transport === "scrcpy" || record.transport === "bluetooth_hid" || record.transport === "coredevice" ? record.transport : null,
     message: optionalMirrorText(record.message, 400) ?? "",
     hostName: optionalMirrorText(record.hostName, 200) ?? "",
     supportedKeys: Array.isArray(record.supportedKeys)
       ? record.supportedKeys.filter((key): key is MirrorKey => typeof key === "string" && (MIRROR_KEYS as readonly string[]).includes(key)) : [],
+    textInput: record.textInput === true,
+    clipboard: record.clipboard === true,
+    needsPreparation: record.needsPreparation === true,
   };
 }
 
@@ -1388,6 +1648,8 @@ function normalizeMirrorStatus(raw: unknown): MirrorStatus {
     height: optionalMirrorDimension(record.height),
     frames,
     sentFrames,
+    transport: record.transport === "h264" ? "h264" : "mjpeg",
+    sourceFps: typeof record.sourceFps === "number" && Number.isFinite(record.sourceFps) ? record.sourceFps : undefined,
     error: optionalMirrorText(record.error, 400),
     control: record.control ? normalizeMirrorControlState(record.control) : undefined,
     quality:
@@ -1400,9 +1662,9 @@ function normalizeMirrorStatus(raw: unknown): MirrorStatus {
 /**
  * 让投屏窗口贴合手机画面比例。
  *
- * 窗口内容尺寸由三部分组成：顶栏、底栏、画面区域（含 16px 上下留白）。
- * 画面区域再按手机宽高比计算，保证 <img> 不被裁切，也不留下明显黑边。
- * 只在画面尺寸变化时调整一次，用户之后手动缩放窗口不会被状态轮询覆盖。
+ * 内容尺寸只有两部分：36px 顶栏 + 画面区域。画面区域宽度 = 内容宽度 - 右侧 Dock 宽度
+ * （Dock 收起时为 0），不再额外留白或加边框，避免画面两侧出现黑边。
+ * 只在画面尺寸或界面状态变化时调整一次，用户之后手动缩放窗口不会被状态轮询覆盖。
  */
 function fitMirrorWindowToStream(width: number | null, height: number | null): void {
   const window = mirrorWindow;
@@ -1410,7 +1672,12 @@ function fitMirrorWindowToStream(width: number | null, height: number | null): v
   if (width === null || height === null || width <= 0 || height <= 0) return;
   // 全屏时保持用户选择，不按画面比例改窗口尺寸；退出全屏后状态轮询会重新适配。
   if (window.isFullScreen()) return;
-  const key = width + "x" + height;
+  const startedAt = Date.now();
+
+  mirrorStreamSize = { width, height };
+  const dockWidth = mirrorChromeState.dockCollapsed ? 0 : MIRROR_WINDOW_DOCK_WIDTH;
+  const chromeHeight = MIRROR_WINDOW_TOPBAR_HEIGHT + (mirrorChromeState.controlHeight ?? 0);
+  const key = width + "x" + height + ":" + dockWidth + ":" + chromeHeight + (mirrorChromeState.settingsOpen ? ":settings" : "");
   if (mirrorWindowStreamKey === key) return;
 
   const display = screen.getDisplayMatching(window.getBounds());
@@ -1426,35 +1693,30 @@ function fitMirrorWindowToStream(width: number | null, height: number | null): v
           Math.max(MIRROR_WINDOW_DEFAULT_CONTENT_WIDTH, display.workArea.width - MIRROR_WINDOW_SCREEN_MARGIN * 4),
         )
       : MIRROR_WINDOW_DEFAULT_CONTENT_WIDTH;
-  const imageHeightFor = (candidateWidth: number): number =>
-    ((candidateWidth - MIRROR_WINDOW_STAGE_PADDING_X - MIRROR_WINDOW_DOCK_WIDTH - MIRROR_WINDOW_IMAGE_BORDER) *
-      height) /
-      width +
-    MIRROR_WINDOW_IMAGE_BORDER;
-  let contentHeight = Math.ceil(imageHeightFor(contentWidth) + MIRROR_WINDOW_CHROME_HEIGHT);
+  const imageHeightFor = (candidateWidth: number): number => ((candidateWidth - dockWidth) * height) / width;
+  let contentHeight = Math.ceil(imageHeightFor(contentWidth) + chromeHeight);
 
   if (contentHeight > maxContentHeight) {
     contentHeight = maxContentHeight;
-    const maxImageWidth =
-      ((contentHeight - MIRROR_WINDOW_CHROME_HEIGHT - MIRROR_WINDOW_IMAGE_BORDER) * width) / height +
-      MIRROR_WINDOW_IMAGE_BORDER;
+    const maxImageWidth = ((contentHeight - chromeHeight) * width) / height;
     contentWidth = Math.min(
-      Math.max(
-        Math.round(maxImageWidth + MIRROR_WINDOW_STAGE_PADDING_X + MIRROR_WINDOW_DOCK_WIDTH),
-        MIRROR_WINDOW_MIN_CONTENT_WIDTH,
-      ),
+      Math.max(Math.round(maxImageWidth + dockWidth), MIRROR_WINDOW_MIN_CONTENT_WIDTH),
       MIRROR_WINDOW_MAX_CONTENT_WIDTH,
     );
     contentHeight = Math.min(
       maxContentHeight,
-      Math.ceil(imageHeightFor(contentWidth) + MIRROR_WINDOW_CHROME_HEIGHT),
+      Math.ceil(imageHeightFor(contentWidth) + chromeHeight),
     );
   }
 
-  contentHeight = Math.min(
-    maxContentHeight,
-    Math.max(contentHeight, MIRROR_WINDOW_MIN_CONTENT_HEIGHT),
-  );
+  contentHeight = Math.min(maxContentHeight, Math.max(contentHeight, MIRROR_WINDOW_MIN_CONTENT_HEIGHT));
+  // 设置页与主窗口同宽（560px 面板 + 遮罩留白）：临时撑到 608px，画面被遮罩盖住不会露黑边。
+  if (mirrorChromeState.settingsOpen) {
+    contentWidth = Math.min(
+      Math.max(contentWidth, MIRROR_WINDOW_SETTINGS_CONTENT_WIDTH),
+      display.workArea.width - MIRROR_WINDOW_SCREEN_MARGIN * 2,
+    );
+  }
   mirrorWindowStreamKey = key;
   window.setContentSize(contentWidth, contentHeight, false);
 
@@ -1465,30 +1727,161 @@ function fitMirrorWindowToStream(width: number | null, height: number | null): v
   const x = Math.min(Math.max(bounds.x, display.workArea.x), Math.max(display.workArea.x, maxX));
   const y = Math.min(Math.max(bounds.y, display.workArea.y), Math.max(display.workArea.y, maxY));
   if (x !== bounds.x || y !== bounds.y) window.setPosition(x, y);
+  // 只在尺寸/界面状态真正变化时记一行，状态轮询不会重复刷日志。
+  logPerformance(
+    "mirror-fit",
+    "ms=" + (Date.now() - startedAt) +
+      " size=" + contentWidth + "x" + contentHeight +
+      " stream=" + width + "x" + height +
+      " dock=" + dockWidth +
+      " settings=" + (mirrorChromeState.settingsOpen ? 1 : 0),
+  );
+}
+
+/** 界面状态（Dock 收起、设置页打开）变化后重新贴合窗口，避免画面两侧留下黑边。 */
+function refitMirrorWindow(): void {
+  const size = mirrorStreamSize;
+  if (size === null) return;
+  mirrorWindowStreamKey = null;
+  fitMirrorWindowToStream(size.width, size.height);
+}
+
+/** 渲染层同步投屏窗口的 Dock 收起/设置页状态；主进程据此调整内容宽度。 */
+function handleMirrorChrome(value: unknown): void {
+  const window = mirrorWindow;
+  if (window === null || window.isDestroyed()) throw new Error("投屏窗口尚未打开。");
+  const record = expectRecord(value, "投屏窗口界面参数不正确。");
+  if (typeof record.dockCollapsed !== "boolean" || typeof record.settingsOpen !== "boolean") {
+    throw new Error("投屏窗口界面参数不正确。");
+  }
+  const controlHeight = record.controlHeight === undefined ? 0 : record.controlHeight;
+  if (typeof controlHeight !== "number" || !Number.isInteger(controlHeight) || controlHeight < 0 || controlHeight > 160) throw new Error("投屏控制条尺寸不正确。");
+  if (mirrorChromeState.dockCollapsed === record.dockCollapsed && mirrorChromeState.settingsOpen === record.settingsOpen
+    && (mirrorChromeState.controlHeight ?? 0) === controlHeight) return;
+  mirrorChromeState = { dockCollapsed: record.dockCollapsed, settingsOpen: record.settingsOpen, controlHeight };
+  refitMirrorWindow();
+}
+
+function handleMirrorTrackpad(value: unknown): boolean {
+  const window = mirrorWindow;
+  if (window === null || window.isDestroyed()) throw new Error("投屏窗口尚未打开。");
+  const record = expectRecord(value, "触控板参数不正确。");
+  const deviceKey = expectNonEmptyString(record.deviceKey, "缺少投屏设备。", MAX_ID_LENGTH);
+  const sessionId = expectNonEmptyString(record.sessionId, "缺少投屏会话。", MAX_ID_LENGTH);
+  if (typeof record.enabled !== "boolean") throw new Error("触控板参数不正确。");
+  const bounds = normalizeTrackpadBounds(record.bounds);
+  const context = activeMirrorContext;
+  // 旧窗口的清理请求也不能关闭新会话的过滤器。
+  if (!context || context.deviceKey !== deviceKey || context.sessionId !== sessionId) throw new Error("投屏会话已变化。");
+  const enabled = record.enabled && context.deviceKind === "android" && context.transport === "h264";
+  try {
+    const active = mirrorTrackpad.configure(enabled, window.getNativeWindowHandle(), bounds);
+    mirrorTrackpadStatsKey = "";
+    logPerformance("mirror.trackpad", "native=" + (active ? "enabled" : "disabled"));
+    return active;
+  } catch {
+    logPerformance("mirror.trackpad", "native=unavailable");
+    throw new Error("原生触控板增强未加载，请重新构建 macOS 应用；普通控制仍可使用。");
+  }
 }
 
 async function handleStartMirror(requestValue: unknown): Promise<MirrorSessionInfo> {
+  const startedAt = Date.now();
+  mirrorClipboard.stop();
+  mirrorTrackpad.stop();
+  // 渲染层重试 start 时，先给上一段会话收尾，避免它的汇总被覆盖而丢失。
+  finalizeMirrorTrace("replaced");
+  activeMirrorContext = null;
+  activeMirrorControl = null;
+  mirrorStartedAt = startedAt;
+  mirrorFirstFrameLogged = false;
   const record = expectRecord(requestValue, "投屏参数不正确。");
   const deviceKey = expectNonEmptyString(record.deviceKey, "投屏设备参数不正确。", MAX_ID_LENGTH);
   const quality = normalizeMirrorQuality(record.quality);
-  const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.mirrorStart, { deviceKey, quality });
-  const session = normalizeMirrorSession(raw);
-  fitMirrorWindowToStream(session.width, session.height);
-  return session;
+  try {
+    const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.mirrorStart, { deviceKey, quality });
+    const session = normalizeMirrorSession(raw);
+    activeMirrorContext = session;
+    mirrorTrace = createMirrorSessionTrace(startedAt, session.transport ?? "mjpeg", session.quality ?? "unknown");
+    fitMirrorWindowToStream(session.width, session.height);
+    logPerformance(
+      "mirror-start",
+      "ms=" + (Date.now() - startedAt) +
+        " kind=" + session.deviceKind +
+        " quality=" + session.quality +
+        " transport=" + session.transport +
+        " size=" + (session.width ?? "?") + "x" + (session.height ?? "?") +
+        " fps=" + session.fps,
+    );
+    return session;
+  } catch (error) {
+    mirrorStartedAt = null;
+    mirrorTrace = null;
+    logPerformance("mirror-start", "ms=" + (Date.now() - startedAt) + " failed=1");
+    throw error;
+  }
 }
 
 async function handleMirrorStatus(): Promise<MirrorStatus> {
   const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.mirrorStatus);
   const status = normalizeMirrorStatus(raw);
+  // 首帧只在第一次观测到 frames>0 时记一行；后续轮询不再刷 performance.log。
+  if (
+    status.active &&
+    status.frames > 0 &&
+    !mirrorFirstFrameLogged &&
+    mirrorStartedAt !== null &&
+    activeMirrorContext !== null &&
+    status.sessionId === activeMirrorContext.sessionId
+  ) {
+    mirrorFirstFrameLogged = true;
+    const firstFrameMs = Date.now() - mirrorStartedAt;
+    if (mirrorTrace !== null) noteMirrorTraceFirstFrame(mirrorTrace, firstFrameMs);
+    logPerformance(
+      "mirror-first-frame",
+      "ms=" + firstFrameMs +
+        " frames=" + status.frames +
+        " transport=" + status.transport,
+    );
+  }
+  if (mirrorTrace !== null && status.active) {
+    noteMirrorTraceStatus(mirrorTrace, status.frames, status.sourceFps ?? null);
+  }
+  if (!status.active || status.sessionId !== activeMirrorContext?.sessionId || status.deviceKey !== activeMirrorContext?.deviceKey) {
+    // 会话在手机侧失活（拔线、编码器退出）时状态轮询先发现，也要留下汇总。
+    finalizeMirrorTrace("lost");
+    mirrorClipboard.stop();
+    activeMirrorContext = null;
+    activeMirrorControl = null;
+  } else {
+    activeMirrorControl = status.control ?? null;
+    if (status.deviceKind === "iphone" && !activeMirrorControl?.clipboard) mirrorClipboard.stop();
+  }
   // 手机旋转后 sidecar 会从新帧里读到新的宽高，窗口跟着换方向；同一尺寸只调整一次。
   fitMirrorWindowToStream(status.width, status.height);
-  return status;
+  return { ...status, clipboard: mirrorClipboard.state() };
+}
+
+async function handleMirrorClipboard(raw: unknown) {
+  const record = expectRecord(raw, "剪贴板参数不正确。");
+  const context: ClipboardContext = {
+    deviceKey: expectNonEmptyString(record.deviceKey, "缺少投屏设备。", MAX_ID_LENGTH),
+    sessionId: expectNonEmptyString(record.sessionId, "缺少投屏会话。", MAX_ID_LENGTH),
+  };
+  const action = record.action;
+  if (action !== "enable" && action !== "disable" && action !== "copy" && action !== "paste" && action !== "status") {
+    throw new Error("不支持的剪贴板操作。");
+  }
+  return mirrorClipboard.act(context, action);
 }
 
 async function handleCloseMirrorWindow(): Promise<void> {
+  const startedAt = Date.now();
   const window = mirrorWindow;
   if (window === null || window.isDestroyed()) return;
+  mirrorWindowCloseReason = "ipc";
   window.close();
+  logPerformance("mirror-window-close", "ms=" + (Date.now() - startedAt));
 }
 
 async function handleSendMirrorInput(requestValue: unknown): Promise<void> {
@@ -1527,6 +1920,113 @@ function handleGetMirrorWindowState(): MirrorWindowState {
   return mirrorWindowState(window);
 }
 
+/** 渲染统计字段上限：任一项越界都整条丢弃，只留下限频 warn。 */
+const MIRROR_RENDER_MAX_FPS = 240;
+const MIRROR_RENDER_MAX_DIMENSION = 16384;
+const MIRROR_RENDER_MAX_DROPS = 1_000_000;
+const MIRROR_RENDER_MAX_LATENCY_MS = 60_000;
+/** 非法统计的 warn 限频：60 秒最多一行，避免渲染层异常时刷屏。 */
+const MIRROR_LOG_WARN_INTERVAL_MS = 60_000;
+let lastMirrorLogWarnAt = 0;
+let droppedMirrorLogCount = 0;
+
+function warnMirrorRenderStats(reason: string): void {
+  droppedMirrorLogCount += 1;
+  const now = Date.now();
+  if (now - lastMirrorLogWarnAt < MIRROR_LOG_WARN_INTERVAL_MS) return;
+  lastMirrorLogWarnAt = now;
+  console.warn("mirror.renderer stats dropped reason=" + reason + " count=" + droppedMirrorLogCount);
+  droppedMirrorLogCount = 0;
+}
+
+/** 延迟字段：null 合法（无采样），undefined 表示非法。 */
+function readMirrorRenderLatency(value: unknown): number | null | undefined {
+  if (value === null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > MIRROR_RENDER_MAX_LATENCY_MS) {
+    return undefined;
+  }
+  return Math.round(value * 10) / 10;
+}
+
+/** 校验渲染层上报：只接受有限数字和白名单 transport，越界即丢弃。 */
+function normalizeMirrorRenderStats(value: unknown): { stats: MirrorRenderStats } | { reason: string } {
+  if (!isRecord(value)) return { reason: "shape" };
+  const transport = value.transport;
+  if (transport !== "h264" && transport !== "mjpeg") return { reason: "transport" };
+  const fps = value.fps;
+  if (typeof fps !== "number" || !Number.isFinite(fps) || fps < 0 || fps > MIRROR_RENDER_MAX_FPS) {
+    return { reason: "fps" };
+  }
+  const drops = value.drops;
+  if (typeof drops !== "number" || !Number.isInteger(drops) || drops < 0 || drops > MIRROR_RENDER_MAX_DROPS) {
+    return { reason: "drops" };
+  }
+  const width = value.width;
+  const height = value.height;
+  if (typeof width !== "number" || !Number.isInteger(width) || width < 1 || width > MIRROR_RENDER_MAX_DIMENSION) {
+    return { reason: "size" };
+  }
+  if (typeof height !== "number" || !Number.isInteger(height) || height < 1 || height > MIRROR_RENDER_MAX_DIMENSION) {
+    return { reason: "size" };
+  }
+  const firstFrameMs = readMirrorRenderLatency(value.firstFrameMs);
+  const decodeP50Ms = readMirrorRenderLatency(value.decodeP50Ms);
+  const decodeP95Ms = readMirrorRenderLatency(value.decodeP95Ms);
+  if (firstFrameMs === undefined) return { reason: "first_frame" };
+  if (decodeP50Ms === undefined || decodeP95Ms === undefined) return { reason: "decode" };
+  // p50 不可能大于 p95：出现即视为字段错位，整条丢弃。
+  if (decodeP50Ms !== null && decodeP95Ms !== null && decodeP50Ms > decodeP95Ms) return { reason: "decode_order" };
+  return {
+    stats: {
+      fps: Math.round(fps * 10) / 10,
+      firstFrameMs,
+      decodeP50Ms,
+      decodeP95Ms,
+      drops,
+      width,
+      height,
+      transport,
+    },
+  };
+}
+
+/** 渲染层每 5 秒一条，写进 performance.log；非法输入只 warn 不抛错（避免渲染层重试）。 */
+function handleMirrorRenderLog(value: unknown): void {
+  const normalized = normalizeMirrorRenderStats(value);
+  if ("reason" in normalized) {
+    warnMirrorRenderStats(normalized.reason);
+    return;
+  }
+  const stats = normalized.stats;
+  const trackpad = mirrorTrackpad.stats();
+  if (trackpad !== null) {
+    const key = trackpad.physicalEvents + ":" + trackpad.momentumDropped + ":" + trackpad.endedEvents;
+    if (key !== mirrorTrackpadStatsKey) {
+      mirrorTrackpadStatsKey = key;
+      logPerformance("mirror.trackpad", "physical=" + trackpad.physicalEvents + " momentum_dropped="
+        + trackpad.momentumDropped + " ended=" + trackpad.endedEvents);
+    }
+  }
+  // 渲染层每 5 秒一条：累计进会话汇总，会话结束时给出最低 fps 与最大解码 p95。
+  if (mirrorTrace !== null) {
+    noteMirrorTraceRender(mirrorTrace, {
+      fps: stats.fps,
+      decodeP95Ms: stats.decodeP95Ms,
+      drops: stats.drops,
+    });
+  }
+  logPerformance(
+    "mirror.renderer",
+    "fps=" + stats.fps.toFixed(1) +
+      " first_frame_ms=" + (stats.firstFrameMs === null ? "-" : stats.firstFrameMs.toFixed(1)) +
+      " decode_p50_ms=" + (stats.decodeP50Ms === null ? "-" : stats.decodeP50Ms.toFixed(1)) +
+      " decode_p95_ms=" + (stats.decodeP95Ms === null ? "-" : stats.decodeP95Ms.toFixed(1)) +
+      " drops=" + stats.drops +
+      " size=" + stats.width + "x" + stats.height +
+      " transport=" + stats.transport,
+  );
+}
+
 /** 应用退出前兜底停止脚本；sidecar 的 shutdown 还会再清理一次。 */
 async function stopAutomationBeforeExit(): Promise<void> {
   const client = sidecar;
@@ -1553,6 +2053,13 @@ async function handleSelectDevice(deviceKey: unknown): Promise<DevicesSnapshot> 
   }
   const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.devicesSelect, { key });
   return rememberDevicesSnapshot(normalizeDevicesSnapshot(raw));
+}
+
+async function handleSetIphoneChannel(channel: unknown): Promise<void> {
+  if (channel !== "wpd" && channel !== "afc") {
+    throw new Error("iPhone 连接通道参数不正确。");
+  }
+  await requireSidecar().request<unknown>(SIDECAR_METHODS.setIphoneChannel, { channel });
 }
 
 // ---------- 传输文字（真实后端 GET/POST） ----------
@@ -1658,13 +2165,14 @@ async function resolveDeviceTextTarget(deviceKeyValue: unknown): Promise<{ key: 
  * 超时/网络/大小错误映射为中文提示，原始底层错误与 URL 不进入错误文案。
  */
 async function requestDeviceTextBytes(
+  apiOrigin: string,
   identifier: string,
   mode: "GET" | "POST",
   message: string | null,
 ): Promise<Buffer> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DEVICE_TEXT_TIMEOUT_MS);
-  const url = DEVICE_TEXT_API_BASE_URL + "/" + encodeURIComponent(identifier);
+  const url = textApiMessageUrl(apiOrigin, identifier);
   try {
     const headers: Record<string, string> = { Accept: "application/json, text/plain" };
     let body: Buffer | undefined;
@@ -1709,9 +2217,10 @@ async function requestDeviceTextBytes(
 
 async function handleGetDeviceText(request: unknown): Promise<DeviceTextResult> {
   const record = expectRecord(request, "传输文字参数不正确。");
+  const apiOrigin = normalizeTextApiOrigin(record.apiOrigin);
   return runDeviceTextRequest(async () => {
     const target = await resolveDeviceTextTarget(record.deviceKey);
-    const bytes = await requestDeviceTextBytes(target.identifier, "GET", null);
+    const bytes = await requestDeviceTextBytes(apiOrigin, target.identifier, "GET", null);
     const text = parseDeviceTextResponse(bytes, "get");
     let clipboardCopied = true;
     try {
@@ -1732,9 +2241,10 @@ async function handleSendDeviceText(request: unknown): Promise<DeviceTextSendRes
   if (Buffer.byteLength(message, "utf8") > DEVICE_TEXT_MAX_MESSAGE_BYTES) {
     throw new Error("文案超过 64 KB，未发送。");
   }
+  const apiOrigin = normalizeTextApiOrigin(record.apiOrigin);
   return runDeviceTextRequest(async () => {
     const target = await resolveDeviceTextTarget(record.deviceKey);
-    const bytes = await requestDeviceTextBytes(target.identifier, "POST", message);
+    const bytes = await requestDeviceTextBytes(apiOrigin, target.identifier, "POST", message);
     // 发送成功的响应体与 Tk 版一致：只读取并校验大小，不展示内容。
     parseDeviceTextResponse(bytes, "send");
     return { deviceKey: target.key };
@@ -1751,10 +2261,611 @@ async function runDeviceTextRequest<T>(task: () => Promise<T>): Promise<T> {
   }
 }
 
-async function handleListMedia(): Promise<MediaSnapshot> {
-  const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.mediaList);
-  return normalizeMediaSnapshot(raw);
+
+/** 与 sidecar.py 的连接日志路径规则保持一致；只读取存在的文件。 */
+function connectionLogPath(): string {
+  const explicit = trimOrDefault(process.env.PMD_CONNECTION_LOG, "");
+  if (explicit !== "") return path.resolve(explicit);
+  const artifacts = trimOrDefault(process.env.PMD_ARTIFACTS_DIR, "");
+  if (artifacts !== "") return path.join(path.resolve(artifacts), "logs", "connection.log");
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Logs", "Phone Media", "connection.log");
+  }
+  if (process.platform === "win32") {
+    const localAppData = trimOrDefault(process.env.LOCALAPPDATA, path.join(os.homedir(), "AppData", "Local"));
+    return path.join(localAppData, "Phone Media", "Logs", "connection.log");
+  }
+  const stateHome = trimOrDefault(process.env.XDG_STATE_HOME, path.join(os.homedir(), ".local", "state"));
+  return path.join(stateHome, "phone-media", "connection.log");
 }
+
+/** 读取一个日志文件；超过 1 MB 时只保留尾部，避免把无界内容读进内存。 */
+async function readDiagnosticLog(name: string, filePath: string): Promise<DiagnosticLogFile | null> {
+  try {
+    const stat = await fsPromises.stat(filePath);
+    if (!stat.isFile() || stat.size === 0) return null;
+    const file = await fsPromises.readFile(filePath);
+    const truncated = file.length > MAX_DIAGNOSTIC_LOG_FILE_BYTES;
+    const body = truncated ? file.subarray(file.length - MAX_DIAGNOSTIC_LOG_FILE_BYTES) : file;
+    return {
+      name,
+      text: (truncated ? "[日志仅保留最后 1 MB]\n" : "") + body.toString("utf8"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 当前设备 ID/名称与媒体文件名不进入上传内容。 */
+function collectDiagnosticSecrets(): string[] {
+  const secrets: string[] = [];
+  for (const device of lastDevicesSnapshot?.devices ?? []) {
+    secrets.push(device.key, device.identifier, device.name);
+  }
+  for (const item of lastMediaSnapshot?.items ?? []) {
+    secrets.push(item.filename);
+  }
+  return secrets;
+}
+
+async function handleUploadLogs(request: unknown): Promise<UploadLogsResult> {
+  if (logUploadInFlight) throw new Error("日志正在上传，请稍候。");
+  const record = expectRecord(request, "上传日志参数不正确。");
+  const apiOrigin = normalizeTextApiOrigin(record.apiOrigin);
+  logUploadInFlight = true;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LOG_UPLOAD_TIMEOUT_MS);
+  try {
+    const logs: DiagnosticLogFile[] = [];
+    const sidecarLog = await readDiagnosticLog("sidecar.log", path.join(LOGS_DIR, "sidecar.log"));
+    if (sidecarLog !== null) logs.push(sidecarLog);
+    const performanceLog = await readDiagnosticLog("performance.log", path.join(LOGS_DIR, "performance.log"));
+    if (performanceLog !== null) logs.push(performanceLog);
+    const connectionLog = await readDiagnosticLog("connection.log", connectionLogPath());
+    if (connectionLog !== null) logs.push(connectionLog);
+    // 投屏专项日志：只在存在时上传，未开过投屏的会话不会多传一个空文件。
+    const mirrorLog = await readDiagnosticLog("mirror.log", path.join(LOGS_DIR, "mirror.log"));
+    if (mirrorLog !== null) logs.push(mirrorLog);
+    if (logs.length === 0) throw new Error("没有找到可上传的日志。");
+    const snapshot = lastDevicesSnapshot;
+    const activeDevice = snapshot?.devices.find((device) => device.key === snapshot.activeKey) ?? null;
+    const { json, bytes } = buildDiagnosticPayload(
+      {
+        generatedAt: new Date().toISOString(),
+        appVersion: app.getVersion(),
+        electronVersion: process.versions.electron ?? "unknown",
+        platform: process.platform,
+        arch: process.arch,
+        protocolVersion: DESKTOP_PROTOCOL_VERSION,
+        activeDeviceKind: activeDevice?.kind ?? null,
+      },
+      logs,
+      collectDiagnosticSecrets(),
+    );
+    if (bytes > MAX_LOG_UPLOAD_BYTES) {
+      throw new Error("诊断日志超过 2 MB，请清理日志后重试。");
+    }
+    let response: Awaited<ReturnType<typeof net.fetch>>;
+    try {
+      response = await net.fetch(textApiLogsUrl(apiOrigin), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          Accept: "application/json",
+        },
+        body: json,
+        signal: controller.signal,
+      });
+    } catch {
+      if (controller.signal.aborted) throw new Error("日志上传超时（30 秒）。");
+      throw new Error("无法连接日志后端，请检查域名和网络后重试。");
+    }
+    if (!response.ok) {
+      // 后端正文不进入错误文案或日志，只保留 HTTP 状态码。
+      try {
+        await readBoundedBody(response, 4096);
+      } catch {
+        /* 正文读取失败不改变错误结论。 */
+      }
+      throw new Error("日志后端返回 HTTP " + String(response.status) + "，请稍后重试。");
+    }
+    try {
+      await readBoundedBody(response, 4096);
+    } catch {
+      /* 成功响应正文只需要有界读掉。 */
+    }
+    console.info("诊断日志上传完成 bytes=" + String(bytes));
+    return { bytes, uploadedAt: Date.now() };
+  } finally {
+    clearTimeout(timer);
+    logUploadInFlight = false;
+  }
+}
+
+/** 读取更新清单；只把平台、架构和当前版本发给更新服务。 */
+async function fetchUpdateManifest(apiOrigin: string): Promise<{
+  currentVersion: string;
+  platform: UpdatePlatform;
+  arch: UpdateArch;
+  manifest: UpdateManifest;
+}> {
+  const platform = updatePlatformForNode(process.platform);
+  if (platform === null) throw new Error("当前系统暂不支持自动更新。");
+  const arch = updateArchForNode(process.arch);
+  if (arch === null) throw new Error("当前系统架构暂不支持自动更新。");
+  const currentVersion = app.getVersion();
+  const url = buildUpdateLatestUrl(apiOrigin, platform, arch, currentVersion);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), UPDATE_CHECK_TIMEOUT_MS);
+  try {
+    let response: Awaited<ReturnType<typeof net.fetch>>;
+    try {
+      response = await net.fetch(url, {
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "PhoneMedia/" + currentVersion,
+        },
+        signal: controller.signal,
+      });
+    } catch {
+      if (controller.signal.aborted) throw new Error("检查更新超时（10 秒）。");
+      throw new Error("无法连接更新服务，请检查网络后重试。");
+    }
+    if (!response.ok) {
+      // 后端正文不进入错误文案或日志，只保留 HTTP 状态码。
+      try {
+        await readBoundedBody(response, 4096);
+      } catch {
+        /* 正文读取失败不改变错误结论。 */
+      }
+      if (response.status === 404) throw new Error("更新服务尚未发布当前平台的版本。");
+      throw new Error("更新服务返回 HTTP " + String(response.status) + "，请稍后重试。");
+    }
+    const bounded = await readBoundedBody(response, UPDATE_MANIFEST_MAX_BYTES);
+    if (bounded.overflowed) throw new Error("更新清单超过 64 KB，已拒绝处理。");
+    let payload: unknown;
+    try {
+      payload = JSON.parse(bounded.bytes.toString("utf8"));
+    } catch {
+      throw new Error("更新服务返回的数据格式不正确。");
+    }
+    let manifest: UpdateManifest;
+    try {
+      manifest = parseUpdateManifest(payload, { platform, arch, currentVersion });
+    } catch {
+      throw new Error("更新服务返回的数据格式不正确。");
+    }
+    // 清单里的安装包地址必须与本次请求的更新服务同源，避免被指向任意主机。
+    if (manifest.asset !== null && new URL(manifest.asset.url).origin !== new URL(apiOrigin).origin) {
+      throw new Error("更新清单中的安装包地址与更新服务不一致，已拒绝使用。");
+    }
+    return { currentVersion, platform, arch, manifest };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleCheckUpdate(request: unknown): Promise<UpdateCheckResult> {
+  const record = expectRecord(request, "检查更新参数不正确。");
+  const apiOrigin = normalizeTextApiOrigin(record.apiOrigin);
+  const { currentVersion, manifest } = await fetchUpdateManifest(apiOrigin);
+  return {
+    currentVersion,
+    latestVersion: manifest.latestVersion,
+    updateAvailable: manifest.asset !== null && isNewerVersion(manifest.latestVersion, currentVersion),
+    publishedAt: manifest.publishedAt,
+    releaseNotes: manifest.releaseNotes,
+    asset: manifest.asset,
+  };
+}
+
+/** 从下载地址推导安全的本地文件名，并补齐与 kind 一致的扩展名。 */
+function updateDownloadFileName(asset: UpdateAsset): string {
+  let candidate = "";
+  try {
+    const parsed = new URL(asset.url);
+    const basename = path.basename(parsed.pathname);
+    try {
+      candidate = decodeURIComponent(basename);
+    } catch {
+      candidate = basename;
+    }
+  } catch {
+    candidate = "";
+  }
+  let name = candidate.replace(/[^A-Za-z0-9._-]/gu, "_").replace(/^\.+/u, "").slice(0, 80);
+  if (name.length === 0) name = "Phone-Media-update";
+  const suffix = "." + asset.kind;
+  if (!name.toLowerCase().endsWith(suffix)) name += suffix;
+  return name;
+}
+
+/** 流式下载并校验字节数与 SHA-256；失败时由调用方清理 .part 文件。 */
+async function downloadUpdateAsset(asset: UpdateAsset, destination: string): Promise<number> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), UPDATE_DOWNLOAD_TIMEOUT_MS);
+  let handle: Awaited<ReturnType<typeof fsPromises.open>> | null = null;
+  try {
+    let response: Awaited<ReturnType<typeof net.fetch>>;
+    try {
+      response = await net.fetch(asset.url, {
+        headers: { Accept: "application/octet-stream", "User-Agent": "PhoneMedia" },
+        signal: controller.signal,
+      });
+    } catch {
+      if (controller.signal.aborted) throw new Error("下载更新包超时（15 分钟）。");
+      throw new Error("无法下载更新包，请检查网络后重试。");
+    }
+    if (!response.ok) {
+      try {
+        await readBoundedBody(response, 4096);
+      } catch {
+        /* 正文读取失败不改变错误结论。 */
+      }
+      throw new Error("更新包下载返回 HTTP " + String(response.status) + "。");
+    }
+    if (response.url.length > 0) {
+      const finalUrl = new URL(response.url);
+      if (finalUrl.protocol !== "http:" && finalUrl.protocol !== "https:") {
+        throw new Error("更新包下载地址不是 HTTP(S)，已拒绝处理。");
+      }
+    }
+    const contentLength = response.headers.get("content-length");
+    if (contentLength !== null) {
+      const declared = Number(contentLength);
+      if (Number.isFinite(declared) && declared > UPDATE_ASSET_MAX_BYTES) {
+        throw new Error("更新包超过 1 GiB，已拒绝下载。");
+      }
+    }
+    if (response.body === null) throw new Error("更新包内容为空。");
+    handle = await fsPromises.open(destination, "w");
+    const reader = response.body.getReader();
+    const hash = createHash("sha256");
+    let total = 0;
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        const value = chunk.value;
+        if (value === undefined) continue;
+        total += value.byteLength;
+        if (total > asset.size || total > UPDATE_ASSET_MAX_BYTES) {
+          throw new Error("更新包大小与清单不一致。");
+        }
+        hash.update(value);
+        await handle.write(value);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        /* 取消后释放锁可能抛错，忽略即可。 */
+      }
+    }
+    if (total !== asset.size) throw new Error("更新包大小与清单不一致。");
+    if (hash.digest("hex") !== asset.sha256) {
+      throw new Error("更新包校验失败，已删除下载文件。");
+    }
+    return total;
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("下载更新包超时（15 分钟）。");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (handle !== null) {
+      try {
+        await handle.close();
+      } catch {
+        /* 关闭失败不影响已完成的校验结论。 */
+      }
+    }
+  }
+}
+
+const MAC_APP_BUNDLE_ID = "local.phone-media-desktop.ts";
+
+/** 执行一条更新安装所需的系统命令，捕获有界输出；失败时不把完整路径塞进用户提示。 */
+function runUpdateCommand(command: string, args: readonly string[], timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const append = (current: string, chunk: Buffer): string => {
+      if (current.length >= 64 * 1024) return current;
+      return current + chunk.toString("utf8").slice(0, 64 * 1024 - current.length);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill("SIGKILL");
+      reject(new Error("更新安装命令超时。"));
+    }, timeoutMs);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout = append(stdout, chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = append(stderr, chunk);
+    });
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve(stdout);
+      } else {
+        reject(new Error(stderr.trim() || "更新安装命令失败。"));
+      }
+    });
+  });
+}
+
+async function readMacBundleValue(bundlePath: string, key: string): Promise<string> {
+  const output = await runUpdateCommand(
+    "/usr/bin/plutil",
+    ["-extract", key, "raw", "-o", "-", path.join(bundlePath, "Contents", "Info.plist")],
+    10_000,
+  );
+  return output.trim();
+}
+
+/**
+ * 安装版判定：直接运行 .app 内的 Electron 二进制时 app.isPackaged 可能为 false，
+ * 因此同时认打包产物里的 Resources/app/package.json。
+ */
+function isPackagedRuntime(): boolean {
+  if (app.isPackaged) return true;
+  return existsSync(path.join(process.resourcesPath, "app", "package.json"));
+}
+
+/** 当前运行中的 .app 路径；开发模式或非标准启动返回 null。 */
+function currentMacAppBundlePath(): string | null {
+  if (process.platform !== "darwin" || !isPackagedRuntime()) return null;
+  const executable = app.getPath("exe");
+  if (!executable.includes(".app/Contents/MacOS/")) return null;
+  return path.resolve(path.dirname(executable), "..", "..");
+}
+
+/**
+ * macOS 覆盖安装：把 DMG 内的 .app 复制到当前应用旁边，再启动等待脚本。
+ * 复制发生在应用仍运行时，只有完整复制并通过 bundle id / 版本校验后才退出。
+ */
+async function stageMacUpdate(dmgPath: string, version: string): Promise<boolean> {
+  const target = currentMacAppBundlePath();
+  if (target === null) return false;
+  let staged: string | null = null;
+  let installed = false;
+  let mounted = false;
+  const mountDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), "pmd-update-"));
+  try {
+    const targetId = await readMacBundleValue(target, "CFBundleIdentifier");
+    if (targetId !== MAC_APP_BUNDLE_ID) return false;
+    await fsPromises.access(path.dirname(target), fsConstants.W_OK);
+    await runUpdateCommand(
+      "/usr/bin/hdiutil",
+      ["attach", "-nobrowse", "-readonly", "-mountpoint", mountDir, dmgPath],
+      60_000,
+    );
+    mounted = true;
+    const entries = await fsPromises.readdir(mountDir);
+    const appName = entries.find((name) => name.endsWith(".app") && !name.startsWith("."));
+    if (appName === undefined) return false;
+    const source = path.join(mountDir, appName);
+    if ((await readMacBundleValue(source, "CFBundleIdentifier")) !== targetId) return false;
+    if ((await readMacBundleValue(source, "CFBundleShortVersionString")) !== version) return false;
+    staged = target + ".new-" + String(process.pid);
+    await fsPromises.rm(staged, { recursive: true, force: true });
+    await runUpdateCommand("/usr/bin/ditto", [source, staged], 240_000);
+    if ((await readMacBundleValue(staged, "CFBundleShortVersionString")) !== version) {
+      return false;
+    }
+    await runUpdateCommand("/usr/bin/xattr", ["-dr", "com.apple.quarantine", staged], 10_000).catch(() => "");
+    const logFile = path.join(app.getPath("logs"), "update.log");
+    await fsPromises.mkdir(path.dirname(logFile), { recursive: true });
+    const scriptPath = path.join(app.getPath("temp"), "pmd-update-" + String(process.pid) + ".sh");
+    await fsPromises.writeFile(
+      scriptPath,
+      buildMacInstallScript({ pid: process.pid, targetApp: target, stagedApp: staged, logFile }),
+      { encoding: "utf8", mode: 0o700 },
+    );
+    const child = spawn("/bin/sh", [scriptPath], { detached: true, stdio: "ignore" });
+    await new Promise<void>((resolve, reject) => {
+      child.once("spawn", () => resolve());
+      child.once("error", reject);
+    });
+    child.unref();
+    installed = true;
+    setTimeout(() => app.quit(), 2_000);
+    return true;
+  } catch (error) {
+    console.warn("macOS 自动覆盖安装未启动：" + (error instanceof Error ? error.message : "未知错误"));
+    return false;
+  } finally {
+    if (mounted) {
+      await runUpdateCommand("/usr/bin/hdiutil", ["detach", mountDir], 30_000).catch(() => "");
+    }
+    await fsPromises.rm(mountDir, { recursive: true, force: true }).catch(() => undefined);
+    if (!installed && staged !== null) {
+      await fsPromises.rm(staged, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Windows 覆盖安装：写一个纯 ASCII 的 cmd 脚本，经 VBScript 以隐藏窗口启动。
+ *
+ * 路径不写进脚本，而是通过 PMD_UPDATE_* 环境变量传给子进程：中文用户名或
+ * %TEMP% 里的非 ASCII 字符在 cmd 的 OEM 代码页下会乱码。脚本先写 ready 标记，
+ * 主进程收到后才写 go 标记并退出；没有 go 标记时脚本自行放弃，不会装两次。
+ */
+async function stageWindowsUpdate(installerPath: string): Promise<boolean> {
+  if (process.platform !== "win32" || !isPackagedRuntime()) return false;
+  try {
+    const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+    const commandShell = process.env.ComSpec ?? path.join(systemRoot, "System32", "cmd.exe");
+    if (!existsSync(commandShell)) return false;
+    const wscript = path.join(systemRoot, "System32", "wscript.exe");
+    const logFile = path.join(app.getPath("logs"), "update.log");
+    await fsPromises.mkdir(path.dirname(logFile), { recursive: true });
+    const tempDir = app.getPath("temp");
+    const readyFile = path.join(tempDir, "pmd-update-" + String(process.pid) + ".ready");
+    const goFile = path.join(tempDir, "pmd-update-" + String(process.pid) + ".go");
+    const scriptPath = path.join(tempDir, "pmd-update-" + String(process.pid) + ".cmd");
+    const launcherPath = path.join(tempDir, "pmd-update-" + String(process.pid) + ".vbs");
+    await fsPromises.rm(readyFile, { force: true });
+    await fsPromises.rm(goFile, { force: true });
+    // 脚本与启动器都是纯 ASCII，用 ascii 编码写盘可以避开 cmd 的代码页问题。
+    await fsPromises.writeFile(scriptPath, buildWindowsInstallCommand(), { encoding: "ascii" });
+    await fsPromises.writeFile(launcherPath, buildWindowsLauncherScript(), { encoding: "ascii" });
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...buildWindowsUpdateEnvironment({
+        pid: process.pid,
+        installer: installerPath,
+        appExe: process.execPath,
+        logFile,
+        readyFile,
+        goFile,
+        commandPath: scriptPath,
+      }),
+    };
+    const child = existsSync(wscript)
+      ? spawn(wscript, ["//nologo", launcherPath], {
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+          env,
+        })
+      : spawn(commandShell, ["/d", "/s", "/c", scriptPath], {
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+          env,
+        });
+    await new Promise<void>((resolve, reject) => {
+      child.once("spawn", () => resolve());
+      child.once("error", reject);
+    });
+    child.unref();
+    // 必须等脚本真正写好就绪标记再退出，否则应用先退出会把尚未开始执行的
+    // 子进程一起带走；cmd.exe 正常在毫秒级就绪，20 秒是极慢机器的兜底上限。
+    if (!(await waitForUpdateReady(readyFile, 20_000))) {
+      console.warn("Windows 覆盖安装脚本未在 20 秒内就绪，改为交给用户手动安装。");
+      try {
+        child.kill();
+      } catch {
+        /* 子进程可能已经退出。 */
+      }
+      await fsPromises.rm(readyFile, { force: true }).catch(() => undefined);
+      await fsPromises.rm(goFile, { force: true }).catch(() => undefined);
+      return false;
+    }
+    // 写 go 标记表示「现在就装」；脚本收到后才开始等待本进程退出。
+    await fsPromises.writeFile(goFile, "go\n", "utf8");
+    setTimeout(() => app.quit(), 300);
+    // 退出若被侧车子进程拖住，6 秒后强制结束，避免覆盖安装永远等不到应用退出。
+    setTimeout(() => app.exit(0), 6_000);
+    return true;
+  } catch (error) {
+    console.warn("Windows 自动覆盖安装未启动：" + (error instanceof Error ? error.message : "未知错误"));
+    return false;
+  }
+}
+
+/** 轮询等待覆盖安装脚本写出的就绪标记，避免依赖固定等待时间。 */
+async function waitForUpdateReady(file: string, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(file)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return existsSync(file);
+}
+
+async function performUpdateDownload(apiOrigin: string): Promise<UpdateDownloadResult> {
+  const { currentVersion, manifest } = await fetchUpdateManifest(apiOrigin);
+  const asset = manifest.asset;
+  if (asset === null || !isNewerVersion(manifest.latestVersion, currentVersion)) {
+    throw new Error("当前已是最新版本，无需下载。");
+  }
+  const directory = path.join(app.getPath("temp"), "phone-media-updates", manifest.latestVersion);
+  await fsPromises.mkdir(directory, { recursive: true });
+  const target = path.join(directory, updateDownloadFileName(asset));
+  const partial = target + ".part";
+  try {
+    const bytes = await downloadUpdateAsset(asset, partial);
+    await fsPromises.rm(target, { force: true });
+    await fsPromises.rename(partial, target);
+    const staged =
+      process.platform === "darwin" && asset.kind === "dmg"
+        ? await stageMacUpdate(target, manifest.latestVersion)
+        : process.platform === "win32" && asset.kind === "exe"
+          ? await stageWindowsUpdate(target)
+          : false;
+    let installMode: UpdateInstallMode = "none";
+    let opened = false;
+    if (staged) {
+      installMode = "auto";
+      opened = true;
+    } else {
+      const openError = await shell.openPath(target);
+      if (openError.length > 0) {
+        console.warn("更新包已下载，但系统未能打开安装器。");
+      } else {
+        installMode = "manual";
+        opened = true;
+      }
+    }
+    console.info(
+      "更新包已下载 version=" +
+        manifest.latestVersion +
+        " bytes=" +
+        String(bytes) +
+        " mode=" +
+        installMode,
+    );
+    return { version: manifest.latestVersion, bytes, opened, installMode };
+  } catch (error) {
+    try {
+      await fsPromises.rm(partial, { force: true });
+    } catch {
+      /* 清理失败不覆盖原始错误。 */
+    }
+    throw error;
+  }
+}
+
+async function handleDownloadUpdate(request: unknown): Promise<UpdateDownloadResult> {
+  const record = expectRecord(request, "下载更新参数不正确。");
+  const apiOrigin = normalizeTextApiOrigin(record.apiOrigin);
+  if (updateDownloadInFlight !== null) throw new Error("更新正在下载，请稍候。");
+  const task = performUpdateDownload(apiOrigin);
+  updateDownloadInFlight = task;
+  try {
+    return await task;
+  } finally {
+    updateDownloadInFlight = null;
+  }
+}
+
+async function handleListMedia(): Promise<MediaSnapshot> {
+  const started = Date.now();
+  const raw = await requireSidecar().request(SIDECAR_METHODS.mediaList);
+  const snapshot = normalizeMediaSnapshot(raw);
+  lastMediaSnapshot = snapshot;
+  logPerformanceOnce(
+    "first-media",
+    "items=" + String(snapshot.items.length) + " ms=" + String(Date.now() - started),
+  );
+  return snapshot;
+}
+
 
 async function handleLoadThumbnail(request: unknown): Promise<ThumbnailPayload> {
   const record = expectRecord(request, "缩略图参数不正确。");
@@ -2277,87 +3388,140 @@ function registerIpcHandlers() {
     if (ipcRegistered)
         return;
     ipcRegistered = true;
-    ipcMain.handle(IPC.environment, () => buildEnvironmentInfo());
-    ipcMain.handle(IPC.listDevices, () => invokeWithChineseError("读取设备列表失败，请稍后重试。", handleListDevices));
-    ipcMain.handle(IPC.selectDevice, (_event, deviceKey) => invokeWithChineseError("切换设备失败，请稍后重试。", () => handleSelectDevice(deviceKey)));
-    ipcMain.handle(IPC.listMedia, () => invokeWithChineseError("读取最近媒体失败，请稍后重试。", handleListMedia));
-    ipcMain.handle(IPC.loadThumbnail, (_event, request) => invokeWithChineseError("加载缩略图失败，请稍后重试。", () => handleLoadThumbnail(request)));
-    ipcMain.handle(IPC.openPreview, (_event, itemId) => invokeWithChineseError("打开预览失败，请稍后重试。", () => handleOpenPreview(itemId)));
-    ipcMain.handle(IPC.releasePreview, (_event, token) => invokeWithChineseError("释放预览失败。", () => handleReleasePreview(token)));
-    ipcMain.handle(IPC.copyImage, (_event, token) => invokeWithChineseError("复制图片失败，请稍后重试。", () => handleCopyImage(token)));
-    ipcMain.handle(IPC.reportReady, (event) => {
+    handleIpc(IPC.environment, () => buildEnvironmentInfo());
+    handleIpc(IPC.listDevices, () => invokeWithChineseError("读取设备列表失败，请稍后重试。", handleListDevices));
+    handleIpc(IPC.selectDevice, (_event, deviceKey) => invokeWithChineseError("切换设备失败，请稍后重试。", () => handleSelectDevice(deviceKey)));
+    handleIpc(IPC.setIphoneChannel, (_event, channel) => invokeWithChineseError("切换 iPhone 连接通道失败，请稍后重试。", () => handleSetIphoneChannel(channel)));
+    handleIpc(IPC.listMedia, () => invokeWithChineseError("读取最近媒体失败，请稍后重试。", handleListMedia));
+    handleIpc(IPC.loadThumbnail, (_event, request) => invokeWithChineseError("加载缩略图失败，请稍后重试。", () => handleLoadThumbnail(request)));
+    handleIpc(IPC.openPreview, (_event, itemId) => invokeWithChineseError("打开预览失败，请稍后重试。", () => handleOpenPreview(itemId)));
+    handleIpc(IPC.releasePreview, (_event, token) => invokeWithChineseError("释放预览失败。", () => handleReleasePreview(token)));
+    handleIpc(IPC.copyImage, (_event, token) => invokeWithChineseError("复制图片失败，请稍后重试。", () => handleCopyImage(token)));
+    handleIpc(IPC.reportReady, (event) => {
         // 只认主窗口的 ready；自动化控制台共用同一份渲染层构建，不能提前触发就绪。
         if (mainWindow !== null && event.sender === mainWindow.webContents)
             markRendererReady();
     });
-    ipcMain.handle(IPC.automationOpenConsole, () => invokeWithChineseError("打开自动化脚本控制台失败。", openAutomationConsole));
-    ipcMain.handle(IPC.automationGetState, () => automationStateForRenderer());
-    ipcMain.handle(IPC.automationSelectScript, (event) => invokeWithChineseError("选择脚本失败。", async () => {
+    handleIpc(IPC.automationOpenConsole, () => invokeWithChineseError("打开自动化脚本控制台失败。", openAutomationConsole));
+    handleIpc(IPC.automationGetState, () => automationStateForRenderer());
+    handleIpc(IPC.automationSelectScript, (event) => invokeWithChineseError("选择脚本失败。", async () => {
         assertAutomationConsoleSender(event);
         return handleChooseAutomationScript();
     }));
-    ipcMain.handle(IPC.automationRun, (event, request) => invokeWithChineseError("启动自动化脚本失败。", async () => {
+    handleIpc(IPC.automationRun, (event, request) => invokeWithChineseError("启动自动化脚本失败。", async () => {
         assertAutomationConsoleSender(event);
         return handleStartAutomation(request);
     }));
-    ipcMain.handle(IPC.automationStop, (event) => invokeWithChineseError("停止自动化脚本失败。", async () => {
+    handleIpc(IPC.automationStop, (event) => invokeWithChineseError("停止自动化脚本失败。", async () => {
         assertAutomationConsoleSender(event);
         return handleStopAutomation();
     }));
-    ipcMain.handle(IPC.automationCloseConsole, (event, force) => invokeWithChineseError("关闭控制台失败。", async () => {
+    handleIpc(IPC.automationCloseConsole, (event, force) => invokeWithChineseError("关闭控制台失败。", async () => {
         assertAutomationConsoleSender(event);
         await handleCloseAutomationConsole(force);
     }));
-    ipcMain.handle(IPC.textTransferGet, (_event, request) => invokeWithChineseError("获取手机文字失败，请稍后重试。", () => handleGetDeviceText(request)));
-    ipcMain.handle(IPC.textTransferSend, (_event, request) => invokeWithChineseError("发送文字失败，请稍后重试。", () => handleSendDeviceText(request)));
-    ipcMain.handle(IPC.copyVideo, (_event, request) => invokeWithChineseError("复制视频失败，请稍后重试。", () => handleCopyVideo(request)));
-    ipcMain.handle(IPC.captureScreen, (_event, request) => invokeWithChineseError("获取屏幕截图失败，请稍后重试。", () => handleCaptureScreen(request)));
-    ipcMain.handle(IPC.installApk, (_event, request) => invokeWithChineseError("安装 APK 失败，请稍后重试。", () => handleInstallApk(request)));
-    ipcMain.handle(IPC.cancelApkInstall, () => invokeWithChineseError("取消 APK 安装失败。", handleCancelApkInstall));
-    ipcMain.handle(IPC.mirrorOpenWindow, () => invokeWithChineseError("打开投屏窗口失败。", openMirrorWindow));
-    ipcMain.handle(IPC.mirrorStart, (event, request) => invokeWithChineseError("启动投屏失败，请稍后重试。", async () => {
+    handleIpc(IPC.textTransferGet, (_event, request) => invokeWithChineseError("获取手机文字失败，请稍后重试。", () => handleGetDeviceText(request)));
+    handleIpc(IPC.textTransferSend, (_event, request) => invokeWithChineseError("发送文字失败，请稍后重试。", () => handleSendDeviceText(request)));
+    handleIpc(IPC.uploadLogs, (_event, request) => invokeWithChineseError("上传日志失败，请稍后重试。", () => handleUploadLogs(request)));
+    handleIpc(IPC.checkUpdate, (_event, request) => invokeWithChineseError("检查更新失败，请稍后重试。", () => handleCheckUpdate(request)));
+    handleIpc(IPC.downloadUpdate, (_event, request) => invokeWithChineseError("下载更新失败，请稍后重试。", () => handleDownloadUpdate(request)));
+    handleIpc(IPC.copyVideo, (_event, request) => invokeWithChineseError("复制视频失败，请稍后重试。", () => handleCopyVideo(request)));
+    handleIpc(IPC.captureScreen, (_event, request) => invokeWithChineseError("获取屏幕截图失败，请稍后重试。", () => handleCaptureScreen(request)));
+    handleIpc(IPC.installApk, (_event, request) => invokeWithChineseError("安装 APK 失败，请稍后重试。", () => handleInstallApk(request)));
+    handleIpc(IPC.cancelApkInstall, () => invokeWithChineseError("取消 APK 安装失败。", handleCancelApkInstall));
+    handleIpc(IPC.mirrorOpenWindow, () => invokeWithChineseError("打开投屏窗口失败。", openMirrorWindow));
+    handleIpc(IPC.mirrorStart, (event, request) => invokeWithChineseError("启动投屏失败，请稍后重试。", async () => {
         assertMirrorWindowSender(event);
         return handleStartMirror(request);
     }));
-    ipcMain.handle(IPC.mirrorStop, (event) => invokeWithChineseError("停止投屏失败。", async () => {
+    handleIpc(IPC.mirrorStop, (event) => invokeWithChineseError("停止投屏失败。", async () => {
         assertMirrorWindowSender(event);
         await stopMirrorSession();
     }));
-    ipcMain.handle(IPC.mirrorStatus, (event) => invokeWithChineseError("读取投屏状态失败。", async () => {
+    handleIpc(IPC.mirrorStatus, (event) => invokeWithChineseError("读取投屏状态失败。", async () => {
         assertMirrorWindowSender(event);
         return handleMirrorStatus();
     }));
-    ipcMain.handle(IPC.mirrorCloseWindow, (event) => invokeWithChineseError("关闭投屏窗口失败。", async () => {
+    handleIpc(IPC.mirrorCloseWindow, (event) => invokeWithChineseError("关闭投屏窗口失败。", async () => {
         assertMirrorWindowSender(event);
         await handleCloseMirrorWindow();
     }));
-    ipcMain.handle(IPC.mirrorInput, (event, input) => invokeWithChineseError("投屏控制失败，请稍后重试。", async () => {
+    handleIpc(IPC.mirrorInput, (event, input) => invokeWithChineseError("投屏控制失败，请稍后重试。", async () => {
         assertMirrorWindowSender(event);
         await handleSendMirrorInput(input);
+    }));
+    handleIpc(IPC.mirrorClipboard, (event, request) => invokeWithChineseError("剪贴板操作失败，请重试。", async () => {
+      assertMirrorWindowSender(event);
+      return handleMirrorClipboard(request);
     }));
     for (const [channel, method] of [
       [IPC.mirrorControlStart, SIDECAR_METHODS.mirrorControlStart],
       [IPC.mirrorControlStop, SIDECAR_METHODS.mirrorControlStop],
     ] as const) {
-      ipcMain.handle(channel, (event, raw) => invokeWithChineseError("连接投屏控制失败。", async () => {
+      handleIpc(channel, (event, raw) => invokeWithChineseError("连接投屏控制失败。", async () => {
         assertMirrorWindowSender(event);
         const record = expectRecord(raw, "投屏控制参数不正确。");
         const deviceKey = expectNonEmptyString(record.deviceKey, "缺少投屏设备。", MAX_ID_LENGTH);
         const sessionId = expectNonEmptyString(record.sessionId, "缺少投屏会话。", MAX_ID_LENGTH);
-        return normalizeMirrorControlState(await requireSidecar().request(method, { deviceKey, sessionId }));
+        const transport = record.transport ?? "coredevice";
+        if (transport !== "coredevice" && transport !== "bluetooth_hid") throw new Error("控制通道不正确。");
+        if (record.prepareImage !== undefined && typeof record.prepareImage !== "boolean") throw new Error("镜像准备参数不正确。");
+        const prepareImage = record.prepareImage === true;
+        if (prepareImage) {
+          if (method !== SIDECAR_METHODS.mirrorControlStart || transport !== "coredevice" || process.platform !== "darwin"
+            || activeMirrorContext?.deviceKind !== "iphone" || activeMirrorContext.deviceKey !== deviceKey || activeMirrorContext.sessionId !== sessionId) {
+            throw new Error("请先连接当前 iPhone 的投屏，再准备 macOS USB 控制。");
+          }
+          const answer = await dialog.showMessageBox(mirrorWindow!, {
+            type: "question", title: "准备 iPhone USB 控制", message: "允许使用本机 Xcode 开发者镜像准备这台 iPhone 的 USB 控制吗？",
+            detail: "会向 Apple 的 HTTPS 授权服务发送设备 ECID、芯片参数和 nonce，并挂载重启后失效的临时开发者镜像。不会安装手机 App、开启开发者模式、替换 USB 驱动或主动重启手机。请保持 iPhone 解锁。Windows 不执行此操作。",
+            buttons: ["取消", "同意并准备"], defaultId: 0, cancelId: 0, noLink: true,
+          });
+          if (answer.response !== 1) throw new Error("已取消开发者镜像准备。");
+          if (activeMirrorContext?.deviceKey !== deviceKey || activeMirrorContext.sessionId !== sessionId) throw new Error("投屏会话已变化，请重新操作。");
+        }
+        mirrorClipboard.stop();
+        activeMirrorControl = null;
+        // 只统计 sidecar 建连/断开耗时，不含前面的授权弹窗等待。
+        const requestStartedAt = Date.now();
+        const controlOp = method === SIDECAR_METHODS.mirrorControlStart ? "start" : "stop";
+        let state: MirrorControlState;
+        try {
+          state = normalizeMirrorControlState(await requireSidecar().request(method, { deviceKey, sessionId, transport, prepareImage }));
+        } catch (error) {
+          logPerformance("mirror-control", "op=" + controlOp + " ms=" + (Date.now() - requestStartedAt) + " transport=" + transport + " failed=1");
+          throw error;
+        }
+        logPerformance("mirror-control", "op=" + controlOp + " ms=" + (Date.now() - requestStartedAt) + " transport=" + transport);
+        // Ignore a response belonging to a capture that closed during startup.
+        if (activeMirrorContext?.deviceKey === deviceKey && activeMirrorContext.sessionId === sessionId) activeMirrorControl = state;
+        return state;
       }));
     }
-    ipcMain.handle(IPC.mirrorSetAlwaysOnTop, (event, enabled) => invokeWithChineseError("设置投屏置顶失败。", async () => {
+    handleIpc(IPC.mirrorSetAlwaysOnTop, (event, enabled) => invokeWithChineseError("设置投屏置顶失败。", async () => {
         assertMirrorWindowSender(event);
         return handleSetMirrorAlwaysOnTop(enabled);
     }));
-    ipcMain.handle(IPC.mirrorSetFullscreen, (event, enabled) => invokeWithChineseError("设置投屏全屏失败。", async () => {
+    handleIpc(IPC.mirrorSetFullscreen, (event, enabled) => invokeWithChineseError("设置投屏全屏失败。", async () => {
         assertMirrorWindowSender(event);
         return handleSetMirrorFullscreen(enabled);
     }));
-    ipcMain.handle(IPC.mirrorWindowState, (event) => invokeWithChineseError("读取投屏窗口状态失败。", async () => {
+    handleIpc(IPC.mirrorWindowState, (event) => invokeWithChineseError("读取投屏窗口状态失败。", async () => {
         assertMirrorWindowSender(event);
         return handleGetMirrorWindowState();
+    }));
+    handleIpc(IPC.mirrorChrome, (event, state) => invokeWithChineseError("调整投屏窗口失败。", async () => {
+        assertMirrorWindowSender(event);
+        handleMirrorChrome(state);
+    }));
+    handleIpc(IPC.mirrorTrackpad, (event, request) => invokeWithChineseError("设置触控板增强失败。", async () => {
+        assertMirrorWindowSender(event);
+        return handleMirrorTrackpad(request);
+    }));
+    // 性能统计只用于日志：非法字段在主进程丢弃，不向渲染层抛错。
+    handleIpc(IPC.mirrorLog, (event, stats) => invokeWithChineseError("记录投屏性能失败。", async () => {
+        assertMirrorWindowSender(event);
+        handleMirrorRenderLog(stats);
     }));
 }
 // ---------- 自检模式 ----------
@@ -2897,6 +4061,7 @@ async function shutdownAndExit(exitCode: number): Promise<void> {
         console.error("关闭设备服务时出错：" + describeError(error));
     }
     previewProtocol.clear();
+    await mirrorWarnings.waitForIdle();
     app.exit(exitCode);
 }
 async function handleStartupFailure(error: unknown): Promise<void> {
@@ -2924,14 +4089,17 @@ async function startApplication(): Promise<void> {
     if (appStarted)
         return;
     appStarted = true;
+    logPerformance("app-ready");
     try {
         installMenus();
         installSessionHardening();
         previewProtocol.install();
         registerIpcHandlers();
         ensureSidecar();
+        logPerformance("sidecar-spawn");
         const window = createMainWindow();
         mainWindow = window;
+        logPerformance("window-created");
         if (IS_SELF_CHECK) {
             // 总看门狗：即使页面/截图卡死，也保证输出 FAIL 标记并以 1 退出。
             selfCheckWatchdog = setTimeout(() => {
@@ -2943,6 +4111,7 @@ async function startApplication(): Promise<void> {
             }, SELF_CHECK_WATCHDOG_MS);
             try {
                 await loadRenderer(window);
+                logPerformance("renderer-loaded");
             }
             catch (error) {
                 await reportSelfCheckFailure(error);
@@ -2952,6 +4121,7 @@ async function startApplication(): Promise<void> {
             return;
         }
         await loadRenderer(window);
+        logPerformance("renderer-loaded");
     }
     catch (error) {
         await handleStartupFailure(error);

@@ -1,5 +1,7 @@
-/* 投屏窗口：Wormhole 风格投屏面板 · Claude Code Terminal Light。
-   独立窗口复用主窗口 token；不引入渐变、模糊或大面积投影。 */
+/* 投屏窗口：Claude Code Terminal Light 外壳 + 深色手机画面。
+   独立窗口复用主窗口 token；不引入渐变、模糊或大面积投影。
+   纵向节奏：36px 顶栏 / 画面舞台，右侧 44px Dock（可收起，底部固定设置入口）。
+   画面与窗口边缘之间不留 padding / 边框，等比缩放由 object-fit: contain 完成。 */
 
 body[data-panel="mirror"] {
   margin: 0;
@@ -19,30 +21,35 @@ body[data-panel="mirror"] {
 
 /* ---------- 顶栏 ---------- */
 
+/* iPhone USB / 蓝牙控制条；窄窗口允许状态提示换行。 */
 .mirror-control-strip {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   flex: none;
-  padding: 7px 12px;
+  padding: 6px 14px;
   border-bottom: 1px solid var(--line);
-  color: var(--text-2);
   background: var(--bg);
+  color: var(--text-2);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 10px;
   line-height: 1.5;
 }
 .mirror-control-strip button { flex: none; }
+.mirror-control-strip [role="status"] { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
 
+/* 顶栏 36px 单行：只留品牌与窗口按钮，尽量把高度让给画面；
+   左右留白与主窗口一致（darwin 左侧让出红绿灯）。 */
 .mirror-topbar {
   position: relative;
   z-index: 20;
-  flex: 0 0 var(--topbar-height);
-  height: var(--topbar-height);
+  flex: 0 0 36px;
+  height: 36px;
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 0 10px 0 14px;
+  padding: 0 8px 0 12px;
   border-bottom: 1px solid var(--line);
   background: var(--bg);
   -webkit-app-region: drag;
@@ -50,11 +57,10 @@ body[data-panel="mirror"] {
 }
 
 body[data-platform="darwin"] .mirror-topbar {
-  padding-left: 92px;
+  padding-left: 84px;
 }
 
-.mirror-topbar button,
-.mirror-topbar .mirror-quality {
+.mirror-topbar button {
   -webkit-app-region: no-drag;
 }
 
@@ -71,98 +77,30 @@ body[data-platform="darwin"] .mirror-topbar {
 }
 
 .mirror-brand-mark svg {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
 }
 
 .mirror-brand-title {
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.02em;
   white-space: nowrap;
 }
 
-.mirror-device {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 118px;
-  color: var(--text-2);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  white-space: nowrap;
-}
-
-.mirror-device-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.mirror-status-dot {
-  width: 6px;
-  height: 6px;
-  flex: none;
-  border: 1px solid currentColor;
-  background: currentColor;
-  color: var(--text-3);
-}
-
-.mirror-status-dot[data-tone="ok"] {
-  color: var(--success);
-}
-
-.mirror-status-dot[data-tone="error"] {
-  color: var(--danger);
-  background: transparent;
-}
-
-.mirror-status-dot[data-tone="busy"] {
-  color: var(--text-3);
-  background: transparent;
-  animation: mirror-pulse 1.1s steps(2, jump-none) infinite;
-}
-
-.mirror-status-text {
-  flex: none;
-  color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  white-space: nowrap;
-}
-
-.mirror-status-text[data-tone="ok"] {
-  color: var(--success);
-}
-
-.mirror-status-text[data-tone="error"] {
-  color: var(--danger);
-}
-
 .mirror-topbar-spacer {
   flex: 1 1 auto;
-  min-width: 4px;
+  min-width: 8px;
 }
 
-.mirror-quality {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-  padding: 2px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-control);
-  background: var(--surface-1);
-}
-
+/* 控制条按钮：画质已移入设置页，这里只保留控制条复用的按钮样式。 */
 .mirror-quality-option {
-  height: 22px;
+  height: 24px;
   padding: 0 6px;
-  border: 1px solid transparent;
-  border-radius: 3px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--text-3);
   font-family: var(--font-mono);
   font-size: 9.5px;
@@ -170,8 +108,19 @@ body[data-platform="darwin"] .mirror-topbar {
   white-space: nowrap;
   transition:
     background 120ms var(--ease-quart),
-    border-color 120ms var(--ease-quart),
     color 120ms var(--ease-quart);
+}
+
+.mirror-quality-option:first-child {
+  border-radius: 3px 0 0 3px;
+}
+
+.mirror-quality-option:last-child {
+  border-radius: 0 3px 3px 0;
+}
+
+.mirror-quality-option + .mirror-quality-option {
+  box-shadow: inset 1px 0 0 var(--line);
 }
 
 .mirror-quality-option:hover:not(:disabled) {
@@ -180,25 +129,39 @@ body[data-platform="darwin"] .mirror-topbar {
 }
 
 .mirror-quality-option[data-active="true"] {
-  border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .mirror-quality-option:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
 }
 
+/* 控制条里的同类按钮单独成块，不参与分段贴合。 */
+.mirror-control-strip .mirror-quality-option {
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface-1);
+}
+
+.mirror-control-strip .mirror-quality-option:hover:not(:disabled) {
+  border-color: var(--line-strong);
+}
+
+/* 窗口按钮：贴图标，hover 只给底色；关闭（最后一个）hover 用 danger。 */
 .mirror-window-actions {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   flex: none;
+  margin-left: 4px;
 }
 
 .mirror-window-button {
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -207,14 +170,17 @@ body[data-platform="darwin"] .mirror-topbar {
   color: var(--text-2);
   transition:
     background 120ms var(--ease-quart),
-    border-color 120ms var(--ease-quart),
     color 120ms var(--ease-quart);
 }
 
 .mirror-window-button:hover:not(:disabled) {
-  border-color: var(--line-strong);
-  background: var(--surface-1);
+  background: var(--surface-2);
   color: var(--text-1);
+}
+
+.mirror-window-button:last-child:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .mirror-window-button:disabled {
@@ -228,8 +194,11 @@ body[data-platform="darwin"] .mirror-topbar {
   display: flex;
   flex: 1 1 auto;
   min-height: 0;
+  /* 画面区两侧不留任何外壳色：任何亚像素缝隙都落在黑底上，不会出现白边。 */
+  background: #000;
 }
 
+/* 画面舞台：紧贴窗口边缘、无留白；黑底只作为竖屏画幅两侧的衬底。 */
 .mirror-stage {
   position: relative;
   flex: 1 1 auto;
@@ -237,14 +206,17 @@ body[data-platform="darwin"] .mirror-topbar {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
   overflow: hidden;
   overscroll-behavior: contain;
-  background: var(--surface-2);
+  background: #000;
 }
 
 /* 画面盒撑满内容区，再由 object-fit: contain 等比缩放；不能只写
-   max-width/max-height，否则在自动轨道里百分比高度可能退化为 auto。 */
+   max-width/max-height，否则在自动轨道里百分比高度可能退化为 auto。
+   内底保持纯黑（视频 letterbox），外壳颜色一律走 token。 */
 .mirror-image {
   display: block;
   flex: none;
@@ -252,9 +224,13 @@ body[data-platform="darwin"] .mirror-topbar {
   height: 100%;
   max-width: 100%;
   max-height: 100%;
+  /* 等比缩放、绝不裁切：画面盒撑满舞台，多出来的部分由 contain 居中成黑边，
+     这是保持宽高比的唯一余量；窗口本身由主进程按流宽高比 fit。 */
   object-fit: contain;
-  border: 1px solid var(--line-strong);
-  border-radius: 2px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
   background: #000;
   box-shadow: none;
   user-select: none;
@@ -266,6 +242,10 @@ body[data-platform="darwin"] .mirror-topbar {
   touch-action: none;
 }
 
+/* ---------- 画面区状态：占位 / 载入遮罩 / 失败提示 ---------- */
+
+/* 舞台是纯黑视频底，这三块必须自带浅色卡片，不能依赖正文色（浅色主题下正文是深墨色，
+   直接落在黑底上几乎看不见）。 */
 .mirror-placeholder {
   max-width: 300px;
   padding: 22px 20px;
@@ -285,6 +265,7 @@ body[data-platform="darwin"] .mirror-topbar {
 
 .mirror-placeholder-title {
   margin: 0 0 6px;
+  color: var(--text-1);
   font-family: var(--font-mono);
   font-size: 13px;
   font-weight: 600;
@@ -331,7 +312,8 @@ body[data-platform="darwin"] .mirror-topbar {
   border: 1px solid var(--danger);
   border-radius: var(--radius-panel);
   background: var(--surface-1);
-  box-shadow: none;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28);
+  text-align: left;
 }
 
 .mirror-error-title {
@@ -367,6 +349,7 @@ body[data-platform="darwin"] .mirror-topbar {
   font-family: var(--font-mono);
   font-size: 10.5px;
   line-height: 1.4;
+  cursor: pointer;
   white-space: nowrap;
   transition:
     background 140ms var(--ease-quart),
@@ -380,6 +363,7 @@ body[data-platform="darwin"] .mirror-topbar {
 }
 
 .mirror-button:disabled {
+  cursor: default;
   opacity: 0.55;
 }
 
@@ -402,29 +386,50 @@ body[data-platform="darwin"] .mirror-topbar {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
-  padding: 8px 6px;
-  overflow-x: hidden;
-  overflow-y: auto;
+  padding: 8px 5px 6px;
+  overflow: hidden;
   border-left: 1px solid var(--line);
   background: var(--bg);
-  /* 横屏窗口较矮时 Dock 需要滚动；保留 4px 可见滑块，避免按钮“消失”得像缺陷。 */
+}
+
+/* 按钮列表独立滚动，底部设置入口始终可见；保留 4px 可见滑块。 */
+.mirror-dock-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  overflow-x: hidden;
+  overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--line-strong) transparent;
 }
 
-.mirror-dock::-webkit-scrollbar {
+.mirror-dock-scroll::-webkit-scrollbar {
   display: block;
   width: 4px;
 }
 
-.mirror-dock::-webkit-scrollbar-track {
+.mirror-dock-scroll::-webkit-scrollbar-track {
   background: transparent;
 }
 
-.mirror-dock::-webkit-scrollbar-thumb {
+.mirror-dock-scroll::-webkit-scrollbar-thumb {
   background: var(--line-strong);
   border-radius: 0;
+}
+
+/* 底部固定区：只放投屏设置，不随按钮列表滚动。 */
+.mirror-dock-footer {
+  flex: none;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
 }
 
 .mirror-dock-item {
@@ -432,13 +437,15 @@ body[data-platform="darwin"] .mirror-topbar {
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
 }
 
+/* 34px 方角图标按钮：hover 只加一层 --surface-2，按下/选中用 clay 轻底。
+   焦点环沿用全局 :focus-visible（1px accent + 2px offset），不再覆盖 offset。 */
 .mirror-dock-button {
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -452,9 +459,13 @@ body[data-platform="darwin"] .mirror-topbar {
     color 120ms var(--ease-quart);
 }
 
+.mirror-dock-button .mirror-icon {
+  width: 18px;
+  height: 18px;
+}
+
 .mirror-dock-button:hover:not(:disabled) {
-  border-color: var(--line-strong);
-  background: var(--surface-1);
+  background: var(--surface-2);
   color: var(--text-1);
 }
 
@@ -470,26 +481,33 @@ body[data-platform="darwin"] .mirror-topbar {
 }
 
 .mirror-dock-button:disabled:hover {
-  border-color: transparent;
   background: transparent;
-}
-
-.mirror-dock-button:focus-visible {
-  outline: 1px solid var(--accent);
-  outline-offset: 0;
 }
 
 .mirror-dock-separator {
   flex: none;
-  width: 18px;
+  width: 22px;
   height: 1px;
-  margin: 4px 0;
+  margin: 6px 0;
   background: var(--line);
 }
 
-.mirror-dock-spacer {
-  flex: 1 1 auto;
-  min-height: 4px;
+/* ---------- APK 拖放覆盖层（投屏窗口） ---------- */
+
+/* 基础样式来自 app.css；这里只补「当前不能安装」的 danger 语义，
+   拖入 iPhone / 未连接 / 画面还没连上时也能看出放下不会生效。 */
+.mirror-shell .apk-drop-overlay[data-acceptable="false"]::before {
+  border-color: var(--danger);
+}
+
+.mirror-shell .apk-drop-overlay[data-acceptable="false"] .apk-drop-card {
+  border-color: var(--danger);
+}
+
+.mirror-shell .apk-drop-overlay[data-acceptable="false"] .apk-drop-icon {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 /* ---------- 键盘输入浮层 ---------- */
@@ -575,11 +593,6 @@ body[data-platform="darwin"] .mirror-topbar {
   color: var(--text-3);
 }
 
-.mirror-keyboard-input:focus-visible {
-  outline: 1px solid var(--accent);
-  outline-offset: 1px;
-}
-
 .mirror-keyboard-send {
   flex: none;
   height: 30px;
@@ -610,38 +623,13 @@ body[data-platform="darwin"] .mirror-topbar {
   line-height: 1.5;
 }
 
-/* ---------- 底栏 / toast ---------- */
-
-.mirror-footer {
-  flex: 0 0 32px;
-  height: 32px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 0 14px;
-  border-top: 1px solid var(--line);
-  background: var(--bg);
-  color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: 9.5px;
-  white-space: nowrap;
-}
-
-.mirror-footer-hint {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.mirror-footer-meta {
-  flex: none;
-}
+/* ---------- toast ---------- */
 
 .mirror-toast {
   position: fixed;
   left: 50%;
-  bottom: 44px;
+  /* 底部 26px 连接信息栏 + 10px 间隙，避免压住连接信息。 */
+  bottom: 36px;
   z-index: 40;
   max-width: calc(100vw - 96px);
   transform: translateX(-50%);
@@ -664,13 +652,22 @@ body[data-platform="darwin"] .mirror-topbar {
 
 /* ---------- 全屏 ---------- */
 
-.mirror-shell[data-fullscreen="true"] .mirror-topbar,
-.mirror-shell[data-fullscreen="true"] .mirror-footer {
+.mirror-shell[data-fullscreen="true"] .mirror-topbar {
   display: none;
 }
 
 .mirror-shell[data-fullscreen="true"] .mirror-body {
   flex: 1 1 auto;
+}
+
+/* 全屏把留白和边框收紧，画面铺满这一点与窗口态不同。 */
+.mirror-shell[data-fullscreen="true"] .mirror-stage {
+  padding: 0;
+}
+
+.mirror-shell[data-fullscreen="true"] .mirror-image {
+  border-color: transparent;
+  border-radius: 0;
 }
 
 .mirror-shell[data-fullscreen="true"] .mirror-dock {
@@ -696,84 +693,66 @@ body[data-platform="darwin"] .mirror-topbar {
 }
 
 .mirror-shell[data-fullscreen="true"] .mirror-toast {
-  bottom: 16px;
+  bottom: 36px;
 }
 
-/* ---------- 窄窗口 ---------- */
+/* ---------- 窗口自适应 ---------- */
 
+/* 横屏窗口较矮：Dock 收窄一档，保持可点面积和滚动条余量。 */
 @media (max-height: 620px) {
   .mirror-dock {
-    gap: 2px;
     padding: 6px 5px;
+  }
+
+  .mirror-dock-scroll {
+    gap: 1px;
   }
 
   .mirror-dock-item,
   .mirror-dock-button {
-    width: 26px;
-    height: 26px;
+    width: 28px;
+    height: 28px;
+  }
+
+  .mirror-dock-button .mirror-icon {
+    width: 16px;
+    height: 16px;
   }
 
   .mirror-dock-separator {
-    margin: 2px 0;
+    width: 18px;
+    margin: 4px 0;
   }
 }
 
-@media (max-width: 620px) {
+/* 360–470px：控制条按钮与窗口按钮各收一档，品牌标题让位给图标
+   （标题占 32px，会让设备 chip 在 421–474px 之间把名字和状态一起截断）。 */
+@media (max-width: 470px) {
   .mirror-topbar {
     gap: 6px;
     padding-right: 8px;
   }
 
-  .mirror-quality-option {
-    padding: 0 5px;
-  }
-}
-
-/* 480px 竖屏窗口仍要显示“已连接 · 可控”，否则用户看不出画面可操作。 */
-@media (max-width: 460px) {
-  .mirror-status-text {
+  .mirror-brand-title {
     display: none;
-  }
-
-  .mirror-device {
-    max-width: 84px;
   }
 
   .mirror-quality-option {
     padding: 0 4px;
     font-size: 9px;
   }
-}
 
-@media (max-width: 460px) {
-  .mirror-footer {
-    justify-content: flex-end;
-  }
-
-  .mirror-footer-hint {
-    display: none;
+  .mirror-window-button {
+    width: 26px;
+    height: 26px;
   }
 }
 
-@media (max-width: 430px) {
-  .mirror-device-name {
-    display: none;
-  }
-
-  .mirror-device {
-    max-width: none;
-  }
-
-  .mirror-quality {
-    gap: 0;
-  }
-
+/* <=420px：chip 收成单行，只留状态点 + 设备名。这个宽度下两行 chip 会同时截断名字和状态，
+   单行只截名字更可读，状态仍由状态点的 tone 颜色表达。 */
+@media (max-width: 420px) {
   .mirror-quality-option {
     padding: 0 3px;
-  }
-
-  .mirror-brand-title {
-    font-size: 11.5px;
   }
 
   .mirror-keyboard {
@@ -788,21 +767,37 @@ body[data-platform="darwin"] .mirror-topbar {
   }
 }
 
+/* <=400px：连品牌图标也让位——标题早已隐藏，留一个 cast 图标不如把 26px 让给设备名，
+   否则 360px 下 chip 只剩 47px，名字会截成「Xi…」。 */
+@media (max-width: 400px) {
+  .mirror-brand {
+    display: none;
+  }
+}
+
 @keyframes mirror-spin {
   to {
     transform: rotate(360deg);
   }
 }
 
-@keyframes mirror-pulse {
-  50% {
-    opacity: 0.2;
+@media (prefers-reduced-motion: reduce) {
+  .mirror-spinner {
+    animation: none;
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .mirror-spinner,
-  .mirror-status-dot {
-    animation: none;
-  }
+/* ---------- 投屏窗口内的设置页 ---------- */
+
+/* 设置页打开时窗口会按 560px 面板撑宽，遮罩用不透明底色，避免画面两侧透出黑边。 */
+.mirror-shell .settings-overlay {
+  background: var(--bg);
+  /* macOS 交通灯是原生绘制、始终压在网页之上：顶部留出 36px 顶栏 + 8px 间隙，
+     面板从 44px 开始，圆角和 PREFERENCES 标题就不会被三个按钮压住。 */
+  padding: 44px 12px 12px;
+}
+
+.mirror-shell .settings-panel {
+  box-shadow: none;
+  max-height: calc(100vh - 56px);
 }

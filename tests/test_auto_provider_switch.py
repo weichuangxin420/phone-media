@@ -114,6 +114,29 @@ class AutoProviderDeviceSwitchTests(unittest.TestCase):
         self.assertIsInstance(self.provider.active, app.AfcMediaProvider)
         self.assertTrue(self.provider.device_connected())
 
+    def test_load_cached_media_delegates_and_swallows_failures(self) -> None:
+        """WPD 磁盘列表缓存必须能通过 AutoMediaProvider 转发给 sidecar。
+
+        AFC / Android / HarmonyOS 没有磁盘列表缓存，调用应返回空列表而不是
+        抛异常；底层读盘失败也只降级为「没有缓存」，由正常整库查询兜底。
+        """
+        self.iphone_ids = [FAKE_IPHONE]
+        self.provider._discover_devices()
+        active = self.provider.active
+        self.assertIsNotNone(active)
+        # AFC 通道没有 load_cached_media：返回空列表。
+        self.assertEqual(self.provider.load_cached_media(), [])
+
+        sentinel = object()
+        active.load_cached_media = mock.Mock(return_value=[sentinel])
+        self.assertEqual(self.provider.load_cached_media(), [sentinel])
+
+        active.load_cached_media = mock.Mock(side_effect=OSError("坏缓存"))
+        self.assertEqual(self.provider.load_cached_media(), [])
+
+        active.load_cached_media = mock.Mock(return_value=None)
+        self.assertEqual(self.provider.load_cached_media(), [])
+
     def test_first_discovery_selects_the_connected_android(self) -> None:
         self._connect_android()
         devices = self.provider._discover_devices()

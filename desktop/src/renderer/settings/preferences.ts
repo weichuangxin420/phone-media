@@ -40,6 +40,11 @@ export interface AppPreferences {
    */
   mirrorQuality: MirrorQuality;
   /**
+   * 打开投屏时是否隐藏首页：默认开启，首页让位给投屏窗口；
+   * 关闭后打开投屏时首页保持可见，投屏窗口单独显示。
+   */
+  mirrorHideHome: boolean;
+  /**
    * 投屏滚动是否按触控板适配：把 wheel 增量累计成按比例、有上限的滚动步。
    * 目前只对 macOS 上的 Android 投屏生效；关闭后沿用逐次滚动的旧行为。
    */
@@ -61,6 +66,7 @@ export const DEFAULT_PREFERENCES: Readonly<AppPreferences> = Object.freeze({
   experimentalFeatures: false,
   iphoneChannel: "wpd",
   mirrorQuality: "native",
+  mirrorHideHome: true,
   trackpadScroll: true,
   iphoneMirrorControl: true,
   textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
@@ -134,6 +140,10 @@ export function normalizePreferences(value: unknown): AppPreferences {
     mirrorQuality: isMirrorQuality(source.mirrorQuality)
       ? source.mirrorQuality
       : DEFAULT_PREFERENCES.mirrorQuality,
+    mirrorHideHome:
+      typeof source.mirrorHideHome === "boolean"
+        ? source.mirrorHideHome
+        : DEFAULT_PREFERENCES.mirrorHideHome,
     trackpadScroll:
       typeof source.trackpadScroll === "boolean"
         ? source.trackpadScroll

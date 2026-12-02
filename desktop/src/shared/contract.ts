@@ -71,7 +71,7 @@ export const IPC = {
   cancelApkInstall: "pmd:cancel-apk-install",
   /** 主进程 -> 渲染层的 APK 安装事件（ipcRenderer.on，不是 invoke）。 */
   apkEvent: "pmd:apk-event",
-  /** 投屏：打开/聚焦独立的投屏窗口。 */
+  /** 投屏：打开/聚焦独立的投屏窗口；请求可带 hideHome。 */
   mirrorOpenWindow: "pmd:mirror-open-window",
   /** 投屏：开始当前真实设备的 USB 有线投屏。 */
   mirrorStart: "pmd:mirror-start",
@@ -93,6 +93,8 @@ export const IPC = {
   mirrorControlStop: "pmd:mirror-control-stop",
   /** 投屏：关闭投屏窗口（渲染层不能直接关窗口）。 */
   mirrorCloseWindow: "pmd:mirror-close-window",
+  /** 主进程 -> 首页窗口：投屏窗口已关闭，用于复位顶栏开关（ipcRenderer.on，不是 invoke）。 */
+  mirrorWindowClosed: "pmd:mirror-window-closed",
   /** 投屏：向当前会话注入输入，能力由设备及控制连接状态决定。 */
   mirrorInput: "pmd:mirror-input",
   /** 用户显式开启的 USB 纯文本互通、手动复制或粘贴；不经业务后端。 */
@@ -440,6 +442,15 @@ export const MIRROR_QUALITY_LABELS: Record<MirrorQuality, string> = {
   "720p": "720p",
 };
 
+/** 打开（或聚焦）投屏窗口的请求；省略时按隐藏首页兼容旧调用。 */
+export interface MirrorOpenWindowRequest {
+  /**
+   * 打开投屏时是否隐藏首页：默认 true，保持让位给投屏窗口的旧行为；
+   * false 时首页保持可见，投屏窗口单独显示。
+   */
+  hideHome?: boolean;
+}
+
 /** 投屏：只接受当前真实选中设备的 key。 */
 export interface MirrorStartRequest {
   deviceKey: string;
@@ -753,8 +764,8 @@ export interface DesktopBridge {
   cancelApkInstall(): Promise<ApkCancelResult>;
   /** 订阅 APK 安装事件；返回退订函数。 */
   onApkEvent(listener: (event: ApkInstallEvent) => void): () => void;
-  /** 打开（或聚焦）独立投屏窗口。 */
-  openMirrorWindow(): Promise<void>;
+  /** 打开（或聚焦）独立投屏窗口；request 省略时按隐藏首页兼容旧调用。 */
+  openMirrorWindow(request?: MirrorOpenWindowRequest): Promise<void>;
   /** 开始对当前选中设备投屏；失败时 reject 中文错误。 */
   startMirror(request: MirrorStartRequest): Promise<MirrorSessionInfo>;
   /** 停止投屏会话；空闲时也安全。 */
@@ -775,6 +786,8 @@ export interface DesktopBridge {
   stopMirrorControl(request: MirrorControlRequest): Promise<MirrorControlState>;
   /** 关闭投屏窗口。 */
   closeMirrorWindow(): Promise<void>;
+  /** 订阅投屏窗口关闭事件；首页未隐藏时也能据此复位顶栏开关。 */
+  onMirrorWindowClosed(listener: () => void): () => void;
   /** 向当前投屏会话注入一次输入；未连接控制时 reject 中文错误。 */
   sendMirrorInput(request: MirrorInputRequest): Promise<void>;
   mirrorClipboard(request: MirrorClipboardRequest): Promise<MirrorClipboardState>;

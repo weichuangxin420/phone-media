@@ -41,6 +41,7 @@ import {
   type MirrorControlState,
   type MirrorInputRequest,
   type MirrorIosMcpPolicyRequest,
+  type MirrorOpenWindowRequest,
   type MirrorRecordActionRequest,
   type MirrorRecordingStatus,
   type MirrorRecordingSummary,
@@ -147,8 +148,9 @@ const bridge: DesktopBridge = {
       ipcRenderer.removeListener(IPC.apkEvent, handler);
     };
   },
-  openMirrorWindow: (): Promise<void> =>
-    ipcRenderer.invoke(IPC.mirrorOpenWindow) as Promise<void>,
+  // 整个 request 原样转发（hideHome 缺省时主进程按 true 兼容旧调用）。
+  openMirrorWindow: (request?: MirrorOpenWindowRequest): Promise<void> =>
+    ipcRenderer.invoke(IPC.mirrorOpenWindow, request) as Promise<void>,
   startMirror: (request: MirrorStartRequest): Promise<MirrorSessionInfo> =>
     ipcRenderer.invoke(IPC.mirrorStart, request) as Promise<MirrorSessionInfo>,
   stopMirror: (): Promise<void> => ipcRenderer.invoke(IPC.mirrorStop) as Promise<void>,
@@ -170,6 +172,15 @@ const bridge: DesktopBridge = {
   stopMirrorControl: (request: MirrorControlRequest): Promise<MirrorControlState> =>
     ipcRenderer.invoke(IPC.mirrorControlStop, request) as Promise<MirrorControlState>,
   closeMirrorWindow: (): Promise<void> => ipcRenderer.invoke(IPC.mirrorCloseWindow) as Promise<void>,
+  onMirrorWindowClosed: (listener: () => void): (() => void) => {
+    const handler = (): void => {
+      listener();
+    };
+    ipcRenderer.on(IPC.mirrorWindowClosed, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC.mirrorWindowClosed, handler);
+    };
+  },
   // 整个 request 原样转发（含精确滚动的时效与收尾）；主进程统一校验。
   sendMirrorInput: (request: MirrorInputRequest): Promise<void> =>
     ipcRenderer.invoke(IPC.mirrorInput, request) as Promise<void>,

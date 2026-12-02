@@ -596,6 +596,30 @@ export function SettingsPage({
               </div>
             </div>
 
+            <div className="settings-row">
+              <div className="settings-label">
+                <span className="settings-label-text">投屏时隐藏首页</span>
+                <span className="settings-help">
+                  默认开启；关闭后打开投屏时首页保持可见，投屏窗口单独显示。修改后下次打开投屏生效。
+                </span>
+              </div>
+              <button
+                type="button"
+                className="settings-switch"
+                role="switch"
+                aria-checked={preferences.mirrorHideHome}
+                aria-label="投屏时隐藏首页"
+                onClick={() => onChange({ mirrorHideHome: !preferences.mirrorHideHome })}
+              >
+                <span className="settings-switch-track" aria-hidden="true">
+                  <span className="settings-switch-thumb" />
+                </span>
+                <span className="settings-switch-state">
+                  {preferences.mirrorHideHome ? "已开启" : "已关闭"}
+                </span>
+              </button>
+            </div>
+
             {isMacPlatform || environment?.platform === "win32" ? (
               <div className="settings-row">
                 <div className="settings-label">

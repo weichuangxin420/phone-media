@@ -1289,14 +1289,18 @@ export function App() {
     });
   }, [pushToast]);
 
-  /* 投屏开关：开启后主进程会把首页藏起来，只留投屏窗口；关掉开关则回到首页。 */
+  /* 投屏开关：开启后按设置决定是否把首页藏起来（默认隐藏）；关掉开关则回到首页。 */
   const [mirrorOn, setMirrorOn] = useState(false);
   const [mirrorBusy, setMirrorBusy] = useState(false);
   const mirrorOnRef = useRef(false);
+  /* 本次投屏是否真的隐藏了首页：只有隐藏过才把「首页重新可见」当作投屏结束。
+     关闭「投屏时隐藏首页」后，窗口被短暂遮挡再恢复 Visibility 也会变化，不能误复位顶栏开关。 */
+  const mirrorHidHomeRef = useRef(false);
 
   const toggleMirror = useCallback(() => {
     if (mirrorOnRef.current) {
       mirrorOnRef.current = false;
+      mirrorHidHomeRef.current = false;
       setMirrorOn(false);
       void window.desktop.closeMirrorWindow().catch(() => undefined);
       return;
@@ -1305,9 +1309,10 @@ export function App() {
       return;
     }
     setMirrorBusy(true);
-    void window.desktop.openMirrorWindow()
+    void window.desktop.openMirrorWindow({ hideHome: preferences.mirrorHideHome })
       .then(() => {
         mirrorOnRef.current = true;
+        mirrorHidHomeRef.current = preferences.mirrorHideHome;
         setMirrorOn(true);
       })
       .catch((error: unknown) => {
@@ -1316,17 +1321,29 @@ export function App() {
       .finally(() => {
         setMirrorBusy(false);
       });
-  }, [mirrorBusy, pushToast]);
+  }, [mirrorBusy, preferences.mirrorHideHome, pushToast]);
 
-  /* 投屏时首页被隐藏；首页重新可见说明投屏已经结束，把开关复位。 */
+  /* 投屏时首页被隐藏；首页重新可见说明投屏已经结束，把开关复位。
+     只对「本次确实隐藏过首页」的投屏生效；关闭「投屏时隐藏首页」后窗口被遮挡/恢复的
+     Visibility 变化不能当成投屏结束，否则顶栏开关会与实际窗口状态不一致。无论是否隐藏，
+     投屏窗口真正关闭都由主进程推送的事件兜底复位。 */
   useEffect(() => {
     const sync = () => {
-      if (document.visibilityState !== "visible") return;
+      if (document.visibilityState !== "visible" || !mirrorHidHomeRef.current) return;
+      mirrorHidHomeRef.current = false;
       mirrorOnRef.current = false;
       setMirrorOn(false);
     };
     document.addEventListener("visibilitychange", sync);
-    return () => document.removeEventListener("visibilitychange", sync);
+    const unsubscribeClosed = window.desktop.onMirrorWindowClosed(() => {
+      mirrorHidHomeRef.current = false;
+      mirrorOnRef.current = false;
+      setMirrorOn(false);
+    });
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      unsubscribeClosed();
+    };
   }, []);
 
   const releaseToken = useCallback((token: string) => {
@@ -2175,7 +2192,13 @@ export function App() {
             aria-busy={mirrorBusy}
             disabled={mirrorBusy}
             onClick={toggleMirror}
-            title={mirrorOn ? "关闭投屏" : "开启投屏（会隐藏首页）"}
+            title={
+              mirrorOn
+                ? "关闭投屏"
+                : preferences.mirrorHideHome
+                  ? "开启投屏（会隐藏首页）"
+                  : "开启投屏（首页保持可见）"
+            }
           >
             <MirrorGlyph />
             投屏

@@ -421,6 +421,8 @@ let selfCheckWatchdog: NodeJS.Timeout | null = null;
 
 let automationWindow: BrowserWindow | null = null;
 let mirrorWindow: BrowserWindow | null = null;
+/** 当前这次投屏是否真的隐藏了首页；只有确实隐藏过，关闭投屏时才恢复首页焦点。 */
+let mirrorHidMainWindow = false;
 let activeMirrorContext: MirrorSessionInfo | null = null;
 let activeMirrorControl: MirrorControlState | null = null;
 let mcpService: PhoneMcpService | null = null;
@@ -987,10 +989,15 @@ async function loadRenderer(window: BrowserWindow, query?: Record<string, string
   await window.loadFile(RENDERER_INDEX_PATH, { query });
 }
 
-/** 打开投屏时把首页让出来：只隐藏不销毁，关闭投屏后原样回到前台。 */
-function hideMainWindowForMirror(): void {
-  if (mainWindow === null || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
+/**
+ * 打开投屏时把首页让出来：只隐藏不销毁，关闭投屏后原样回到前台。
+ * 返回是否真的隐藏了首页，并记下这次投屏隐藏过，供关闭时决定是否恢复。
+ */
+function hideMainWindowForMirror(): boolean {
+  if (mainWindow === null || mainWindow.isDestroyed() || !mainWindow.isVisible()) return false;
   mainWindow.hide();
+  mirrorHidMainWindow = true;
+  return true;
 }
 
 function focusMainWindow(): void {
@@ -1350,6 +1357,21 @@ function isAutomationActive(): boolean {
 function assertMirrorWindowSender(event: IpcMainInvokeEvent): void {
   const window = mirrorWindow;
   if (window === null || window.isDestroyed() || event.sender !== window.webContents) {
+    throw new Error("投屏窗口尚未打开。");
+  }
+}
+
+/**
+ * 关闭投屏窗口的调用方白名单：投屏窗口自己的关闭按钮，以及首页顶栏的投屏开关。
+ * 首页也必须能关，否则顶栏开关只能打开不能关闭（历史上这里只校验投屏窗口）。
+ */
+function assertMirrorCloseSender(event: IpcMainInvokeEvent): void {
+  const mirror = mirrorWindow;
+  const mirrorSender =
+    mirror !== null && !mirror.isDestroyed() && event.sender === mirror.webContents;
+  const main = mainWindow;
+  const mainSender = main !== null && !main.isDestroyed() && event.sender === main.webContents;
+  if (!mirrorSender && !mainSender) {
     throw new Error("投屏窗口尚未打开。");
   }
 }
@@ -1779,22 +1801,32 @@ async function handleCloseAutomationConsole(forceValue: unknown): Promise<void> 
   automationCloseApproved = false;
 }
 
-async function openMirrorWindow(): Promise<void> {
+/** 读取打开投屏请求里的 hideHome；缺失或非布尔时按 true（隐藏首页）兼容旧调用。 */
+function resolveMirrorHideHome(request: unknown): boolean {
+  if (!isRecord(request)) return true;
+  return typeof request.hideHome === "boolean" ? request.hideHome : true;
+}
+
+/**
+ * 打开（或聚焦）投屏窗口。
+ * hideHome 为 true 时把首页藏起来（默认行为），false 时首页保持可见、投屏窗口单独显示。
+ */
+async function openMirrorWindow(hideHome = true): Promise<void> {
   const startedAt = Date.now();
   const existing = mirrorWindow;
   if (existing !== null && !existing.isDestroyed()) {
     if (existing.isMinimized()) existing.restore();
     existing.show();
     existing.focus();
-    hideMainWindowForMirror();
+    if (hideHome) hideMainWindowForMirror();
     logPerformance("mirror-window-open", "ms=" + (Date.now() - startedAt) + " reused=1");
     return;
   }
-  mirrorWindow = createMirrorWindow();
+  mirrorWindow = createMirrorWindow(hideHome);
   logPerformance("mirror-window-open", "ms=" + (Date.now() - startedAt) + " reused=0");
 }
 
-function createMirrorWindow(): BrowserWindow {
+function createMirrorWindow(hideHome: boolean): BrowserWindow {
   const createdAt = Date.now();
   mirrorWindowStreamKey = null;
   mirrorChromeState = { dockCollapsed: false, settingsOpen: false };
@@ -1829,8 +1861,8 @@ function createMirrorWindow(): BrowserWindow {
   window.once("ready-to-show", () => {
     if (window.isDestroyed() || window.isVisible()) return;
     window.show();
-    // 首页让位给投屏：隐藏而不是销毁，关闭投屏后原样回到前台。
-    hideMainWindowForMirror();
+    // 首页让位给投屏：隐藏而不是销毁，关闭投屏后原样回到前台；关闭设置项时保持首页可见。
+    if (hideHome) hideMainWindowForMirror();
     logPerformance("mirror-window-ready", "ms=" + (Date.now() - createdAt));
   });
   // 渲染层的 mirror.render stats 只走 console；发行版没有 DevTools，落盘才能用于诊断。
@@ -1856,8 +1888,14 @@ window.webContents.on("console-message", (details) => {
     // 窗口关闭后立即停止采集并清理所有临时录屏文件，绝不留在后台。
     void stopMirrorSession();
     void releaseAllMirrorRecordings();
-    // 投屏窗口被关闭（右上角、右下角开关或系统关闭）后，把首页还回来。
-    if (!quitting) focusMainWindow();
+    // 通知首页复位顶栏投屏开关；首页未被隐藏时没有 visibilitychange，只能靠这条事件。
+    if (!quitting && mainWindow !== null && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(IPC.mirrorWindowClosed);
+    }
+    // 只有这次投屏确实隐藏过首页，才把首页还回来；首页本来可见时不要强行 show/focus 抢焦点。
+    const restoreMainWindow = mirrorHidMainWindow;
+    mirrorHidMainWindow = false;
+    if (!quitting && restoreMainWindow) focusMainWindow();
   });
   installWindowDiagnostics(window, allowDevTools);
   window.webContents.on("did-fail-load", (_event, errorCode, errorDescription, _url, isMainFrame) => {
@@ -4260,7 +4298,7 @@ function registerIpcHandlers() {
     handleIpc(IPC.copyMirrorFrame, (_event, request) => invokeWithChineseError("复制投屏截图失败，请稍后重试。", () => handleCopyMirrorFrame(request)));
     handleIpc(IPC.installApk, (_event, request) => invokeWithChineseError("安装 APK 失败，请稍后重试。", () => handleInstallApk(request)));
     handleIpc(IPC.cancelApkInstall, () => invokeWithChineseError("取消 APK 安装失败。", handleCancelApkInstall));
-    handleIpc(IPC.mirrorOpenWindow, () => invokeWithChineseError("打开投屏窗口失败。", openMirrorWindow));
+    handleIpc(IPC.mirrorOpenWindow, (_event, request) => invokeWithChineseError("打开投屏窗口失败。", () => openMirrorWindow(resolveMirrorHideHome(request))));
     handleIpc(IPC.mirrorStart, (event, request) => invokeWithChineseError("启动投屏失败，请稍后重试。", async () => {
         assertMirrorWindowSender(event);
         return handleStartMirror(request);
@@ -4294,7 +4332,7 @@ function registerIpcHandlers() {
         await handleMirrorRecordDiscard(request);
     }));
     handleIpc(IPC.mirrorCloseWindow, (event) => invokeWithChineseError("关闭投屏窗口失败。", async () => {
-        assertMirrorWindowSender(event);
+        assertMirrorCloseSender(event);
         await handleCloseMirrorWindow();
     }));
     handleIpc(IPC.mirrorInput, (event, input) => invokeWithChineseError("投屏控制失败，请稍后重试。", async () => {

@@ -52,6 +52,17 @@ export function FullscreenIcon() {
   );
 }
 
+/** 退出全屏：四角箭头向内收，和 FullscreenIcon 成对使用。 */
+export function ExitFullscreenIcon() {
+  return (
+    <Icon>
+      <g stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M6.4 2.8v3.6H2.8M9.6 2.8v3.6h3.6M6.4 13.2v-3.6H2.8M9.6 13.2v-3.6h3.6" />
+      </g>
+    </Icon>
+  );
+}
+
 export function HomeIcon() {
   return (
     <Icon>
@@ -153,6 +164,26 @@ export function CameraIcon() {
         <path d="M2.4 5.3h2.3l1-1.6h4.6l1 1.6h2.3v7.5H2.4z" />
         <circle cx="8" cy="8.8" r="2.3" />
       </g>
+    </Icon>
+  );
+}
+
+/** 开始录屏：外圈 + 实心录制圆点。 */
+export function RecordIcon() {
+  return (
+    <Icon>
+      <circle cx="8" cy="8" r="5.6" stroke="currentColor" strokeWidth="1.25" />
+      <circle cx="8" cy="8" r="2.3" fill="currentColor" />
+    </Icon>
+  );
+}
+
+/** 停止录屏：外圈 + 实心停止方块。 */
+export function StopRecordIcon() {
+  return (
+    <Icon>
+      <circle cx="8" cy="8" r="5.6" stroke="currentColor" strokeWidth="1.25" />
+      <rect x="5.8" y="5.8" width="4.4" height="4.4" rx="0.7" fill="currentColor" />
     </Icon>
   );
 }
@@ -265,12 +296,50 @@ export function RefreshIcon() {
   );
 }
 
+/** 准备 iPhone USB 控制：向下箭头 + 底座，表示把开发者镜像装到手机。 */
+export function PrepareIcon() {
+  return (
+    <Icon>
+      <g stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M8 2.2v6.4" />
+        <path d="M5.4 6.2 8 8.8l2.6-2.6" />
+        <path d="M2.8 11.4v1.8h10.4v-1.8" />
+      </g>
+    </Icon>
+  );
+}
+
 /** 展开/收起：向下的折线箭头，展开时由 CSS 旋转 180°。 */
 export function ChevronDownIcon() {
   return (
     <Icon>
       <g stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
         <path d="M4 6.4 8 10.4l4-4" />
+      </g>
+    </Icon>
+  );
+}
+
+/** 手机声音（扬声器 + 声波）。 */
+export function SpeakerIcon() {
+  return (
+    <Icon>
+      <g stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M2.5 6.2h2.1L7 3.8v8.4L4.6 9.8H2.5z" />
+        <path d="M9.6 6.2a2.6 2.6 0 0 1 0 3.6" />
+        <path d="M11.4 4.6a5 5 0 0 1 0 6.8" />
+      </g>
+    </Icon>
+  );
+}
+
+/** 手机声音已静音（扬声器 + 叉）。 */
+export function SpeakerMutedIcon() {
+  return (
+    <Icon>
+      <g stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M2.5 6.2h2.1L7 3.8v8.4L4.6 9.8H2.5z" />
+        <path d="M9.6 6.4l3.2 3.2M12.8 6.4l-3.2 3.2" />
       </g>
     </Icon>
   );

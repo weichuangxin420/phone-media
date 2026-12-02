@@ -134,3 +134,40 @@ input swipe centerX centerY → centerX centerY ∓ 0.45×高 120ms    // 一次
 - macOS 惯性 wheel 不提供可靠的 DOM phase/momentumPhase，本次没有声称屏蔽系统惯性，也没有实现捏合缩放。Windows 原生安装版、其它 Android 机型与 iPhone 输入未在本轮做真机回归。
 
 证据与旧版本备份位于被忽略的 `desktop/artifacts/manual-test/android-trackpad-20261112.ijbAka/`，不包含文案草稿正文、设备 ID 或业务操作。
+
+## 9. iOS 投屏的触控板适配（2026-11-24）
+
+### 为什么不用现成的 scroll 命令
+
+iPhone 控制层的 `scroll` 是**离散手势**：CoreDevice `worker.py` 与蓝牙后备 `iphone_control.py` 都把 `deltaX/deltaY` 当 wheel 像素（除以 500、限 ±0.4 屏），拼成一段 160ms 的 swipe 后一次发完，滚动量在起手时就固定了，且不读 `x/y` 锚点。触控板每秒几十个 wheel 事件，走这条路径只能变成「一串互不相干的 160ms 甩动」，既跟不了手，也会在列表里反复触发 fling。
+
+iPhone 的 HID 通道本身支持连续触摸（helper `input` 的 `touch down/move/up/cancel`，`MIN_TOUCH_INTERVAL` 16ms，跳变时还会插值），所以改成用**一次真实触摸拖动**模拟触控板滚动：手指按住不动，画面按滚动量自己走。
+
+### 实现
+
+- 新增纯函数模块 `desktop/src/renderer/mirror/ios-scroll.ts`：`IOSScrollDrag` 单飞手势。wheel 的 CSS 像素先除以画面实际显示尺寸（按 `object-fit: contain` 扣掉留边）变成画面比例，再累计；`push(deltaX, deltaY, anchor)` 起手时在光标处 DOWN，之后每 16ms 一步、单步最多 6% 屏，积压上限 0.35 屏。
+- 停手 80ms 后 UP；触点顶到距边 8% 的区域时原地抬手、从中心重新按下继续同方向滚动，避免长程滑动在边界停死；反向输入先清掉旧方向的积压。
+- 失焦、鼠标接管（pointerdown 先 `cancelGesture`）、切设备、关闭设置页/窗口、控制开关关闭都会发送 `cancel`，不会把触点留在屏幕上。
+- 渲染层 `MirrorWindow.tsx` 的 wheel effect 现在同时覆盖 Android 与 iPhone：Android 仍走 `TrackpadScrollPump` 的 `scroll` 注入（并且仍限 H.264），iPhone 走 `IOSScrollDrag`；两者共用同一套「窗口可见、有焦点、非设置页、`canControl()`」门禁。iPhone 必须先在设置页开启「iPhone 投屏控制」且控制通道 `ready`，否则 wheel 不处理（只读画面）。
+- 主进程 `handleMirrorTrackpad` 放开 iPhone（Android 仍要求 H.264）；原生 `pmd-trackpad-filter` 只丢弃 `momentumPhase != 0` 的惯性事件，与设备无关，所以同样给 iPhone 窗口启用。模块缺失时退回 DOM 行为并提示「原生触控板增强未加载」。
+
+### 检查与边界
+
+- 新增 9 项渲染层单测（`desktop/tests-renderer/ios-scroll.test.ts`）：连续 down/move/up 与总位移、单步上限、120Hz 小增量按 16ms 合并、反向清积压、边缘原地抬手重按、`canSend` 变假时 cancel、超时后重启手势、`clear/dispose`、非法增量；`npm run test:renderer` 共 **228 项**通过，`npm run typecheck` 通过。
+- **未验证**：实现与验证期间 iPhone 不在线，真实 iPhone 上的跟手程度、滚动距离与列表/轮播表现没有实测；Windows 上的触控板不生效（设置页也不显示该行）；蓝牙 HID 通道理论上同样可用，但配对本身仍未真机验证；原生滤镜缺失时系统惯性 wheel 会继续推动拖动，只能靠取消/超时收尾。
+- HID 拖动是绝对坐标触摸，锚点固定为用户滚动时所指位置；拖动本身不移动手指，因此不会像 swipe 那样先「甩」一下再交给系统惯性。
+
+## 10. macOS 原生触控板速度与松手（2026-11-30）
+
+- AppKit 局部监听把带阶段的精确输入和 `Ended` / `Cancelled` 送到同一投屏会话，过滤 macOS `momentumPhase`。手势从实际画面内起手（扣掉留边）。普通滚轮、Ctrl/Cmd 修饰的滚动、其他窗口、Windows 和 Tk 不进这条链路。依据：[NSEvent.phase](https://developer.apple.com/documentation/appkit/nsevent/phase)、[NSEvent.momentumPhase](https://developer.apple.com/documentation/appkit/nsevent/momentumphase)、[NSEvent.timestamp](https://developer.apple.com/documentation/appkit/nsevent/timestamp)。
+- 两端按原始采样的像素差和时间差计算速度。低于 0.35 CSS px/ms 不加速，至 4 CSS px/ms 平滑过渡到 1.20 倍。过大位移渐进压缩，不把压缩掉的量顺延；Android 渲染层每帧上限趋近 24% 画面，iPhone 趋近 11%。32ms 是原生位移的链路时效预算，不是画面响应延迟的实测值。
+- Android H.264 中每个设备侧的 MOVE 仍不超过 4.5% 画面，精确输入以 4ms 最小间隔细分；松手立即放弃未发小步，纵向取消，达到阈值的横滑正常抬手完成分页。iPhone 新 MOVE 按约 16ms 调度，不等待 80ms 的空闲抬手；优先接原生松手，USB helper 只在实际已经发送的坐标释放，不回放缺失的轨迹。
+- 离线验证：前端 261 项全部通过；桌面 Python 583 项入组，580 通过、3 跳过，另外 13 项会操作真实设备的用例主动排除。原生模块完成签名并在独立的真实 Electron 窗口句柄上验证安装、更新范围和卸载监听；未触发真实双指事件或驱动手机。macOS 本地试用包另行生成，未覆盖当前安装版或发布。
+- 真机验收：在 Android 和 iPhone 分别试列表慢滑、快扫后立即松手、反方向接着滑、轮播左右翻页；关注松手后的运动是否来自手机 App 自己的惯性/吸附，以及移动时有没有追赶或回弹。未把离线结果视为真机手感已达标。
+
+### CR 回归修复
+
+- iPhone 精确滚动帧同时携带起点、目标和时效，不再排队单独的 DOWN。控制端在按下前确认还来得及开始；首个 CONTACT 一旦发出，就在同一次输入中完成这一小步，避免首段 MOVE 晚到时只剩同坐标的按下和抬起。未起手的过期帧直接丢弃，已在移动的手势只消费当前帧，松手原地释放实际触点。USB 和蓝牙后备都沿用此契约。
+- 精确触点碰到边缘时先释放，只允许下一帧有效位移从中心续滑；停止输入时不重新按下。普通鼠标和 Windows 的兼容拖动不变。
+- 渲染队列和 sidecar 都在 8 条常规输入之外各预留 1 条精确滚动收尾。只淘汰本次会话过时的原生位移，同会话待发的重复收尾可合并；普通按键和鼠标抬手不因触控板松手丢失，原有 FIFO 顺序保持。
+- Android 反向和松手也能废弃工作线程已取出、还没写设备 socket 的旧步，包括起手后的等待周期。新增可控时钟、队列满载及本地 socket 回归；这些检查不等于已用真实触控板验证。

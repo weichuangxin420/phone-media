@@ -6,8 +6,8 @@
  * 30–150 倍。而设备端每条 adb input 都要新起一个 Java 进程，稳定上限约
  * 9–13 次/秒，逐事件注入本身也不成立。
  *
- * 把 wheel 的 CSS 像素增量按宽/高比例切成有界的步长，再换算成控制通道的
- * 归一化增量（1.0 = 0.45 屏）；纯计算与可注入时钟的单飞发送器都在这里。
+ * 把 wheel 的 CSS 像素增量换算成控制通道的归一化增量（1.0 = 0.45 屏）。
+ * 旧滚轮单飞限流；有时间戳的精确触控板输入按速度映射、平滑限幅且不重播积压。
  */
 
 /** 与 `desktop/python/mirror_control.py` 的 MAX_SCROLL_RATIO 对齐：1.0 表示 0.45 屏。 */
@@ -34,6 +34,49 @@ export const TRACKPAD_STEP_INTERVAL_SWIPE_MS = 140;
 /** 常驻通道只保留两帧的输入预算；停手或阻塞后不追赶过时位移。 */
 export const TRACKPAD_LIVE_MAX_AGE_MS = 32;
 export const TRACKPAD_LIVE_CARRY_STEPS = 2;
+/** 原生精确事件最多积攒这一帧的位移，交给常驻控制通道细分。 */
+const TRACKPAD_PRECISE_STEP_MAX = .24;
+const TRACKPAD_PRECISION_SPEED = .35; // CSS px/ms；慢滑保持原始位移。
+const TRACKPAD_FULL_GAIN_SPEED = 4;  // CSS px/ms；快滑增益不超过 1.20。
+const TRACKPAD_PRECISE_GAIN = .20;
+
+export interface TrackpadTiming {
+  /** 原始事件的单调时钟（毫秒）；只比较同一来源的时间差。 */
+  timestampMs: number;
+  /** 输入送达此进程以前已消耗的时间，不与 timestampMs 使用同一时钟。 */
+  ageMs: number;
+}
+
+/** 补偿快扫，不把速度或加速度窗口延伸到松手以后。 */
+export function preciseScrollGain(speed: number): number {
+  if (!Number.isFinite(speed)) return 1;
+  const ratio = Math.max(0, Math.min(1, (speed - TRACKPAD_PRECISION_SPEED) /
+    (TRACKPAD_FULL_GAIN_SPEED - TRACKPAD_PRECISION_SPEED)));
+  return 1 + ratio * ratio * (3 - 2 * ratio) * TRACKPAD_PRECISE_GAIN;
+}
+
+export function preciseScrollSpeedFactor(deltaX: number, deltaY: number, sampleInterval: number): number {
+  // 首步或不可靠的时间差使用标准帧，不能把进程到达时间误当成手指速度。
+  const elapsed = sampleInterval > 0 && sampleInterval <= 48
+    ? Math.max(4, sampleInterval) : TRACKPAD_STEP_INTERVAL_H264_MS;
+  return preciseScrollGain(Math.max(Math.abs(deltaX), Math.abs(deltaY)) / elapsed);
+}
+
+/**
+ * 保留前半段位移的线性响应，后半段渐进压缩而不是到阈值直接削平。
+ * 用同一个比例缩放两个轴，避免快速斜滑被变成另一个方向。
+ */
+export function softLimitScroll(carry: TrackpadCarry, viewport: TrackpadViewport, ceiling = TRACKPAD_PRECISE_STEP_MAX): TrackpadCarry {
+  if (!usableViewport(viewport)) return { x: 0, y: 0 };
+  const x = finite(carry.x);
+  const y = finite(carry.y);
+  const size = Math.max(Math.abs(x) / viewport.width, Math.abs(y) / viewport.height);
+  const knee = ceiling / 2;
+  if (size <= knee) return { x, y };
+  const limit = ceiling - knee * knee / size;
+  const scale = limit / size;
+  return { x: x * scale, y: y * scale };
+}
 
 /** 按当前会话的传输通道挑发送节奏；未知通道一率按较慢的 swipe 路径处理。 */
 export function trackpadStepInterval(transport: string | null | undefined): number {
@@ -140,6 +183,8 @@ export function accumulateLiveScroll(
 export function takeScrollStep(
   carry: TrackpadCarry,
   viewport: TrackpadViewport,
+  limit = TRACKPAD_MAX_STEP,
+  minimum = TRACKPAD_MIN_STEP,
 ): { step: TrackpadStep; rest: TrackpadCarry } | null {
   if (!usableViewport(viewport)) return null;
 
@@ -160,12 +205,12 @@ export function takeScrollStep(
     dropX = true;
   }
 
-  if (Math.max(Math.abs(normalizedX), Math.abs(normalizedY)) < TRACKPAD_MIN_STEP) {
+  if (Math.max(Math.abs(normalizedX), Math.abs(normalizedY)) < minimum) {
     return null;
   }
 
-  normalizedX = clamp(normalizedX, TRACKPAD_MAX_STEP);
-  normalizedY = clamp(normalizedY, TRACKPAD_MAX_STEP);
+  normalizedX = clamp(normalizedX, limit);
+  normalizedY = clamp(normalizedY, limit);
 
   return {
     step: { deltaX: round(normalizedX), deltaY: round(normalizedY) },
@@ -182,7 +227,7 @@ export interface TrackpadPumpOptions {
   now(): number;
   viewport(): TrackpadViewport;
   canSend(): boolean;
-  send(step: TrackpadStep): Promise<void>;
+  send(step: TrackpadStep, remainingMs?: number): Promise<void>;
   setTimer(callback: () => void, delayMs: number): number;
   clearTimer(id: number): void;
 }
@@ -190,8 +235,11 @@ export interface TrackpadPumpOptions {
 /** 单飞、可取消的发送器；实时通道优先新输入，不在停手后播放长队列。 */
 export class TrackpadScrollPump {
   private carry: TrackpadCarry = { x: 0, y: 0 };
+  private pendingSince = -Infinity;
   private lastInputAt = -Infinity;
   private lastSentAt = -Infinity;
+  private lastSampleAt = -Infinity;
+  private precise = false;
   private inFlight = false;
   private timer: number | null = null;
   private disposed = false;
@@ -205,12 +253,31 @@ export class TrackpadScrollPump {
     this.interval = trackpadStepInterval(options.transport);
   }
 
-  push(x: number, y: number): void {
+  push(x: number, y: number, timing?: TrackpadTiming): void {
     if (this.disposed || !this.options.canSend()) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || (x === 0 && y === 0)) return;
     const now = this.options.now();
-    if (this.live && now - this.lastInputAt > TRACKPAD_LIVE_MAX_AGE_MS) this.carry = { x: 0, y: 0 };
+    const precise = this.live && timing !== undefined;
+    if (timing !== undefined && (!Number.isFinite(timing.timestampMs) || !Number.isFinite(timing.ageMs)
+      || timing.ageMs < 0 || timing.ageMs >= TRACKPAD_LIVE_MAX_AGE_MS)) return;
+    const age = now - (this.precise ? this.pendingSince : this.lastInputAt);
+    if (precise !== this.precise || (this.live && age >= TRACKPAD_LIVE_MAX_AGE_MS)) {
+      this.carry = { x: 0, y: 0 };
+      if (precise !== this.precise) this.lastSampleAt = -Infinity;
+    }
+    this.precise = precise;
+    const viewport = this.options.viewport();
     this.lastInputAt = now;
-    this.carry = (this.live ? accumulateLiveScroll : accumulateScroll)(this.carry, x, y, this.options.viewport());
+    if (precise && timing) {
+      const gain = preciseScrollSpeedFactor(x, y, timing.timestampMs - this.lastSampleAt);
+      this.lastSampleAt = timing.timestampMs;
+      const carry = { x: this.carry.x * x < 0 ? 0 : this.carry.x, y: this.carry.y * y < 0 ? 0 : this.carry.y };
+      if (carry.x === 0 && carry.y === 0) this.pendingSince = now - timing.ageMs;
+      this.carry = accumulateScroll(carry, x * gain, y * gain, viewport);
+    } else {
+      if (this.carry.x === 0 && this.carry.y === 0) this.pendingSince = now;
+      this.carry = (this.live ? accumulateLiveScroll : accumulateScroll)(this.carry, x, y, viewport);
+    }
     this.schedule();
   }
 
@@ -218,7 +285,9 @@ export class TrackpadScrollPump {
   clear(): boolean {
     const active = this.inFlight || this.options.now() - this.lastInputAt < 100;
     this.carry = { x: 0, y: 0 };
+    this.pendingSince = -Infinity;
     this.lastInputAt = -Infinity;
+    this.lastSampleAt = -Infinity;
     if (this.timer !== null) this.options.clearTimer(this.timer);
     this.timer = null;
     return active;
@@ -228,23 +297,33 @@ export class TrackpadScrollPump {
 
   private schedule(): void {
     if (this.disposed || this.inFlight || this.timer !== null) return;
-    if (!hasScrollCarry(this.carry, this.options.viewport())) return;
+    const viewport = this.options.viewport();
+    if (!hasScrollCarry(this.carry, viewport, this.precise ? .0005 : TRACKPAD_MIN_STEP)) return;
     const delay = Math.max(0, this.interval - (this.options.now() - this.lastSentAt));
     this.timer = this.options.setTimer(() => { this.timer = null; void this.flush(); }, delay);
   }
 
   private async flush(): Promise<void> {
-    if (this.disposed || !this.options.canSend()
-      || (this.live && this.options.now() - this.lastInputAt > TRACKPAD_LIVE_MAX_AGE_MS)) {
+    if (this.disposed || !this.options.canSend()) {
       this.clear();
       return;
     }
-    const next = takeScrollStep(this.carry, this.options.viewport());
+    const now = this.options.now();
+    const remaining = TRACKPAD_LIVE_MAX_AGE_MS - (now - (this.precise ? this.pendingSince : this.lastInputAt));
+    if (this.live && remaining <= 0) {
+      this.carry = { x: 0, y: 0 };
+      return;
+    }
+    const viewport = this.options.viewport();
+    const next = this.precise
+      ? takeScrollStep(softLimitScroll(this.carry, viewport), viewport, TRACKPAD_PRECISE_STEP_MAX / TRACKPAD_SCROLL_RATIO, .0005)
+      : takeScrollStep(this.carry, viewport);
     if (!next) return;
-    this.carry = next.rest;
-    this.lastSentAt = this.options.now();
+    // 精确输入只发当帧映射后的位移；被压缩的距离不是下一帧的欠账。
+    this.carry = this.precise ? { x: 0, y: 0 } : next.rest;
+    this.lastSentAt = now;
     this.inFlight = true;
-    try { await this.options.send(next.step); }
+    try { await this.options.send(next.step, this.precise ? remaining : undefined); }
     catch { this.clear(); }
     finally { this.inFlight = false; this.schedule(); }
   }
@@ -254,10 +333,11 @@ export class TrackpadScrollPump {
 export function hasScrollCarry(
   carry: TrackpadCarry,
   viewport: TrackpadViewport,
+  minimum = TRACKPAD_MIN_STEP,
 ): boolean {
   if (!usableViewport(viewport)) return false;
   return (
-    Math.abs(finite(carry.x)) >= TRACKPAD_SCROLL_RATIO * viewport.width * TRACKPAD_MIN_STEP ||
-    Math.abs(finite(carry.y)) >= TRACKPAD_SCROLL_RATIO * viewport.height * TRACKPAD_MIN_STEP
+    Math.abs(finite(carry.x)) >= TRACKPAD_SCROLL_RATIO * viewport.width * minimum ||
+    Math.abs(finite(carry.y)) >= TRACKPAD_SCROLL_RATIO * viewport.height * minimum
   );
 }

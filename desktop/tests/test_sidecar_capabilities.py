@@ -53,12 +53,13 @@ ApkInstallCancelled = type("ApkInstallCancelled", (RuntimeError,), {})
 
 
 class ContractCapabilityTests(unittest.TestCase):
-    """协议 17 的静态契约：TS 侧与 sidecar 必须使用同一套方法/通道/事件名。"""
+    """协议 20 的静态契约：TS 侧与 sidecar 必须使用同一套方法/通道/事件名。"""
 
-    def test_protocol_bumped_to_17(self) -> None:
+    def test_protocol_bumped_to_20(self) -> None:
         contract = CONTRACT_PATH.read_text(encoding="utf-8")
-        self.assertIn("export const DESKTOP_PROTOCOL_VERSION = 17;", contract)
-        self.assertEqual(sidecar.SIDECAR_PROTOCOL, 17)
+        self.assertIn("export const DESKTOP_PROTOCOL_VERSION = 20;", contract)
+        self.assertEqual(sidecar.SIDECAR_PROTOCOL, 20)
+        self.assertIn("scannedAt: number | null", contract)
 
     def test_contract_exposes_new_ipc_and_bridge(self) -> None:
         contract = CONTRACT_PATH.read_text(encoding="utf-8")
@@ -72,6 +73,12 @@ class ContractCapabilityTests(unittest.TestCase):
             '"pmd:upload-logs"',
             '"pmd:mirror-clipboard"',
             '"pmd:mirror-trackpad"',
+            '"pmd:mirror-trackpad-sample"',
+            '"pmd:mcp-get-state"',
+            '"pmd:mcp-set-enabled"',
+            '"pmd:mcp-copy-config"',
+            '"pmd:mcp-state"',
+            '"pmd:mirror-ios-mcp-policy"',
         ):
             self.assertIn(channel, contract)
         for bridge_method in (
@@ -82,6 +89,8 @@ class ContractCapabilityTests(unittest.TestCase):
             "onApkEvent(",
             "uploadLogs(",
             "mirrorClipboard(",
+            "onMirrorTrackpadSample(",
+            "setMirrorIosMcpPolicy(",
             "getDroppedFilePath(",
         ):
             self.assertIn(bridge_method, contract)
@@ -97,6 +106,7 @@ class ContractCapabilityTests(unittest.TestCase):
             "apk.cancel",
             "mirror.clipboard.get",
             "mirror.clipboard.set",
+            "mcp.ios-policy",
         ):
             self.assertIn(method, methods)
             self.assertIn(method, sidecar.HANDLERS, "契约方法未在 sidecar 注册：" + method)
@@ -463,6 +473,9 @@ class _InProcessCapabilityCase(unittest.TestCase):
         mobile = self._make_apk()
         result = sidecar.handle_apk_install({"deviceKey": self.fake.key, "path": str(mobile)})
         self.assertTrue(result["started"])
+        # 安装在工作线程里执行；先等线程真正进入 install_apk 再断言设备 key，
+        # 否则会因调度先后偶发读到 None（与本用例的其它等待逻辑一致）。
+        self.assertTrue(self.fake.install_started.wait(2.0), "APK 安装线程未在 2 秒内启动")
         self.assertEqual(self.fake.install_device_key, self.fake.key)
         succeeded = self._wait_apk_event("succeeded")
         self.assertIsInstance(self.fake.install_cancel_event, threading.Event)

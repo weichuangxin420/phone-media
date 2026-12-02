@@ -9,12 +9,16 @@ import struct
 import time
 import threading
 from collections import deque
+from pathlib import Path
 
 from mirror import MirrorError, MirrorSession
+from mirror_recorder import Mp4StreamRecorder
 
 CONFIG_FLAG = 1 << 63
 KEY_FLAG = 1 << 62
 PTS_MASK = KEY_FLAG - 1
+STREAM_MAGIC_H264 = 0x68323634
+STREAM_MAGIC_HEVC = 0x68657663
 MAX_PACKET_BYTES = 8 * 1024 * 1024
 MAX_GOP_BYTES = 12 * 1024 * 1024
 MAX_GOP_PACKETS = 120
@@ -111,6 +115,51 @@ def h264_dimensions(config: bytes) -> tuple[int, int] | None:
     return None
 
 
+def hevc_dimensions(config: bytes) -> tuple[int, int] | None:
+    """Read HEVC SPS luma dimensions including conformance window crop (ITU-T H.265 §7.3.2.2.1)."""
+    for nal in annexb_nals(config):
+        if len(nal) < 3 or ((nal[0] >> 1) & 0x3F) != 33:
+            continue
+        try:
+            rbsp = nal[2:].replace(b"\x00\x00\x03", b"\x00\x00")
+            bits = _Bits(rbsp)
+            bits.read(4)  # sps_video_parameter_set_id
+            max_sub = bits.read(3)  # sps_max_sub_layers_minus1
+            bits.read(1)  # sps_temporal_id_nesting_flag
+            # general profile_tier_level (12 bytes = 96 bits)
+            for _ in range(3):
+                bits.read(32)
+            sub_profile = [bits.read(1) for _ in range(max_sub)]
+            sub_level = [bits.read(1) for _ in range(max_sub)]
+            if max_sub > 0:
+                for _ in range(max_sub, 8):
+                    bits.read(2)
+            for index in range(max_sub):
+                if sub_profile[index]:
+                    bits.read(32)
+                    bits.read(32)
+                    bits.read(24)
+                if sub_level[index]:
+                    bits.read(8)
+            bits.ue()  # sps_seq_parameter_set_id
+            chroma = bits.ue()  # chroma_format_idc
+            separate_plane = bits.read(1) if chroma == 3 else 0
+            width = bits.ue()
+            height = bits.ue()
+            if bits.read(1):  # conformance_window_flag
+                left, right, top, bottom = (bits.ue() for _ in range(4))
+                eff_chroma = 0 if separate_plane else chroma
+                sub_w = 2 if eff_chroma in {1, 2} else 1
+                sub_h = 2 if eff_chroma == 1 else 1
+                width -= (left + right) * sub_w
+                height -= (top + bottom) * sub_h
+            if 0 < width <= 16384 and 0 < height <= 16384:
+                return width, height
+        except (ValueError, IndexError):
+            return None
+    return None
+
+
 class _Client:
     def __init__(self) -> None:
         self._packets: deque[bytes] = deque()
@@ -151,6 +200,9 @@ class _Client:
 
 
 class H264StreamSession(MirrorSession):
+    _stream_magic = STREAM_MAGIC_H264
+    _codec_label = "h264"
+
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self._video_clients: set[_Client] = set()
@@ -171,7 +223,13 @@ class H264StreamSession(MirrorSession):
             changed = False
             with self._lock:
                 self._config = data
-                dimensions = h264_dimensions(data)
+                dimensions = (
+                    hevc_dimensions(data)
+                    if self._stream_magic == STREAM_MAGIC_HEVC
+                    else h264_dimensions(data)
+                )
+                if dimensions is None:
+                    dimensions = h264_dimensions(data) or hevc_dimensions(data)
                 if dimensions:
                     changed = dimensions != (self._width, self._height)
                     self._width, self._height = dimensions
@@ -181,9 +239,11 @@ class H264StreamSession(MirrorSession):
                     client.reset()
             if changed:
                 self._geometry_changed()
+            self._notify_recorder_config(data, self._width, self._height)
             return
         key = bool(flags & KEY_FLAG)
         metrics = None
+        now_monotonic = time.monotonic()
         with self._lock:
             if key:
                 data = self._config + data
@@ -200,19 +260,21 @@ class H264StreamSession(MirrorSession):
                 self._gop_bytes = 0
             self._frames += 1
             self._encoded_bytes += len(data)
-            self._frame_times.append(time.monotonic())
-            elapsed = time.monotonic() - self._metrics_at
+            self._frame_times.append(now_monotonic)
+            elapsed = now_monotonic - self._metrics_at
             if elapsed >= 10.0:
-                metrics = "video h264 sourceFps=%.1f mbps=%.2f frames=%d clients=%d" % (
+                metrics = "video %s sourceFps=%.1f mbps=%.2f frames=%d clients=%d" % (
+                    self._codec_label,
                     (self._frames - self._metrics_frames) / elapsed,
                     (self._encoded_bytes - self._metrics_bytes) * 8 / elapsed / 1_000_000,
                     self._frames, len(self._video_clients),
                 )
-                self._metrics_at = time.monotonic()
+                self._metrics_at = now_monotonic
                 self._metrics_frames = self._frames
                 self._metrics_bytes = self._encoded_bytes
             for client in self._video_clients:
                 client.offer(packet, key)
+        self._offer_recorder_packet(flags, data, now_monotonic)
         if key:
             self._first_frame.set()
         if metrics:
@@ -233,15 +295,15 @@ class H264StreamSession(MirrorSession):
             if len(self._video_clients) >= 4 or self._error or self._stop.is_set():
                 reason = "busy" if len(self._video_clients) >= 4 else "unavailable"
                 # 只记原因与数量：客户端地址、设备 ID 都不进日志。
-                self._log("client rejected reason=%s clients=%d transport=h264" % (reason, len(self._video_clients)))
+                self._log("client rejected reason=%s clients=%d transport=%s" % (reason, len(self._video_clients), self._codec_label))
                 handler.send_error(503, "video unavailable")
                 return
             initial = list(self._gop)
             client.waiting_key = not bool(initial)
             self._video_clients.add(client)
             clients = len(self._video_clients)
-            header = struct.pack(">III", 0x68323634, self._width or 0, self._height or 0)
-        self._log("client joined clients=%d transport=h264" % clients)
+            header = struct.pack(">III", self._stream_magic, self._width or 0, self._height or 0)
+        self._log("client joined clients=%d transport=%s" % (clients, self._codec_label))
         started_at = time.perf_counter()
         sent = 0
         try:
@@ -281,8 +343,8 @@ class H264StreamSession(MirrorSession):
                 self._video_clients.discard(client)
                 remaining = len(self._video_clients)
             self._log(
-                "client left clients=%d frames=%d totalMs=%.0f transport=h264"
-                % (remaining, sent, (time.perf_counter() - started_at) * 1000.0)
+                "client left clients=%d frames=%d totalMs=%.0f transport=%s"
+                % (remaining, sent, (time.perf_counter() - started_at) * 1000.0, self._codec_label)
             )
 
     def restart_capture(self) -> bool:
@@ -291,8 +353,49 @@ class H264StreamSession(MirrorSession):
         # would unnecessarily disconnect this stream.
         return self.active
 
-    def stop(self) -> None:
-        super().stop()
+    def start_recording(self, recording_id: str, target_path: Path) -> dict:
+        with self._record_lock:
+            if not self.active:
+                raise MirrorError("投屏尚未启动，无法开始录屏。")
+            if self._recorder is not None and self._recorder.active:
+                raise MirrorError("当前已在录屏中。")
+            self._discard_completed_recording_locked()
+            with self._lock:
+                config = self._config
+                gop = list(self._gop)
+                width = self._width
+                height = self._height
+            codec = "hevc" if self._stream_magic == STREAM_MAGIC_HEVC else "h264"
+            dim_parser = hevc_dimensions if codec == "hevc" else h264_dimensions
+            recorder = Mp4StreamRecorder(
+                recording_id=recording_id,
+                target_path=target_path,
+                codec=codec,
+                config=config,
+                initial_gop=gop,
+                width=width,
+                height=height,
+                dimensions_parser=dim_parser,
+                on_auto_stop=self._handle_recorder_auto_stop,
+            )
+            self._recorder = recorder
+            self._log("record start codec=%s seedPackets=%d size=%sx%s" % (codec, len(gop), width, height))
+            return recorder.status()
+
+    def _notify_recorder_config(self, config: bytes, width: int | None, height: int | None) -> None:
+        with self._record_lock:
+            recorder = self._recorder
+        if isinstance(recorder, Mp4StreamRecorder):
+            recorder.on_config(config, width, height)
+
+    def _offer_recorder_packet(self, flags: int, data: bytes, now_monotonic: float) -> None:
+        with self._record_lock:
+            recorder = self._recorder
+        if isinstance(recorder, Mp4StreamRecorder):
+            recorder.offer(flags, data, now_monotonic)
+
+    def stop(self, reason: str = "") -> None:
+        super().stop(reason)
         with self._lock:
             self._video_clients.clear()
             self._gop.clear()

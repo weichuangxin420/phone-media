@@ -9,6 +9,8 @@ import {
   type DeviceKind,
   type DevicesSnapshot,
   type MirrorQuality,
+  type MirrorRecordingAutoStopReason,
+  type MirrorRecordingSummary,
 } from "../../shared/contract.ts";
 
 /** 画质菜单顺序：默认的原生画质排在最前面。 */
@@ -198,16 +200,63 @@ export interface CaptureShortcutInput {
   capturing: boolean;
 }
 
-/** F3 截屏的判定条件集中在这里，避免散落在事件处理里难以复核。 */
+/** F3 截屏的判定条件集中在这里，避免散落在事件处理里难以复核；Android 与 iPhone 都支持。 */
 export function isCaptureShortcut(input: CaptureShortcutInput): boolean {
   if (input.key !== "F3" || input.repeat) return false;
   if (input.dialogOpen || input.editableTarget) return false;
-  if (input.deviceKind !== "android") return false;
+  if (input.deviceKind !== "android" && input.deviceKind !== "iphone") return false;
   return !input.capturing;
 }
 
+const EXACT_APPLE_UDID_RE = /^(?:iphone:)?([0-9a-f]{8}-?[0-9a-f]{16}|[0-9a-f]{40})$/i;
+const WPD_APPLE_SERIAL_RE =
+  /(?:^|[\\#:])VID_05AC&PID_12A8(?:&MI_[0-9A-F]{2})?[\\#]([0-9A-F]{24}|[0-9A-F]{40})(?=[\\#]|$)/i;
+
 /**
- * 投屏会话对应的设备是否已经不在了：当前选中设备换了，或它从设备列表里消失。
+ * 从 iPhone 设备 key 或标识中提取真实的 24/40 位 Apple USB 序列号（规则对齐 ios_quicktime_runtime.py）。
+ * 容器 GUID、6&... 实例号或非 Apple 设备返回 null，绝不按名称猜测。
+ */
+export function extractAppleUsbSerial(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 4096) return null;
+  const udid = EXACT_APPLE_UDID_RE.exec(trimmed);
+  if (udid !== null) return udid[1]!.replace(/-/g, "").toLowerCase();
+  const wpd = WPD_APPLE_SERIAL_RE.exec(trimmed);
+  if (wpd !== null) return wpd[1]!.toLowerCase();
+  return null;
+}
+
+/**
+ * 判断设备快照中的候选条目是否与当前投屏会话指向同一台物理手机。
+ * Windows 下同一台 iPhone 在 WPD 与 AFC 间切换（或 QuickTime 配置改变 MI_xx 接口号）时，
+ * key 前缀变化但物理 USB 序列号不变，不应被误判为「切到了别的手机」。
+ */
+export function sameMirrorPhysicalDevice(
+  sessionDeviceKey: string,
+  candidateKey: string | null | undefined,
+  candidateIdentifier?: string | null,
+): boolean {
+  if (!candidateKey) return false;
+  if (sessionDeviceKey === candidateKey) return true;
+  const sessionSerial = extractAppleUsbSerial(sessionDeviceKey);
+  if (sessionSerial === null) return false;
+  const candidateSerial =
+    extractAppleUsbSerial(candidateKey) ?? extractAppleUsbSerial(candidateIdentifier);
+  return candidateSerial === sessionSerial;
+}
+
+export interface DeviceSessionLossOptions {
+  /**
+   * Windows iPhone QuickTime USB 采集会话是否仍处于连接/活动状态。
+   * 激活 QuickTime 配置会触发 USB 重枚举，期间 WPD 可能短暂消失或退回空列表；
+   * 只要底层 USB 采集流本身仍存活，就不因枚举抖动强关窗口（真拔线会让采集流立即结束）。
+   */
+  windowsIosSessionActive?: boolean;
+}
+
+/**
+ * 投屏会话对应的设备是否已经不在了：当前选中设备换成了另一台物理设备，或它从设备列表里消失。
  *
  * 设备断开或被切换后会话不可能恢复，投屏窗口据此直接关闭，不再停在
  * 「请重新连接」的错误页。探测失败（快照为 null）不算断连，避免一次轮询
@@ -216,10 +265,20 @@ export function isCaptureShortcut(input: CaptureShortcutInput): boolean {
 export function deviceSessionLost(
   snapshot: DevicesSnapshot | null,
   deviceKey: string,
+  options?: DeviceSessionLossOptions,
 ): boolean {
   if (snapshot === null) return false;
-  if (snapshot.activeKey !== deviceKey) return true;
-  return !snapshot.devices.some((device) => device.key === deviceKey);
+  if (snapshot.activeKey !== null) {
+    const activeDevice = snapshot.devices.find((device) => device.key === snapshot.activeKey);
+    if (
+      activeDevice !== undefined &&
+      sameMirrorPhysicalDevice(deviceKey, activeDevice.key, activeDevice.identifier)
+    ) {
+      return false;
+    }
+  }
+  if (options?.windowsIosSessionActive === true) return false;
+  return true;
 }
 
 /** 设备轮询要连续确认几轮断连才关窗，避免 adb/usbmux 抖动把会话关掉。 */
@@ -233,6 +292,186 @@ export function nextDeviceLossRounds(
   previous: number,
   snapshot: DevicesSnapshot | null,
   deviceKey: string,
+  options?: DeviceSessionLossOptions,
 ): number {
-  return deviceSessionLost(snapshot, deviceKey) ? Math.max(0, previous) + 1 : 0;
+  return deviceSessionLost(snapshot, deviceKey, options) ? Math.max(0, previous) + 1 : 0;
+}
+
+/**
+ * 投屏中断后怎么处置：已经出过画面的会话直接退出投屏（关掉投屏窗口），
+ * 启动阶段就失败则保留错误页与「重新连接」，否则用户看不到失败原因。
+ */
+export function mirrorLossAction(phase: MirrorPhase): "exit" | "retry" {
+  return phase === "streaming" ? "exit" : "retry";
+}
+
+/** 会话结束要连续确认几轮才关窗，避免一次状态抖动把投屏窗口关掉。 */
+export const SESSION_LOSS_CLOSE_ROUNDS = 2;
+
+/** 累计连续「会话已结束」的轮数；状态恢复 active 就清零。 */
+export function nextSessionLossRounds(previous: number, active: boolean): number {
+  return active ? 0 : Math.max(0, previous) + 1;
+}
+
+/**
+ * iPhone 投屏是否接受输入：设置页开关打开且控制通道就绪。
+ *
+ * USB 控制通道本身在投屏时自动连接，与这个开关无关；开关关掉时通道
+ * 仍可以连着，只是画面上的鼠标、键盘与剪贴板操作都不再生效。
+ */
+export function iosControlInputEnabled(
+  enabled: boolean,
+  controlReady: boolean | null | undefined,
+): boolean {
+  return enabled === true && controlReady === true;
+}
+
+export interface IosAutoControlInput {
+  deviceKind: DeviceKind | null;
+  phase: MirrorPhase;
+  /** 当前控制通道状态（sidecar 的 control.phase），未连接时为 "idle"。 */
+  controlPhase: string | null | undefined;
+  /**
+   * 设备是否支持 USB 控制：只有 sidecar 明确说支持（true）才自动连接；
+   * 状态还没读到（undefined）先等下一次状态轮询，避免 Windows 等不支持
+   * 的场景误弹连接失败提示。
+   */
+  controlSupported: boolean | null | undefined;
+  /** 本会话是否已经自动尝试过；失败后不无限重试，交给用户手动重连。 */
+  attempted: boolean;
+}
+
+/**
+ * iPhone 投屏是否要自动连接 USB 控制通道。
+ *
+ * 只在画面已经出来（streaming）、设备支持、控制通道尚未建立或刚停止、
+ * 且本会话还没自动试过时触发一次。蓝牙后备与开发者镜像准备都需要用户
+ * 显式操作，自动流程不碰。
+ */
+export function shouldAutoConnectIosControl(input: IosAutoControlInput): boolean {
+  if (input.deviceKind !== "iphone" || input.phase !== "streaming") return false;
+  if (input.controlSupported !== true) return false;
+  if (input.attempted) return false;
+  const controlPhase = input.controlPhase ?? "idle";
+  return controlPhase === "idle" || controlPhase === "stopped";
+}
+
+export interface MirrorControlsHintInput {
+  hasSession: boolean;
+  deviceKind: DeviceKind | null;
+  platform?: string | null;
+  iphoneControlEnabled: boolean;
+  controlSupported?: boolean | null;
+  controlPhase?: string | null;
+  controlMessage?: string | null;
+}
+
+/**
+ * 右侧 Dock 控制按钮禁用时的原因提示。
+ * Windows 与 macOS 均支持 CoreDevice USB 控制；当回退到不支持控制的通道
+ * （如 Windows QuickTime 原型）或其它宿主平台时，明确提示当前不支持控制。
+ */
+export function mirrorControlsHint(input: MirrorControlsHintInput): string {
+  if (!input.hasSession) return "投屏尚未连接。";
+  if (input.deviceKind === "iphone") {
+    const unsupportedPlatform =
+      Boolean(input.platform) &&
+      input.platform !== "darwin" &&
+      input.platform !== "win32";
+    if (
+      unsupportedPlatform ||
+      input.controlSupported === false ||
+      input.controlPhase === "unsupported"
+    ) {
+      return input.controlMessage?.trim() || "当前平台不支持 iPhone 控制。";
+    }
+    if (!input.iphoneControlEnabled) {
+      return "iPhone 投屏控制已在设置中关闭，当前只能查看画面。";
+    }
+    return input.controlMessage?.trim() || "正在连接 iPhone USB 控制…";
+  }
+  if (input.deviceKind === "android") return "画面连接后才能操作手机。";
+  return "当前设备暂不支持投屏控制。";
+}
+
+/** 当前连接失败是否因为非原生画质被拒绝（如 Windows iPhone 仅支持原生画质）。 */
+export function canRetryWithNativeQuality(
+  error: string | null,
+  quality: MirrorQuality,
+): boolean {
+  return quality !== "native" && typeof error === "string" && error.includes("原生画质");
+}
+
+/**
+ * Windows / macOS 连接 iPhone 投屏在启动阶段缺少开发者镜像服务时，
+ * 是否在错误卡片上直接展示「准备 USB 投屏与控制」恢复入口。
+ */
+export function canPrepareIosMirrorOnError(
+  error: string | null,
+  platform: string | null | undefined,
+): boolean {
+  if (platform !== "win32" && platform !== "darwin") return false;
+  if (typeof error !== "string" || error.trim().length === 0) return false;
+  return (
+    error.includes("未发现 iPhone 开发") ||
+    error.includes("准备 USB") ||
+    error.includes("下载 Apple 开发者镜像")
+  );
+}
+
+/** 将录屏毫秒数格式化为 MM:SS（满 1 小时显示 H:MM:SS）。 */
+export function formatMirrorRecordingDuration(durationMs: number): string {
+  const totalSeconds =
+    typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+      ? Math.floor(durationMs / 1000)
+      : 0;
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const mm = String(minutes).padStart(2, "0");
+  const ss = String(seconds).padStart(2, "0");
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/** 将录屏文件字节数格式化为可读体积文案（如 "4.2 MB"）。 */
+export function formatMirrorRecordingSize(bytes: number): string {
+  let value = typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  for (const unit of ["B", "KB", "MB", "GB"] as const) {
+    if (value < 1024 || unit === "GB") {
+      return unit === "B" ? `${Math.trunc(value)} B` : `${value.toFixed(1)} ${unit}`;
+    }
+    value /= 1024;
+  }
+  return `${value.toFixed(1)} GB`;
+}
+
+/** 拼装「录屏已完成」浮层的摘要行：时长 · 大小 · 分辨率。 */
+export function mirrorRecordingSummaryMeta(
+  summary: Pick<MirrorRecordingSummary, "durationMs" | "size" | "width" | "height">,
+): string {
+  const duration = formatMirrorRecordingDuration(Math.max(1000, summary.durationMs));
+  const size = formatMirrorRecordingSize(summary.size);
+  const width = positiveInt(summary.width);
+  const height = positiveInt(summary.height);
+  const parts = [duration, size];
+  if (width !== null && height !== null) {
+    parts.push(`${width}×${height}`);
+  }
+  return parts.join(" · ");
+}
+
+/** 自动停止原因对应的中文说明；用户手动点击停止时返回 null。 */
+export function mirrorRecordingAutoStopMessage(
+  reason: MirrorRecordingAutoStopReason | null | undefined,
+): string | null {
+  if (reason === "rotation") {
+    return "屏幕方向已变化，已自动完成当前录屏。";
+  }
+  if (reason === "size_limit") {
+    return "已达单次录屏 500 MB 上限，已自动完成。";
+  }
+  if (reason === "duration_limit") {
+    return "已达单次录屏 30 分钟上限，已自动完成。";
+  }
+  return null;
 }

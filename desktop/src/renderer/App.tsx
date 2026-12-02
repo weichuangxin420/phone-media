@@ -8,6 +8,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
+  MutableRefObject,
   PointerEvent as ReactPointerEvent,
 } from "react";
 import type {
@@ -30,18 +31,27 @@ import { ApkDropLayer } from "./apk/ApkDropLayer";
 import { useApkDelivery } from "./apk/useApkDelivery";
 import { SettingsPage } from "./settings/SettingsPage";
 import { resolveMediaPollInterval } from "./mediaPolling";
+import { formatMediaRefresh } from "../shared/media-refresh";
 import { shouldApplyDeviceSnapshot, shouldApplyMediaSnapshot } from "./snapshotGuards";
+import { isOfflineDevice, visibleDevices } from "./deviceVisibility";
 import { thumbnailCacheKey } from "./thumbnails";
 import { DEVICE_PENDING_TIMEOUT_MS, shouldShowDevicePending } from "./devicePending";
 import {
   DEFAULT_PREFERENCES,
   loadPreferences,
+  preferencesStorageKey,
   savePreferences,
   type AppPreferences,
 } from "./settings/preferences";
 import { TextTransferPanel } from "./text/TextTransferPanel";
 import { useDeviceText } from "./text/useDeviceText";
 import brandIcon from "./assets/brand-icon.png";
+import {
+  DEFAULT_ANNOTATION_COLOR,
+  type AnnotationShape,
+  type AnnotationTool,
+} from "./preview/annotate";
+import { AnnotationCanvas, AnnotationToolbar, composeAnnotatedPng } from "./preview/PreviewAnnotation";
 
 function MirrorGlyph() {
   return (
@@ -374,24 +384,6 @@ function formatResolution(width: number | null, height: number | null): string |
   return width + " × " + height;
 }
 
-function formatRefresh(updatedAt: number | null, now: number): string {
-  if (!updatedAt) {
-    return "等待首次刷新";
-  }
-  const seconds = Math.max(0, Math.round((now - updatedAt) / 1000));
-  if (seconds < 3) {
-    return "刚刚更新";
-  }
-  if (seconds < 60) {
-    return seconds + " 秒前更新";
-  }
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) {
-    return minutes + " 分钟前更新";
-  }
-  return Math.floor(minutes / 60) + " 小时前更新";
-}
-
 function kindLabel(kind: DeviceKind): string {
   switch (kind) {
     case "iphone":
@@ -496,6 +488,15 @@ function CopyGlyph() {
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <rect x="5.4" y="5.4" width="7.6" height="7.6" rx="1.6" stroke="currentColor" strokeWidth="1.3" />
       <path d="M10.6 5.4V4.2c0-.9-.7-1.6-1.6-1.6H4.2c-.9 0-1.6.7-1.6 1.6v4.8c0 .9.7 1.6 1.6 1.6h1.2" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function AnnotateGlyph() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M11.3 2.4l2.3 2.3-8.2 8.2-3.1.9.9-3.1 8.1-8.3z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+      <path d="M9.6 4.1l2.3 2.3" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
     </svg>
   );
 }
@@ -676,6 +677,16 @@ function MediaCard({ item, index, selected, epoch, onSelect, onOpen, onThumbResu
 
 /* ---------- 预览层 ---------- */
 
+/** 预览层对外暴露的操作句柄（主应用全局快捷键使用，避免把标注状态提升到 App）。 */
+interface PreviewActions {
+  /** 标注编辑态下退出编辑并返回 true；返回 false 时由主应用关闭预览。 */
+  escape(): boolean;
+  /** 复制当前视图：有标注时导出合成图，否则复制原图。 */
+  copy(): void;
+  /** 标注编辑态下暂停左右切换。 */
+  annotationActive(): boolean;
+}
+
 interface PreviewOverlayProps {
   preview: PreviewPayload;
   item: MediaItemInfo;
@@ -686,6 +697,10 @@ interface PreviewOverlayProps {
   onClose: () => void;
   onNavigate: (delta: number) => void;
   onCopy: () => void;
+  /** 复制带标注的合成图（PNG data URL）。 */
+  onCopyAnnotated: (dataUrl: string) => void;
+  /** 主应用全局快捷键通过它询问/调用标注层。 */
+  actionsRef?: MutableRefObject<PreviewActions | null>;
 }
 
 function PreviewOverlay({
@@ -697,6 +712,8 @@ function PreviewOverlay({
   onClose,
   onNavigate,
   onCopy,
+  onCopyAnnotated,
+  actionsRef,
 }: PreviewOverlayProps) {
   const [zoom, setZoom] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
@@ -723,6 +740,12 @@ function PreviewOverlay({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const isImage = preview.kind === "image";
+  /* 标注编辑状态：形状用归一化坐标保存，随图片缩放/平移一起显示。 */
+  const imageRef = useRef<HTMLImageElement | null>(null);
+  const [annotating, setAnnotating] = useState(false);
+  const [shapes, setShapes] = useState<AnnotationShape[]>([]);
+  const [annotationTool, setAnnotationTool] = useState<AnnotationTool>("arrow");
+  const [annotationColor, setAnnotationColor] = useState(DEFAULT_ANNOTATION_COLOR);
 
   /* 对话框焦点管理：打开时把焦点移进预览层，关闭时还给触发它的卡片。 */
   useEffect(() => {
@@ -752,6 +775,9 @@ function PreviewOverlay({
     dragRef.current = null;
     dragMovedRef.current = false;
     setSwitchingItem(true);
+    /* 形状属于当前这张图，换图时清空并退出编辑态。 */
+    setShapes([]);
+    setAnnotating(false);
   }, [preview.token]);
 
   /* switchingItem 只用于抑制一帧 transform 过渡，下一帧即恢复常规过渡。 */
@@ -801,7 +827,8 @@ function PreviewOverlay({
   }, []);
 
   useEffect(() => {
-    if (!isImage) {
+    /* 标注时滚轮不再缩放：落点要稳定，画布与图片保持同一比例。 */
+    if (!isImage || annotating) {
       return;
     }
     const stage = stageRef.current;
@@ -821,7 +848,7 @@ function PreviewOverlay({
     };
     stage.addEventListener("wheel", handleWheel, { passive: false });
     return () => stage.removeEventListener("wheel", handleWheel);
-  }, [isImage]);
+  }, [annotating, isImage]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -837,7 +864,7 @@ function PreviewOverlay({
    * 真正移动超过阈值才捕获，按钮、图片的点击语义保持原样。
    */
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (zoom <= 1 || event.button !== 0) {
+    if (annotating || zoom <= 1 || event.button !== 0) {
       return;
     }
     const target = event.target;
@@ -929,7 +956,7 @@ function PreviewOverlay({
    * 避免“拖完松手误触双击”把视图跳回 100%。
    */
   const handleStageDoubleClick = (event: ReactMouseEvent<HTMLDivElement>) => {
-    if (zoom <= 1) return;
+    if (annotating || zoom <= 1) return;
     const target = event.target;
     if (
       typeof target === "object" &&
@@ -946,6 +973,47 @@ function PreviewOverlay({
     }
     resetZoom();
   };
+
+  /**
+   * 复制当前视图：有标注时把标注烧进原图再复制，否则复制原图。
+   * 合成失败（例如画布被污染）时回退到原图，避免点了复制没有任何反应。
+   */
+  const copyCurrent = useCallback(() => {
+    const image = imageRef.current;
+    if (shapes.length === 0 || image === null) {
+      onCopy();
+      return;
+    }
+    const dataUrl = composeAnnotatedPng(image, shapes);
+    if (dataUrl === null) {
+      onCopy();
+      return;
+    }
+    onCopyAnnotated(dataUrl);
+  }, [onCopy, onCopyAnnotated, shapes]);
+
+  /**
+   * 「完成」= 退出编辑并自动复制当前结果：有标注时导出标注图，没有标注时
+   * 复制的就是原图；用户不需要再点一次「复制」。Esc 只退出编辑、不碰剪贴板，
+   * 输入框里的中间态因此可以随时放弃。
+   */
+  const finishAnnotating = useCallback(() => {
+    setAnnotating(false);
+    copyCurrent();
+  }, [copyCurrent]);
+
+  /* 每次渲染刷新操作句柄：全局快捷键总是拿到最新的标注状态。 */
+  if (actionsRef !== undefined) {
+    actionsRef.current = {
+      escape: () => {
+        if (!annotating) return false;
+        setAnnotating(false);
+        return true;
+      },
+      copy: copyCurrent,
+      annotationActive: () => annotating,
+    };
+  }
 
   const resolution = formatResolution(item.width, item.height);
 
@@ -982,15 +1050,32 @@ function PreviewOverlay({
           </span>
         </div>
         <div className="preview-actions">
-          <button
-            type="button"
-            className="button"
-            onClick={onCopy}
-            title={"复制到剪贴板（" + COPY_SHORTCUT_LABEL + "）"}
-          >
-            <CopyGlyph />
-            复制
-          </button>
+          {isImage && !annotating ? (
+            <button
+              type="button"
+              className="button"
+              onClick={() => setAnnotating(true)}
+              title="在图片上添加箭头或画框"
+            >
+              <AnnotateGlyph />
+              标注
+            </button>
+          ) : null}
+          {annotating ? null : (
+            <button
+              type="button"
+              className="button"
+              onClick={copyCurrent}
+              title={
+                shapes.length > 0
+                  ? "复制带标注的图片（" + COPY_SHORTCUT_LABEL + "）"
+                  : "复制到剪贴板（" + COPY_SHORTCUT_LABEL + "）"
+              }
+            >
+              <CopyGlyph />
+              复制
+            </button>
+          )}
           <button type="button" className="icon-button" onClick={onClose} aria-label="关闭预览（Esc）">
             <CloseGlyph />
           </button>
@@ -1015,23 +1100,37 @@ function PreviewOverlay({
           type="button"
           className="preview-nav is-prev"
           onClick={() => onNavigate(-1)}
-          disabled={index <= 0}
+          disabled={annotating || index <= 0}
           aria-label="上一项"
         >
           <ChevronLeftGlyph />
         </button>
 
         {isImage ? (
-          <img
-            className="preview-image"
-            src={preview.url}
-            alt={preview.filename}
-            width={preview.width ?? undefined}
-            height={preview.height ?? undefined}
-            draggable={false}
+          <div
+            className="preview-image-frame"
             style={{ transform: "translate(" + offset.x + "px, " + offset.y + "px) scale(" + zoom + ")" }}
-            onDoubleClick={() => (zoom > 1 ? resetZoom() : applyZoom(2))}
-          />
+          >
+            <img
+              ref={imageRef}
+              className="preview-image"
+              src={preview.url}
+              alt={preview.filename}
+              width={preview.width ?? undefined}
+              height={preview.height ?? undefined}
+              draggable={false}
+              /* 预览协议带 ACAO，标注导出才能把这张图画进 canvas 而不被污染。 */
+              crossOrigin="anonymous"
+              onDoubleClick={() => (zoom > 1 ? resetZoom() : applyZoom(2))}
+            />
+            <AnnotationCanvas
+              shapes={shapes}
+              tool={annotationTool}
+              color={annotationColor}
+              editing={annotating}
+              onCommit={(shape) => setShapes((current) => [...current, shape])}
+            />
+          </div>
         ) : (
           <video
             key={preview.token}
@@ -1051,7 +1150,7 @@ function PreviewOverlay({
           type="button"
           className="preview-nav is-next"
           onClick={() => onNavigate(1)}
-          disabled={index >= total - 1}
+          disabled={annotating || index >= total - 1}
           aria-label="下一项"
         >
           <ChevronRightGlyph />
@@ -1063,11 +1162,26 @@ function PreviewOverlay({
           {String(index + 1).padStart(2, "0")} / {String(total).padStart(2, "0")}
         </span>
         <span className="preview-hint">
-          {isImage
-            ? "滚轮缩放 · 双击复位 · ← → 切换 · Esc 关闭"
-            : "← → 切换 · Esc 关闭 · " + COPY_SHORTCUT_LABEL + " 复制"}
+          {annotating
+            ? "拖动绘制 · 完成自动复制 · Esc 退出"
+            : isImage
+              ? shapes.length > 0
+                ? "已有标注 · 复制会导出标注图 · 滚轮缩放 · ← → 切换"
+                : "滚轮缩放 · 双击复位 · ← → 切换 · Esc 关闭"
+              : "← → 切换 · Esc 关闭 · " + COPY_SHORTCUT_LABEL + " 复制"}
         </span>
-        {isImage ? (
+        {annotating ? (
+          <AnnotationToolbar
+            tool={annotationTool}
+            color={annotationColor}
+            shapeCount={shapes.length}
+            onToolChange={setAnnotationTool}
+            onColorChange={setAnnotationColor}
+            onUndo={() => setShapes((current) => current.slice(0, -1))}
+            onClear={() => setShapes([])}
+            onDone={finishAnnotating}
+          />
+        ) : isImage ? (
           <div className="zoom-bar">
             <button type="button" className="rate-option" onClick={() => applyZoom(zoom - 0.5)} aria-label="缩小">
               −
@@ -1102,13 +1216,16 @@ function PreviewOverlay({
 export function App() {
   const [environment, setEnvironment] = useState<EnvironmentInfo | null>(null);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  /* 侧栏与空态只展示可读取设备；离线设备仍留在 devices 里，由 Provider 决定是否自动切回。 */
+  const onlineDevices = visibleDevices(devices);
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [devicesLoading, setDevicesLoading] = useState(true);
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [media, setMedia] = useState<MediaSnapshot | null>(null);
   const [mediaLoading, setMediaLoading] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
-  const [lastRefreshed, setLastRefreshed] = useState<number | null>(null);
+  const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
+  const [lastScannedAt, setLastScannedAt] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [preview, setPreview] = useState<OpenPreviewState | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -1136,6 +1253,8 @@ export function App() {
   const mediaChangedAtRef = useRef(Date.now());
   const selectedIdRef = useRef<string | null>(null);
   const previewRef = useRef<OpenPreviewState | null>(null);
+  /* 预览层暴露的标注操作句柄；只在预览打开期间有值。 */
+  const previewActionsRef = useRef<PreviewActions | null>(null);
   const previewOpenSeqRef = useRef(0);
   const toastTimerRef = useRef<number | undefined>(undefined);
   const readyReportedRef = useRef(false);
@@ -1224,15 +1343,38 @@ export function App() {
     setPreview(null);
   }, [releaseToken]);
 
-  /* 设置页只改渲染层偏好：关闭窗口时保存到 localStorage。 */
+  /* 挂载时落盘一次归一化后的偏好（含历史字段迁移）；跨窗口同步走 storage/可见性监听，
+     避免隐藏态主窗口用旧内存覆盖投屏窗口刚写入的设置。 */
   useEffect(() => {
-    savePreferences(preferences);
-  }, [preferences]);
+    savePreferences(loadPreferences());
+    const syncFromStorage = () => {
+      const next = loadPreferences();
+      setPreferences((current) =>
+        JSON.stringify(current) === JSON.stringify(next) ? current : next,
+      );
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === preferencesStorageKey()) {
+        syncFromStorage();
+      }
+    };
+    const onVisibility = () => {
+      if (!document.hidden) syncFromStorage();
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", syncFromStorage);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", syncFromStorage);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
 
   /* Windows：把设置页选择的 iPhone 连接通道同步给 sidecar。
-     macOS/Linux 只有 AFC 一条通道，设置页也不显示这一行。 */
+     隐藏态由投屏窗口自己同步，避免两个窗口并发重复触发通道重置。 */
   useEffect(() => {
-    if (environment?.platform !== "win32") {
+    if (environment?.platform !== "win32" || document.hidden) {
       return;
     }
     void window.desktop.setIphoneChannel(preferences.iphoneChannel).catch((error: unknown) => {
@@ -1243,11 +1385,17 @@ export function App() {
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
 
   const updatePreferences = useCallback((patch: Partial<AppPreferences>) => {
-    setPreferences((current) => ({ ...current, ...patch }));
+    setPreferences((current) => {
+      const next = { ...current, ...patch };
+      savePreferences(next);
+      return next;
+    });
   }, []);
 
   const resetPreferences = useCallback(() => {
-    setPreferences({ ...DEFAULT_PREFERENCES });
+    const next = { ...DEFAULT_PREFERENCES };
+    savePreferences(next);
+    setPreferences(next);
   }, []);
 
   const openSettings = useCallback(() => {
@@ -1255,6 +1403,7 @@ export function App() {
     if (previewRef.current !== null) {
       closePreview();
     }
+    setPreferences(loadPreferences());
     setSettingsOpen(true);
   }, [closePreview]);
 
@@ -1289,7 +1438,8 @@ export function App() {
           return list.length > 0 ? list[0].id : null;
         });
       }
-      setLastRefreshed(snapshot.refreshedAt);
+      setLastCheckedAt(snapshot.refreshedAt);
+      setLastScannedAt(snapshot.scannedAt);
       setMediaError(null);
       setMediaLoading(false);
     },
@@ -1327,7 +1477,8 @@ export function App() {
         setSelectedId(null);
         closePreview();
         setMedia(null);
-        setLastRefreshed(null);
+        setLastCheckedAt(null);
+        setLastScannedAt(null);
         setMediaError(null);
       }
       setDevices(snapshot.devices);
@@ -1420,7 +1571,8 @@ export function App() {
   }, [retryDevices]);
 
   useEffect(() => {
-    const waiting = devices.length > 0 && activeKey === null && !devicesLoading && devicesError === null;
+    const waiting =
+      onlineDevices.length > 0 && activeKey === null && !devicesLoading && devicesError === null;
     if (!waiting) {
       setDevicePendingTimedOut(false);
       return;
@@ -1429,7 +1581,7 @@ export function App() {
       setDevicePendingTimedOut(true);
     }, DEVICE_PENDING_TIMEOUT_MS);
     return () => window.clearTimeout(timer);
-  }, [devices.length, activeKey, devicesLoading, devicesError]);
+  }, [onlineDevices.length, activeKey, devicesLoading, devicesError]);
 
   const registerThumbResult = useCallback((id: string, ok: boolean) => {
     setThumbStats((current) => {
@@ -1605,6 +1757,21 @@ export function App() {
     })();
   }, [pushToast]);
 
+  /** 复制预览里合成好的标注图（PNG data URL）：主进程只负责校验与写剪贴板。 */
+  const copyPreviewAnnotated = useCallback(
+    (dataUrl: string) => {
+      void (async () => {
+        try {
+          const result = await window.desktop.copyAnnotatedImage({ dataUrl });
+          pushToast(result.ok ? "复制成功" : "复制标注图片失败。", result.ok ? "success" : "error");
+        } catch (error) {
+          pushToast(sanitizeError(error), "error");
+        }
+      })();
+    },
+    [pushToast],
+  );
+
   const moveSelection = useCallback((delta: number) => {
     const list = itemsRef.current;
     if (list.length === 0) {
@@ -1717,7 +1884,7 @@ export function App() {
   }, [applyDevicesSnapshot]);
 
   /* 当前设备的媒体轮询：自动档按空闲时长在 3/5/10 秒间调整，固定档使用用户
-     选择的间隔；预览打开时不低于 7 秒；窗口隐藏时完全停止。失败按
+     选择的间隔；预览打开不改变刷新节奏；窗口隐藏时完全停止。失败按
      3/6/12/24/30 秒退避，成功一次即恢复对应节奏。 */
   useEffect(() => {
     if (!activeKey) {
@@ -1749,11 +1916,10 @@ export function App() {
           return false;
         }
       },
-      /* 自动档看距上次内容变化的时长；预览打开时策略函数会保证不低于 7 秒。 */
+      /* 自动档看距上次内容变化的时长；预览打开不改变刷新节奏。 */
       interval: () =>
         resolveMediaPollInterval(preferences, {
           idleMs: Date.now() - mediaChangedAtRef.current,
-          previewOpen: previewRef.current !== null,
         }),
       backoff: MEDIA_POLL_BACKOFF_MS,
     });
@@ -1822,18 +1988,26 @@ export function App() {
       /* 预览是模态层：Esc/方向键/复制必须先于可编辑元素判断，
          否则焦点意外留在输入框时 Esc 无法关闭预览。 */
       if (previewRef.current) {
+        const actions = previewActionsRef.current;
         if (copyShortcut) {
           event.preventDefault();
-          copyPreview();
+          if (actions !== null) {
+            actions.copy();
+          } else {
+            copyPreview();
+          }
         } else if (event.key === "Escape") {
           event.preventDefault();
-          closePreview();
-        } else if (event.key === "ArrowLeft") {
+          /* 标注编辑态下 Esc 只退出编辑，不关闭预览。 */
+          if (!(actions?.escape() ?? false)) {
+            closePreview();
+          }
+        } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
           event.preventDefault();
-          navigatePreview(-1);
-        } else if (event.key === "ArrowRight") {
-          event.preventDefault();
-          navigatePreview(1);
+          if (actions?.annotationActive() ?? false) {
+            return;
+          }
+          navigatePreview(event.key === "ArrowLeft" ? -1 : 1);
         }
         return;
       }
@@ -1941,32 +2115,41 @@ export function App() {
   const previewItem = previewIndex >= 0 ? items[previewIndex] : null;
   const photoCount = items.filter((item) => item.kind === "image").length;
   const videoCount = items.filter((item) => item.kind === "video").length;
+  const activeDeviceOffline = activeDevice !== null && isOfflineDevice(activeDevice);
   const statusTone = devicesError
     ? "error"
-    : activeDevice === null && devices.length === 0
-      ? devicesLoading
+    : activeDevice !== null && !activeDeviceOffline
+      ? activeDevice.kind === "unsupported"
         ? "busy"
-        : "idle"
+        : "ok"
       : activeDevice !== null
-        ? activeDevice.kind === "unsupported"
+        ? onlineDevices.length > 0
           ? "busy"
-          : "ok"
-        : "idle";
+          : "idle"
+        : devicesLoading
+          ? "busy"
+          : "idle";
   const statusText = devicesError
     ? "设备读取失败"
-    : activeDevice !== null
+    : activeDevice !== null && !activeDeviceOffline
       ? `${activeDevice.name} · ${kindLabel(activeDevice.kind)}`
-      : devicesLoading
-        ? "正在查找设备…"
-        : "等待连接手机";
+      : activeDevice !== null
+        ? onlineDevices.length > 0
+          ? "正在切换设备…"
+          : "设备离线，等待重新连接"
+        : devicesLoading
+          ? "正在查找设备…"
+          : "等待连接手机";
   const showSkeleton = media === null || (mediaLoading && items.length === 0);
   const showReadError = mediaError !== null && items.length === 0;
   const showEmpty =
     media !== null && items.length === 0 && !mediaLoading && mediaError === null;
-  const showNoDevice = devices.length === 0 && !devicesLoading;
+  const showNoDevice = onlineDevices.length === 0 && !devicesLoading;
+  /* 全部设备都离线时不要伪装成「还没有连接手机」。 */
+  const showOfflineOnly = showNoDevice && devices.length > 0 && devicesError === null;
   /* 设备已连接但 9 秒内仍未选中：给可重试提示，避免一直停在骨架屏。 */
   const showDevicePending = shouldShowDevicePending({
-    deviceCount: devices.length,
+    deviceCount: onlineDevices.length,
     activeKey,
     devicesError,
     timedOut: devicePendingTimedOut,
@@ -1983,7 +2166,7 @@ export function App() {
           <span className="brand-badge">TS 桌面端</span>
         </div>
         <div className="topbar-spacer" />
-        {mirrorEntryVisible && preferences.experimentalFeatures ? (
+        {mirrorEntryVisible ? (
           <button
             type="button"
             className="topbar-action topbar-switch"
@@ -2020,15 +2203,15 @@ export function App() {
           <span className="status-dot" data-tone={statusTone} />
           <span>{statusText}</span>
         </div>
-        <span className="status-meta">{formatRefresh(lastRefreshed, clock)}</span>
+        <span className="status-meta">{formatMediaRefresh(lastCheckedAt, lastScannedAt, clock)}</span>
       </header>
 
       <div className="workspace">
         <aside className="sidebar">
           <div className="eyebrow">Devices / 设备</div>
-          {devices.length > 0 ? (
+          {onlineDevices.length > 0 ? (
             <div className="device-list">
-              {devices.map((device) => {
+              {onlineDevices.map((device) => {
                 const active = device.key === activeKey;
                 const unauthorized = device.detail.includes("未授权");
                 return (
@@ -2074,7 +2257,9 @@ export function App() {
             </div>
           ) : (
             <div className="sidebar-empty">
-              还没有连接手机。请在手机开发者选项中打开 USB 调试并重新插线。
+              {devices.length > 0
+                ? "已连接的设备当前离线，等待手机重新上线。"
+                : "还没有连接手机。请在手机开发者选项中打开 USB 调试并重新插线。"}
             </div>
           )}
           <div className="sidebar-footer">
@@ -2127,12 +2312,14 @@ export function App() {
           <div className="grid-scroll">
             {showNoDevice ? (
               <div className="state">
-                <div className="state-display">No device</div>
-                <div className="state-title">还没有连接手机</div>
+                <div className="state-display">{showOfflineOnly ? "Offline" : "No device"}</div>
+                <div className="state-title">
+                  {showOfflineOnly ? "设备当前离线" : "还没有连接手机"}
+                </div>
                 <div className="state-text">
-                  用 USB 连接 iPhone 或 Android 手机；Android
-                  需要先在开发者选项中打开 USB
-                  调试，并在手机上允许本机调试。连接后这里会自动出现最近媒体。
+                  {showOfflineOnly
+                    ? "检测到已连接的手机，但当前处于离线状态。请重新插线或解锁手机，恢复连接后这里会自动显示最近媒体。"
+                    : "用 USB 连接 iPhone 或 Android 手机；Android 需要先在开发者选项中打开 USB 调试，并在手机上允许本机调试。连接后这里会自动出现最近媒体。"}
                 </div>
               </div>
             ) : showDevicePending ? (
@@ -2226,6 +2413,8 @@ export function App() {
           onClose={closePreview}
           onNavigate={navigatePreview}
           onCopy={copyPreview}
+          onCopyAnnotated={copyPreviewAnnotated}
+          actionsRef={previewActionsRef}
           muted={preferences.muteVideoPreview}
         />
       ) : null}

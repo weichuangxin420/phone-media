@@ -3,11 +3,25 @@ import { test } from "node:test";
 
 import {
   MIRROR_QUALITY_CHOICES,
+  SESSION_LOSS_CLOSE_ROUNDS,
   apkDragBanner,
+  canPrepareIosMirrorOnError,
+  canRetryWithNativeQuality,
   DEVICE_LOSS_CLOSE_ROUNDS,
+  extractAppleUsbSerial,
+  formatMirrorRecordingDuration,
+  formatMirrorRecordingSize,
+  mirrorControlsHint,
+  mirrorLossAction,
+  mirrorRecordingAutoStopMessage,
+  mirrorRecordingSummaryMeta,
+  nextSessionLossRounds,
   apkDropDecision,
   deviceSessionLost,
+  iosControlInputEnabled,
   nextDeviceLossRounds,
+  sameMirrorPhysicalDevice,
+  shouldAutoConnectIosControl,
   isApkFileName,
   isCaptureShortcut,
   mirrorConnectionSummary,
@@ -152,7 +166,7 @@ test("apkDragBanner 可安装时显示设备名，不可安装时说明原因", 
   assert.match(iphone.title, /不支持安装 APK/);
 });
 
-test("isCaptureShortcut 只在 Android 投屏且没有浮层/输入时触发 F3", () => {
+test("isCaptureShortcut 只在 Android / iPhone 投屏且没有浮层/输入时触发 F3", () => {
   const base = {
     key: "F3",
     repeat: false,
@@ -167,7 +181,8 @@ test("isCaptureShortcut 只在 Android 投屏且没有浮层/输入时触发 F3"
   assert.equal(isCaptureShortcut({ ...base, dialogOpen: true }), false);
   assert.equal(isCaptureShortcut({ ...base, editableTarget: true }), false);
   assert.equal(isCaptureShortcut({ ...base, capturing: true }), false);
-  assert.equal(isCaptureShortcut({ ...base, deviceKind: "iphone" }), false);
+  assert.equal(isCaptureShortcut({ ...base, deviceKind: "iphone" }), true);
+  assert.equal(isCaptureShortcut({ ...base, deviceKind: "harmony" }), false);
   assert.equal(isCaptureShortcut({ ...base, deviceKind: null }), false);
 });
 
@@ -213,4 +228,214 @@ test("nextDeviceLossRounds 连续确认断连，设备回来就清零", () => {
   assert.equal(nextDeviceLossRounds(1, null, device.key), 0);
   assert.equal(nextDeviceLossRounds(0, absent, device.key) >= DEVICE_LOSS_CLOSE_ROUNDS, false);
   assert.equal(nextDeviceLossRounds(1, absent, device.key) >= DEVICE_LOSS_CLOSE_ROUNDS, true);
+});
+
+test("投屏中断处置：出过画面直接退出，启动阶段失败保留重试", () => {
+  assert.equal(mirrorLossAction("streaming"), "exit");
+  for (const phase of ["idle", "starting", "connecting", "error"] as const) {
+    assert.equal(mirrorLossAction(phase), "retry");
+  }
+});
+
+test("iPhone 投屏控制：开关与通道就绪同时满足才接受输入", () => {
+  assert.equal(iosControlInputEnabled(true, true), true);
+  assert.equal(iosControlInputEnabled(false, true), false);
+  assert.equal(iosControlInputEnabled(true, false), false);
+  assert.equal(iosControlInputEnabled(true, null), false);
+  assert.equal(iosControlInputEnabled(true, undefined), false);
+});
+
+test("iPhone 自动连接 USB 控制：只在画面出来后、未试过且通道空闲时触发一次", () => {
+  const base = {
+    deviceKind: "iphone" as const,
+    phase: "streaming" as const,
+    controlPhase: "idle",
+    controlSupported: true,
+    attempted: false,
+  };
+  assert.equal(shouldAutoConnectIosControl(base), true);
+  assert.equal(shouldAutoConnectIosControl({ ...base, controlPhase: "stopped" }), true);
+  assert.equal(shouldAutoConnectIosControl({ ...base, controlPhase: null }), true);
+  // 已连接/正在连接/失败都好，不再自动重连。
+  for (const controlPhase of ["starting", "pairing", "connecting", "connected", "error"]) {
+    assert.equal(shouldAutoConnectIosControl({ ...base, controlPhase }), false);
+  }
+  // 本会话已经自动试过，失败后不无限重试。
+  assert.equal(shouldAutoConnectIosControl({ ...base, attempted: true }), false);
+  // 只有 iPhone streaming 才自动连，Android 与启动阶段都不碰。
+  assert.equal(shouldAutoConnectIosControl({ ...base, deviceKind: "android" }), false);
+  for (const phase of ["idle", "starting", "connecting", "error"] as const) {
+    assert.equal(shouldAutoConnectIosControl({ ...base, phase }), false);
+  }
+  // 状态还没读到时先等下一次轮询，不能按「支持」盲连。
+  assert.equal(shouldAutoConnectIosControl({ ...base, controlSupported: undefined }), false);
+  assert.equal(shouldAutoConnectIosControl({ ...base, controlSupported: null }), false);
+  // 明确不支持 USB 控制时不白试。
+  assert.equal(shouldAutoConnectIosControl({ ...base, controlSupported: false }), false);
+});
+
+test("会话结束需要连续两轮确认才退出投屏", () => {
+  assert.equal(SESSION_LOSS_CLOSE_ROUNDS, 2);
+  assert.equal(nextSessionLossRounds(0, false), 1);
+  assert.equal(nextSessionLossRounds(1, false), 2);
+  assert.equal(nextSessionLossRounds(1, true), 0);
+  assert.equal(nextSessionLossRounds(9, true), 0);
+});
+
+test("extractAppleUsbSerial 与 sameMirrorPhysicalDevice 识别同一台物理 iPhone 的 WPD/AFC 形态", () => {
+  const serial = "000081300011223344556677";
+  const udidKey = "iphone:00008130-0011223344556677";
+  const wpdKeyMi00 = `wpd:\\\\?\\usb#vid_05ac&pid_12a8&mi_00#${serial}#{6ac27878-a6fa-4155-ba85-f98f491d4f33}`;
+  const wpdKeyMi01 = `wpd:\\\\?\\usb#vid_05ac&pid_12a8&mi_01#${serial}#{6ac27878-a6fa-4155-ba85-f98f491d4f33}`;
+  const otherIphone = "iphone:00008130-9999999999999999";
+
+  assert.equal(extractAppleUsbSerial(udidKey), serial);
+  assert.equal(extractAppleUsbSerial(wpdKeyMi00), serial);
+  assert.equal(extractAppleUsbSerial("wpd:6&123456&0&0000"), null);
+  assert.equal(extractAppleUsbSerial("android:d490e50d"), null);
+
+  assert.equal(sameMirrorPhysicalDevice(wpdKeyMi00, udidKey, "00008130-0011223344556677"), true);
+  assert.equal(sameMirrorPhysicalDevice(wpdKeyMi00, wpdKeyMi01), true);
+  assert.equal(sameMirrorPhysicalDevice(wpdKeyMi00, otherIphone, "00008130-9999999999999999"), false);
+  assert.equal(sameMirrorPhysicalDevice("wpd:6&123456&0&0000", udidKey), false);
+});
+
+test("Windows iPhone QuickTime 重枚举与 WPD/AFC 通道切换不会误判为断连关窗", () => {
+  const serial = "000081300011223344556677";
+  const wpdKey = `wpd:\\\\?\\usb#vid_05ac&pid_12a8&mi_00#${serial}#{6ac27878-a6fa-4155-ba85-f98f491d4f33}`;
+  const afcDevice = {
+    key: "iphone:00008130-0011223344556677",
+    kind: "iphone" as const,
+    identifier: "00008130-0011223344556677",
+    name: "iPhone",
+    detail: "iPhone · USB 已信任",
+  };
+  const emptySnapshot = { devices: [], activeKey: null };
+
+  // WPD 会话期间枚举退回到同一台手机的 AFC key：不应视为断连。
+  assert.equal(
+    deviceSessionLost({ devices: [afcDevice], activeKey: afcDevice.key }, wpdKey),
+    false,
+  );
+  // QuickTime USB 重枚举导致 WPD 短暂为空，但底层采集流仍存活：不应误关窗。
+  assert.equal(
+    nextDeviceLossRounds(1, emptySnapshot, wpdKey, { windowsIosSessionActive: true }),
+    0,
+  );
+  // 真正拔线导致采集流已结束（windowsIosSessionActive=false）时，照常判定断连。
+  assert.equal(
+    nextDeviceLossRounds(1, emptySnapshot, wpdKey, { windowsIosSessionActive: false }),
+    2,
+  );
+});
+
+test("mirrorControlsHint 区分 Windows CoreDevice 控制与不支持控制的后备通道", () => {
+  assert.equal(
+    mirrorControlsHint({
+      hasSession: true,
+      deviceKind: "iphone",
+      platform: "win32",
+      iphoneControlEnabled: false,
+      controlSupported: false,
+      controlPhase: "unsupported",
+      controlMessage: "当前平台不支持 iPhone 控制。",
+    }),
+    "当前平台不支持 iPhone 控制。",
+  );
+  assert.equal(
+    mirrorControlsHint({
+      hasSession: true,
+      deviceKind: "iphone",
+      platform: "win32",
+      iphoneControlEnabled: true,
+      controlSupported: true,
+      controlPhase: "starting",
+    }),
+    "正在连接 iPhone USB 控制…",
+  );
+  assert.equal(
+    mirrorControlsHint({
+      hasSession: true,
+      deviceKind: "iphone",
+      platform: "win32",
+      iphoneControlEnabled: false,
+      controlSupported: true,
+      controlPhase: "connected",
+    }),
+    "iPhone 投屏控制已在设置中关闭，当前只能查看画面。",
+  );
+  assert.equal(
+    mirrorControlsHint({
+      hasSession: true,
+      deviceKind: "iphone",
+      platform: "linux",
+      iphoneControlEnabled: true,
+    }),
+    "当前平台不支持 iPhone 控制。",
+  );
+  assert.equal(
+    mirrorControlsHint({
+      hasSession: true,
+      deviceKind: "iphone",
+      platform: "darwin",
+      iphoneControlEnabled: false,
+    }),
+    "iPhone 投屏控制已在设置中关闭，当前只能查看画面。",
+  );
+  assert.equal(
+    canRetryWithNativeQuality(
+      "Windows iPhone 投屏原型目前只验证原生画质，请在设置中选择原生画质后重试。",
+      "1080p",
+    ),
+    true,
+  );
+  assert.equal(canRetryWithNativeQuality("Windows iPhone 投屏原型目前只验证原生画质", "native"), false);
+  assert.equal(canRetryWithNativeQuality("未找到设备", "720p"), false);
+  assert.equal(
+    canPrepareIosMirrorOnError(
+      "未发现 iPhone 开发投屏与控制服务。请先在手机设置中开启开发者模式，再点击“准备 USB 投屏与控制”。",
+      "win32",
+    ),
+    true,
+  );
+  assert.equal(canPrepareIosMirrorOnError("手机正在使用相机或麦克风", "win32"), false);
+  assert.equal(canPrepareIosMirrorOnError("未发现 iPhone 开发投屏与控制服务", "linux"), false);
+});
+
+test("投屏录屏时长、体积、摘要与自动收尾提示格式化", () => {
+  assert.equal(formatMirrorRecordingDuration(0), "00:00");
+  assert.equal(formatMirrorRecordingDuration(-500), "00:00");
+  assert.equal(formatMirrorRecordingDuration(9_400), "00:09");
+  assert.equal(formatMirrorRecordingDuration(125_000), "02:05");
+  assert.equal(formatMirrorRecordingDuration(3_661_000), "1:01:01");
+
+  assert.equal(formatMirrorRecordingSize(0), "0 B");
+  assert.equal(formatMirrorRecordingSize(512), "512 B");
+  assert.equal(formatMirrorRecordingSize(2048), "2.0 KB");
+  assert.equal(formatMirrorRecordingSize(4.5 * 1024 * 1024), "4.5 MB");
+
+  assert.equal(
+    mirrorRecordingSummaryMeta({
+      durationMs: 14_200,
+      size: 4.2 * 1024 * 1024,
+      width: 1179,
+      height: 2556,
+    }),
+    "00:14 · 4.2 MB · 1179×2556",
+  );
+  assert.equal(
+    mirrorRecordingSummaryMeta({
+      durationMs: 300,
+      size: 1024,
+      width: null,
+      height: null,
+    }),
+    "00:01 · 1.0 KB",
+  );
+
+  assert.equal(mirrorRecordingAutoStopMessage(null), null);
+  assert.equal(mirrorRecordingAutoStopMessage(undefined), null);
+  assert.match(mirrorRecordingAutoStopMessage("rotation") ?? "", /屏幕方向/);
+  assert.match(mirrorRecordingAutoStopMessage("size_limit") ?? "", /500 MB/);
+  assert.match(mirrorRecordingAutoStopMessage("duration_limit") ?? "", /30 分钟/);
 });

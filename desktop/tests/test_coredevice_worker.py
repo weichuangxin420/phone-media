@@ -58,6 +58,32 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await c.input({"type": "swipe", "fromX": .5, "fromY": .7, "toX": 2, "toY": .2})
         c.hid.send_touchscreen.assert_not_called()
 
+    async def test_mcp_down_expires_during_display_query(self):
+        c = self.controller()
+        clock = [1.0]
+
+        async def check_display():
+            clock[0] = 1.3
+
+        c.mcp_display = check_display
+        with mock.patch.object(worker, "time", SimpleNamespace(monotonic=lambda: clock[0])):
+            with self.assertRaisesRegex(ValueError, "timeout"):
+                await c.mcp_touch("a" * 32, {"action": "down", "x": .2, "y": .3}, 1.2)
+        c.hid.send_touchscreen.assert_not_awaited()
+        self.assertIsNone(c.mcp_touch_owner)
+
+    async def test_mcp_cancel_only_releases_own_touch_without_deadline(self):
+        c = self.controller()
+        c.pressed = True
+        c.mcp_touch_owner = "a" * 32
+        await c.mcp_touch("b" * 32, {"action": "cancel"}, None)
+        c.hid.send_touchscreen.assert_not_awaited()
+        self.assertTrue(c.pressed)
+        await c.mcp_touch("a" * 32, {"action": "cancel"}, None)
+        c.hid.send_touchscreen.assert_awaited_once_with(worker.TOUCHSCREEN_STATE_RELEASE, *c.position, service_id=257)
+        self.assertFalse(c.pressed)
+        self.assertIsNone(c.mcp_touch_owner)
+
     async def test_subframe_touch_burst_is_paced_but_cancel_is_immediate(self):
         c = self.controller()
         c.last_touch_at = 1.0
@@ -101,6 +127,80 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                          [mock.call(worker.TOUCHSCREEN_STATE_CONTACT, 16384, 19660, service_id=257),
                           mock.call(worker.TOUCHSCREEN_STATE_RELEASE, 16384, 19660, service_id=257)])
         self.assertFalse(c.pressed)
+
+    async def test_trackpad_late_first_frame_and_release_never_press(self):
+        c = self.controller()
+        with mock.patch.object(worker, "time", SimpleNamespace(monotonic=lambda: 1.0)), \
+             mock.patch.object(worker.asyncio, "sleep", new=mock.AsyncMock()) as pause:
+            await c.input({"type": "touch", "action": "move", "x": .9, "y": .3,
+                           "scrollGesture": True, "scrollFrom": {"x": .8, "y": .3}, "_deadlineMonotonic": 1.002})
+            for _ in range(2):
+                await c.input({"type": "touch", "action": "up", "x": .9, "y": .3, "scrollGesture": True})
+        pause.assert_not_awaited()
+        c.hid.send_touchscreen.assert_not_called()
+        self.assertFalse(c.pressed)
+
+    async def test_trackpad_admitted_first_move_finishes_even_if_hid_write_uses_remaining_budget(self):
+        c = self.controller()
+        clock = [1.0]
+
+        async def pause(seconds):
+            clock[0] += seconds
+
+        async def slow_report(*args, **kwargs):
+            clock[0] += .016
+
+        c.hid.send_touchscreen.side_effect = slow_report
+        with mock.patch.object(worker, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
+             mock.patch.object(worker.asyncio, "sleep", side_effect=pause):
+            await c.input({"type": "touch", "action": "move", "x": .3125, "y": .4,
+                           "scrollGesture": True, "scrollFrom": {"x": .25, "y": .4}, "_deadlineMonotonic": 1.032})
+            self.assertGreater(clock[0], 1.032)
+            await c.input({"type": "touch", "action": "move", "x": .4, "y": .4,
+                           "scrollGesture": True, "scrollFrom": {"x": .3125, "y": .4}, "_deadlineMonotonic": 1.032})
+            await c.input({"type": "touch", "action": "up", "x": .4, "y": .4, "scrollGesture": True})
+        self.assertEqual(c.hid.send_touchscreen.call_args_list,
+                         [mock.call(worker.TOUCHSCREEN_STATE_CONTACT, 16384, 26214, service_id=257),
+                          mock.call(worker.TOUCHSCREEN_STATE_CONTACT, 20480, 26214, service_id=257),
+                          mock.call(worker.TOUCHSCREEN_STATE_RELEASE, 20480, 26214, service_id=257)])
+        self.assertFalse(c.pressed)
+
+    async def test_trackpad_after_edge_first_fresh_frame_restarts_and_does_not_replay_old_distance(self):
+        c = self.controller()
+        clock = [1.0]
+
+        async def pause(seconds):
+            clock[0] += seconds
+
+        async def move(at, origin_y, end_y):
+            clock[0] = max(clock[0], 1 + at)
+            await c.input({"type": "touch", "action": "move", "x": .5, "y": end_y,
+                           "scrollGesture": True, "scrollFrom": {"x": .5, "y": origin_y}, "_deadlineMonotonic": 1 + at + .032})
+
+        with mock.patch.object(worker, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
+             mock.patch.object(worker.asyncio, "sleep", side_effect=pause):
+            await move(0, .11, .085)
+            await move(.016, .085, .08)
+            await c.input({"type": "touch", "action": "up", "x": .5, "y": .08, "scrollGesture": True})
+            self.assertFalse(c.pressed)
+            await move(.048, .5, .475)
+            self.assertTrue(c.pressed)
+            self.assertAlmostEqual(c.position[1] / 65535, .475, delta=.0001)
+            # If earlier samples were coalesced out, this one contributes only its own .025 distance.
+            await move(.080, .3, .275)
+        self.assertAlmostEqual(c.position[1] / 65535, .45, delta=.0001)
+        self.assertEqual([call.args[0] for call in c.hid.send_touchscreen.call_args_list], [
+            worker.TOUCHSCREEN_STATE_CONTACT, worker.TOUCHSCREEN_STATE_CONTACT,
+            worker.TOUCHSCREEN_STATE_CONTACT, worker.TOUCHSCREEN_STATE_RELEASE,
+            worker.TOUCHSCREEN_STATE_CONTACT, worker.TOUCHSCREEN_STATE_CONTACT, worker.TOUCHSCREEN_STATE_CONTACT,
+        ])
+
+    async def test_trackpad_does_not_release_an_unrelated_pressed_pointer(self):
+        c = self.controller()
+        await c.input({"type": "touch", "action": "down", "x": .2, "y": .4})
+        await c.input({"type": "touch", "action": "cancel", "x": .5, "y": .4, "scrollGesture": True})
+        self.assertTrue(c.pressed)
+        c.hid.send_touchscreen.assert_awaited_once()
 
     async def test_idle_static_video_is_not_a_disconnect(self):
         aux = worker.AuxiliaryMedia(mock.Mock(), 1)
@@ -206,6 +306,194 @@ class SigningTests(unittest.TestCase):
     def test_http_redirect_handler_never_forwards_hardware_parameters(self):
         with self.assertRaisesRegex(RuntimeError, "redirect_refused"):
             prepare.NoRedirect().redirect_request(None, None, None, None, None, None)
+
+    def test_ddi_cache_reuses_valid_files_and_stages_verified_downloads(self):
+        import tempfile
+
+        manifest_bytes = plistlib.dumps({"BuildIdentities": [{"Info": {"Variant": "Cryptex1"}}]})
+        blobs = {
+            "BuildManifest.plist": manifest_bytes,
+            "Image.dmg": b"dmg-payload",
+            "Image.dmg.trustcache": b"trustcache",
+            "Image.dmg.cryptex_info": b"cryptex-info",
+            "Image.dmg.root_hash": b"root-hash",
+        }
+        logs: list[str] = []
+        stages: list[str] = []
+
+        def open_url(req, timeout=60):
+            name = req.full_url.rsplit("/", 1)[-1]
+            data = blobs[name]
+            resp = io.BytesIO(data)
+            resp.status = 200
+            resp.url = req.full_url
+            return resp
+
+        opener = SimpleNamespace(open=mock.Mock(side_effect=open_url))
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "Restore"
+            with mock.patch.object(prepare.urllib.request, "build_opener", return_value=opener):
+                resolved = prepare.ensure_cached_ddi(cache_dir, stages.append, logs.append)
+            self.assertEqual(resolved, cache_dir)
+            self.assertEqual(stages, ["downloading_ddi"])
+            self.assertTrue(any("ddi_source=download" in line for line in logs))
+            self.assertEqual(opener.open.call_count, 5)
+
+            # Second call hits local cache with zero network requests.
+            opener.open.reset_mock()
+            logs.clear()
+            with mock.patch.object(prepare.urllib.request, "build_opener", return_value=opener):
+                resolved2 = prepare.ensure_cached_ddi(cache_dir, stages.append, logs.append)
+            self.assertEqual(resolved2, cache_dir)
+            opener.open.assert_not_called()
+            self.assertEqual(logs, ["prepare ddi_source=cache files=5"])
+
+
+@unittest.skipUnless(AVAILABLE, "optional CoreDevice SDK runtime not staged")
+class VideoWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_video_mode_depacketizes_rtp_hevc_strips_trailer_sends_rctl_and_recovers_on_gap(self):
+        import struct
+        from policy import _DISPLAYSERVICE_NAL_TRAILER
+
+        vps = b"\x40\x01\x0c\x01\xff\xff"
+        sps = (
+            b"\x42\x01\x01\x01\x60\x00\x00\x03\x00\xb0\x00\x00\x03\x00\x00\x03\x00\x96"
+            b"\xa0\x02\x80\x80"
+        )
+        pps = b"\x44\x01\xc1\x73\xd1\x89"
+        idr = b"\x26\x01\x11\x22\x33\x44"
+
+        def rtp_packet(seq: int, ts: int, marker: int, payload: bytes) -> bytes:
+            b1 = ((marker & 1) << 7) | 100
+            return struct.pack("!BBHII", 0x80, b1, seq & 0xFFFF, ts & 0xFFFFFFFF, 0x12345678) + payload
+
+        # Packet 1: AP (type 48 -> byte0 = 48<<1 = 0x60) carrying VPS + SPS + PPS
+        ap_payload = (
+            b"\x60\x01"
+            + len(vps).to_bytes(2, "big") + vps
+            + len(sps).to_bytes(2, "big") + sps
+            + len(pps).to_bytes(2, "big") + pps
+        )
+        # Packet 2 & 3: FU (type 49 -> 0x62) carrying IDR slice + Apple's 14-byte DisplayService trailer
+        idr_with_trailer = idr + _DISPLAYSERVICE_NAL_TRAILER
+        fu_start = bytes([0x62, 0x01, 0x80 | 19]) + idr_with_trailer[2:5]
+        fu_end = bytes([0x62, 0x01, 0x40 | 19]) + idr_with_trailer[5:]
+        # Packet 5 (seq=5 skips seq=4 -> RTP gap!): triggers PLI and drops corrupt AU
+        corrupt_delta = b"\x02\x01\x99\x88"
+
+        packets = [
+            rtp_packet(1, 24000, 0, ap_payload),
+            rtp_packet(2, 24000, 0, fu_start),
+            rtp_packet(3, 24000, 1, fu_end),
+            rtp_packet(5, 24400, 1, corrupt_delta),
+        ]
+        sent_udp: list[bytes] = []
+
+        class FakeUdp:
+            def __init__(self):
+                self._items = list(packets)
+
+            async def recv(self):
+                if self._items:
+                    return self._items.pop(0)
+                await asyncio.sleep(3600)
+
+            async def sendto(self, data, _ip, _port):
+                sent_udp.append(data)
+
+            def close(self):
+                pass
+
+        configs: list[bytes] = []
+        frames: list[tuple[int, bytes, bool]] = []
+        sink = SimpleNamespace(
+            needs_key=True,
+            queue_drops=0,
+            closed=False,
+            send_config=lambda cfg: configs.append(cfg),
+            send_frame=lambda pts, data, key: (frames.append((pts, data, key)), True)[1],
+        )
+        rsd = SimpleNamespace(service=SimpleNamespace(address=("fd00::1", 58783)))
+        logs: list[str] = []
+        aux = worker.AuxiliaryMedia(rsd, 1, video_sink=sink, log_cb=logs.append)
+        aux.cfg = {"SourcePort": 5000, "RemoteSSRC": 0x11112222, "LocalSSRC": 0x33334444}
+        aux.receiver = FakeUdp()
+
+        task = asyncio.create_task(aux.drain())
+        for _ in range(40):
+            if aux.total_plis >= 1:
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual(len(configs), 1)
+        self.assertEqual(configs[0], b"\x00\x00\x00\x01" + vps + b"\x00\x00\x00\x01" + sps + b"\x00\x00\x00\x01" + pps)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0], (0, b"\x00\x00\x00\x01" + idr, True))
+        # Verify per-frame RCTL receipt (PT=204 / 0xCC) AND recovery PLI (PT=206 / 0xCE) were sent!
+        pts_sent = [pkt[1] for pkt in sent_udp]
+        self.assertIn(0xCC, pts_sent)
+        self.assertIn(0xCE, pts_sent)
+        self.assertTrue(any("codec=hev1.1.6.L150.B0" in line for line in logs))
+
+    async def test_cross_platform_stdin_reader_handles_requests_and_eof(self):
+        loop = asyncio.get_running_loop()
+        stop = asyncio.Event()
+        q: asyncio.Queue[dict] = asyncio.Queue(maxsize=8)
+        stream = io.BytesIO(
+            b'{"id": 1, "op": "input", "event": {"type": "key", "key": "home"}}\n'
+            b'{"id": 2, "op": "close"}\n'
+        )
+        worker._start_stdin_reader(loop, q, stop, stdin_stream=stream)
+        await asyncio.wait_for(stop.wait(), 2.0)
+        item = q.get_nowait()
+        self.assertEqual(item["id"], 1)
+        self.assertEqual(item["op"], "input")
+        self.assertTrue(q.empty())
+
+    async def test_resolve_usb_serial_matches_uppercase_usbmux_from_lowercased_wpd_and_blocks_pre_ios_27(self):
+        from policy import hevc_codec_string_from_sps
+
+        # Verify P2-1 fix: profile_space=1 maps to 'A', not 'B'.
+        sps_space_a = (
+            b"\x42\x01\x01"
+            + bytes([0x41, 0x60, 0x00, 0x00, 0x00, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x00, 150])
+            + b"\xa0\x02\x80\x80"
+        )
+        self.assertEqual(hevc_codec_string_from_sps(sps_space_a), "hev1.A1.6.L150.B0")
+
+        # Verify P0-1 & P0-3 fix: lowercased unhyphenated serial matches uppercase hyphenated usbmux serial,
+        # and iOS 18.2 is rejected BEFORE DDI download or tunnel establishment.
+        fake_usb_dev = SimpleNamespace(serial="00008130-001A2B3C4D5E6F70", connection_type="USB")
+        fake_lockdown = SimpleNamespace(
+            product_version="18.2",
+            all_values={"ProductVersion": "18.2"},
+            get_developer_mode_status=mock.AsyncMock(return_value=True),
+            close=mock.AsyncMock(),
+        )
+        logs: list[str] = []
+        with mock.patch("pymobiledevice3.usbmux.select_devices_by_connection_type", new=mock.AsyncMock(return_value=[fake_usb_dev])), \
+             mock.patch("pymobiledevice3.lockdown.create_using_usbmux", new=mock.AsyncMock(return_value=fake_lockdown)) as create_ld, \
+             mock.patch.object(prepare, "ensure_cached_ddi") as ddi_dl:
+            resolved = await prepare.resolve_usb_serial("00008130001a2b3c4d5e6f70")
+            self.assertEqual(resolved, "00008130-001A2B3C4D5E6F70")
+
+            with self.assertRaises(prepare.UnsupportedIOSVersionError) as ctx:
+                await prepare.prepare(
+                    "00008130001a2b3c4d5e6f70",
+                    Path("/nonexistent/ddi"),
+                    allow_download=True,
+                    log_cb=logs.append,
+                )
+            self.assertEqual(ctx.exception.ios_version, "18.2")
+            create_ld.assert_awaited_once_with(
+                serial="00008130-001A2B3C4D5E6F70",
+                connection_type="USB",
+                autopair=False,
+            )
+            ddi_dl.assert_not_called()
+            self.assertTrue(any("result=unsupported_ios ios=18.2" in line for line in logs))
 
 
 if __name__ == "__main__":

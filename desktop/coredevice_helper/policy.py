@@ -10,6 +10,13 @@ MAX_LINE_BYTES = 512 * 1024
 TEXT_UTIS = frozenset({"public.utf8-plain-text", "public.plain-text", "public.text"})
 
 
+def canonical_udid_match(device_serial: object, target: object) -> bool:
+    """Case- and hyphen-insensitive exact hex UDID/serial comparison; never prefix/fuzzy."""
+    left = str(device_serial or "").strip().replace("-", "").lower()
+    right = str(target or "").strip().replace("-", "").lower()
+    return bool(left) and left == right
+
+
 def text_value(value: object) -> str:
     if not isinstance(value, str) or "\0" in value:
         raise ValueError("invalid_text")
@@ -104,3 +111,95 @@ def owned_stream_tokens(status: dict, session_id: uuid.UUID) -> list[int]:
 
     visit(status)
     return sorted(result)
+
+
+# Apple's DisplayService appends a fixed 14-byte proprietary footer after the
+# final fragment of each coded-slice NAL; strip it on exact suffix match.
+_DISPLAYSERVICE_NAL_TRAILER = bytes.fromhex("04f00ac0000003000004ec0ab003")
+
+
+def _is_key_nal(nal_type: int) -> bool:
+    return nal_type in (19, 20, 21)
+
+
+def _strip_displayservice_trailer(nal: bytes) -> bytes:
+    if nal.endswith(_DISPLAYSERVICE_NAL_TRAILER):
+        return nal[: -len(_DISPLAYSERVICE_NAL_TRAILER)]
+    return nal
+
+
+def depacketize_hevc(payload: bytes, fu_buffer: bytearray, nal_out: list[bytes]) -> None:
+    """Process one RTP/HEVC payload (RFC 7798) and emit complete NAL units."""
+    if len(payload) < 2:
+        return
+    nal_type = (payload[0] >> 1) & 0x3F
+    if nal_type == 48:  # Aggregation Packet (AP)
+        i = 2
+        while i + 2 <= len(payload):
+            size = int.from_bytes(payload[i : i + 2], "big")
+            i += 2
+            if i + size > len(payload):
+                break
+            nal_out.append(payload[i : i + size])
+            i += size
+    elif nal_type == 49:  # Fragmentation Unit (FU)
+        if len(payload) < 3:
+            return
+        fu_header = payload[2]
+        start = fu_header & 0x80
+        end = fu_header & 0x40
+        original_nal_type = fu_header & 0x3F
+        if start:
+            orig_byte0 = (payload[0] & 0x81) | (original_nal_type << 1)
+            orig_byte1 = payload[1]
+            fu_buffer[:] = bytes([orig_byte0, orig_byte1]) + payload[3:]
+        elif fu_buffer:
+            fu_buffer.extend(payload[3:])
+        if end and fu_buffer:
+            nal_out.append(_strip_displayservice_trailer(bytes(fu_buffer)))
+            fu_buffer.clear()
+    else:
+        nal_out.append(_strip_displayservice_trailer(payload))
+
+
+def hevc_codec_string_from_sps(sps_nal: bytes) -> str:
+    """Parse HEVC SPS NAL unit and return ISO/IEC 14496-15 §A.3.3.1 WebCodecs codec string."""
+    rb = bytearray()
+    i = 2
+    while i < len(sps_nal):
+        if i + 2 < len(sps_nal) and sps_nal[i] == 0 and sps_nal[i + 1] == 0 and sps_nal[i + 2] == 3:
+            rb.extend(sps_nal[i : i + 2])
+            i += 3
+        else:
+            rb.append(sps_nal[i])
+            i += 1
+    pos = 0
+
+    def read_bits(n: int) -> int:
+        nonlocal pos
+        v = 0
+        for _ in range(n):
+            v = (v << 1) | ((rb[pos >> 3] >> (7 - (pos & 7))) & 1)
+            pos += 1
+        return v
+
+    read_bits(4)
+    read_bits(3)
+    read_bits(1)
+    profile_space = read_bits(2)
+    tier_flag = read_bits(1)
+    profile_idc = read_bits(5)
+    pcf = read_bits(32)
+    cif = read_bits(48)
+    level_idc = read_bits(8)
+    rev = 0
+    x = pcf
+    for _ in range(32):
+        rev = (rev << 1) | (x & 1)
+        x >>= 1
+    ps_char = ("", "A", "B", "C")[profile_space]
+    tier_char = "H" if tier_flag else "L"
+    cif_hex = f"{cif:012X}"
+    while len(cif_hex) > 2 and cif_hex.endswith("00"):
+        cif_hex = cif_hex[:-2]
+    return f"hev1.{ps_char}{profile_idc}.{rev:X}.{tier_char}{level_idc}.{cif_hex}"

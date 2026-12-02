@@ -7,8 +7,9 @@
 1. USB 连接 iPhone，解锁并保持屏幕点亮；手机询问时选择“信任此电脑”。
 2. 通过 Finder、Dock 或 `open` 启动安装版 `Phone Media.app`，选中 iPhone，打开“投屏”。
 3. 首次采集的“摄像头”授权在 **Mac** 上出现。允许 Phone Media；若之前拒绝，在 Mac“系统设置 → 隐私与安全性 → 摄像头”中打开它，并按系统要求退出/重新打开应用。
+4. 2026-11-30 起同一 muxed 设备还提供手机声音；首次打开投屏时 macOS 可能再弹出“麦克风/音频采集”授权。拒绝只会导致没有声音，画面仍可用；可在 Mac“系统设置 → 隐私与安全性 → 麦克风”中重新打开。音频通道的等待期限与首帧预算对齐（90 秒），首次授权弹窗停留较久时不会提前放弃，授权完成并收到 PCM 后才开始出声；首帧后仍没有 PCM 会释放监听线程并保持无声（2026-12-01 CR 修复）。
 
-这是 Mac 上 AVFoundation 的采集授权，不是要求 iPhone 弹摄像头授权，也不需要给整个终端或开发工具开放相机。Apple 的 [requestAccess 文档](https://developer.apple.com/documentation/avfoundation/avcapturedevice/requestaccess(for:completionhandler:))说明该 API 请求运行它的应用取得媒体采集权限；系统保存用户选择，可在系统设置中修改。
+这是 Mac 上 AVFoundation 的采集授权，不是要求 iPhone 弹摄像头授权，也不需要给整个终端或开发工具开放相机或麦克风。Apple 的 [requestAccess 文档](https://developer.apple.com/documentation/avfoundation/avcapturedevice/requestaccess(for:completionhandler:))说明该 API 请求运行它的应用取得媒体采集权限；系统保存用户选择，可在系统设置中修改。
 
 开发包使用 ad-hoc 签名。重新打包后代码签名的要求可能变化：系统设置中旧的开关即使显示打开，新版仍可能重新申请授权。应根据当前系统提示确认 Phone Media 的权限；不直接编辑 TCC 数据库，不重置其他应用权限。2026-11-04 的签名失配已由 tccd 日志证实，经用户明确同意后通过系统设置为新版确认并重启。
 
@@ -23,6 +24,7 @@
   → 显式枚举 muxed 通道，通过主 RunLoop 接收连接事件
   → 名称唯一匹配，在该进程内取得并绑定 uniqueID
   → AVCaptureVideoDataOutput → VideoToolbox H.264（保留采集 PTS）
+  → AVCaptureAudioDataOutput → 48 kHz / 双声道 / s16le PCM（可选，独立回环 TCP）
   → 有界 GOP / 带随机令牌的 loopback 视频流
   → Electron WebCodecs → canvas（仅保留一张待绘制帧）
 ```
@@ -31,7 +33,7 @@
 
 `--list` 保留给手动诊断；生产启动不再调用它后立即退出，再把结果交给另一个进程采集。CMIO 屏幕通道会随发现进程退出而释放/重建，连续两次探测实测出现“第一次 1 台，第二次 0 台”；拆成两个进程会重新引入启动竞争。当前由同一原生进程拥有发现结果、采集设备和会话。
 
-这与 Wormhole 恢复材料中 `WiredAirPlayer::Start` 请求权限、`VideoSource::setupDevice:` 设置 CMIO 属性并在原生会话中 `deviceWithUniqueID`/添加输出的职责分配一致；反编译伪代码不是原始可编译源码，也不证明当前系统版本上的兼容性。当前使用独立 helper 与自有 H.264 展示链路，不复用第三方闭源二进制，不采集音频。
+这与 Wormhole 恢复材料中 `WiredAirPlayer::Start` 请求权限、`VideoSource::setupDevice:` 设置 CMIO 属性并在原生会话中 `deviceWithUniqueID`/添加输出的职责分配一致；反编译伪代码不是原始可编译源码，也不证明当前系统版本上的兼容性。当前使用独立 helper 与自有 H.264 展示链路，不复用第三方闭源二进制，不采集麦克风；2026-11-30 起在同一个采集会话中增加 muxed 屏幕音频输出（48 kHz / 双声道 / 16-bit PCM），经独立回环 TCP 交给 Python 后走既有 `/audio/<token>` 通道，音频失败只无声、不影响画面。
 
 ### 画质与资源上限
 
@@ -79,7 +81,7 @@
 - 新版已安装到 `/Volumes/ExtSSD/Applications/Phone Media.app`。Mac 授权确认后，安装版显示真实手机画面，帧数持续增长；720p 为 332×720，普通键盘切换到 720p、鼠标恢复 native 均通过。
 - 关闭投屏后原生 helper 为 0，主应用保持 1 个；重新打开可再次采集。安装版无 CDP 参数，9333 没有监听。
 - Python 桌面回归 274 项通过，主动排除 13 项会自动操作真实手机的集成用例；文字纯函数 11 项、TypeScript 类型检查、构建和 macOS 签名验证通过。使用现有本地脚本控制台运行只读采集探针；未向手机注入触摸、按键或 APK 安装命令，未请求业务后端。
-- UI 的 30 fps 表示目标发送节奏，不是实测稳定独立帧率。未覆盖长时间运行、拔插、所有 iOS 版本、多台同名设备、原生音频、iPhone 控制及 Windows iPhone 画面。
+- UI 的 30 fps 表示目标发送节奏，不是实测稳定独立帧率。未覆盖长时间运行、拔插、所有 iOS 版本、多台同名设备、通话/受保护内容等音频路由、iPhone 控制及 Windows iPhone 画面。
 
 发现并保留的限制：本机通过辅助功能 AXPress 激活画质按钮，两次触发 Electron 45 渲染进程 `EXC_BREAKPOINT`；普通键盘/鼠标切换同一控件正常，已在系统崩溃报告中留证。该辅助功能路径尚未修复，不能写成“所有交互无崩溃”。复核时应将 AXPress、普通鼠标和键盘分别记录。
 

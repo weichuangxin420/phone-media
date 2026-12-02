@@ -17,7 +17,7 @@ PYUSB_WHEEL_URL = "https://files.pythonhosted.org/packages/28/b8/27e6312e86408a4
 ERRORS = {
     10: "Windows iPhone 投屏原型仅支持 Windows x64；当前系统或架构不支持。",
     11: "缺少或损坏 Windows iPhone 采集依赖，请重新构建或安装应用。",
-    12: "未找到当前 iPhone 的可用 USB 父设备，请解锁、信任并重新连接。",
+    12: "未找到当前 iPhone 的可用 USB 父设备，请关闭个人热点、保持解锁信任并重新连接。",
     13: "当前 iPhone 的 USB 父设备绑定不适合安全采集；应用不会自动替换 Apple 驱动。",
     14: "缺少当前 iPhone 的 libusb0 采集过滤驱动；Apple USB 538 驱动不能替代它。请查看 Windows iPhone 投屏说明。",
     15: "USB 采集过滤驱动未运行、签名不可信或当前设备状态异常。应用不会安装驱动或关闭系统安全功能。",
@@ -30,6 +30,7 @@ ERRORS = {
     22: "Windows iPhone 投屏原型目前只验证原生画质，请在设置中选择原生画质后重试。",
     23: "Windows iPhone 画面启动超时，请保持手机解锁并关闭其他投屏软件后重试。",
     24: "本应用的另一个会话正在采集这台 iPhone，请先关闭旧会话。",
+    25: "所选 iPhone 暴露了多个 QuickTime 视频配置，暂无法安全选择采集接口。",
     40: "未能确认 USB 配置已恢复，请重新插拔 iPhone 后再使用相册或 Apple Devices。",
 }
 

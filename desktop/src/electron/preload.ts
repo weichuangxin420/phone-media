@@ -4,6 +4,9 @@
  * 渲染层无法拿到 ipcRenderer、Node API 或任何本地文件路径；
  * 全部能力都是 ipcRenderer.invoke 的薄封装，参数校验与错误转换在主进程完成。
  * 协议 17 的 mirror.warning 仅供主进程显示系统提示，不新增渲染层权限。
+ * 协议 18 的媒体快照追加 scannedAt，listMedia 原样传递，不新增 IPC 通道。
+ * 协议 19 只新增 MCP 开关/状态/显式复制配置；截图与控制不经渲染层转发。
+ * 协议 20 新增无投屏时的 Android 剪贴板只读同步（clipboard.watch.*），渲染层不直接调用。
  */
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import {
@@ -16,6 +19,8 @@ import {
   type AutomationRunRequest,
   type AutomationState,
   type CaptureScreenRequest,
+  type CopyAnnotatedImageRequest,
+  type CopyMirrorFrameRequest,
   type CopyResult,
   type DesktopBridge,
   type DeviceTextRequest,
@@ -29,11 +34,18 @@ import {
   type MirrorInputErrorEvent,
   type MirrorChromeState,
   type MirrorTrackpadRequest,
+  type NativeTrackpadSample,
   type MirrorClipboardRequest,
   type MirrorClipboardState,
   type MirrorControlRequest,
   type MirrorControlState,
   type MirrorInputRequest,
+  type MirrorIosMcpPolicyRequest,
+  type MirrorRecordActionRequest,
+  type MirrorRecordingStatus,
+  type MirrorRecordingSummary,
+  type MirrorRecordSaveResult,
+  type MirrorRecordSessionRequest,
   type MirrorRenderStats,
   type MirrorSessionInfo,
   type MirrorStartRequest,
@@ -52,8 +64,19 @@ import type {
   UpdateDownloadRequest,
   UpdateDownloadResult,
 } from "../shared/update";
+import type { McpState } from "../shared/mcp";
 
 const bridge: DesktopBridge = {
+  getMcpState: (): Promise<McpState> => ipcRenderer.invoke(IPC.mcpGetState) as Promise<McpState>,
+  setMcpEnabled: (enabled: boolean): Promise<McpState> => ipcRenderer.invoke(IPC.mcpSetEnabled, enabled) as Promise<McpState>,
+  copyMcpConfig: (): Promise<CopyResult> => ipcRenderer.invoke(IPC.mcpCopyConfig) as Promise<CopyResult>,
+  setMirrorIosMcpPolicy: (request: MirrorIosMcpPolicyRequest): Promise<void> =>
+    ipcRenderer.invoke(IPC.mirrorIosMcpPolicy, request) as Promise<void>,
+  onMcpState: (listener: (state: McpState) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: McpState): void => listener(state);
+    ipcRenderer.on(IPC.mcpState, handler);
+    return () => { ipcRenderer.removeListener(IPC.mcpState, handler); };
+  },
   environment: (): Promise<EnvironmentInfo> =>
     ipcRenderer.invoke(IPC.environment) as Promise<EnvironmentInfo>,
   listDevices: (): Promise<DevicesSnapshot> =>
@@ -71,6 +94,8 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.releasePreview, token) as Promise<void>,
   copyImage: (token: string): Promise<CopyResult> =>
     ipcRenderer.invoke(IPC.copyImage, token) as Promise<CopyResult>,
+  copyAnnotatedImage: (request: CopyAnnotatedImageRequest): Promise<CopyResult> =>
+    ipcRenderer.invoke(IPC.copyAnnotatedImage, request) as Promise<CopyResult>,
   reportReady: (): Promise<void> => ipcRenderer.invoke(IPC.reportReady) as Promise<void>,
   openAutomationConsole: (): Promise<void> =>
     ipcRenderer.invoke(IPC.automationOpenConsole) as Promise<void>,
@@ -107,6 +132,8 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.copyVideo, request) as Promise<CopyResult>,
   captureScreen: (request: CaptureScreenRequest): Promise<CopyResult> =>
     ipcRenderer.invoke(IPC.captureScreen, request) as Promise<CopyResult>,
+  copyMirrorFrame: (request: CopyMirrorFrameRequest): Promise<CopyResult> =>
+    ipcRenderer.invoke(IPC.copyMirrorFrame, request) as Promise<CopyResult>,
   installApk: (request: ApkInstallRequest): Promise<ApkInstallStartResult> =>
     ipcRenderer.invoke(IPC.installApk, request) as Promise<ApkInstallStartResult>,
   cancelApkInstall: (): Promise<ApkCancelResult> =>
@@ -126,6 +153,16 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.mirrorStart, request) as Promise<MirrorSessionInfo>,
   stopMirror: (): Promise<void> => ipcRenderer.invoke(IPC.mirrorStop) as Promise<void>,
   getMirrorStatus: (): Promise<MirrorStatus> => ipcRenderer.invoke(IPC.mirrorStatus) as Promise<MirrorStatus>,
+  startMirrorRecording: (request: MirrorRecordSessionRequest): Promise<MirrorRecordingStatus> =>
+    ipcRenderer.invoke(IPC.mirrorRecordStart, request) as Promise<MirrorRecordingStatus>,
+  stopMirrorRecording: (request: MirrorRecordSessionRequest): Promise<MirrorRecordingSummary> =>
+    ipcRenderer.invoke(IPC.mirrorRecordStop, request) as Promise<MirrorRecordingSummary>,
+  copyMirrorRecording: (request: MirrorRecordActionRequest): Promise<CopyResult> =>
+    ipcRenderer.invoke(IPC.mirrorRecordCopy, request) as Promise<CopyResult>,
+  saveMirrorRecording: (request: MirrorRecordActionRequest): Promise<MirrorRecordSaveResult> =>
+    ipcRenderer.invoke(IPC.mirrorRecordSave, request) as Promise<MirrorRecordSaveResult>,
+  discardMirrorRecording: (request: MirrorRecordActionRequest): Promise<void> =>
+    ipcRenderer.invoke(IPC.mirrorRecordDiscard, request) as Promise<void>,
   mirrorClipboard: (request: MirrorClipboardRequest): Promise<MirrorClipboardState> =>
     ipcRenderer.invoke(IPC.mirrorClipboard, request) as Promise<MirrorClipboardState>,
   startMirrorControl: (request: MirrorControlRequest): Promise<MirrorControlState> =>
@@ -133,7 +170,7 @@ const bridge: DesktopBridge = {
   stopMirrorControl: (request: MirrorControlRequest): Promise<MirrorControlState> =>
     ipcRenderer.invoke(IPC.mirrorControlStop, request) as Promise<MirrorControlState>,
   closeMirrorWindow: (): Promise<void> => ipcRenderer.invoke(IPC.mirrorCloseWindow) as Promise<void>,
-  // 整个 request 原样转发（含 scroll 的可选 x/y 起点）；主进程统一校验。
+  // 整个 request 原样转发（含精确滚动的时效与收尾）；主进程统一校验。
   sendMirrorInput: (request: MirrorInputRequest): Promise<void> =>
     ipcRenderer.invoke(IPC.mirrorInput, request) as Promise<void>,
   onMirrorInputError: (listener: (event: MirrorInputErrorEvent) => void): (() => void) => {
@@ -155,6 +192,11 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.mirrorChrome, state) as Promise<void>,
   setMirrorTrackpad: (request: MirrorTrackpadRequest): Promise<boolean> =>
     ipcRenderer.invoke(IPC.mirrorTrackpad, request) as Promise<boolean>,
+  onMirrorTrackpadSample: (listener: (sample: NativeTrackpadSample) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, sample: NativeTrackpadSample): void => listener(sample);
+    ipcRenderer.on(IPC.mirrorTrackpadSample, handler);
+    return () => { ipcRenderer.removeListener(IPC.mirrorTrackpadSample, handler); };
+  },
   // 统计只用于性能日志：主进程会丢弃非法字段，不把它当成控制指令。
   logMirrorRenderStats: (stats: MirrorRenderStats): Promise<void> =>
     ipcRenderer.invoke(IPC.mirrorLog, stats) as Promise<void>,

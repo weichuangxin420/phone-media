@@ -182,14 +182,16 @@ export function buildWindowsInstallCommand(): string {
 /**
  * VBScript 启动器（纯 ASCII）：从环境变量取 .cmd 路径，用 WScript.Shell.Run 的
  * window style 0 隐藏 cmd 控制台。直接 spawn cmd.exe 时 windowsHide 在 detached
- * 组合下仍会闪出控制台窗口。
+ * 组合下仍会闪出控制台窗口。路径引号通过 Chr(34) 拼接，避免连续双引号被
+ * VBScript 解析成未结束的字符串常量。cmd /s /c 会去掉最外层引号，因此路径
+ * 两侧各保留两个双引号，确保带空格的 .cmd 路径仍作为一个参数传递。
  */
 export function buildWindowsLauncherScript(): string {
   return [
     "Set sh = CreateObject(\"WScript.Shell\")",
     `cmdPath = sh.ExpandEnvironmentStrings("%${WINDOWS_UPDATE_ENV.commandPath}%")`,
     `If cmdPath = "" Then WScript.Quit 3`,
-    `sh.Run "cmd.exe /d /s /c """"" & cmdPath & """"", 0, False`,
+    `sh.Run "cmd.exe /d /s /c " & Chr(34) & Chr(34) & cmdPath & Chr(34) & Chr(34), 0, False`,
     "",
   ].join("\r\n");
 }

@@ -1,8 +1,10 @@
 """Android MediaCodec H.264 transport, using the pinned Apache-2.0 scrcpy server.
 
-Only a temporary dex/JAR is pushed; no package is installed. Audio and automatic
-clipboard monitoring are disabled. A separate persistent control socket is
-owned by this video session, including explicit Unicode paste/clipboard reads.
+Only a temporary dex/JAR is pushed; no package is installed. The server also
+streams raw PCM audio over a second local socket, broadcast to the mirror window
+through the same authenticated loopback HTTP server. Automatic clipboard
+monitoring stays disabled. A separate persistent control socket is owned by this
+video session, including explicit Unicode paste/clipboard reads.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import threading
 import time
 from pathlib import Path
 
+from audio_transport import PcmAudioBroadcaster
 from mirror import MirrorError, MirrorSession, _CREATION_FLAGS, _terminate_processes
 from android_control import AndroidControlChannel, AndroidSocketController
 
@@ -76,6 +79,22 @@ class AndroidVideoSession(H264StreamSession):
         self._adb: str | None = None
         self._capture_thread: threading.Thread | None = None
         self._control_channel: AndroidControlChannel | None = None
+        self._mcp_geometry_version = 0
+        # 音频与视频共用一次 scrcpy server 启动；没有音频时只影响声音，不影响画面。
+        self._audio_socket: socket.socket | None = None
+        self._audio_thread: threading.Thread | None = None
+        self._audio_broadcaster = PcmAudioBroadcaster(log=self._log)
+
+    def mcp_geometry(self) -> tuple[int, int, int]:
+        with self._lock:
+            return self._width or 0, self._height or 0, self._mcp_geometry_version
+
+    def mcp_capture_commands(self) -> tuple[list[str], list[str]]:
+        """只返回本会话固定设备的两个只读命令；不接受外部命令参数。"""
+        if not self._adb or not self.active:
+            raise MirrorError("Android 投屏尚未连接。")
+        prefix = [self._adb, "-s", self.identifier]
+        return prefix + ["exec-out", "screencap", "-p"], prefix + ["shell", "dumpsys", "window", "displays"]
 
     def _video_geometry(self) -> tuple[int, int]:
         # 尺寸由 SPS 更新，scrcpy 按编码画面尺寸映射回真实显示坐标；不再猜 user_rotation。
@@ -138,34 +157,212 @@ class AndroidVideoSession(H264StreamSession):
             raise EOFError("video stopped")
         return bytes(parts)
 
-    def _capture_video(self, server: Path) -> None:
+    # ---------- 音频 ----------
+
+    def _session_payload(self, url: str) -> dict:
+        payload = super()._session_payload(url)
+        # scrcpy 的音频流比首帧稍晚就绪：最多等 2 秒，拿不到就只投画面。
+        if (
+            self._audio_socket is not None
+            and self._audio_broadcaster.wait_ready(2.0)
+        ):
+            payload["audioUrl"] = f"http://127.0.0.1:{self._port}/audio/{self.token}"
+            payload["audio"] = {
+                "codec": "pcm_s16le",
+                "sampleRate": 48000,
+                "channels": 2,
+            }
+        return payload
+
+    def authorized_audio_path(self, path: str) -> bool:
+        return self._audio_broadcaster.ready and path.split("?", 1)[0] == "/audio/" + self.token
+
+    def serve_audio_client(self, handler) -> None:
+        self._audio_broadcaster.serve_client(handler)
+
+    def _recv_stream(self, stream: socket.socket, count: int) -> bytes:
+        parts = bytearray()
+        while len(parts) < count and not self._stop.is_set():
+            try:
+                chunk = stream.recv(count - len(parts))
+            except socket.timeout:
+                continue
+            if not chunk:
+                raise EOFError("audio closed")
+            parts.extend(chunk)
+        if len(parts) != count:
+            raise EOFError("audio stopped")
+        return bytes(parts)
+
+    def _start_audio(self) -> bool:
+        """连接 scrcpy 音频 socket 并启动读取线程。
+
+        OSError（连接被拒/超时）不能静默跳过：scrcpy server 固定按
+        video → audio → control 的顺序 accept，跳过音频连接会让控制通道
+        被当成音频，随后卡在 codec header 等待启动超时。因此这里直接抛出
+        MirrorError，让 start() 立即给出准确提示。
+        RuntimeError（线程无法启动，且音频 socket 已被 server accept）可以
+        关闭音频后降级为无声投屏，返回 False 继续视频/控制通道。
+        """
         try:
+            with self._capture_lock:
+                if self._stop.is_set():
+                    return False
+                self._audio_socket = socket.create_connection(
+                    ("127.0.0.1", self._forward_port), timeout=1.0
+                )
+                self._audio_thread = threading.Thread(
+                    target=self._read_audio, name="pmd-h264-audio", daemon=True
+                )
+                self._audio_thread.start()
+            return True
+        except RuntimeError as exc:
+            self._log(
+                "capture audio-thread failed class=%s error=%s"
+                % (type(exc).__name__, self._sanitize(str(exc)) or "-")
+            )
+            with self._capture_lock:
+                self._close_audio()
+            return False
+        except OSError as exc:
+            self._log(
+                "capture audio-connect failed class=%s error=%s"
+                % (type(exc).__name__, self._sanitize(str(exc)) or "-")
+            )
+            with self._capture_lock:
+                self._close_audio()
+            raise MirrorError("手机声音通道握手失败，请重新连接手机后重试。") from exc
+
+    def _read_audio(self) -> None:
+        """读取 raw PCM 并广播；音频失败只记一行，不影响视频会话。"""
+        stream = self._audio_socket
+        if stream is None:
+            return
+        try:
+            stream.settimeout(1.0)
+            # 音频 socket 不是第一条连接，scrcpy 不会发 dummy 字节，直接以 4 字节
+            # codec id 开头（只有第一条视频 socket 才有 dummy；音频 socket 若被误
+            # 当成首条，前面会多一个 0x00，首个 u32 变成 0x00007261）。
+            first = self._recv_stream(stream, 4)
+            codec = struct.unpack(">I", first)[0]
+            if codec == 0x00007261:
+                if self._recv_stream(stream, 1) != b"\x77":
+                    raise MirrorError("Android 返回了不支持的音频格式。")
+                codec = 0x00726177
+            if codec == 0:
+                # scrcpy 用 4 字节 0 表示音频采集被系统禁用。
+                raise MirrorError("Android 音频采集不可用，已只投屏画面。")
+            if codec != 0x00726177:
+                raise MirrorError("Android 返回了不支持的音频格式。")
+            self._log("capture audio codec=pcm_s16le")
+            while not self._stop.is_set():
+                flags, size = struct.unpack(">QI", self._recv_stream(stream, 12))
+                if not 0 < size <= 1024 * 1024:
+                    raise MirrorError("Android 音频帧超出大小限制。")
+                data = self._recv_stream(stream, size)
+                if flags & (1 << 63):
+                    continue  # 编码配置包，不是 PCM
+                self._audio_broadcaster.publish(data, flags & ((1 << 62) - 1))
+        except (OSError, EOFError, ValueError, struct.error, MirrorError) as exc:
+            if not self._stop.is_set():
+                self._log(
+                    "audio failed class=%s error=%s"
+                    % (type(exc).__name__, self._sanitize(str(exc)) or "-")
+                )
+        finally:
+            stats = self._audio_broadcaster.stats()
+            self._log(
+                "audio stopped packets=%s bytes=%s droppedBytes=%s"
+                % (stats["packets"], stats["bytes"], stats["droppedBytes"])
+            )
+
+    def _close_audio(self) -> None:
+        stream, self._audio_socket = self._audio_socket, None
+        if stream is not None:
+            try:
+                stream.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                stream.close()
+            except OSError:
+                pass
+        self._audio_broadcaster.close()
+
+    def _log_adb_failure(self, stage: str, result: subprocess.CompletedProcess) -> None:
+        """记录 ADB 的失败阶段和脱敏输出，不把设备 ID 写进日志。"""
+        output = b"\n".join(part for part in (result.stdout, result.stderr) if part)
+        self._log(
+            "capture adb stage=%s rc=%s output=%s"
+            % (stage, result.returncode, self._sanitize(output.decode("utf-8", "replace")) or "-")
+        )
+
+    def _capture_failed(
+        self, stage: str, exc: Exception, process: subprocess.Popen | None
+    ) -> None:
+        """保留投屏断开位置与 scrcpy 尾部；界面仍显示简洁的中文错误。"""
+        server_rc = process.poll() if process is not None else None
+        self._log(
+            "capture diagnostic stage=%s class=%s error=%s serverRc=%s server=%s"
+            % (
+                stage,
+                type(exc).__name__,
+                self._sanitize(str(exc)) or "-",
+                server_rc,
+                self._stderr_message() or "-",
+            )
+        )
+        message = str(exc) if isinstance(exc, MirrorError) else "Android 视频通道已断开，请重新连接。"
+        self._fail(message, phase="android-" + stage, error_class=type(exc).__name__)
+
+    def _capture_video(self, server: Path) -> None:
+        stage = "prepare"
+        process: subprocess.Popen | None = None
+        try:
+            self._log("capture start quality=%s server=%s" % (self.quality, SERVER_VERSION))
             scid = secrets.randbits(31)
             self._remote_jar = f"/data/local/tmp/pmd-video-{scid:08x}.jar"
+            stage = "push"
+            self._log("capture stage=push")
             pushed = self._run_adb("push", str(server), self._remote_jar)
             if pushed.returncode:
+                self._log_adb_failure(stage, pushed)
                 raise MirrorError("无法准备 Android 投屏组件，请重新确认 USB 调试授权。")
             if self._stop.is_set():
                 return
+            stage = "forward"
+            self._log("capture stage=forward")
             forwarded = self._run_adb("forward", "tcp:0", f"localabstract:scrcpy_{scid:08x}")
             if forwarded.returncode:
+                self._log_adb_failure(stage, forwarded)
                 raise MirrorError("无法建立 Android USB 视频通道。")
             self._forward_port = int(forwarded.stdout.strip())
             if self._stop.is_set():
                 return
             # Keep 1080p/720p on the shorter edge, rather than shrinking a tall
             # portrait screen to only 486x1080 in the old desktop scaler.
-            wm_size = self._run_adb("shell", "wm", "size").stdout.decode("utf-8", "replace") if self.quality != "native" else ""
+            stage = "screen-size"
+            if self.quality != "native":
+                self._log("capture stage=screen-size")
+                wm_result = self._run_adb("shell", "wm", "size")
+                if wm_result.returncode:
+                    self._log_adb_failure(stage, wm_result)
+                wm_size = wm_result.stdout.decode("utf-8", "replace")
+            else:
+                wm_size = ""
             max_size = capture_max_size(self.quality, wm_size)
             if self._stop.is_set():
                 return
             arguments = [
                 f"CLASSPATH={self._remote_jar}", "app_process", "/", "com.genymobile.scrcpy.Server", SERVER_VERSION,
-                f"scid={scid:08x}", "log_level=warn", "tunnel_forward=true", "audio=false", "control=true",
+                f"scid={scid:08x}", "log_level=warn", "tunnel_forward=true",
+                "audio=true", "audio_codec=raw", "control=true",
                 "clipboard_autosync=false", "power_on=false", "cleanup=false", "send_device_meta=false",
                 "video_codec=h264", "max_fps=60", f"max_size={max_size}",
                 f"video_bit_rate={self.profile.bitrate}", "video_codec_options=i-frame-interval=1",
             ]
+            stage = "server-start"
+            self._log("capture stage=server-start")
             process = subprocess.Popen(
                 [self._adb, "-s", self.identifier, "shell", shlex.join(arguments)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -177,38 +374,64 @@ class AndroidVideoSession(H264StreamSession):
                     return
                 self._procs.append(process)
             threading.Thread(target=self._drain_server_log, args=(process,), daemon=True).start()
+            stage = "video-connect"
+            self._log("capture stage=video-connect")
             deadline = time.monotonic() + 8.0
+            last_video_error = ""
             while not self._stop.is_set():
                 try:
                     self._video_socket = socket.create_connection(("127.0.0.1", self._forward_port), timeout=0.5)
                     if self._video_socket.recv(1) == b"\x00":
                         break
-                except (OSError, socket.timeout):
-                    pass
+                    last_video_error = "unexpected-dummy-byte"
+                except (OSError, socket.timeout) as exc:
+                    last_video_error = type(exc).__name__
                 if self._video_socket:
                     self._video_socket.close()
                     self._video_socket = None
                 if process.poll() is not None or time.monotonic() >= deadline:
+                    if last_video_error:
+                        self._log("capture video-connect lastError=%s" % last_video_error)
                     raise MirrorError(self._stderr_message() or "Android 视频编码器没有响应。")
                 self._stop.wait(0.05)
-            # scrcpy 依次 accept 视频、控制 socket，接齐后才发送 codec header。
-            # 同一 session 的第二条连接，不创建第二个手机进程或 adb shell。
+            # 音频 socket 必须接在 video 之后、control 之前：scrcpy server 按
+            # video → audio → control 的顺序 accept，错位会让控制通道读到音频数据。
+            stage = "audio-connect"
+            self._log("capture stage=audio-connect")
+            # scrcpy server 固定按 video → audio → control 顺序 accept：
+            # 音频连接失败不能跳过，否则控制通道会错位并卡到启动超时，
+            # 因此 _start_audio 对 OSError 直接抛出明确错误；只有音频线程
+            # 无法启动（socket 已被 accept）时才降级为无声投屏。
+            if not self._start_audio():
+                if self._stop.is_set():
+                    return
+                self._log("capture audio-thread degraded=silent")
+            # scrcpy 依次 accept 视频、音频、控制 socket，接齐后才发送 codec header。
+            # 同一 session 的第三条连接，不创建第二个手机进程或 adb shell。
+            stage = "control-connect"
+            self._log("capture stage=control-connect")
             with self._capture_lock:
                 if self._stop.is_set():
                     return
                 control_stream = socket.create_connection(("127.0.0.1", self._forward_port), timeout=0.5)
                 self._control_channel = AndroidControlChannel(control_stream, self._video_geometry)
+            stage = "codec-header"
+            self._log("capture stage=codec-header")
             codec, self._width, self._height = struct.unpack(">III", self._recv(12))
             if codec != 0x68323634 or not (0 < self._width <= 16384 and 0 < self._height <= 16384):
                 raise MirrorError("Android 返回了不支持的视频格式。")
+            self._log("capture codec=h264 size=%sx%s" % (self._width, self._height))
+            self._log("capture streaming")
             while not self._stop.is_set():
+                stage = "frame-header"
                 flags, size = struct.unpack(">QI", self._recv(12))
                 if not 0 < size <= MAX_PACKET_BYTES:
                     raise MirrorError("Android 视频帧超出大小限制。")
+                stage = "frame-payload"
                 self._publish_packet(flags, self._recv(size))
         except (OSError, ValueError, EOFError, subprocess.SubprocessError, MirrorError) as exc:
             if not self._stop.is_set():
-                self._fail(str(exc) if isinstance(exc, MirrorError) else "Android 视频通道已断开，请重新连接。")
+                self._capture_failed(stage, exc, process)
         finally:
             self._cleanup_capture()
 
@@ -224,11 +447,14 @@ class AndroidVideoSession(H264StreamSession):
             pass
 
     def _geometry_changed(self) -> None:
+        with self._lock:
+            self._mcp_geometry_version += 1
         if self._control_channel:
             self._control_channel.cancel_touch()
 
     def _cleanup_capture(self) -> None:
         self._close_control()
+        self._close_audio()
         stream = self._video_socket
         self._video_socket = None
         if stream:
@@ -258,6 +484,7 @@ class AndroidVideoSession(H264StreamSession):
     def stop(self) -> None:
         self._stop.set()
         self._close_control()
+        self._close_audio()
         stream = self._video_socket
         if stream:
             try:

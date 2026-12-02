@@ -141,7 +141,7 @@ def qt_endpoints(device):
                 candidates.append((config.bConfigurationValue, interface.bInterfaceNumber,
                                    interface.bAlternateSetting, inputs[0], outputs[0]))
     if len(candidates) > 1:
-        raise CaptureError(18)
+        raise CaptureError(25)
     return candidates[0] if candidates else None
 
 

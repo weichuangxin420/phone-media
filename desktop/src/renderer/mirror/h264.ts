@@ -1,5 +1,7 @@
-/** Timestamped Annex-B H.264 from the token-protected USB video endpoint. */
+/** Timestamped Annex-B H.264 / HEVC from the token-protected USB video endpoint. */
 export const MAX_VIDEO_PACKET = 8 * 1024 * 1024;
+export const STREAM_MAGIC_H264 = 0x68323634;
+export const STREAM_MAGIC_HEVC = 0x68657663;
 
 export interface VideoStats {
   decoded: number;
@@ -17,6 +19,33 @@ export interface VideoStats {
   resets: number;
 }
 
+export function annexBNals(data: Uint8Array): Uint8Array[] {
+  const nals: Uint8Array[] = [];
+  let nalStart = -1;
+  let i = 0;
+  while (i < data.length) {
+    if (
+      i + 2 < data.length &&
+      data[i] === 0 &&
+      data[i + 1] === 0 &&
+      (data[i + 2] === 1 || (i + 3 < data.length && data[i + 2] === 0 && data[i + 3] === 1))
+    ) {
+      const prefixLen = data[i + 2] === 1 ? 3 : 4;
+      if (nalStart >= 0 && i > nalStart) {
+        nals.push(data.subarray(nalStart, i));
+      }
+      nalStart = i + prefixLen;
+      i = nalStart;
+      continue;
+    }
+    i += 1;
+  }
+  if (nalStart >= 0 && nalStart < data.length) {
+    nals.push(data.subarray(nalStart));
+  }
+  return nals;
+}
+
 export function avcCodec(data: Uint8Array): string | null {
   for (let i = 0; i + 7 < data.length; i += 1) {
     if (data[i] !== 0 || data[i + 1] !== 0) continue;
@@ -26,6 +55,127 @@ export function avcCodec(data: Uint8Array): string | null {
     }
   }
   return null;
+}
+
+function hevcRbsp(nal: Uint8Array): Uint8Array {
+  const out: number[] = [];
+  let i = 2;
+  while (i < nal.length) {
+    if (i + 2 < nal.length && nal[i] === 0 && nal[i + 1] === 0 && nal[i + 2] === 3) {
+      out.push(0, 0);
+      i += 3;
+    } else {
+      out.push(nal[i]!);
+      i += 1;
+    }
+  }
+  return Uint8Array.from(out);
+}
+
+/** ISO/IEC 14496-15 §A.3.3.1 WebCodecs HEVC codec string from Annex-B SPS. */
+export function hevcCodec(data: Uint8Array): string | null {
+  for (const nal of annexBNals(data)) {
+    if (nal.length < 15 || ((nal[0]! >> 1) & 0x3f) !== 33) continue;
+    const rb = hevcRbsp(nal);
+    if (rb.length < 13) continue;
+    let pos = 0;
+    const readBits = (count: number): number => {
+      let value = 0;
+      for (let k = 0; k < count; k += 1) {
+        const byteIndex = pos >> 3;
+        if (byteIndex >= rb.length) return 0;
+        value = value * 2 + ((rb[byteIndex]! >> (7 - (pos & 7))) & 1);
+        pos += 1;
+      }
+      return value;
+    };
+    readBits(4); // sps_video_parameter_set_id
+    readBits(3); // sps_max_sub_layers_minus1
+    readBits(1); // sps_temporal_id_nesting_flag
+    const profileSpace = readBits(2);
+    const tierFlag = readBits(1);
+    const profileIdc = readBits(5);
+    const pcfHigh = readBits(16);
+    const pcfLow = readBits(16);
+    const cifBytes: string[] = [];
+    for (let b = 0; b < 6; b += 1) {
+      cifBytes.push(readBits(8).toString(16).toUpperCase().padStart(2, "0"));
+    }
+    const levelIdc = readBits(8);
+
+    const pcf = ((pcfHigh << 16) | pcfLow) >>> 0;
+    let rev = 0;
+    let x = pcf;
+    for (let k = 0; k < 32; k += 1) {
+      rev = ((rev << 1) | (x & 1)) >>> 0;
+      x >>>= 1;
+    }
+    const psChar = profileSpace > 0 ? ["", "A", "B", "C"][profileSpace] ?? "" : "";
+    const tierChar = tierFlag ? "H" : "L";
+    let cifHex = cifBytes.join("");
+    while (cifHex.length > 2 && cifHex.endsWith("00")) {
+      cifHex = cifHex.slice(0, -2);
+    }
+    return `hev1.${psChar}${profileIdc}.${rev.toString(16).toUpperCase()}.${tierChar}${levelIdc}.${cifHex}`;
+  }
+  return null;
+}
+
+/** Build ISO/IEC 14496-15 §8.3.3.1 HEVCDecoderConfigurationRecord (hvcC) from Annex-B VPS/SPS/PPS. */
+export function hevcDecoderConfigurationRecord(data: Uint8Array): Uint8Array | null {
+  let vps: Uint8Array | null = null;
+  let sps: Uint8Array | null = null;
+  let pps: Uint8Array | null = null;
+  for (const nal of annexBNals(data)) {
+    if (nal.length < 2) continue;
+    const nt = (nal[0]! >> 1) & 0x3f;
+    if (nt === 32) vps = nal;
+    else if (nt === 33) sps = nal;
+    else if (nt === 34) pps = nal;
+  }
+  if (!vps || !sps || !pps) return null;
+  const ptl = hevcRbsp(sps).slice(1, 13);
+  if (ptl.length !== 12) return null;
+  const out: number[] = [
+    1,
+    ptl[0]!,
+    ptl[1]!, ptl[2]!, ptl[3]!, ptl[4]!,
+    ptl[5]!, ptl[6]!, ptl[7]!, ptl[8]!, ptl[9]!, ptl[10]!,
+    ptl[11]!,
+    0xf0, 0x00,
+    0xfc,
+    0xfd,
+    0xf8,
+    0xf8,
+    0x00, 0x00,
+    (1 << 3) | 0x03,
+    3,
+  ];
+  for (const [nalType, nal] of [
+    [32, vps],
+    [33, sps],
+    [34, pps],
+  ] as const) {
+    out.push(nalType, 0x00, 0x01, (nal.length >> 8) & 0xff, nal.length & 0xff);
+    for (let i = 0; i < nal.length; i += 1) out.push(nal[i]!);
+  }
+  return Uint8Array.from(out);
+}
+
+/** Convert Annex-B NAL units into 4-byte BE length-prefixed hvcC sample format. */
+export function annexBToLengthPrefixed(data: Uint8Array): Uint8Array {
+  const nals = annexBNals(data);
+  let total = 0;
+  for (const nal of nals) total += 4 + nal.length;
+  const result = new Uint8Array(total);
+  const view = new DataView(result.buffer);
+  let offset = 0;
+  for (const nal of nals) {
+    view.setUint32(offset, nal.length, false);
+    result.set(nal, offset + 4);
+    offset += 4 + nal.length;
+  }
+  return result;
 }
 
 export function packetHeader(data: Uint8Array): { key: boolean; timestamp: number; size: number } {
@@ -157,6 +307,7 @@ export function playH264(
           if (!raf) raf = requestAnimationFrame(paint);
         },
         error: () => {
+          console.warn("mirror.decoder decode_error=1");
           if (!disposed) callbacks.error("视频解码失败，请重新连接或切换画质。");
         },
       });
@@ -164,8 +315,14 @@ export function playH264(
       if (!response.ok || !response.body) throw new Error("无法接收投屏画面，请重新连接。");
       const bytes = new StreamBytes(response.body.getReader());
       const initial = await bytes.read(12);
-      if (new DataView(initial.buffer).getUint32(0) !== 0x68323634) throw new Error("投屏视频格式不正确。");
+      const magic = new DataView(initial.buffer, initial.byteOffset, initial.byteLength).getUint32(0);
+      if (magic !== STREAM_MAGIC_H264 && magic !== STREAM_MAGIC_HEVC) {
+        throw new Error("投屏视频格式不正确。");
+      }
+      const isHevc = magic === STREAM_MAGIC_HEVC;
+      console.info("mirror.decoder stream=" + (isHevc ? "hevc" : "h264"));
       let codec: string | null = null;
+      let useLengthPrefixed = false;
       while (!disposed) {
         const header = packetHeader(await bytes.read(12));
         const data = await bytes.read(header.size);
@@ -199,21 +356,67 @@ export function playH264(
         }
         if (needsKey && !header.key) { dropped += 1; continue; }
         if (header.key) {
-          const nextCodec = avcCodec(data);
-          if (!nextCodec) throw new Error("投屏视频缺少解码配置。");
-          if (nextCodec !== codec || decoder.state !== "configured") {
-            let config: VideoDecoderConfig = { codec: nextCodec, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" };
-            if (!(await VideoDecoder.isConfigSupported(config)).supported) {
-              config = { codec: nextCodec, optimizeForLatency: true };
-              if (!(await VideoDecoder.isConfigSupported(config)).supported) throw new Error("当前设备的视频格式无法解码，请切换画质。");
+          if (!isHevc) {
+            const nextCodec = avcCodec(data);
+            if (!nextCodec) throw new Error("投屏视频缺少解码配置。");
+            if (nextCodec !== codec || decoder.state !== "configured") {
+              let config: VideoDecoderConfig = { codec: nextCodec, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" };
+              if (!(await VideoDecoder.isConfigSupported(config)).supported) {
+                config = { codec: nextCodec, optimizeForLatency: true };
+                if (!(await VideoDecoder.isConfigSupported(config)).supported) throw new Error("当前设备的视频格式无法解码，请切换画质。");
+              }
+              if (disposed) break;
+              decoder.configure(config);
+              codec = nextCodec;
+              useLengthPrefixed = false;
+              console.info("mirror.decoder configured codec=" + nextCodec + " mode=annexb hw=" + (config.hardwareAcceleration ?? "auto"));
             }
-            if (disposed) break;
-            decoder.configure(config);
-            codec = nextCodec;
+          } else {
+            const nextCodec = hevcCodec(data);
+            if (!nextCodec) throw new Error("投屏视频缺少 HEVC 解码配置。");
+            if (nextCodec !== codec || decoder.state !== "configured") {
+              const hvcc = hevcDecoderConfigurationRecord(data);
+              const candidates: Array<{ config: VideoDecoderConfig; lengthPrefixed: boolean }> = [];
+              if (hvcc) {
+                candidates.push(
+                  { config: { codec: nextCodec, description: hvcc, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" }, lengthPrefixed: true },
+                  { config: { codec: nextCodec, description: hvcc, optimizeForLatency: true }, lengthPrefixed: true },
+                );
+              }
+              candidates.push(
+                { config: { codec: nextCodec, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" }, lengthPrefixed: false },
+                { config: { codec: nextCodec, optimizeForLatency: true }, lengthPrefixed: false },
+              );
+              let chosen: { config: VideoDecoderConfig; lengthPrefixed: boolean } | null = null;
+              for (const candidate of candidates) {
+                try {
+                  if ((await VideoDecoder.isConfigSupported(candidate.config)).supported) {
+                    chosen = candidate;
+                    break;
+                  }
+                } catch {
+                  /* 尝试下一候选解码配置。 */
+                }
+              }
+              if (!chosen) {
+                console.warn("mirror.decoder unsupported codec=" + nextCodec);
+                throw new Error("当前电脑显卡或系统不支持 HEVC 视频解码，请更新显卡驱动或安装系统 HEVC 视频扩展后重试。");
+              }
+              if (disposed) break;
+              decoder.configure(chosen.config);
+              codec = nextCodec;
+              useLengthPrefixed = chosen.lengthPrefixed;
+              console.info(
+                "mirror.decoder configured codec=" + nextCodec +
+                  " mode=" + (useLengthPrefixed ? "hvcc" : "annexb") +
+                  " hw=" + (chosen.config.hardwareAcceleration ?? "auto"),
+              );
+            }
           }
           needsKey = false;
         }
-        decoder.decode(new EncodedVideoChunk({ type: header.key ? "key" : "delta", timestamp: header.timestamp, data }));
+        const chunkData = useLengthPrefixed ? annexBToLengthPrefixed(data) : data;
+        decoder.decode(new EncodedVideoChunk({ type: header.key ? "key" : "delta", timestamp: header.timestamp, data: chunkData }));
       }
     } catch (failure) {
       if (!disposed && !abort.signal.aborted) callbacks.error(failure instanceof Error ? failure.message : "无法解码投屏画面。");

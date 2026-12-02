@@ -285,6 +285,89 @@ class MirrorInputTests(unittest.TestCase):
 
     # ---------- payload 校验 ----------
 
+    def test_trackpad_deadline_expires_in_queue_without_replaying_movement(self):
+        manager = FakeMirrorManager({**_active_status(), "transport": "h264"})
+        controller = FakeController("unit", "unit")
+        control = {"type": "key", "key": "home"}
+        motion = {"type": "scroll", "deltaX": .4, "deltaY": 0, "budgetMs": 25}
+        with self._context(manager), mock.patch.object(
+            sidecar, "_mirror_control_for_active_session", return_value=controller
+        ):
+            result = self._send({**_payload(motion), "expiresAtMs": time.time() * 1000 - 1})
+            self.assertTrue(result["dropped"])
+            controller.block = True
+            self._send(_payload(control, seq=2))
+            self.assertTrue(controller.send_started.wait(1))
+            self._send(_payload(motion, seq=3))
+            self._send(_payload(control, seq=4))
+            time.sleep(.04)
+            controller.release.set()
+            self._wait_for_sends(2)
+            self.assertEqual(controller.sent, [control, control])
+
+    def test_trackpad_release_supersedes_fresh_pending_frames_but_not_other_input(self):
+        manager = FakeMirrorManager({**_active_status(), "transport": "h264"})
+        controller = FakeController("unit", "unit")
+        control = {"type": "key", "key": "home"}
+        motion = {"type": "scroll", "deltaX": .4, "deltaY": 0, "budgetMs": 2000}
+        release = {"type": "scroll", "deltaX": 0, "deltaY": 0, "finish": "end"}
+        with self._context(manager), mock.patch.object(sidecar, "SCROLL_LIVE_MAX_AGE_MS", 2000), mock.patch.object(
+            sidecar, "_mirror_control_for_active_session", return_value=controller
+        ):
+            controller.block = True
+            self._send(_payload(control))
+            self.assertTrue(controller.send_started.wait(1))
+            self._send(_payload(motion, seq=2))
+            self._send(_payload(control, seq=3))
+            self._send(_payload(release, seq=4))
+            controller.release.set()
+            self._wait_for_sends(3)
+            self.assertEqual(controller.sent, [control, control, release])
+
+    def test_native_release_uses_reserved_slot_without_dropping_full_ordinary_queue(self):
+        manager = FakeMirrorManager({**_active_status(), "transport": "h264"})
+        controller = FakeController("unit", "unit")
+        key = {"type": "key", "key": "back"}
+        up = {"type": "touch", "action": "up", "x": .3, "y": .4}
+        release = {"type": "scroll", "deltaX": 0, "deltaY": 0, "finish": "end"}
+        with self._context(manager), mock.patch.object(sidecar, "_mirror_control_for_active_session", return_value=controller):
+            controller.block = True
+            self._send(_payload(key))
+            try:
+                self.assertTrue(controller.send_started.wait(1))
+                self._send(_payload(up, seq=2))
+                for seq in range(3, 10):
+                    self._send(_payload(key, seq=seq))
+                self.assertEqual(sidecar._MIRROR_INPUT_QUEUE.qsize(), 8)
+                self._send(_payload(release, seq=10))
+                self._send(_payload({**release, "finish": "cancel"}, seq=11))
+                self.assertEqual(sidecar._MIRROR_INPUT_QUEUE.qsize(), 9)
+                with self.assertRaisesRegex(RuntimeError, "输入过于频繁"):
+                    self._send(_payload(key, seq=12))
+            finally:
+                controller.release.set()
+            self._wait_for_sends(10)
+            self.assertEqual(controller.sent, [key, up, *[key] * 7, release])
+
+    def test_ios_trackpad_rejects_a_lone_down_or_a_move_without_its_origin(self):
+        move = {"type": "touch", "action": "move", "x": .5, "y": .5, "scrollGesture": True}
+        sidecar._validate_mirror_input_params(_payload({**move, "scrollFrom": {"x": .5, "y": .6}}))
+        for event in (move, {**move, "action": "down"}, {**move, "scrollFrom": {"x": True, "y": .6}},
+                      {**move, "scrollFrom": {"x": .5, "y": .6}, "y": -1}):
+            with self.subTest(event=event), self.assertRaises(RuntimeError):
+                sidecar._validate_mirror_input_params(_payload(event))
+
+    def test_trackpad_metadata_rejected_for_legacy_or_non_motion(self):
+        manager = FakeMirrorManager(_active_status())
+        with self._context(manager):
+            with self.assertRaisesRegex(RuntimeError, "不支持原生"):
+                self._send(_payload({"type": "scroll", "deltaX": 0, "deltaY": .1, "budgetMs": 25}))
+            for budget in (True, 0, 33, float("nan")):
+                with self.assertRaisesRegex(RuntimeError, "时效不正确"):
+                    self._send(_payload({"type": "scroll", "deltaX": 0, "deltaY": .1, "budgetMs": budget}))
+            with self.assertRaisesRegex(RuntimeError, "时效不正确"):
+                self._send({**_payload({"type": "key", "key": "home"}), "expiresAtMs": time.time() * 1000})
+
     def test_input_requires_event_device_session_and_seq(self):
         manager = FakeMirrorManager(_active_status())
         wrong_params = [

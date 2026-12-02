@@ -38,6 +38,7 @@
 - HarmonyOS 支持最近媒体、缩略图、高清预览、复制和导出，不显示投屏按钮；
 - HarmonyOS 会区分“真实空相册”和 HDC/`mediatool` 查询失败，读取失败不会伪装成空列表；
 - Tk 主应用不提供 Android 屏幕镜像、鼠标控制或键盘注入；未选择媒体时仍可通过复制快捷键获取当前手机屏幕截图；TypeScript 桌面端另提供 Android / macOS iPhone 的 USB 有线投屏。macOS iPhone 可显式连接 CoreDevice 高级控制（当前要求 iOS 27+、开发者模式/镜像），支持持续触控、中文输入与纯文本剪贴板；保留蓝牙后备。详见 [iPhone USB 高级控制](desktop/docs/ios-coredevice-control.md)。
+- macOS TypeScript 桌面端的「设置 → AI / MCP」可显式授权本机客户端对当前正在投屏的 Android 或 iPhone 截图、点击与滑动。iPhone 需正向竖屏、CoreDevice USB 控制已连接。默认关闭，不接入业务后端；详见 [手机投屏 MCP 使用说明](desktop/docs/android-mcp.md)。
 - 本机安装 FFmpeg 时同步播放视频声音；
 - 高清预览与缩略图缓存有容量和文件数上限，启动及运行中自动淘汰旧文件；鸿蒙缓存额外校验来源大小和修改时间，同路径媒体更新后不会继续展示旧内容；
 - 默认每 5 秒记录一次进程、子进程和界面状态内存，日志自动轮转；
@@ -141,6 +142,8 @@ python3 app.py
 控制台实时显示脚本输出，界面最多保留最近 600 行（约 256 KB），超出部分会丢弃并提示；“停止”会终止脚本及其子进程组；关闭控制台窗口或应用时会先停止仍在运行的脚本。脚本以当前用户权限在本机运行，只应选择可信脚本。Windows 便携包自带 Python 只包含媒体功能依赖，需要 uiautomator2、tidevice 等第三方库时同样请用 `.bat` 包装并调用自己的 Python 环境。
 
 ## TypeScript 桌面前端（实验，desktop/）
+
+macOS iPhone 媒体列表新增轻量目录变化检测：定时检查元数据，有变化才刷新列表，并保留 15 秒完整核对；顶栏区分“检查”和“扫描”时间。2026-11-17 已发布桌面端 0.1.19（协议 18，macOS arm64 / Windows x64），本机 Mac 也已安装，详见 [iPhone 媒体变化检测](desktop/docs/ios-media-refresh.md)。Windows 只包含共享的时间显示与缓存修正，Tk 主应用行为不变。
 
 iPhone USB 投屏的 macOS 原生采集与首次授权说明见 [iPhone USB 投屏说明](desktop/docs/ios-usb-capture.md)。摄像头授权在 Mac 上完成，iPhone 不会弹出这项授权。Windows 另有 [QuickTime USB 原生 H.264 采集原型](desktop/docs/ios-windows-quicktime.md)：需要现成的可信设备级采集过滤驱动，只支持原生画质，不自动安装驱动或挂载镜像，尚待 Windows 真机验证。
 

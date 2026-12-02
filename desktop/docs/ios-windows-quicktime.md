@@ -1,4 +1,6 @@
-# Windows iPhone USB 投屏原型
+# Windows iPhone USB QuickTime 投屏后备原型
+
+> **2026-11-26 更新**：Windows 端已新增基于 `usbmux` + `UserspaceRsdTunnel` 的纯 USB CoreDevice 一体化视频（HEVC）与高级控制主通道（无需 `libusb0` 内核过滤驱动，支持触控、滚轮、按键、中文输入与剪贴板，详见 [ios-coredevice-control.md](ios-coredevice-control.md)）。当打包产物包含 `native/coredevice-runtime` 时默认优先走 CoreDevice 通道；本文档描述的 QuickTime 通道保留为未内置 CoreDevice 运行时或显式设置 `PMD_WIN_IOS_BACKEND=quicktime` 时的只读画面后备原型。
 
 2026-11-16：已接入 TypeScript 桌面端的 QuickTime USB / H.264 **采集原型**，尚未通过 Windows + iPhone 真机验收。不是“安装新版就一定能投屏”的发布功能；Tk 主应用、普通媒体读取、macOS 原生采集和已有控制通道不变。
 

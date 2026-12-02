@@ -13,3 +13,5 @@ venv/
 bin/
 dist/
 .playwright-mcp/
+
+/artifacts/

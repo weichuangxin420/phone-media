@@ -151,35 +151,38 @@ class WindowsIOSVideoSession(H264StreamSession):
     def stop(self, reason: str = ""):
         self._closing.set()
         self._first_frame.set()
-        with self._capture_lock:
-            processes = list(self._procs)
-        deadline = time.monotonic() + GRACEFUL_STOP_SECONDS
-        for process in processes:
-            if process.stdin is not None:
-                try:
-                    process.stdin.close()  # EOF is the worker's stop request.
-                except OSError:
-                    pass
-        for process in processes:
-            try:
-                code = process.wait(timeout=max(0.01, deadline - time.monotonic()))
-                if code == 40:
-                    self._report_restore_failure()
-            except subprocess.TimeoutExpired:
-                self._report_restore_failure(forced=True)
-        if reason:
-            self._stop_reason = reason
-        super().stop()
-        for thread in self._threads:
-            if thread is not threading.current_thread():
-                thread.join(timeout=0.5)
-        for process in processes:
-            for stream in (process.stdout, process.stderr):
-                if stream is not None:
+        with self._stop_lock:
+            if self._stopped:
+                return
+            if reason:
+                self._stop_reason = reason
+            with self._capture_lock:
+                processes = list(self._procs)
+            deadline = time.monotonic() + GRACEFUL_STOP_SECONDS
+            for process in processes:
+                if process.stdin is not None:
                     try:
-                        stream.close()
-                    except (OSError, ValueError):
+                        process.stdin.close()  # EOF is the worker's stop request.
+                    except OSError:
                         pass
+            for process in processes:
+                try:
+                    code = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+                    if code == 40:
+                        self._report_restore_failure()
+                except subprocess.TimeoutExpired:
+                    self._report_restore_failure(forced=True)
+            super().stop()
+            for thread in list(self._threads):
+                if thread is not threading.current_thread():
+                    thread.join(timeout=0.5)
+            for process in processes:
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except (OSError, ValueError):
+                            pass
 
     def status(self):
         result = super().status()

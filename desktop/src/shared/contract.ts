@@ -13,8 +13,9 @@ import type {
   UpdateDownloadRequest,
   UpdateDownloadResult,
 } from "./update";
+import type { McpState } from "./mcp";
 
-export const DESKTOP_PROTOCOL_VERSION = 17;
+export const DESKTOP_PROTOCOL_VERSION = 20;
 export const PREVIEW_SCHEME = "media-preview";
 export const PREVIEW_URL_PREFIX = PREVIEW_SCHEME + "://preview/";
 
@@ -30,6 +31,8 @@ export const IPC = {
   openPreview: "pmd:open-preview",
   releasePreview: "pmd:release-preview",
   copyImage: "pmd:copy-image",
+  /** 复制带标注的合成图：渲染层用 canvas 合成 PNG data URL，主进程只做校验与写剪贴板。 */
+  copyAnnotatedImage: "pmd:copy-annotated-image",
   reportReady: "pmd:report-ready",
   automationOpenConsole: "pmd:automation-open-console",
   automationSelectScript: "pmd:automation-select-script",
@@ -49,10 +52,19 @@ export const IPC = {
   checkUpdate: "pmd:check-update",
   /** 桌面端更新：下载并校验安装包，然后交给系统打开。 */
   downloadUpdate: "pmd:download-update",
+  /** 仅可信主窗口/投屏设置页管理的本机 MCP；默认关闭。 */
+  mcpGetState: "pmd:mcp-get-state",
+  mcpSetEnabled: "pmd:mcp-set-enabled",
+  mcpCopyConfig: "pmd:mcp-copy-config",
+  mcpState: "pmd:mcp-state",
+  /** iPhone 本地输入开关，只作用于请求所属的投屏会话。 */
+  mirrorIosMcpPolicy: "pmd:mirror-ios-mcp-policy",
   /** 复制视频：主进程把完整原文件写入系统文件剪贴板（体积受限，不读入内存）。 */
   copyVideo: "pmd:copy-video",
   /** 复制 Android 当前屏幕：sidecar 真实 adb 截图，主进程写图片剪贴板。 */
   captureScreen: "pmd:capture-screen",
+  /** 复制 iPhone 投屏当前帧：渲染层把 H.264 画布转成 PNG data URL，主进程校验后写剪贴板。 */
+  copyMirrorFrame: "pmd:copy-mirror-frame",
   /** 把本地 .apk 安装到当前选中的 Android 设备（非阻塞，结果通过 apkEvent 推送）。 */
   installApk: "pmd:install-apk",
   /** 取消正在进行的 APK 安装。 */
@@ -67,6 +79,16 @@ export const IPC = {
   mirrorStop: "pmd:mirror-stop",
   /** 投屏：读取当前投屏会话状态。 */
   mirrorStatus: "pmd:mirror-status",
+  /** 投屏录屏：开始录制当前投屏画面流。 */
+  mirrorRecordStart: "pmd:mirror-record-start",
+  /** 投屏录屏：结束录制并返回脱敏元数据。 */
+  mirrorRecordStop: "pmd:mirror-record-stop",
+  /** 投屏录屏：把录屏 MP4 文件写入系统文件剪贴板。 */
+  mirrorRecordCopy: "pmd:mirror-record-copy",
+  /** 投屏录屏：弹出原生保存对话框保存 MP4 文件。 */
+  mirrorRecordSave: "pmd:mirror-record-save",
+  /** 投屏录屏：丢弃并清理临时录屏文件。 */
+  mirrorRecordDiscard: "pmd:mirror-record-discard",
   mirrorControlStart: "pmd:mirror-control-start",
   mirrorControlStop: "pmd:mirror-control-stop",
   /** 投屏：关闭投屏窗口（渲染层不能直接关窗口）。 */
@@ -84,8 +106,9 @@ export const IPC = {
   /** 投屏：读取投屏窗口的置顶/全屏状态。 */
   mirrorWindowState: "pmd:mirror-window-state",
   mirrorChrome: "pmd:mirror-chrome",
-  /** macOS Android：仅在本应用投屏画面内过滤系统惯性滚轮。 */
+  /** macOS：仅在本应用投屏画面内捕获精确滚动，并区分系统惯性。 */
   mirrorTrackpad: "pmd:mirror-trackpad",
+  mirrorTrackpadSample: "pmd:mirror-trackpad-sample",
   /** 投屏：渲染层每 5 秒上报一次窗口性能统计（掉帧、解码耗时、显示帧率）。 */
   mirrorLog: "pmd:mirror-log",
 } as const;
@@ -115,12 +138,24 @@ export const SIDECAR_METHODS = {
   mirrorStart: "mirror.start",
   mirrorStop: "mirror.stop",
   mirrorStatus: "mirror.status",
+  mirrorRecordStart: "mirror.record.start",
+  mirrorRecordStop: "mirror.record.stop",
+  mirrorRecordRelease: "mirror.record.release",
   mirrorControlStart: "mirror.control.start",
   mirrorControlStop: "mirror.control.stop",
   /** 投屏：Android 经 ADB；iPhone 需显式连接蓝牙 HID。 */
   mirrorInput: "mirror.input",
   mirrorClipboardGet: "mirror.clipboard.get",
   mirrorClipboardSet: "mirror.clipboard.set",
+  /** 无投屏时的 Android 剪贴板同步：控制-only scrcpy 会话，只读手机纯文本。 */
+  clipboardWatchStart: "clipboard.watch.start",
+  clipboardWatchRead: "clipboard.watch.read",
+  clipboardWatchStop: "clipboard.watch.stop",
+  mcpConfigure: "mcp.configure",
+  mcpCapture: "mcp.capture",
+  mcpInteract: "mcp.interact",
+  mcpCancel: "mcp.cancel",
+  mcpIosPolicy: "mcp.ios-policy",
   shutdown: "shutdown",
 } as const;
 
@@ -173,8 +208,10 @@ export interface MediaItemInfo {
 export interface MediaSnapshot {
   deviceKey: string | null;
   items: MediaItemInfo[];
-  /** 主进程收到快照时的 unix 毫秒时间戳。 */
+  /** 主进程收到检查结果时的 unix 毫秒时间戳，不代表重新扫描。 */
   refreshedAt: number;
+  /** 本次设备最近一次成功全量扫描完成时间；磁盘首屏/未扫描时为 null。 */
+  scannedAt: number | null;
 }
 
 export interface ThumbnailRequest {
@@ -219,6 +256,16 @@ export interface EnvironmentInfo {
 
 export interface CopyResult {
   ok: boolean;
+}
+
+/** 复制标注图请求：PNG data URL，主进程校验前缀、长度与可解码性。 */
+export interface CopyAnnotatedImageRequest {
+  dataUrl: string;
+}
+
+/** 复制投屏窗口当前帧请求：PNG data URL，主进程校验前缀、长度与可解码性。 */
+export interface CopyMirrorFrameRequest {
+  dataUrl: string;
 }
 
 /**
@@ -398,6 +445,8 @@ export interface MirrorStartRequest {
   deviceKey: string;
   /** 省略时按 native 启动，保持旧调用兼容。 */
   quality?: MirrorQuality;
+  /** 用户显式确认后挂载重启失效的临时开发者镜像（主进程必须弹出原生确认框）。 */
+  prepareImage?: boolean;
 }
 
 /** 主进程返回给投屏窗口的本地视频会话信息。 */
@@ -415,6 +464,14 @@ export interface MirrorSessionInfo {
   quality: MirrorQuality;
   /** 省略时兼容旧版 MJPEG；H.264 保留设备编码和 PTS，不重新压缩。 */
   transport?: "mjpeg" | "h264";
+  /** 手机声音的原始 PCM 流；Android scrcpy 与 iPhone USB H.264 会话提供，其余省略。 */
+  audioUrl?: string;
+  /** audioUrl 的格式描述；省略时不要猜测音频参数。 */
+  audio?: {
+    codec: "pcm_s16le";
+    sampleRate: number;
+    channels: number;
+  };
 }
 
 /** 投屏状态；error 为中文，不含设备 ID。 */
@@ -436,6 +493,42 @@ export interface MirrorStatus {
   sourceFps?: number;
   control?: MirrorControlState;
   clipboard?: MirrorClipboardState;
+  recording?: MirrorRecordingStatus;
+}
+
+export type MirrorRecordingAutoStopReason = "size_limit" | "duration_limit" | "rotation";
+
+/** 渲染层可见的已完成录屏摘要：只含随机句柄与统计信息，绝不暴露本地文件路径。 */
+export interface MirrorRecordingSummary {
+  recordingId: string;
+  size: number;
+  durationMs: number;
+  width: number | null;
+  height: number | null;
+  /** 体积不超过 150 MB 时可直接复制进系统文件剪贴板；超出时请保存到本地。 */
+  canCopy: boolean;
+  autoStopReason?: MirrorRecordingAutoStopReason | null;
+}
+
+export interface MirrorRecordingStatus {
+  active: boolean;
+  recordingId: string | null;
+  durationMs: number;
+  bytes: number;
+  completed?: MirrorRecordingSummary | null;
+}
+
+export interface MirrorRecordSessionRequest {
+  deviceKey: string;
+  sessionId: string;
+}
+
+export interface MirrorRecordActionRequest {
+  recordingId: string;
+}
+
+export interface MirrorRecordSaveResult {
+  saved: boolean;
 }
 
 export interface MirrorControlRequest {
@@ -478,7 +571,11 @@ export type MirrorKey =
 
 /** 投屏窗口 -> 主进程 -> sidecar 的一次输入。坐标均为相对手机画面的 0..1。 */
 export type MirrorInputEvent =
-  | { type: "touch"; action: "down" | "move" | "up" | "cancel"; x: number; y: number }
+  | { type: "touch"; action: "down" | "move" | "up" | "cancel"; x: number; y: number;
+      /** 触控板专用，抬起时只释放手机上已发送的位置，不补失效的 MOVE。 */
+      scrollGesture?: true;
+      /** 精确滚动 MOVE 同时携带起点；后端可用这一帧完成起手和首段位移。 */
+      scrollFrom?: { x: number; y: number } }
   | { type: "tap"; x: number; y: number }
   | {
       type: "long_press";
@@ -496,7 +593,11 @@ export type MirrorInputEvent =
       /** 手势时长（毫秒），省略时后端用 180ms。 */
       durationMs?: number;
     }
-  | { type: "scroll"; deltaX: number; deltaY: number; /** 归一化起手点，必须成对提供。 */ x?: number; y?: number }
+  | { type: "scroll"; deltaX: number; deltaY: number; /** 归一化起手点，必须成对提供。 */ x?: number; y?: number;
+      /** 常驻 Android 控制：这帧位移还可等待的毫秒数（不超过 32）。 */
+      budgetMs?: number;
+      /** 精确手势结束；不是额外滚动量。 */
+      finish?: "end" | "cancel" }
   | { type: "key"; key: MirrorKey }
   | { type: "text"; text: string }
   | { type: "rotate" };
@@ -512,6 +613,14 @@ export interface MirrorInputRequest {
   deviceKey: string;
   sessionId: string;
   seq: number;
+  /** 只用于精确输入的失效检查，不传给手机。 */
+  expiresAtMs?: number;
+}
+
+export interface MirrorIosMcpPolicyRequest {
+  deviceKey: string;
+  sessionId: string;
+  allowed: boolean;
 }
 
 /** 一次已受理的投屏输入在设备侧执行失败；message 为中文安全提示。 */
@@ -543,6 +652,19 @@ export interface MirrorTrackpadRequest {
   enabled: boolean;
   /** Chromium client 坐标，只接受当前投屏窗口的画面区域。 */
   bounds: MirrorTrackpadBounds;
+}
+
+export interface NativeTrackpadSample {
+  sessionId: string;
+  phase: "update" | "end" | "cancel";
+  /** 原生精确滚动的像素差，符号与 DOM wheel 一致。 */
+  deltaX: number;
+  deltaY: number;
+  timestampMs: number;
+  /** 发生时间换算为 wall clock，只供丢弃跨进程传输后已经过时的样本。 */
+  capturedAtMs: number;
+  x: number;
+  y: number;
 }
 
 /**
@@ -587,6 +709,8 @@ export interface DesktopBridge {
   openPreview(itemId: string): Promise<PreviewPayload>;
   releasePreview(token: string): Promise<void>;
   copyImage(token: string): Promise<CopyResult>;
+  /** 复制预览层合成好的标注图（PNG data URL）；失败时 resolve {ok:false} 或 reject 中文错误。 */
+  copyAnnotatedImage(request: CopyAnnotatedImageRequest): Promise<CopyResult>;
   reportReady(): Promise<void>;
   /** 打开（或聚焦）自动化脚本控制台窗口。 */
   openAutomationConsole(): Promise<void>;
@@ -612,10 +736,17 @@ export interface DesktopBridge {
   checkUpdate(request: UpdateCheckRequest): Promise<UpdateCheckResult>;
   /** 下载并校验安装包，随后交给系统打开；失败时 reject 中文错误。 */
   downloadUpdate(request: UpdateDownloadRequest): Promise<UpdateDownloadResult>;
+  getMcpState(): Promise<McpState>;
+  setMcpEnabled(enabled: boolean): Promise<McpState>;
+  copyMcpConfig(): Promise<CopyResult>;
+  setMirrorIosMcpPolicy(request: MirrorIosMcpPolicyRequest): Promise<void>;
+  onMcpState(listener: (state: McpState) => void): () => void;
   /** 复制当前单选/预览视频的完整原文件到系统剪贴板；失败时 reject 中文错误。 */
   copyVideo(request: VideoCopyRequest): Promise<CopyResult>;
   /** 复制当前 Android 屏幕截图到系统剪贴板；失败时 reject 中文错误。 */
   captureScreen(request: CaptureScreenRequest): Promise<CopyResult>;
+  /** 复制 iPhone 投屏窗口当前帧到系统剪贴板；失败时 reject 中文错误。 */
+  copyMirrorFrame(request: CopyMirrorFrameRequest): Promise<CopyResult>;
   /** 把本地 .apk 安装到指定 Android 设备；立即返回，结果通过 onApkEvent 推送。 */
   installApk(request: ApkInstallRequest): Promise<ApkInstallStartResult>;
   /** 取消正在进行的 APK 安装；空闲时返回 cancelled=false。 */
@@ -630,6 +761,16 @@ export interface DesktopBridge {
   stopMirror(): Promise<void>;
   /** 读取投屏状态（帧数、错误、尺寸）。 */
   getMirrorStatus(): Promise<MirrorStatus>;
+  /** 开始录制当前投屏视频流；失败时 reject 中文错误。 */
+  startMirrorRecording(request: MirrorRecordSessionRequest): Promise<MirrorRecordingStatus>;
+  /** 停止当前投屏录制并返回已完成录屏摘要；失败时 reject 中文错误。 */
+  stopMirrorRecording(request: MirrorRecordSessionRequest): Promise<MirrorRecordingSummary>;
+  /** 将已完成的投屏录屏写入系统文件剪贴板；失败时 reject 中文错误。 */
+  copyMirrorRecording(request: MirrorRecordActionRequest): Promise<CopyResult>;
+  /** 弹出系统保存对话框保存投屏录屏；取消时返回 {saved:false}。 */
+  saveMirrorRecording(request: MirrorRecordActionRequest): Promise<MirrorRecordSaveResult>;
+  /** 关闭已完成录屏浮层并释放临时文件。 */
+  discardMirrorRecording(request: MirrorRecordActionRequest): Promise<void>;
   startMirrorControl(request: MirrorControlRequest): Promise<MirrorControlState>;
   stopMirrorControl(request: MirrorControlRequest): Promise<MirrorControlState>;
   /** 关闭投屏窗口。 */
@@ -648,6 +789,7 @@ export interface DesktopBridge {
   /** 同步投屏窗口的 Dock 收起与设置页状态，主进程据此调整窗口宽度、避免画面两侧黑边。 */
   setMirrorChrome(state: MirrorChromeState): Promise<void>;
   setMirrorTrackpad(request: MirrorTrackpadRequest): Promise<boolean>;
+  onMirrorTrackpadSample(listener: (sample: NativeTrackpadSample) => void): () => void;
   /** 上报投屏窗口的渲染统计；主进程只写一行结构化日志，不改变投屏状态。 */
   logMirrorRenderStats(stats: MirrorRenderStats): Promise<void>;
   /**

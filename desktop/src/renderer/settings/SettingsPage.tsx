@@ -20,6 +20,7 @@ import {
   type MediaPollIntervalMs,
 } from "./preferences";
 import { resolveUpdateReadyStatus, type UpdateReadyStatus } from "./updateStatus";
+import { McpSettings } from "./McpSettings";
 
 interface SettingsPageProps {
   preferences: AppPreferences;
@@ -37,7 +38,8 @@ const DENSITY_OPTIONS: Array<{ value: GridDensity; label: string }> = [
 const MIRROR_QUALITY_OPTIONS: readonly MirrorQuality[] = ["native", "1080p", "720p"];
 
 /**
- * 触控板适配目前只在 macOS 上接了 Android 投屏。投屏窗口/主窗口都会在
+ * 触控板适配在 macOS 上同时接了 Android 与 iPhone 投屏（iPhone 走连续触摸拖动，
+ * 需要先开启「iPhone 投屏控制」）。投屏窗口/主窗口都会在
  * environment() 返回前先把平台写到 body.dataset.platform，这里两处都读，
  * 避免设置页早于环境信息打开时暂时少一行。
  */
@@ -347,6 +349,7 @@ export function SettingsPage({
         </header>
 
         <div className="settings-body">
+          {isMacPlatform ? <McpSettings /> : null}
           <section className="settings-group" aria-labelledby="settings-general-title">
             <h3 className="settings-group-title" id="settings-general-title">
               常用
@@ -492,8 +495,8 @@ export function SettingsPage({
                 <div className="settings-label">
                   <span className="settings-label-text">适配触控板</span>
                   <span className="settings-help">
-                    投屏时把滚轮与触控板滑动按比例汇成有界的滚动步，更接近原生跟手；
-                    关闭后沿用逐次滚动的旧行为。当前对 macOS 上的 Android 投屏生效。
+                    投屏时根据双指滑动的速度调整位移，慢滑细调，快扫移动更远，松手后丢弃待发位移。
+                    对 macOS 上的 Android 与 iPhone 投屏生效；iPhone 还需开启投屏控制。
                   </span>
                 </div>
                 <button
@@ -561,6 +564,68 @@ export function SettingsPage({
             </div>
           </section>
 
+          <section className="settings-group" aria-labelledby="settings-mirror-title">
+            <h3 className="settings-group-title" id="settings-mirror-title">
+              屏幕投屏
+            </h3>
+
+            <div className="settings-row">
+              <div className="settings-label">
+                <span className="settings-label-text">投屏画质</span>
+                <span className="settings-help">
+                  仅影响投屏窗口：原生画质按手机分辨率采集，1080p / 720p 更省带宽
+                  {environment?.platform === "win32" ? "（Windows 下 iPhone 仅支持原生画质）" : ""}
+                  。修改后重开投屏或重新连接生效。
+                </span>
+              </div>
+              <div className="settings-segmented" role="group" aria-label="投屏画质">
+                {MIRROR_QUALITY_OPTIONS.map((option) => {
+                  const active = preferences.mirrorQuality === option;
+                  return (
+                    <button
+                      key={option}
+                      type="button"
+                      className={"settings-segment" + (active ? " is-active" : "")}
+                      aria-pressed={active}
+                      onClick={() => onChange({ mirrorQuality: option })}
+                    >
+                      {MIRROR_QUALITY_LABELS[option]}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {isMacPlatform || environment?.platform === "win32" ? (
+              <div className="settings-row">
+                <div className="settings-label">
+                  <span className="settings-label-text">iPhone 投屏控制</span>
+                  <span className="settings-help">
+                    默认开启，只影响 iPhone 投屏窗口：开启后才能用鼠标、滚轮、键盘与纯文本剪贴板
+                    操作手机。USB 控制通道在投屏时自动连接；首次需要准备开发者镜像时，可在投屏窗口按提示一键准备。
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="settings-switch"
+                  role="switch"
+                  aria-checked={preferences.iphoneMirrorControl}
+                  aria-label="iPhone 投屏控制"
+                  onClick={() =>
+                    onChange({ iphoneMirrorControl: !preferences.iphoneMirrorControl })
+                  }
+                >
+                  <span className="settings-switch-track" aria-hidden="true">
+                    <span className="settings-switch-thumb" />
+                  </span>
+                  <span className="settings-switch-state">
+                    {preferences.iphoneMirrorControl ? "已开启" : "已关闭"}
+                  </span>
+                </button>
+              </div>
+            ) : null}
+          </section>
+
           <section className="settings-group settings-group-experimental" aria-labelledby="settings-experimental-title">
             <div className="settings-group-heading">
               <h3 className="settings-group-title" id="settings-experimental-title">
@@ -573,7 +638,7 @@ export function SettingsPage({
               <div className="settings-label">
                 <span className="settings-label-text">显示实验入口</span>
                 <span className="settings-help">
-                  显示「投屏」与「自动化脚本」。关闭后只隐藏入口，已打开的窗口不受影响。
+                  显示「自动化脚本」。关闭后只隐藏入口，已打开的窗口不受影响。
                 </span>
               </div>
               <button
@@ -595,33 +660,8 @@ export function SettingsPage({
               </button>
             </div>
 
-            <div className="settings-row">
-              <div className="settings-label">
-                <span className="settings-label-text">投屏画质</span>
-                <span className="settings-help">
-                  仅影响投屏窗口：原生画质按手机分辨率采集，1080p / 720p 更省带宽。修改后重开投屏或重新连接生效。
-                </span>
-              </div>
-              <div className="settings-segmented" role="group" aria-label="投屏画质">
-                {MIRROR_QUALITY_OPTIONS.map((option) => {
-                  const active = preferences.mirrorQuality === option;
-                  return (
-                    <button
-                      key={option}
-                      type="button"
-                      className={"settings-segment" + (active ? " is-active" : "")}
-                      aria-pressed={active}
-                      onClick={() => onChange({ mirrorQuality: option })}
-                    >
-                      {MIRROR_QUALITY_LABELS[option]}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
             <p className="settings-note">
-              实验功能仍在验证中，可能随设备或系统不同而不稳定。关闭开关不会停止正在运行的脚本或投屏。
+              实验功能仍在验证中，可能随设备或系统不同而不稳定。关闭开关不会停止正在运行的脚本。
             </p>
           </section>
 

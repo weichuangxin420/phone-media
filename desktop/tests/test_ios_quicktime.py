@@ -445,6 +445,11 @@ class USBLifecycleTests(unittest.TestCase):
         interface.bInterfaceNumber, interface.bAlternateSetting = 3, 0
         config.append(interface)
         self.assertEqual(worker.qt_endpoints([config]), (5, 3, 0, 0x86, 5))
+        duplicate = Descriptor([interface])
+        duplicate.bConfigurationValue = 6
+        with self.assertRaises(CaptureError) as exc:
+            worker.qt_endpoints([config, duplicate])
+        self.assertEqual(exc.exception.code, 25)
         interface.bInterfaceSubClass = 0xFE
         self.assertIsNone(worker.qt_endpoints([config]))
 
@@ -605,6 +610,37 @@ class CaptureAndSessionTests(unittest.TestCase):
         self.assertTrue(process.stdout.closed)
         s.stop()
 
+    def test_concurrent_stop_from_reader_and_caller_runs_cleanup_once(self):
+        logs = []
+        s = self.session()
+        s._log = logs.append
+        s._started = True
+        barrier = threading.Barrier(2)
+        wait_calls = []
+        process = Mock(stdout=io.BytesIO(), stderr=io.BytesIO())
+
+        def slow_wait(**_kwargs):
+            wait_calls.append(1)
+            threading.Event().wait(0.05)
+            return 0
+
+        process.wait.side_effect = slow_wait
+        process.poll.return_value = 0
+        s._procs.append(process)
+
+        def worker_stop():
+            barrier.wait(timeout=2)
+            s.stop("error")
+
+        peer = threading.Thread(target=worker_stop)
+        peer.start()
+        barrier.wait(timeout=2)
+        s.stop("error")
+        peer.join(timeout=2)
+        self.assertFalse(peer.is_alive())
+        self.assertEqual(len(wait_calls), 1)
+        self.assertEqual(sum("stopped reason=" in line for line in logs), 1)
+
     def test_real_child_pipe_and_http_lifecycle_without_any_usb_calls(self):
         config = format_description(vector("feed-fdsc")[8:])[2]
         key = b"\x00\x00\x00\x01\x65unit-protocol-only"
@@ -660,6 +696,7 @@ class CaptureAndSessionTests(unittest.TestCase):
         self.assertTrue(all(not thread.is_alive() for thread in s._threads))
         self.assertEqual(s._restore_failed, restore_failed)
         self.assertEqual(len(warnings), int(restore_failed))
+        self.assertEqual(sum("stopped reason=" in line for line in logs), 1)
         if not restore_failed:
             self.assertTrue(any("usb restore ok" in line for line in logs))
 

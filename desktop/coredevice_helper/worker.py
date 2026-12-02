@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Selected-device CoreDevice HID / plain-text clipboard worker. No HTTP server."""
+"""Selected-device CoreDevice video / HID / plain-text clipboard worker. No HTTP server."""
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 import json
 import logging
 import math
@@ -13,31 +13,66 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 import uuid
 
 from packaging.version import Version
+from pymobiledevice3.exceptions import NotPairedError, PairingDialogResponsePendingError
 from pymobiledevice3.remote.core_device.device_info import DeviceInfoService
-from pymobiledevice3.remote.core_device.display_service import DisplayService
+from pymobiledevice3.remote.core_device.display_service import DisplayService, is_media_in_use_error
 from pymobiledevice3.remote.core_device.hid_service import (
     HID_BUTTON_STATE_DOWN, HID_BUTTON_STATE_UP, IndigoHIDService,
     TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE, UniversalHIDServiceService,
 )
+from pymobiledevice3.remote.core_device.orientation_service import OrientationService
 from pymobiledevice3.remote.core_device.pasteboard_service import (
     PasteboardService, POLICY_ALL_PROMISED, POLICY_PROMISE_SECONDARY, snapshot_text, text_item,
 )
+from pymobiledevice3.remote.core_device.screen_capture_service import ScreenCaptureService
 from pymobiledevice3.remote.rsd_tunnel import PreferredRsdTunnel
+from pymobiledevice3.services.power_assertion import PowerAssertionService
 
-from policy import MAX_LINE_BYTES, choose_display, number, owned_stream_tokens, pure_text_primary, text_value, touchscreen_id
+from policy import (
+    MAX_LINE_BYTES, _is_key_nal, choose_display, depacketize_hevc,
+    hevc_codec_string_from_sps, number, owned_stream_tokens,
+    pure_text_primary, text_value, touchscreen_id,
+)
 
 KEYBOARD_KEYS = {"enter": (0x28,), "delete": (0x2A,), "copy": (0xE3, 0x06), "select_all": (0xE3, 0x04)}
 BUTTONS = {"home": 0x40, "power": 0x30, "volume_up": 0xE9, "volume_down": 0xEA}
 SERVICES = (DisplayService.SERVICE_NAME, UniversalHIDServiceService.SERVICE_NAME)
 MIN_TOUCH_INTERVAL = 1 / 60
 MAX_TOUCH_STEP = 0.12
+TRACKPAD_TOUCH_MARGIN = 0.08
+MCP_PNG_LIMIT = 20 * 1024 * 1024
+MCP_DISPLAY_CHECK_INTERVAL = 0.2
+CONFIG_FLAG = 1 << 63
+KEY_FLAG = 1 << 62
+PTS_MASK = KEY_FLAG - 1
+MAX_AU_BYTES = 8 * 1024 * 1024
+SAFE_LOG_RE = re.compile(r"^[A-Za-z0-9_.:=,/+ -]{1,240}$")
+_WRITE_STDOUT_LOCK = threading.Lock()
+
+
+@asynccontextmanager
+async def _mcp_remote_service(service, timeout):
+    # RemoteService.__aexit__ 不会在 __aenter__ 超时时执行；连接开始前安排有界清理。
+    try:
+        async with asyncio.timeout(timeout):
+            await service.connect()
+            yield service
+    finally:
+        with suppress(Exception):
+            async with asyncio.timeout(0.25):
+                await service.close()
 
 
 def error_code(exc: BaseException) -> str:
+    if is_media_in_use_error(exc):
+        return "camera_or_mic_in_use"
+    if isinstance(exc, (NotPairedError, PairingDialogResponsePendingError)):
+        return "not_paired"
     return str(exc) if isinstance(exc, (ValueError, RuntimeError)) and re.fullmatch(r"[a-z_]{1,80}", str(exc)) else type(exc).__name__
 
 
@@ -45,8 +80,108 @@ def emit(value: dict) -> None:
     raw = (json.dumps(value, ensure_ascii=False) + "\n").encode("utf-8")
     if len(raw) > MAX_LINE_BYTES:
         raise ValueError("text_too_large")
-    sys.stdout.buffer.write(raw)
-    sys.stdout.buffer.flush()
+    with _WRITE_STDOUT_LOCK:
+        sys.stdout.buffer.write(raw)
+        sys.stdout.buffer.flush()
+
+
+def emit_log(msg: str) -> None:
+    """Strictly ASCII metric/stage whitelist: never emits serials, names or clipboard text."""
+    text = " ".join(str(msg or "").split())[:240]
+    if SAFE_LOG_RE.fullmatch(text):
+        with suppress(Exception):
+            emit({"event": "log", "msg": text})
+
+
+def _safe_token(value: object, fallback: str = "unknown") -> str:
+    raw = str(value or "").strip()
+    return raw if re.fullmatch(r"[A-Za-z0-9_.:+-]{1,48}", raw) else fallback
+
+
+class VideoPacketSink:
+    """Loopback binary writer feeding Annex-B HEVC packets to the parent MirrorSession."""
+
+    def __init__(self, port: int, token: str, log_cb=emit_log) -> None:
+        self._port = port
+        self._token = token
+        self._log = log_cb
+        self._writer: asyncio.StreamWriter | None = None
+        self._queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=24)
+        self._task: asyncio.Task[None] | None = None
+        self.needs_key = True
+        self.queue_drops = 0
+        self.closed = False
+
+    async def open(self) -> None:
+        if not (0 < self._port <= 65535) or not re.fullmatch(r"[0-9a-f]{32}", self._token):
+            raise ValueError("invalid_input")
+        _reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", self._port), 5.0)
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            with suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        writer.write(self._token.encode("ascii"))
+        await asyncio.wait_for(writer.drain(), 5.0)
+        self._writer = writer
+        self._task = asyncio.create_task(self._pump())
+
+    async def _pump(self) -> None:
+        assert self._writer is not None
+        try:
+            while True:
+                packet = await self._queue.get()
+                if packet is None:
+                    return
+                self._writer.write(packet)
+                await self._writer.drain()
+        except (OSError, asyncio.CancelledError):
+            self.closed = True
+
+    def send_config(self, config_annexb: bytes) -> None:
+        if self.closed or not config_annexb or len(config_annexb) > MAX_AU_BYTES:
+            return
+        while not self._queue.empty():
+            with suppress(asyncio.QueueEmpty):
+                self._queue.get_nowait()
+        self.needs_key = True
+        packet = struct.pack(">QI", CONFIG_FLAG, len(config_annexb)) + config_annexb
+        with suppress(asyncio.QueueFull):
+            self._queue.put_nowait(packet)
+
+    def send_frame(self, pts_us: int, au_annexb: bytes, is_key: bool) -> bool:
+        """Enqueue one Annex-B AU. Returns False on backpressure drop so caller requests IDR."""
+        if self.closed or not au_annexb or len(au_annexb) > MAX_AU_BYTES:
+            return True
+        if self._queue.full():
+            while not self._queue.empty():
+                with suppress(asyncio.QueueEmpty):
+                    self._queue.get_nowait()
+            self.needs_key = True
+            self.queue_drops += 1
+            if not is_key:
+                return False
+        if self.needs_key and not is_key:
+            return True
+        self.needs_key = False
+        flags = (pts_us & PTS_MASK) | (KEY_FLAG if is_key else 0)
+        packet = struct.pack(">QI", flags, len(au_annexb)) + au_annexb
+        with suppress(asyncio.QueueFull):
+            self._queue.put_nowait(packet)
+        return True
+
+    async def close(self) -> None:
+        self.closed = True
+        if self._task is not None:
+            with suppress(asyncio.QueueFull):
+                self._queue.put_nowait(None)
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+        if self._writer is not None:
+            with suppress(Exception):
+                self._writer.close()
+                await asyncio.wait_for(self._writer.wait_closed(), 1.0)
+            self._writer = None
 
 
 class BoundedPasteboard(PasteboardService):
@@ -81,7 +216,7 @@ class KernelReceiver:
     def __init__(self):
         self.sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
         self.sock.setblocking(False)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
         self.sock.bind(("::", 0))
         self.port = self.sock.getsockname()[1]
 
@@ -96,28 +231,41 @@ class KernelReceiver:
 
 
 class AuxiliaryMedia:
-    """Private HID-auth stream: discard RTP, send RTCP, never stopAll.
+    """DisplayService RTP receiver: discard RTP in control-only mode, or depacketize HEVC in --video mode.
 
     Some DDIs omit numeric stop tokens. In that case close only our sockets;
     the device reclaims this session at its negotiated RTCP timeout. Never
     guess a token from SSRC/UDP ports or touch someone else's video session.
     """
-    def __init__(self, rsd, display_id):
+    def __init__(self, rsd, display_id, *, video_sink: VideoPacketSink | None = None, log_cb=emit_log):
         self.rsd, self.display_id = rsd, display_id
+        self.video_sink = video_sink
+        self.log = log_cb
         self.session_id = uuid.uuid4()
         self.svc = DisplayService(rsd)
         self.receiver = None
         self.tasks = []
         self.tokens = []
         self.first_packet = asyncio.Event()
+        self.first_keyframe = asyncio.Event()
         self.last_packet = time.monotonic()
+        self.started_at = time.monotonic()
         self.highest_seq = 0
         self.last_seq = None
         self.seq_cycles = 0
         self.cfg = {}
         self.last_probe = time.monotonic()
+        self.rtp_packets_received = 0
+        self.rtp_last_ts = 0
+        self.rtp_cur_frame_pkts = 0
+        self.rtp_last_frame_pkts = 0
+        self.last_pli_at = 0.0
+        self.total_plis = 0
+        self.total_aus = 0
+        self.total_keys = 0
 
     async def open(self):
+        self.started_at = time.monotonic()
         await self.svc.connect()
         existing = await self.svc.get_media_stream_server_status()
         if existing.get("sessions"):
@@ -128,9 +276,11 @@ class AuxiliaryMedia:
         if userspace_tunnel.USERSPACE_ACTIVE:
             self.receiver = userspace_tunnel.UserspaceUdp()
             ip = self.receiver.local_ip
+            tunnel_kind = "userspace"
         else:
             self.receiver = KernelReceiver()
             ip = self.svc.service.local_address[0]
+            tunnel_kind = "native"
         self.tasks.append(asyncio.create_task(self.drain()))
         answer = await self.svc.start_video_stream(
             receiver_ip=ip, receiver_port=self.receiver.port,
@@ -146,23 +296,222 @@ class AuxiliaryMedia:
             raise ValueError("stream_owner_unconfirmed")
         self.tokens = owned_stream_tokens(await self.svc.get_media_stream_server_status(), self.session_id)
         self.tasks.append(asyncio.create_task(self.feedback()))
-        await asyncio.wait_for(self.first_packet.wait(), 5)
-        await asyncio.sleep(0.3)
+        if self.video_sink is not None:
+            self.tasks.append(asyncio.create_task(self.rctl_feedback()))
+        await asyncio.wait_for(self.first_packet.wait(), 6 if self.video_sink is not None else 5)
+        pkt_ms = int(round((time.monotonic() - self.started_at) * 1000))
+        self.log(
+            f"stream opened mode={'video' if self.video_sink is not None else 'aux'} "
+            f"tunnel={tunnel_kind} display={int(self.display_id)} tokens={len(self.tokens)} firstPktMs={pkt_ms}"
+        )
+        if self.video_sink is None:
+            await asyncio.sleep(0.3)
+
+    def _build_rtcp_pli(self) -> bytes:
+        own, peer = int(self.cfg["RemoteSSRC"]) & 0xFFFFFFFF, int(self.cfg["LocalSSRC"]) & 0xFFFFFFFF
+        return struct.pack("!BBHII", 0x81, 0xCE, 2, own, peer)
+
+    def _build_rctl_packet(self) -> bytes:
+        own = int(self.cfg["RemoteSSRC"]) & 0xFFFFFFFF
+        ts = self.rtp_last_ts & 0xFFFFFFFF
+        w2 = ((ts >> 8) & 0xFFFF) << 16
+        w3 = self.rtp_last_frame_pkts & 0xFFFFFFFF
+        arrival_ms = (ts // 24) & 0xFFFF
+        w4 = (arrival_ms << 16) | 0
+        w5 = ((self.rtp_packets_received & 0xFFFF) << 16) | 0xEA61
+        return struct.pack("!BBHI4sIIIII", 0x80, 0xCC, 7, own, b"RCTL", 0x85000004, w2, w3, w4, w5)
+
+    def _build_rctl_receipt(self) -> bytes:
+        own = int(self.cfg["RemoteSSRC"]) & 0xFFFFFFFF
+        return struct.pack("!BBHIII", 0x80, 0xCC, 3, own, 5, self.rtp_last_ts & 0xFFFFFFFF)
+
+    async def _request_pli(self, reason: str) -> None:
+        now = time.monotonic()
+        if now - self.last_pli_at < 0.25 or not self.cfg:
+            return
+        self.last_pli_at = now
+        self.total_plis += 1
+        with suppress(OSError):
+            await self.receiver.sendto(self._build_rtcp_pli(), self.rsd.service.address[0], int(self.cfg["SourcePort"]))
+            self.log(f"video pli reason={_safe_token(reason)} count={self.total_plis}")
 
     async def drain(self):
+        if self.video_sink is None:
+            while True:
+                data = await self.receiver.recv()
+                if len(data) < 12 or data[0] >> 6 != 2 or 192 <= data[1] <= 223:
+                    continue
+                seq = struct.unpack_from("!H", data, 2)[0]
+                if self.last_seq is not None and seq < self.last_seq and self.last_seq - seq > 32768:
+                    self.seq_cycles += 65536
+                # A delayed packet from the previous cycle must not advance the RR.
+                if self.last_seq is None or (seq - self.last_seq) % 65536 < 32768:
+                    self.last_seq = seq
+                    self.highest_seq = self.seq_cycles + seq
+                self.rtp_packets_received += 1
+                self.last_packet = time.monotonic()
+                self.first_packet.set()
+            return
+
+        await self._drain_video()
+
+    async def _drain_video(self) -> None:
+        assert self.video_sink is not None
+        fu_buffer = bytearray()
+        nals: list[bytes] = []
+        current_au: list[bytes] = []
+        au_is_key = False
+        au_corrupt = False
+        vps_nal: bytes | None = None
+        sps_nal: bytes | None = None
+        pps_nal: bytes | None = None
+        last_config = b""
+        codec_str = "unknown"
+        base_rtp_ts: int | None = None
+        rtp_ts_cycles = 0
+        prev_rtp_ts: int | None = None
+        last_pts_us = 0
+
+        window_started = time.monotonic()
+        win_pkts = 0
+        win_aus = 0
+        win_keys = 0
+        win_gaps = 0
+        win_reorders = 0
+        win_corrupt = 0
+
         while True:
             data = await self.receiver.recv()
-            if len(data) < 12 or data[0] >> 6 != 2 or 192 <= data[1] <= 223:
+            if len(data) < 12 or (data[0] >> 6) != 2:
                 continue
+            pt = data[1] & 0x7F
+            if 64 <= pt <= 95 or 192 <= data[1] <= 223:
+                continue
+            marker = (data[1] >> 7) & 1
+            cc = data[0] & 0x0F
+            header_len = 12 + cc * 4
+            if data[0] & 0x10:
+                if header_len + 4 > len(data):
+                    continue
+                ext_len = int.from_bytes(data[header_len + 2 : header_len + 4], "big")
+                header_len += 4 + ext_len * 4
+            if header_len >= len(data):
+                continue
+            payload = data[header_len:]
+
             seq = struct.unpack_from("!H", data, 2)[0]
+            rtp_ts = struct.unpack_from("!I", data, 4)[0]
+            self.rtp_packets_received += 1
+            self.rtp_last_ts = rtp_ts
+            self.rtp_cur_frame_pkts += 1
+            win_pkts += 1
+            self.last_packet = time.monotonic()
+            self.first_packet.set()
+
+            if self.last_seq is not None and seq != ((self.last_seq + 1) & 0xFFFF):
+                forward = ((seq - self.last_seq) & 0xFFFF) < 0x8000
+                if forward:
+                    win_gaps += 1
+                else:
+                    win_reorders += 1
+                fu_buffer.clear()
+                au_corrupt = True
+
             if self.last_seq is not None and seq < self.last_seq and self.last_seq - seq > 32768:
                 self.seq_cycles += 65536
-            # A delayed packet from the previous cycle must not advance the RR.
             if self.last_seq is None or (seq - self.last_seq) % 65536 < 32768:
                 self.last_seq = seq
                 self.highest_seq = self.seq_cycles + seq
-            self.last_packet = time.monotonic()
-            self.first_packet.set()
+
+            if marker:
+                self.rtp_last_frame_pkts = self.rtp_cur_frame_pkts
+                self.rtp_cur_frame_pkts = 0
+                if self.cfg.get("SourcePort") and self.cfg.get("RemoteSSRC"):
+                    with suppress(OSError):
+                        await self.receiver.sendto(
+                            self._build_rctl_receipt(),
+                            self.rsd.service.address[0],
+                            int(self.cfg["SourcePort"]),
+                        )
+
+            nals.clear()
+            try:
+                depacketize_hevc(payload, fu_buffer, nals)
+            except IndexError:
+                fu_buffer.clear()
+                au_corrupt = True
+                nals.clear()
+
+            for nal in nals:
+                if len(nal) < 2:
+                    continue
+                nt = (nal[0] >> 1) & 0x3F
+                if nt == 32:
+                    vps_nal = nal
+                elif nt == 33:
+                    sps_nal = nal
+                elif nt == 34:
+                    pps_nal = nal
+                else:
+                    if _is_key_nal(nt):
+                        au_is_key = True
+                    current_au.append(nal)
+
+            if marker:
+                if vps_nal and sps_nal and pps_nal:
+                    next_config = b"\x00\x00\x00\x01" + vps_nal + b"\x00\x00\x00\x01" + sps_nal + b"\x00\x00\x00\x01" + pps_nal
+                    if next_config != last_config:
+                        last_config = next_config
+                        with suppress(Exception):
+                            codec_str = _safe_token(hevc_codec_string_from_sps(sps_nal))
+                        self.video_sink.send_config(next_config)
+                        self.log(f"video config codec={codec_str} bytes={len(next_config)}")
+
+                if au_corrupt:
+                    win_corrupt += 1
+                    self.video_sink.needs_key = True
+                    await self._request_pli("rtp_gap")
+                elif current_au and last_config:
+                    if base_rtp_ts is None:
+                        base_rtp_ts = rtp_ts
+                        prev_rtp_ts = rtp_ts
+                    elif prev_rtp_ts is not None and rtp_ts < prev_rtp_ts and (prev_rtp_ts - rtp_ts) > 0x80000000:
+                        rtp_ts_cycles += 1 << 32
+                    prev_rtp_ts = rtp_ts
+                    ticks = max(0, (rtp_ts_cycles + rtp_ts) - base_rtp_ts)
+                    pts_us = (ticks * 1_000_000) // 24_000
+                    if pts_us <= last_pts_us and self.total_aus > 0:
+                        pts_us = last_pts_us + 1
+                    last_pts_us = pts_us
+
+                    au_bytes = b"".join(b"\x00\x00\x00\x01" + nal for nal in current_au)
+                    ok = self.video_sink.send_frame(pts_us, au_bytes, au_is_key)
+                    self.total_aus += 1
+                    win_aus += 1
+                    if au_is_key:
+                        self.total_keys += 1
+                        win_keys += 1
+                        if not self.first_keyframe.is_set():
+                            self.first_keyframe.set()
+                            key_ms = int(round((time.monotonic() - self.started_at) * 1000))
+                            self.log(f"video first_keyframe ms={key_ms} codec={codec_str} bytes={len(au_bytes)}")
+                    if not ok:
+                        await self._request_pli("sink_overflow")
+
+                current_au.clear()
+                au_is_key = False
+                au_corrupt = False
+
+            now = time.monotonic()
+            if now - window_started >= 5.0:
+                win_ms = int(round((now - window_started) * 1000))
+                self.log(
+                    f"video rtp windowMs={win_ms} pkts={win_pkts} aus={win_aus} keys={win_keys} "
+                    f"gaps={win_gaps} reorders={win_reorders} droppedAus={win_corrupt} "
+                    f"queueDrops={self.video_sink.queue_drops} plis={self.total_plis}"
+                )
+                window_started = now
+                win_pkts = win_aus = win_keys = win_gaps = win_reorders = win_corrupt = 0
 
     def receiver_report(self):
         own, peer = int(self.cfg["RemoteSSRC"]), int(self.cfg["LocalSSRC"])
@@ -173,10 +522,21 @@ class AuxiliaryMedia:
     async def feedback(self):
         while True:
             await asyncio.sleep(1)
-            await self.receiver.sendto(self.receiver_report(), self.rsd.service.address[0], int(self.cfg["SourcePort"]))
+            with suppress(OSError):
+                await self.receiver.sendto(self.receiver_report(), self.rsd.service.address[0], int(self.cfg["SourcePort"]))
+
+    async def rctl_feedback(self):
+        while True:
+            await asyncio.sleep(0.05)
+            if self.rtp_packets_received == 0 or not self.cfg.get("SourcePort"):
+                continue
+            with suppress(OSError):
+                await self.receiver.sendto(self._build_rctl_packet(), self.rsd.service.address[0], int(self.cfg["SourcePort"]))
 
     async def check_alive(self):
         if any(task.done() for task in self.tasks):
+            raise ValueError("stream_stalled")
+        if self.video_sink is not None and self.video_sink.closed:
             raise ValueError("stream_stalled")
         # A static screen legitimately sends no RTP for seconds. Probe actual
         # session ownership instead of equating "no new pixels" with disconnect.
@@ -203,39 +563,97 @@ class AuxiliaryMedia:
 
 
 class Controller:
-    def __init__(self, identifier: str):
+    def __init__(self, identifier: str, *, log_cb=emit_log):
         self.identifier = identifier
+        self.log = log_cb
         self.stack = AsyncExitStack()
         self.aux = None
         self.hid = self.buttons = None
+        self.orientation_supported = False
         self.keyboard_id = None
         self.touch_id = None
         self.point = (0.5, 0.5)
         self.position = (32768, 32768)
         self.last_touch_at = 0.0
         self.pressed = False
+        self.trackpad_pressed = False
+        self.mcp_touch_owner: str | None = None
+        self.mcp_display_identity: tuple[int, object] | None = None
+        self.mcp_last_display_check = 0.0
+        self.mcp_capture_supported = False
         self.clipboard = False
         self.ready = False
+        self.keep_awake_task: asyncio.Task[None] | None = None
+        self.input_count = 0
+        self.input_errors = 0
+        self.clip_gets = 0
+        self.clip_sets = 0
 
-    async def connect(self, prepare_image=False):
+    async def _keep_awake_loop(self, rsd) -> None:
+        try:
+            async with PowerAssertionService(lockdown=rsd) as power:
+                while True:
+                    async with power.create_power_assertion("PreventUserIdleDisplaySleep", "Phone Media USB Mirror", 60):
+                        await asyncio.sleep(45)
+        except (asyncio.CancelledError, Exception):
+            return
+
+    async def connect(
+        self,
+        prepare_image: bool = False,
+        *,
+        allow_ddi_download: bool = False,
+        video_sink: VideoPacketSink | None = None,
+    ):
         if not self.identifier:
             raise ValueError("invalid_input")
+        connect_started = time.monotonic()
+        self.log(
+            f"connect start prepare={int(bool(prepare_image))} "
+            f"ddiDownload={int(bool(allow_ddi_download))} video={int(video_sink is not None)}"
+        )
+        from prepare import DEFAULT_RESTORE, UnsupportedIOSVersionError, check_usb_lockdown, open_usb_rsd_tunnel, prepare
+
+        exact_serial, pre_ios = await check_usb_lockdown(
+            self.identifier,
+            require_dev_mode=bool(prepare_image),
+            log_cb=self.log,
+        )
         if prepare_image:
-            from prepare import DEFAULT_RESTORE, prepare
-            def progress(_stage):
-                emit({"event": "state", "phase": "starting", "ready": False})
-            result = await prepare(self.identifier, DEFAULT_RESTORE, progress)
+            restore = os.environ.get("PMD_COREDEVICE_DDI", "").strip()
+            restore_path = Path(restore) if restore else DEFAULT_RESTORE
+
+            def progress(stage):
+                self.log(f"prepare progress stage={_safe_token(stage)}")
+                emit({"event": "state", "phase": "starting", "ready": False, "stage": _safe_token(stage)})
+
+            result = await prepare(
+                exact_serial,
+                restore_path,
+                progress,
+                allow_download=allow_ddi_download,
+                log_cb=self.log,
+                prechecked_serial=exact_serial,
+            )
             if not result.get("prepared"):
                 raise ValueError(result.get("code", "services_unavailable"))
-        rsd = await self.stack.enter_async_context(PreferredRsdTunnel(serial=self.identifier, autopair=False))
+        tunnel_started = time.monotonic()
+        rsd = await self.stack.enter_async_context(open_usb_rsd_tunnel(exact_serial))
+        ios_ver = _safe_token(getattr(rsd, "product_version", "") or pre_ios)
+        self.log(f"connect tunnel_ready ios={ios_ver} ms={int(round((time.monotonic() - tunnel_started) * 1000))}")
         if Version(rsd.product_version) < Version("27.0"):
-            raise ValueError("unsupported_ios")
+            raise UnsupportedIOSVersionError(ios_ver)
         services = (rsd.peer_info or {}).get("Services", {})
         if not all(name in services for name in SERVICES):
             raise ValueError("services_unavailable")
         async with DeviceInfoService(rsd) as info:
             display = choose_display(await info.get_display_info())
-        self.aux = AuxiliaryMedia(rsd, display["displayId"])
+        self.mcp_display_identity = (display["displayId"], display.get("uniqueId"))
+        self.mcp_capture_supported = ScreenCaptureService.SERVICE_NAME in services
+        if video_sink is not None:
+            await video_sink.open()
+            self.stack.push_async_callback(video_sink.close)
+        self.aux = AuxiliaryMedia(rsd, display["displayId"], video_sink=video_sink, log_cb=self.log)
         # Register cleanup BEFORE open so a partial start cannot leak its receiver.
         self.stack.push_async_callback(self.aux.close)
         await self.aux.open()
@@ -246,20 +664,38 @@ class Controller:
             product="Phone Media USB Keyboard", manufacturer="Phone Media",
         )
         self.buttons = await self.stack.enter_async_context(IndigoHIDService(rsd)) if IndigoHIDService.SERVICE_NAME in services else None
+        self.orientation_supported = OrientationService.SERVICE_NAME in services
         self.rsd = rsd
         self.clipboard = PasteboardService.SERVICE_NAME in services
+        if video_sink is not None:
+            self.keep_awake_task = asyncio.create_task(self._keep_awake_loop(rsd))
         self.ready = True
+        total_ms = int(round((time.monotonic() - connect_started) * 1000))
+        self.log(
+            f"connect ready buttons={int(self.buttons is not None)} clipboard={int(self.clipboard)} "
+            f"rotate={int(self.orientation_supported)} totalMs={total_ms}"
+        )
         emit({"event": "state", "phase": "connected", "ready": True,
               "supportedKeys": list(KEYBOARD_KEYS) + (list(BUTTONS) if self.buttons else []),
               "clipboard": self.clipboard, "textInput": self.clipboard})
 
-    async def touch(self, x, y, down, landscape=False):
+    async def touch(self, x, y, down, landscape=False, *, deadline=None, trackpad=False):
         x, y = number(x, 0, 1), number(y, 0, 1)
+        if deadline is not None:
+            # 实时触控不在 HID 的 60 Hz 限流中等待到过期，也不补插丢掉的帧。
+            now = time.monotonic()
+            earliest = max(now, self.last_touch_at + MIN_TOUCH_INTERVAL)
+            if earliest >= deadline:
+                return
+            if earliest > now:
+                await asyncio.sleep(earliest - now)
+            if time.monotonic() >= deadline:
+                return
         self.point = (x, y)
         if landscape:
             x, y = 1 - y, x
         target = (round(x * 65535), round(y * 65535))
-        if self.pressed:
+        if self.pressed and not trackpad:
             # Sparse pointer sources (or a coalesced renderer queue) can jump
             # across half the display in one MOVE. SpringBoard may reject that
             # as a discontinuity although a scrolling list accepts it. Preserve
@@ -278,8 +714,10 @@ class Controller:
         if down:
             self.pressed = True
         self.position = target
-        await self.touch_report(TOUCHSCREEN_STATE_CONTACT if down else TOUCHSCREEN_STATE_RELEASE)
+        await self.touch_report(TOUCHSCREEN_STATE_CONTACT if down else TOUCHSCREEN_STATE_RELEASE,
+                                force=deadline is not None)
         self.pressed = down
+        self.trackpad_pressed = down and trackpad
 
     async def touch_report(self, state, *, force=False):
         # A sub-frame down/move/up burst can be coalesced by backboardd into
@@ -294,6 +732,122 @@ class Controller:
     async def release(self, *, force=False):
         await self.touch_report(TOUCHSCREEN_STATE_RELEASE, force=force)
         self.pressed = False
+        self.trackpad_pressed = False
+        self.mcp_touch_owner = None
+
+    async def mcp_display(self) -> str | None:
+        """只接受已绑定的唯一内屏和明确的正向竖屏，不能用宽高猜方向。"""
+        try:
+            async with _mcp_remote_service(DeviceInfoService(self.rsd), 0.8) as info:
+                display = choose_display(await info.get_display_info())
+        except Exception:
+            raise ValueError("orientation_unavailable") from None
+        uid = display.get("uniqueId")
+        if ((display["displayId"], uid) != self.mcp_display_identity or display.get("currentOrientation") != "rot0"
+                or display.get("backlightState") == "off"
+                or not (isinstance(uid, (str, uuid.UUID)) and str(uid) or uid is None and display.get("primary") is True)):
+            raise ValueError("orientation_unavailable")
+        self.mcp_last_display_check = time.monotonic()
+        return None if uid is None else str(uid)
+
+    async def mcp_screenshot(self, target) -> dict:
+        if not self.mcp_capture_supported:
+            raise ValueError("ios_capture_unavailable")
+        # 此路径由上层 USB 桥在权限为 0700 的临时目录里分配，不来自 MCP 客户端。
+        if not isinstance(target, str) or not os.path.isabs(target) or os.path.basename(target) != "capture.png":
+            raise ValueError("invalid_input")
+        display_uid = await self.mcp_display()
+        try:
+            async with _mcp_remote_service(ScreenCaptureService(self.rsd), 4) as capture:
+                reply = await capture.capture_screenshot(display_unique_id=display_uid)
+        except TimeoutError:
+            raise ValueError("timeout") from None
+        except Exception:
+            raise ValueError("ios_capture_unavailable") from None
+        await self.mcp_display()
+        if not isinstance(reply, dict) or (display_uid is not None and str(reply.get("displayUniqueID", "")) != display_uid):
+            raise ValueError("invalid_image")
+        png = reply.get("image")
+        if not isinstance(png, bytes) or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("invalid_image")
+        if len(png) > MCP_PNG_LIMIT:
+            raise ValueError("too_large")
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            output.write(png)
+        return {"size": len(png)}
+
+    async def mcp_touch(self, owner, event, deadline):
+        if not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{32}", owner) or not isinstance(event, dict):
+            raise ValueError("invalid_input")
+        action = event.get("action")
+        if action == "cancel":
+            # 不查方向即可释放，但只能释放这个租约的触点，不能动用户的触点。
+            if owner == self.mcp_touch_owner:
+                await self.release(force=True)
+            return
+        if action not in {"down", "move", "up"}:
+            raise ValueError("invalid_input")
+        # 单调时钟在同一台 Mac 的进程间共用，排队或方向探测之后也要校验。
+        deadline = number(deadline, 0, 1e12)
+        if time.monotonic() >= deadline:
+            raise ValueError("timeout")
+        x, y = number(event.get("x"), 0, 1), number(event.get("y"), 0, 1)
+        if action == "down":
+            if self.pressed or self.mcp_touch_owner is not None:
+                raise ValueError("manual_control")
+            await self.mcp_display()
+        elif self.mcp_touch_owner != owner or not self.pressed:
+            raise ValueError("cancelled")
+        elif action == "move" and time.monotonic() - self.mcp_last_display_check >= MCP_DISPLAY_CHECK_INTERVAL:
+            await self.mcp_display()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("timeout")
+        try:
+            async with asyncio.timeout(remaining):
+                if action == "up":
+                    # 抬起只在上一次位置释放，不补发位移，也不为查方向延长点击。
+                    await self.release()
+                else:
+                    if action == "down":
+                        self.mcp_touch_owner = owner
+                    await self.touch(x, y, True)
+        except TimeoutError:
+            # 上层仍会对该 owner 发送 cancel，超时不等于已经发送的 HID 报文被撤回。
+            raise ValueError("timeout") from None
+
+    async def trackpad_touch(self, event, landscape):
+        action = event.get("action")
+        if action in {"up", "cancel"}:
+            if self.trackpad_pressed:
+                await self.release(force=True)
+            return
+        origin = event.get("scrollFrom")
+        if action != "move" or not isinstance(origin, dict):
+            raise ValueError("invalid_input")
+        deadline = number(event.get("_deadlineMonotonic"), 0, 1e12)
+        requested_from = (number(origin.get("x"), 0, 1), number(origin.get("y"), 0, 1))
+        requested_to = (number(event.get("x"), 0, 1), number(event.get("y"), 0, 1))
+        if self.pressed and not self.trackpad_pressed:
+            return  # 精确滚动不能接管其他来源的触点。
+        start = self.point if self.trackpad_pressed else requested_from
+        # 只移动这一帧的距离；被丢弃的绝对坐标误差不能在后续帧被补回来。
+        delta = tuple(end - begin for begin, end in zip(requested_from, requested_to))
+        scale = max(1, max(map(abs, delta)) / MAX_TOUCH_STEP)
+        end = tuple(max(TRACKPAD_TOUCH_MARGIN, min(1 - TRACKPAD_TOUCH_MARGIN, value + shift / scale))
+                    for value, shift in zip(start, delta))
+        if max(abs(b - a) for a, b in zip(start, end)) < 1 / 65535:
+            return
+        if self.trackpad_pressed:
+            await self.touch(*end, True, landscape, deadline=deadline, trackpad=True)
+            return
+        # 包括等候时钟的时间在内，起手前必须至少为第一步留一个 HID 帧间隔。
+        await self.touch(*start, True, landscape, deadline=deadline - MIN_TOUCH_INTERVAL, trackpad=True)
+        if self.trackpad_pressed:
+            # 两次 HID 报文作为同一次输入执行。已经发出 CONTACT 就必须完成首段位移；
+            # 不让两个报文之间的延时把这段拖动变成同坐标的点击。之后的帧仍受时效限制。
+            await self.touch(*end, True, landscape, trackpad=True)
 
     async def key(self, usages):
         modifiers = tuple(code for code in usages if 0xE0 <= code <= 0xE7)
@@ -314,6 +868,7 @@ class Controller:
     async def get_clipboard(self, copy=False):
         if not self.clipboard:
             raise ValueError("clipboard_unavailable")
+        self.clip_gets += 1
         if copy:
             await self.key(KEYBOARD_KEYS["copy"])
             await asyncio.sleep(0.12)
@@ -333,6 +888,7 @@ class Controller:
         text = text_value(text)
         if not self.clipboard:
             raise ValueError("clipboard_unavailable")
+        self.clip_sets += 1
         async with BoundedPasteboard(self.rsd) as service:
             await service.set([text_item(text, utis=["public.utf8-plain-text"])])
         if await self.get_clipboard() != text:
@@ -358,17 +914,25 @@ class Controller:
     async def input(self, event, landscape=False):
         if not isinstance(event, dict) or not isinstance(landscape, bool):
             raise ValueError("invalid_input")
+        if self.mcp_touch_owner is not None:
+            await self.release(force=True)  # 已在队列里的人工输入也能接管，迟到的 AI MOVE 会被拒绝。
+        self.input_count += 1
         kind = event.get("type")
         if kind == "touch":
             action = event.get("action")
             if action not in {"down", "move", "up", "cancel"}:
                 raise ValueError("invalid_input")
-            if action == "move" and not self.pressed:
+            if event.get("scrollGesture") is True:
+                await self.trackpad_touch(event, landscape)
+                return
+            if action == "move" and (not self.pressed or self.trackpad_pressed):
                 return
             if action == "cancel":
                 await self.release(force=True)
                 return
-            x, y = self.point if action == "cancel" else (event.get("x"), event.get("y"))
+            if action == "down" and self.trackpad_pressed:
+                await self.release(force=True)
+            x, y = event.get("x"), event.get("y")
             await self.touch(x, y, action in {"down", "move"}, landscape)
         elif kind in {"tap", "long_press"}:
             duration = 30 if kind == "tap" else number(event.get("durationMs", 600), 500, 2000)
@@ -380,24 +944,39 @@ class Controller:
         elif kind == "scroll":
             dx = max(-0.4, min(0.4, number(event.get("deltaX", 0), -10000, 10000) / 500))
             dy = max(-0.4, min(0.4, number(event.get("deltaY", 0), -10000, 10000) / 500))
+            ox = number(event.get("x", 0.5), 0, 1) if "x" in event else 0.5
+            oy = number(event.get("y", 0.5), 0, 1) if "y" in event else 0.5
             if dx or dy:
-                await self.gesture((.5 + dx/2, .5 + dy/2), (.5 - dx/2, .5 - dy/2), 160, landscape)
+                sx = max(0.05, min(0.95, ox + dx / 2))
+                sy = max(0.05, min(0.95, oy + dy / 2))
+                ex = max(0.05, min(0.95, ox - dx / 2))
+                ey = max(0.05, min(0.95, oy - dy / 2))
+                await self.gesture((sx, sy), (ex, ey), 160, landscape)
         elif kind == "key" and event.get("key") in KEYBOARD_KEYS:
             await self.key(KEYBOARD_KEYS[event["key"]])
         elif kind == "key" and event.get("key") in BUTTONS and self.buttons:
             usage = BUTTONS[event["key"]]
+            hold = 0.45 if event.get("key") == "power" else 0.03
             try:
                 await self.buttons.send_button(0x0C, usage, HID_BUTTON_STATE_DOWN)
-                await asyncio.sleep(0.025)
+                await asyncio.sleep(hold)
             finally:
                 await self.buttons.send_button(0x0C, usage, HID_BUTTON_STATE_UP)
+        elif kind == "rotate" and self.orientation_supported:
+            async with OrientationService(self.rsd) as orientation:
+                await orientation.rotate()
         elif kind == "text":
             await self.set_clipboard(event.get("text"), paste=True)
         else:
             raise ValueError("unsupported_input")
 
     async def close(self):
+        was_ready = self.ready
         self.ready = False
+        if self.keep_awake_task is not None:
+            self.keep_awake_task.cancel()
+            await asyncio.gather(self.keep_awake_task, return_exceptions=True)
+            self.keep_awake_task = None
         if self.hid:
             if self.pressed:
                 with suppress(Exception):
@@ -407,36 +986,97 @@ class Controller:
                     await asyncio.wait_for(self.hid.send_keyboard(self.keyboard_id, ()), 0.8)
         with suppress(Exception):
             await asyncio.wait_for(self.stack.aclose(), 3)
+        if was_ready or self.input_count or self.aux is not None:
+            pkts = self.aux.rtp_packets_received if self.aux else 0
+            aus = self.aux.total_aus if self.aux else 0
+            self.log(
+                f"close inputs={self.input_count} inputErrors={self.input_errors} "
+                f"clipGets={self.clip_gets} clipSets={self.clip_sets} rtpPkts={pkts} aus={aus}"
+            )
+
+
+def _install_stop_signals(loop: asyncio.AbstractEventLoop, stop: asyncio.Event) -> None:
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError, ValueError):
+            with suppress(ValueError, OSError):
+                signal.signal(sig, lambda *_args: loop.call_soon_threadsafe(stop.set))
+
+
+def _start_stdin_reader(
+    loop: asyncio.AbstractEventLoop,
+    queue: asyncio.Queue[dict],
+    stop: asyncio.Event,
+    stdin_stream=None,
+) -> threading.Thread:
+    """Cross-platform binary stdin JSONL reader (works on Windows pipes and POSIX)."""
+    raw_in = stdin_stream if stdin_stream is not None else sys.stdin.buffer
+
+    def run() -> None:
+        try:
+            while not stop.is_set():
+                line = raw_in.readline(MAX_LINE_BYTES + 1)
+                if not line:
+                    break
+                if len(line) > MAX_LINE_BYTES:
+                    loop.call_soon_threadsafe(emit, {"event": "state", "phase": "error", "ready": False, "code": "invalid_input"})
+                    break
+                request = json.loads(line)
+                if not isinstance(request, dict) or not isinstance(request.get("id"), int):
+                    loop.call_soon_threadsafe(emit, {"event": "state", "phase": "error", "ready": False, "code": "invalid_input"})
+                    break
+                if request.get("op") == "close":
+                    break
+                fut = asyncio.run_coroutine_threadsafe(queue.put(request), loop)
+                while not stop.is_set():
+                    try:
+                        fut.result(timeout=0.5)
+                        break
+                    except TimeoutError:
+                        continue
+        except Exception:
+            pass
+        finally:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(stop.set)
+
+    thread = threading.Thread(target=run, name="coredevice-stdin", daemon=True)
+    thread.start()
+    return thread
 
 
 async def serve():
     stop = asyncio.Event()
-    queue = asyncio.Queue(maxsize=8)
+    queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=8)
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop.set)
-    reader = asyncio.StreamReader(limit=MAX_LINE_BYTES)
-    protocol = asyncio.StreamReaderProtocol(reader)
-    transport, _ = await loop.connect_read_pipe(lambda: protocol, sys.stdin.buffer)
+    _install_stop_signals(loop, stop)
+    _start_stdin_reader(loop, queue, stop)
 
-    async def consume():
-        try:
-            while line := await reader.readline():
-                if len(line) > MAX_LINE_BYTES:
-                    raise ValueError("invalid_input")
-                request = json.loads(line)
-                if not isinstance(request, dict) or not isinstance(request.get("id"), int):
-                    raise ValueError("invalid_input")
-                if request.get("op") == "close":
-                    stop.set()
-                    break
-                await queue.put(request)
-        finally:
-            stop.set()
+    prepare_image = "--confirm-apple-personalization" in sys.argv
+    allow_ddi_download = "--allow-ddi-download" in sys.argv
+    video_mode = "--video" in sys.argv
+    video_sink: VideoPacketSink | None = None
+    if video_mode:
+        port_text = os.environ.get("PMD_COREDEVICE_VIDEO_PORT", "0")
+        token_text = os.environ.get("PMD_COREDEVICE_VIDEO_TOKEN", "")
+        video_sink = VideoPacketSink(int(port_text) if port_text.isdigit() else 0, token_text)
 
-    reader_task = asyncio.create_task(consume())
     controller = Controller(os.environ.get("PMD_COREDEVICE_ID", ""))
-    init = asyncio.create_task(asyncio.wait_for(controller.connect("--confirm-apple-personalization" in sys.argv), 105 if "--confirm-apple-personalization" in sys.argv else 25))
+    connect_timeout = 185 if (prepare_image and allow_ddi_download) else (105 if prepare_image else 30)
+    init = asyncio.create_task(
+        asyncio.wait_for(
+            controller.connect(
+                prepare_image,
+                allow_ddi_download=allow_ddi_download,
+                video_sink=video_sink,
+            ),
+            connect_timeout,
+        )
+    )
     stopping = asyncio.create_task(stop.wait())
     current = None
     emit({"event": "state", "phase": "starting", "ready": False})
@@ -447,8 +1087,16 @@ async def serve():
         try:
             await init
         except Exception as exc:
-            emit({"event": "state", "phase": "error", "ready": False, "code": error_code(exc)})
+            code = error_code(exc)
+            ios_ver = getattr(exc, "ios_version", None)
+            emit_log(f"connect failed code={_safe_token(code)}")
+            payload = {"event": "state", "phase": "error", "ready": False, "code": code}
+            if isinstance(ios_ver, str) and re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,3}){0,2}", ios_ver):
+                payload["iosVersion"] = ios_ver
+            emit(payload)
             await controller.close()
+            if video_mode:
+                return
             await stop.wait()  # Keep the safe error state visible until explicit retry/close.
             return
         while not stop.is_set():
@@ -465,9 +1113,14 @@ async def serve():
             current = None
             try:
                 op = request.get("op")
-                async with asyncio.timeout(3):
+                async with asyncio.timeout(7 if op == "mcp_screenshot" else 3):
                     if op == "input":
                         await controller.input(request.get("event"), request.get("landscape", False))
+                        result = {}
+                    elif op == "mcp_screenshot" and sys.platform == "darwin" and not video_mode:
+                        result = await controller.mcp_screenshot(request.get("target"))
+                    elif op == "mcp_touch" and sys.platform == "darwin" and not video_mode:
+                        await controller.mcp_touch(request.get("owner"), request.get("event"), request.get("deadline"))
                         result = {}
                     elif op == "clipboard_get" and isinstance(request.get("copy", False), bool):
                         result = {"text": await controller.get_clipboard(request.get("copy", False))}
@@ -478,21 +1131,27 @@ async def serve():
                         raise ValueError("invalid_input")
                 emit({"id": request["id"], "ok": True, **result})
             except Exception as exc:
-                emit({"id": request["id"], "ok": False, "code": error_code(exc)})
+                controller.input_errors += 1
+                code = error_code(exc)
+                emit_log(f"rpc failed op={_safe_token(request.get('op'))} code={_safe_token(code)}")
+                emit({"id": request["id"], "ok": False, "code": code})
                 # Timeout is ambiguous: release and retire, never replay.
                 if isinstance(exc, TimeoutError):
                     raise
     except Exception as exc:
-        emit({"event": "state", "phase": "error", "ready": False, "code": error_code(exc)})
+        code = error_code(exc)
+        emit_log(f"worker error code={_safe_token(code)}")
+        emit({"event": "state", "phase": "error", "ready": False, "code": code})
         await controller.close()
-        await stop.wait()
+        if not video_mode:
+            await stop.wait()
     finally:
-        for task in (reader_task, init, stopping, current):
+        stop.set()
+        for task in (init, stopping, current):
             if task:
                 task.cancel()
-        await asyncio.gather(*(t for t in (reader_task, init, stopping, current) if t), return_exceptions=True)
+        await asyncio.gather(*(t for t in (init, stopping, current) if t), return_exceptions=True)
         await controller.close()
-        transport.close()
 
 
 def main():

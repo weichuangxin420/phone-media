@@ -5,7 +5,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from android_video import (  # noqa: E402
@@ -90,6 +90,48 @@ class AndroidVideoTests(unittest.TestCase):
         self.assertEqual(adb.call_count, 1)
         self.assertEqual(adb.call_args.args[0], "push")
         cleanup.assert_called_once()
+
+    def test_capture_failure_preserves_stage_exception_and_server_tail(self):
+        logs = []
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        session._stderr_tail.append("encoder initialization failed")
+        process = Mock()
+        process.poll.return_value = 1
+        with patch.object(session, "_fail") as fail:
+            session._capture_failed("codec-header", EOFError("video closed"), process)
+        fail.assert_called_once_with(
+            "Android 视频通道已断开，请重新连接。",
+            phase="android-codec-header",
+            error_class="EOFError",
+        )
+        self.assertIn(
+            "capture diagnostic stage=codec-header class=EOFError error=video closed "
+            "serverRc=1 server=encoder initialization failed",
+            logs,
+        )
+
+    def test_push_failure_logs_sanitized_adb_output_and_stage(self):
+        logs = []
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        result = subprocess.CompletedProcess(
+            [], 1, stdout=b"", stderr=b"device-secret: device offline"
+        )
+        with (
+            patch.object(session, "_run_adb", return_value=result),
+            patch.object(session, "_fail") as fail,
+            patch.object(session, "_cleanup_capture"),
+        ):
+            session._capture_video(Path("server.jar"))
+        self.assertEqual(fail.call_args.kwargs["phase"], "android-push")
+        self.assertEqual(fail.call_args.kwargs["error_class"], "MirrorError")
+        self.assertTrue(any("capture adb stage=push rc=1 output=<device>: device offline" in line for line in logs))
+        self.assertFalse(any("device-secret" in line for line in logs))
 
 
 if __name__ == "__main__":

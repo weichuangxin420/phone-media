@@ -1,26 +1,31 @@
 {
   "name": "phone-media-desktop-ts",
   "productName": "Phone Media",
-  "version": "0.1.18",
+  "version": "0.1.26",
   "private": true,
   "description": "Phone Media TypeScript 桌面前端（Electron + React），复用 Python 设备/媒体 Provider。",
   "main": "dist-electron/electron/main.js",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
-    "build:electron": "tsc -p tsconfig.electron.json && vite build --config vite.preload.config.ts",
+    "build:electron": "tsc -p tsconfig.electron.json && vite build --config vite.preload.config.ts && vite build --config vite.mcp.config.ts",
     "build:renderer": "vite build",
     "build": "npm run build:electron && npm run build:renderer",
     "start": "npm run build && electron .",
     "self-check": "npm run build && electron . --self-check",
     "package:macos": "bash scripts/package_macos_app.sh",
     "package:windows": "bash scripts/package_windows_app.sh",
-    "test:renderer": "node --test --test-force-exit tests-renderer/paste.test.ts tests-renderer/preferences.test.ts tests-renderer/media-polling.test.ts tests-renderer/text-api.test.ts tests-renderer/diagnostics.test.ts tests-renderer/update.test.ts tests-renderer/update-install.test.ts tests-renderer/update-signature.test.ts tests-renderer/snapshotGuards.test.ts tests-renderer/composition.test.ts tests-renderer/thumbnails.test.ts tests-renderer/updateStatus.test.ts tests-renderer/devicePending.test.ts tests-renderer/h264.test.ts tests-renderer/mirror-clipboard.test.ts tests-renderer/mirror-input.test.ts tests-renderer/trackpad.test.ts tests-renderer/mirror-ui.test.ts tests-renderer/mirror-metrics.test.ts tests/mirror-perf.test.ts tests/mirror-trace.test.ts tests/mirror-warning.test.ts tests/stderr-lines.test.ts"
+    "test:mcp": "npm run build:electron && node --test tests/mcp-server.test.cjs",
+    "test:renderer": "node --test --test-force-exit tests-renderer/paste.test.ts tests-renderer/audio.test.ts tests-renderer/preferences.test.ts tests-renderer/media-polling.test.ts tests-renderer/media-refresh.test.ts tests-renderer/text-api.test.ts tests-renderer/diagnostics.test.ts tests-renderer/update.test.ts tests-renderer/update-install.test.ts tests-renderer/update-signature.test.ts tests-renderer/snapshotGuards.test.ts tests-renderer/composition.test.ts tests-renderer/thumbnails.test.ts tests-renderer/updateStatus.test.ts tests-renderer/devicePending.test.ts tests-renderer/deviceVisibility.test.ts tests-renderer/h264.test.ts tests-renderer/mirror-clipboard.test.ts tests-renderer/mirror-input.test.ts tests-renderer/trackpad.test.ts tests-renderer/ios-scroll.test.ts tests-renderer/mirror-ui.test.ts tests-renderer/clipboard-watch.test.ts tests-renderer/annotate.test.ts tests-renderer/mirror-metrics.test.ts tests/mirror-perf.test.ts tests/mirror-trace.test.ts tests/mirror-warning.test.ts tests/stderr-lines.test.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "zod": "4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "^26.6.5",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",

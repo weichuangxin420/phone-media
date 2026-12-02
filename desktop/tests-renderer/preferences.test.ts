@@ -13,7 +13,7 @@ import {
   preferencesStorageKey,
 } from "../src/renderer/settings/preferences.ts";
 
-test("默认偏好：自动刷新、3 秒后备、标准密度、不静音、关闭实验功能、WPD 通道、开启触控板适配", () => {
+test("默认偏好：自动刷新、3 秒后备、标准密度、不静音、关闭实验功能、WPD 通道、开启触控板适配、开启 iPhone 投屏控制", () => {
   assert.deepEqual({ ...DEFAULT_PREFERENCES }, {
     mediaPollIntervalMs: 3000,
     autoMediaRefresh: true,
@@ -23,6 +23,7 @@ test("默认偏好：自动刷新、3 秒后备、标准密度、不静音、关
     iphoneChannel: "wpd",
     mirrorQuality: "native",
     trackpadScroll: true,
+    iphoneMirrorControl: true,
     textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
   });
   assert.deepEqual(MEDIA_POLL_OPTIONS, [3000, 5000, 10000]);
@@ -45,6 +46,7 @@ test("合法字段全部保留", () => {
       iphoneChannel: "afc",
       mirrorQuality: "720p",
       trackpadScroll: false,
+      iphoneMirrorControl: true,
       textApiOrigin: "https://api.example.com:8443",
     }),
     {
@@ -56,6 +58,7 @@ test("合法字段全部保留", () => {
       iphoneChannel: "afc",
       mirrorQuality: "720p",
       trackpadScroll: false,
+      iphoneMirrorControl: true,
       textApiOrigin: "https://api.example.com:8443",
     },
   );
@@ -87,6 +90,7 @@ test("逐字段校验：非法值只回退该字段", () => {
       iphoneChannel: "wpd",
       mirrorQuality: "native",
       trackpadScroll: true,
+      iphoneMirrorControl: true,
       textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
     },
   );
@@ -98,6 +102,15 @@ test("投屏画质：只接受 native/1080p/720p，非法值回退原生", () =>
   }
   for (const value of ["720", "1080P", "4k", "", null, 1, true, ["720p"]]) {
     assert.equal(normalizePreferences({ mirrorQuality: value }).mirrorQuality, "native");
+  }
+});
+
+test("iPhone 投屏控制：缺省为开，只接受布尔值", () => {
+  assert.equal(normalizePreferences({}).iphoneMirrorControl, true);
+  assert.equal(normalizePreferences({ iphoneMirrorControl: false }).iphoneMirrorControl, false);
+  assert.equal(normalizePreferences({ iphoneMirrorControl: true }).iphoneMirrorControl, true);
+  for (const value of ["true", 1, 0, null, [], {}]) {
+    assert.equal(normalizePreferences({ iphoneMirrorControl: value }).iphoneMirrorControl, true);
   }
 });
 
@@ -174,6 +187,7 @@ test("JSON 往返：合法偏好不丢失", () => {
     iphoneChannel: "afc",
     mirrorQuality: "1080p",
     trackpadScroll: false,
+    iphoneMirrorControl: true,
     textApiOrigin: "http://127.0.0.1:8080",
   });
   assert.deepEqual(parsePreferences(stored), {
@@ -185,6 +199,7 @@ test("JSON 往返：合法偏好不丢失", () => {
     iphoneChannel: "afc",
     mirrorQuality: "1080p",
     trackpadScroll: false,
+    iphoneMirrorControl: true,
     textApiOrigin: "http://127.0.0.1:8080",
   });
 });

@@ -569,6 +569,72 @@ class SidecarMediaListCacheTests(unittest.TestCase):
         sidecar.handle_media_list({})
         self.assertEqual(provider.list_calls, 2)
 
+    def test_cached_checks_do_not_advance_actual_scan_time(self) -> None:
+        provider = self._provider()
+        sidecar._PROVIDER = provider
+        with mock.patch.object(sidecar.time, "time", return_value=1000):
+            first = sidecar.handle_media_list({})
+        with mock.patch.object(sidecar.time, "time", return_value=1005):
+            second = sidecar.handle_media_list({})
+        self.assertEqual(first["scannedAt"], 1000000)
+        self.assertEqual(second["scannedAt"], first["scannedAt"])
+        self.assertEqual(second["refreshedAt"], 1005000)
+        self.assertEqual(provider.list_calls, 1)
+
+    def test_changes_during_full_scan_are_not_hidden_by_a_post_scan_fingerprint(self) -> None:
+        provider = self._provider()
+        sidecar._PROVIDER = provider
+        original = provider.list_media
+        def scan_and_change():
+            items = original()
+            provider.revision = "rev-2"
+            return items
+        provider.list_media = scan_and_change
+        sidecar.handle_media_list({})
+        self.assertEqual(sidecar._MEDIA_CACHE["revision"], "rev-1")
+        sidecar.handle_media_list({})
+        self.assertEqual(provider.list_calls, 2)
+        self.assertEqual(sidecar._MEDIA_CACHE["revision"], "rev-2")
+        sidecar.handle_media_list({})
+        self.assertEqual(provider.list_calls, 2)
+
+    def test_failed_scan_keeps_the_last_successful_scan_timestamp(self) -> None:
+        provider = self._provider()
+        sidecar._PROVIDER = provider
+        first = sidecar.handle_media_list({})
+        provider.revision = "rev-2"
+        provider.list_error = RuntimeError("private scan failure")
+        with self.assertRaises(RuntimeError):
+            sidecar.handle_media_list({})
+        self.assertEqual(sidecar._MEDIA_CACHE["scannedAt"], first["scannedAt"])
+
+    def test_fallback_reconcile_updates_scan_time_only_when_scan_completes(self) -> None:
+        provider = self._provider()
+        sidecar._PROVIDER = provider
+        first = sidecar.handle_media_list({})
+        sidecar._MEDIA_CACHE["fullAt"] = time.monotonic() - 16
+        provider.scan_release = threading.Event()
+        provider.scan_started = threading.Event()
+        cached = sidecar.handle_media_list({})
+        try:
+            self.assertTrue(provider.scan_started.wait(2))
+            self.assertEqual(cached["scannedAt"], first["scannedAt"])
+            self.assertEqual(sidecar._MEDIA_CACHE["scannedAt"], first["scannedAt"])
+        finally:
+            provider.scan_release.set()
+            self.assertTrue(self._wait_until(lambda: not sidecar._MEDIA_RECONCILE_ACTIVE))
+        self.assertGreaterEqual(sidecar._MEDIA_CACHE["scannedAt"], first["scannedAt"])
+        self.assertEqual(provider.list_calls, 2)
+
+    def test_disk_first_screen_does_not_claim_a_successful_current_scan(self) -> None:
+        provider = self._disk_provider(self._items(2))
+        sidecar._PROVIDER = provider
+        with mock.patch.object(sidecar, "_schedule_media_reconcile"):
+            result = sidecar.handle_media_list({})
+        self.assertIsNone(result["scannedAt"])
+        self.assertEqual(provider.list_calls, 0)
+        self.assertGreater(result["refreshedAt"], 0)
+
     def _disk_provider(self, cached: list[object], *, disk_error=None):
         """带磁盘列表缓存的 fake：load_cached_media() 返回上次成功列表。"""
         live_items = self._items()
@@ -1256,10 +1322,12 @@ class SidecarControlChannelTests(unittest.TestCase):
         control = mock.Mock()
         media = mock.Mock()
         mirror_pool = mock.Mock()
+        mcp_pool = mock.Mock()
         with (
             mock.patch.object(sidecar, "_CONTROL_EXECUTOR", control),
             mock.patch.object(sidecar, "_EXECUTOR", media),
             mock.patch.object(sidecar, "_MIRROR_EXECUTOR", mirror_pool),
+            mock.patch.object(sidecar, "_MCP_EXECUTOR", mcp_pool),
             mock.patch.object(sidecar, "_EXECUTORS_SHUTDOWN", False),
         ):
             sidecar._shutdown_executors()
@@ -1267,6 +1335,34 @@ class SidecarControlChannelTests(unittest.TestCase):
         control.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
         media.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
         mirror_pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+        mcp_pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+
+    def test_mcp_capture_and_interaction_do_not_block_control_executor(self) -> None:
+        control = mock.Mock()
+        mcp_pool = mock.Mock()
+        with (
+            mock.patch.object(sidecar, "_CONTROL_EXECUTOR", control),
+            mock.patch.object(sidecar, "_MCP_EXECUTOR", mcp_pool),
+        ):
+            for method in ("mcp.capture", "mcp.interact", "mcp.cancel"):
+                sidecar._dispatch_line(json.dumps({"id": 4, "method": method, "params": {}}))
+        self.assertEqual(mcp_pool.submit.call_count, 2)
+        control.submit.assert_called_once()
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX 文件权限")
+    def test_mcp_capture_file_is_private_and_release_removes_it(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.object(sidecar, "_PREVIEWS", {}),
+            mock.patch.object(sidecar._ANDROID_MCP, "capture", return_value=(b"png fixture", {})),
+        ):
+            with mock.patch.object(sidecar, "PREVIEW_DIR", Path(folder)):
+                result = sidecar.handle_mcp_capture({"sessionId": "session", "deviceKey": "android:unit"})
+                image = Path(result["path"])
+                self.assertEqual(image.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(image.read_bytes(), b"png fixture")
+                sidecar.handle_media_release_preview({"token": result["token"]})
+                self.assertFalse(image.exists())
 
     def test_mirror_start_routes_to_its_own_executor(self) -> None:
         # 2026-11-16 设备切换失效事故：mirror.start 会阻塞数十秒，必须单独成池，

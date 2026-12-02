@@ -1,6 +1,32 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { avcCodec, packetHeader, MAX_VIDEO_PACKET, playH264 } from "../src/renderer/mirror/h264.ts";
+import {
+  annexBToLengthPrefixed,
+  avcCodec,
+  hevcCodec,
+  hevcDecoderConfigurationRecord,
+  MAX_VIDEO_PACKET,
+  packetHeader,
+  playH264,
+  STREAM_MAGIC_HEVC,
+} from "../src/renderer/mirror/h264.ts";
+
+const TEST_HEVC_VPS = Uint8Array.from([0x40, 0x01, 0x0c, 0x01, 0xff, 0xff]);
+const TEST_HEVC_SPS = Uint8Array.from([
+  0x42, 0x01, 0x01,
+  0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96,
+  0xa0, 0x02, 0x80, 0x80,
+]);
+const TEST_HEVC_PPS = Uint8Array.from([0x44, 0x01, 0xc1, 0x73, 0xd1, 0x89]);
+const TEST_HEVC_IDR = Uint8Array.from([0x26, 0x01, 0xaf, 0x12, 0x34]);
+
+function concatAnnexB(...nals: Uint8Array[]): Uint8Array {
+  const parts: number[] = [];
+  for (const nal of nals) {
+    parts.push(0, 0, 0, 1, ...nal);
+  }
+  return Uint8Array.from(parts);
+}
 
 test("Annex-B SPS selects the real AVC profile instead of a fixed baseline profile", () => {
   assert.equal(avcCodec(Uint8Array.from([0, 0, 0, 1, 0x67, 0x64, 0, 0x33, 0xac])), "avc1.640033");
@@ -85,6 +111,110 @@ test("a burst of GOP packets waits for decoder capacity instead of resetting eve
     assert.equal(closed, 12);
     assert.ok(painted > 0);
     assert.deepEqual(errors, []);
+  } finally {
+    stop();
+    for (const name of names) {
+      const descriptor = originals.get(name);
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  }
+});
+
+test("HEVC SPS with emulation-prevention bytes produces ISO 14496-15 codec string and hvcC record", () => {
+  const sample = concatAnnexB(TEST_HEVC_VPS, TEST_HEVC_SPS, TEST_HEVC_PPS, TEST_HEVC_IDR);
+  assert.equal(hevcCodec(sample), "hev1.1.6.L150.B0");
+  const hvcc = hevcDecoderConfigurationRecord(sample);
+  assert.ok(hvcc !== null);
+  assert.equal(hvcc[0], 1);
+  assert.equal(hvcc[1], 0x01);
+  assert.equal(hvcc[12], 150);
+  assert.equal(hvcc[21] & 0x03, 3); // 4-byte length prefix
+  assert.equal(hvcc[22], 3); // VPS, SPS, PPS arrays
+
+  const lp = annexBToLengthPrefixed(concatAnnexB(TEST_HEVC_VPS, TEST_HEVC_IDR));
+  const view = new DataView(lp.buffer, lp.byteOffset, lp.byteLength);
+  assert.equal(view.getUint32(0, false), TEST_HEVC_VPS.length);
+  assert.equal(view.getUint32(4 + TEST_HEVC_VPS.length, false), TEST_HEVC_IDR.length);
+});
+
+test("playH264 decodes Windows CoreDevice HEVC stream using hvcC description and 4-byte length prefixes", async () => {
+  const names = ["window", "document", "VideoDecoder", "EncodedVideoChunk", "fetch", "requestAnimationFrame", "cancelAnimationFrame"];
+  const originals = new Map(names.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  let delivered = 0;
+  let configuredWith: VideoDecoderConfig | null = null;
+  const decodedChunks: Array<{ type: string; data: Uint8Array }> = [];
+  let controller: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });
+  class HevcDecoder extends EventTarget {
+    static async isConfigSupported(config: VideoDecoderConfig) {
+      return { supported: Boolean(config.codec.startsWith("hev1.") && config.description) };
+    }
+    state = "unconfigured";
+    decodeQueueSize = 0;
+    private output: (frame: unknown) => void;
+    constructor(options: { output: (frame: unknown) => void }) { super(); this.output = options.output; }
+    configure(config: VideoDecoderConfig) {
+      configuredWith = config;
+      this.state = "configured";
+    }
+    decode(chunk: { type: string; data: Uint8Array }) {
+      decodedChunks.push(chunk);
+      delivered++;
+      this.output({ displayWidth: 1180, displayHeight: 2556, close() {} });
+    }
+    reset() { this.state = "unconfigured"; }
+    close() { this.state = "closed"; }
+  }
+  const canvas = { width: 0, height: 0, dataset: {}, getContext: () => ({ drawImage() {} }) };
+  let stop = () => {};
+  const errors: string[] = [];
+  try {
+    Object.assign(globalThis, {
+      window: { setInterval, clearInterval, setTimeout, clearTimeout },
+      document: { hidden: false },
+      VideoDecoder: HevcDecoder,
+      EncodedVideoChunk: class {
+        type: string;
+        timestamp: number;
+        data: Uint8Array;
+        constructor(options: { type: string; timestamp: number; data: Uint8Array }) {
+          this.type = options.type;
+          this.timestamp = options.timestamp;
+          this.data = options.data;
+        }
+      },
+      fetch: async () => new Response(stream),
+      requestAnimationFrame: (callback: () => void) => setTimeout(callback, 2),
+      cancelAnimationFrame: clearTimeout,
+    });
+    const initial = Buffer.alloc(12);
+    initial.writeUInt32BE(STREAM_MAGIC_HEVC, 0);
+    initial.writeUInt32BE(1180, 4);
+    initial.writeUInt32BE(2556, 8);
+    const keyPayload = Buffer.from(concatAnnexB(TEST_HEVC_VPS, TEST_HEVC_SPS, TEST_HEVC_PPS, TEST_HEVC_IDR));
+    const keyHeader = Buffer.alloc(12);
+    keyHeader.writeBigUint64BE(1n << 62n, 0);
+    keyHeader.writeUInt32BE(keyPayload.length, 8);
+    const deltaPayload = Buffer.from([0, 0, 0, 1, 0x02, 0x01, 0x99]);
+    const deltaHeader = Buffer.alloc(12);
+    deltaHeader.writeBigUint64BE(16667n, 0);
+    deltaHeader.writeUInt32BE(deltaPayload.length, 8);
+    controller!.enqueue(Buffer.concat([initial, keyHeader, keyPayload, deltaHeader, deltaPayload]));
+    stop = playH264(canvas as unknown as HTMLCanvasElement, "http://127.0.0.1/hevc", {
+      ready() {},
+      error: (msg) => errors.push(msg),
+      stats() {},
+    });
+    for (let tries = 0; tries < 60 && delivered < 2; tries++) await new Promise((resolve) => setTimeout(resolve, 5));
+    stop();
+    controller!.close();
+    assert.equal(delivered, 2);
+    assert.deepEqual(errors, []);
+    assert.equal(configuredWith?.codec, "hev1.1.6.L150.B0");
+    assert.ok(configuredWith?.description instanceof Uint8Array);
+    // Delta chunk should be converted from Annex-B (00 00 00 01 + 3 bytes) to 4-byte length prefix (00 00 00 03 + 3 bytes).
+    assert.deepEqual(Array.from(decodedChunks[1]!.data), [0, 0, 0, 3, 0x02, 0x01, 0x99]);
   } finally {
     stop();
     for (const name of names) {

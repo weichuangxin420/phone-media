@@ -90,6 +90,7 @@ class IOSInputController:
         self._landscape = False
         self._point = (0.5, 0.5)
         self._pressed = False
+        self._trackpad_pressed = False
         environment = dict(os.environ, PMD_HID_DEVICE_ADDRESS=address)
         try:
             self._process = subprocess.Popen([helper, service], stdin=subprocess.PIPE,
@@ -200,6 +201,37 @@ class IOSInputController:
             landscape = self._landscape
         self._request(touch_report(x, y, pressed, landscape=landscape))
         self._point, self._pressed = (x, y), pressed
+        if not pressed:
+            self._trackpad_pressed = False
+
+    def _trackpad_touch(self, event: dict) -> None:
+        action = event.get("action")
+        if action in {"up", "cancel"}:
+            if self._trackpad_pressed:
+                self._touch(*self._point, False)
+            return
+        origin = event.get("scrollFrom")
+        if action != "move" or not isinstance(origin, dict):
+            raise MirrorControlError("iPhone 触控板手势不正确。")
+        deadline = _number(event.get("_deadlineMonotonic"))
+        requested_from = (_number(origin.get("x")), _number(origin.get("y")))
+        requested_to = (_number(event.get("x")), _number(event.get("y")))
+        if self._pressed and not self._trackpad_pressed:
+            return
+        start = self._point if self._trackpad_pressed else requested_from
+        delta = tuple(end - begin for begin, end in zip(requested_from, requested_to))
+        scale = max(1, max(map(abs, delta)) / .12)
+        end = tuple(max(.08, min(.92, value + shift / scale)) for value, shift in zip(start, delta))
+        interval = 1 / 60
+        if time.monotonic() + (0 if self._trackpad_pressed else interval) >= deadline:
+            return
+        if touch_report(*start, True, landscape=self._landscape) == touch_report(*end, True, landscape=self._landscape):
+            return
+        if not self._trackpad_pressed:
+            self._touch(*start, True)
+            self._trackpad_pressed = True
+            time.sleep(interval)
+        self._touch(*end, True)
 
     def _swipe(self, start: tuple, end: tuple, duration: int) -> None:
         self._touch(*start, True)
@@ -222,11 +254,16 @@ class IOSInputController:
             action = event.get("action")
             if action not in {"down", "move", "up", "cancel"}:
                 raise MirrorControlError("iPhone 触摸事件不正确。")
+            if event.get("scrollGesture") is True:
+                self._trackpad_touch(event)
+                return
             x, y = _number(event.get("x")), _number(event.get("y"))
             if action == "cancel":
                 x, y = self._point
-            if action == "move" and not self._pressed:
+            if action == "move" and (not self._pressed or self._trackpad_pressed):
                 return
+            if action == "down" and self._trackpad_pressed:
+                self._touch(*self._point, False)
             self._touch(x, y, action in {"down", "move"})
         elif kind in {"tap", "long_press"}:
             x, y = _number(event.get("x")), _number(event.get("y"))

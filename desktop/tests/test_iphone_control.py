@@ -4,7 +4,6 @@ from __future__ import annotations
 import math
 import io
 from pathlib import Path
-import queue
 import sys
 import threading
 import unittest
@@ -43,6 +42,7 @@ class TouchReportTests(unittest.TestCase):
         controller._landscape = False
         controller._point = (.5, .5)
         controller._pressed = False
+        controller._trackpad_pressed = False
         controller._request = mock.Mock()
         return controller
 
@@ -54,6 +54,19 @@ class TouchReportTests(unittest.TestCase):
         controller.send({"type": "touch", "action": "move", "x": .4, "y": .7})
         controller.send({"type": "touch", "action": "cancel", "x": 0, "y": 0})
         self.assertEqual(controller._request.call_args_list[-1], mock.call(touch_report(.4, .7, False)))
+        self.assertFalse(controller._pressed)
+
+    def test_trackpad_hid_start_uses_one_live_frame_and_releases_at_real_point(self):
+        controller = self.controller()
+        move = {"type": "touch", "action": "move", "scrollGesture": True,
+                "scrollFrom": {"x": .25, "y": .4}, "x": .3125, "y": .4}
+        with mock.patch("iphone_control.time.monotonic", return_value=1.0), mock.patch("iphone_control.time.sleep"):
+            controller.send({**move, "_deadlineMonotonic": 1.01})
+            controller._request.assert_not_called()
+            controller.send({**move, "_deadlineMonotonic": 1.032})
+            controller.send({"type": "touch", "action": "up", "x": .9, "y": .9, "scrollGesture": True})
+        self.assertEqual(controller._request.call_args_list, [mock.call(touch_report(.25, .4, True)),
+                         mock.call(touch_report(.3125, .4, True)), mock.call(touch_report(.3125, .4, False))])
         self.assertFalse(controller._pressed)
 
     def test_failed_swipe_still_releases(self):
@@ -182,7 +195,7 @@ class IOSSidecarControlTests(unittest.TestCase):
 
     def test_touch_up_has_priority_over_full_movement_queue(self):
         sidecar.handle_mirror_control_start(self.context)
-        with mock.patch.object(sidecar, "_MIRROR_INPUT_QUEUE", queue.Queue(maxsize=8)):
+        with mock.patch.object(sidecar, "_MIRROR_INPUT_QUEUE", sidecar._MirrorInputQueue(8)):
             for seq in range(1, 9):
                 sidecar.handle_mirror_input(_payload({"type": "touch", "action": "move", "x": .3, "y": .4},
                                                     key="iphone:udid", seq=seq))

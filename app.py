@@ -612,6 +612,8 @@ class AfcMediaProvider(BoundedDiskCacheMediaProvider):
     CACHE_MAX_FILES = 240
     IMAGE_EXTENSIONS = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".dng"}
     VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v"}
+    MEDIA_REVISION_MAX_DIRECTORIES = 128
+    MEDIA_REVISION_MAX_ROOT_ENTRIES = 512
 
     def __init__(self, device_id: str | None = None, device_name: str | None = None) -> None:
         self.target_device_id = device_id
@@ -703,6 +705,54 @@ class AfcMediaProvider(BoundedDiskCacheMediaProvider):
     def _sequence_number(value: str) -> int:
         matches = re.findall(r"\d+", value)
         return int(matches[-1]) if matches else -1
+
+    def media_revision(self) -> str | None:
+        """macOS 桌面端只探测一级相册目录，不枚举或下载媒体文件。
+
+        目录指纹是提示，不是强一致保证：文件原地编辑可能不改目录 mtime，
+        因此 sidecar 的 15 秒完整核对仍保留。其它平台继续沿用无指纹路径。
+        """
+        if sys.platform != "darwin":
+            return None
+        try:
+            with self._afc_session() as client:
+                names = client.list_directory("DCIM")
+                if len(names) > self.MEDIA_REVISION_MAX_ROOT_ENTRIES:
+                    return None
+                directories = []
+                for name in names:
+                    if not name.upper().endswith("APPLE"):
+                        continue
+                    if len(name) > 64 or not re.fullmatch(r"[0-9]+APPLE", name, re.I):
+                        return None
+                    directories.append(name)
+                directories.sort()
+                if len(directories) > self.MEDIA_REVISION_MAX_DIRECTORIES:
+                    return None  # 不把截断的目录集合误当作完整指纹。
+                records = []
+                for path in ["DCIM", *(f"DCIM/{name}" for name in directories)]:
+                    info = client.file_info(path)
+                    mtime = info.get("st_mtime", "")
+                    if (
+                        info.get("st_ifmt") != "S_IFDIR"
+                        or not isinstance(mtime, str)
+                        or not re.fullmatch(r"[0-9]{1,24}", mtime)
+                        or int(mtime) <= 0
+                    ):
+                        return None
+                    extra = [info.get("st_birthtime"), info.get("st_size")]
+                    if any(
+                        value is not None
+                        and (not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,24}", value))
+                        for value in extra
+                    ):
+                        return None
+                    records.append((path, mtime, *extra))
+                data = json.dumps(records, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+                return hashlib.sha256(data).hexdigest()
+        except (AfcError, OSError, ValueError, TypeError):
+            # _afc_session 已负责在传输失败时关闭坏连接；不记录路径或设备 ID。
+            return None
 
     def list_media(self) -> list[MediaItem]:
         extensions = self.IMAGE_EXTENSIONS | self.VIDEO_EXTENSIONS
@@ -1944,45 +1994,75 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
             return items
 
     # 桌面端每 2–3 秒轮询一次 media.list；完整查询要在设备端启动 `content`
-    # 命令，本身约 1.2 秒。这里只 stat 已缓存媒体所在目录和几个固定根目录
-    # （一次 adb shell，约 0.08 秒）作为变更指纹，调用方在指纹未变时复用上
-    # 次结果，并另设兜底完整刷新间隔，避免漏掉未监控目录里的变化。
+    # 命令，本身约 1.2–1.5 秒。这里用一次 adb shell 的 stat 建立变更指纹：
+    # 固定媒体根目录 + 各根目录下的一级相册目录（由手机端 shell 展开 glob）
+    # + 已缓存媒体所在目录。覆盖全部相册，而不是只看最近 100 项落到的那几个
+    # 目录，与 iPhone 的 AFC 目录探测保持同一思路。目录 mtime 只有整秒精度，
+    # 因此同时读目录 size，提高同一秒内新增内容的判别力。原地编辑、正在录制
+    # 的视频等不改变目录元数据的变化，仍由 sidecar 的 15 秒完整核对兜底。
     MEDIA_REVISION_TIMEOUT_SECONDS = 10
-    MEDIA_REVISION_MAX_DIRECTORIES = 32
+    MEDIA_REVISION_MAX_DIRECTORIES = 128
+    MEDIA_REVISION_MAX_LINES = 256
+    MEDIA_REVISION_EMULATED_ROOT = "/storage/emulated/0"
+    MEDIA_REVISION_ROOTS = (
+        "/sdcard",
+        "/sdcard/DCIM",
+        "/sdcard/Pictures",
+        "/sdcard/Movies",
+        "/sdcard/Download",
+        "/sdcard/Android/media",
+    )
+    # 只在相册根目录下展开一层：不遍历相册内的文件，也不碰 /sdcard 下的
+    # 其它应用目录。glob 由手机端 shell 展开，新增相册无需改代码即可纳入。
+    MEDIA_REVISION_ALBUM_ROOTS = (
+        "/sdcard/DCIM",
+        "/sdcard/Pictures",
+        "/sdcard/Movies",
+        "/sdcard/Download",
+        "/sdcard/Android/media",
+    )
+
+    @classmethod
+    def _normalize_media_directory(cls, path: str) -> str:
+        """把 MediaStore 的 /storage/emulated/0 路径归一到 /sdcard，便于去重。"""
+        if path == cls.MEDIA_REVISION_EMULATED_ROOT:
+            return "/sdcard"
+        prefix = cls.MEDIA_REVISION_EMULATED_ROOT + "/"
+        if path.startswith(prefix):
+            return "/sdcard/" + path[len(prefix):]
+        return path
 
     def media_revision(self) -> str | None:
         try:
             with self.adb_lock:
                 device = self._authorized_device(allow_cached=True)
                 directories = {
-                    PurePosixPath(record.remote_path).parent.as_posix()
+                    self._normalize_media_directory(
+                        PurePosixPath(record.remote_path).parent.as_posix()
+                    )
                     for record in self.records.values()
                 }
-                directories.update(
-                    (
-                        "/sdcard",
-                        "/sdcard/DCIM",
-                        "/sdcard/DCIM/Camera",
-                        "/sdcard/DCIM/Screenshots",
-                        "/sdcard/Pictures",
-                        "/sdcard/Pictures/Screenshots",
-                        "/sdcard/Pictures/WeiXin",
-                        "/sdcard/Movies",
-                        "/sdcard/Download",
-                        "/sdcard/Android/media",
-                    )
-                )
+                directories.update(self.MEDIA_REVISION_ROOTS)
                 ordered = sorted(
                     directory
                     for directory in directories
                     if directory.startswith("/") and "\n" not in directory
-                )[: self.MEDIA_REVISION_MAX_DIRECTORIES]
+                )
                 if not ordered:
                     return None
-                script = (
-                    "stat -c '%Y %n' "
-                    + " ".join(shlex.quote(directory) for directory in ordered)
-                    + " 2>/dev/null"
+                if len(ordered) > self.MEDIA_REVISION_MAX_DIRECTORIES:
+                    # 与 iOS 一致：不把截断的目录集合当成完整指纹。
+                    return None
+                script = " ".join(
+                    (
+                        "stat -c '%Y %s %n'",
+                        *(shlex.quote(directory) for directory in ordered),
+                        *(f"{root}/*/" for root in self.MEDIA_REVISION_ALBUM_ROOTS),
+                        "2>/dev/null",
+                        "| sed 's:/$::'",
+                        "| sort -u",
+                        f"| head -n {self.MEDIA_REVISION_MAX_LINES}",
+                    )
                 )
                 result = self._run_adb(
                     ["shell", script],

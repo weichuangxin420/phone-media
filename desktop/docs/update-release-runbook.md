@@ -1,6 +1,6 @@
 # Phone Media 桌面端更新服务 —— 发布与运维 Runbook
 
-版本：1.3（2026-11-17）
+版本：1.4（2026-11-17）
 接口契约：同目录 update-api.md
 服务实现：desktop/update-service/
 当前部署：http://hanshousang-hss.test.net/update/desktop/latest
@@ -349,3 +349,62 @@ WPD 后备通道需要真实的 Windows helper，不能在 macOS 伪造。已有
 - 线上验收：两平台 `currentVersion=0.1.17` 返回 0.1.18 和正确元数据，`currentVersion=0.1.18` 返回 `asset=null`；HEAD Content-Length 正确；两条正式 HTTP 下载流的完整大小与 SHA-256 均与本地产物一致；linux→400、未发布 macos/x64→404、POST→405（Allow: GET）。
 - 限制：未覆盖安装或重启本机在用应用；未在 Windows 原生运行安装器、采集驱动或真实 iPhone 投屏；不能把离线协议/包验证当作 Windows 真机通过。Windows 安装器未签名、macOS 仅 ad-hoc 签名，更新接口仍为明文 HTTP 且清单未独立签名。
 - 旧 macOS 构建已保留在 `desktop/artifacts/manual-test/publish-0118-20261117/backup/macos-build-0117/`；正式旧版服务器资产保留不变。
+
+## 17. 2026-11-17 0.1.19 发布记录（已执行）
+
+- 内容：协议 18；macOS iPhone 新增 AFC 一级目录轻量指纹，有变化时刷新，保留 15 秒完整核对。两平台区分媒体列表检查时间和实际扫描时间，修复扫描过程中再次新增媒体被扫描后指纹掩盖的问题。Windows AFC/WPD 读取方式不变，不启用目录探测。
+- macOS arm64 复用本机已安装验收的同一 dmg：`desktop/build/Phone-Media-0.1.19-arm64.dmg`，**156,812,232 B**，SHA-256 `12d92aa5ce79f9bb1fd92a0de04650bfbf8aab646d7615de132b34e6e2979c4e`。重新核对签名、源码一致性、镜像完整性及哈希，未重新生成不同内容的同版本 Mac 包。
+- Windows x64 新构建：`desktop/artifacts/windows-desktop-20261103/build/installer/Phone Media Setup 0.1.19.exe`，**210,736,372 B**，SHA-256 `a18f6df3ce8e24601b2bfb3daa32334ca79b7c7c1e546f18b2fca9de08e78871`；NSIS 0.1.19.0，197 秒完成。暂存 Python、渲染层、主进程和 Provider 与工作区逐字节一致，字节码缓存为 0；旧暂存目录已保留。
+- 发布前验证：桌面 Python 520 项（517 通过 / 3 跳过，另排除 13 项真机操作测试）、根套件 191 项（174 通过 / 17 跳过）、前端 201 项、更新服务 6 项、类型检查、Python 语法、根 Smoke、shell 和 `git diff --check` 通过。
+- 上传后在服务器对两份安装包完整复算大小与 SHA-256，通过后先 Windows 再 macOS 原子发布；两平台 `publishedAt` 均为 **2026-11-17T06:30:57Z**（北京时间 14:30:57），`publish verify/list` 通过，正式旧版资产保留。
+- 线上验收：两平台 `currentVersion=0.1.18` 返回 0.1.19 及正确元数据，`currentVersion=0.1.19` 返回 `asset=null`；HEAD 与实际完整 HTTP 下载大小、SHA-256 均与本地产物一致；linux→400、macos/x64→404、POST→405（Allow: GET）。
+- 边界：发布阶段未重启本机应用、未改写或重启服务器业务代码、未提交或推送 Git。Mac 本机 0.1.19 已在先前安装阶段目视验收真实 Android 100 项和新时间显示；真实 iPhone 变化检测仅覆盖此前同源 Provider/sidecar 的手动截图验证，未在安装版重复。Windows 为 macOS 交叉构建，未原生安装或做真机验收。HTTP / 无独立清单签名、Windows 未签名、Mac ad-hoc 签名等限制不变。
+- 证据：`desktop/artifacts/manual-test/publish-0119-20261117.WVdgXU/`，先前本地安装记录 `desktop/artifacts/local-install-20261117.VQQG3Q/`。
+
+
+## 18. 2026-11-23 0.1.23 发布记录（已执行）
+
+- 内容：协议 19；修复「点开图片详情后媒体列表刷新变慢」——删除渲染层预览松弛（原先预览打开时自动档与固定档都不低于 7 秒），预览不再影响刷新节奏。Tk 主应用不受影响。
+- 服务端：域名 `hanshousang-hss.test.net` 已迁到新主机 `10.89.36.28`（hostname `anduyinv04w-SHSHANGHAI01AM`，SSH `-p 32128 anduyin@proxy.test.net`）。`/Users/anduyin/charles_goods_data/app/frontend/frontend-server.mjs` 再次被覆盖，update 路由整段丢失（接口 404）；先备份为 `frontend-server.mjs.bak-update-restore-20261123-112159`，再按 §2 补回 `createUpdateService` 集成，并在 update 分支注册 `response.once('finish')` 输出 `[update-access] <iso> <remote> "GET <url>" <status> <ms>`（长期保留）。`node --check` 通过后 kill 旧进程，supervisor 自动拉起（新 pid 82430，文件 sha256 `54335c5774ab0e00866bf51cd311eb69b7778e21f546eb255e56d8fb2a854ff8`）。
+- 构建：`npm version 0.1.23 --no-git-tag-version`；`npm run build` 产物未变（`index-BaOtGddr.js` `458d8731…` / `index-D3f2-63A.css` `80dfdd0e…`）。macOS `package_macos_app.sh --no-build` + `package_macos_dmg.sh` → `desktop/build/Phone-Media-0.1.23-arm64.dmg` **157,089,430 B** sha256 `89db1a47a3dc2a02474acebd81e6063511df9b2a34d0642772a99163835fe966`。Windows `package_windows_app.sh --no-build --wpd-helper-dir artifacts/windows-desktop-20261103/wpd-helper/bin/wpd` → `Phone Media Setup 0.1.23.exe` **210,946,276 B** sha256 `b2f8aa10c700af62d53f8a02215e886eaa07d1640719e4bf48cdcff4cba41639`（NSIS 0.1.23.0，218 秒，staging 724M）。
+- 发布前线上清单：macos 0.1.19（2026-11-17T06:30:57Z、156,812,232 B、`12d92aa5…`）、windows 0.1.21（2026-11-17T09:03:12Z、210,759,740 B、`2de8ebff…`）。上传到服务器 `tmp/` 后复核大小与 SHA-256 一致，先 Windows 后 macOS 原子发布；两平台 `publishedAt` 均为 **2026-11-23T03:23:32Z**，notes 为「修复点开图片详情后媒体列表刷新变慢：预览不再把刷新间隔放慢到 7 秒。包含 0.1.20 起此前版本的全部改进。」；`publish list/verify` 通过。
+- 线上验收：两平台 `currentVersion=0.1.22` 返回 200、latestVersion 0.1.23、size/sha256 正确、`Content-Type: application/json; charset=utf-8`、`Cache-Control: no-store`；`currentVersion=0.1.23` 返回 200 且 `asset=null`；linux→400；POST→405（Allow: GET）；两个 asset 实际下载大小与 SHA-256 与清单一致。
+- 客户端 E2E（安装版 0.1.22 → 0.1.23，macOS）：检查更新显示「发现新版本 v0.1.23（当前 v0.1.22），发布于 2026/11/23。」与更新说明；点「下载并安装」→「正在下载并校验安装包，最多需要几分钟…」→ 6.0 秒后「安装包已下载并通过校验，应用将退出并自动覆盖安装，完成后会重新打开。」→ 应用退出（`update.log`：`wait for app exit pid=69545`、`installed; relaunching`）→ 0.1.23 自动重开；安装版 renderer / `app.py` / `sidecar.py` 与 build、仓库逐字节一致，`codesign` 通过、`.pyc` 0、无 dmg 挂载残留。
+- **本机网络限制（必须披露）**：本机 Clash 处于 GLOBAL 模式（系统代理 `127.0.0.1:7897`），会把内网域名经海外节点按公网 DNS 解析并返回 `easyname` 404（已用相同请求头经该代理复现 404，直连为 200）；客户端 E2E 因此用 Chromium `--no-proxy-server` 直连生产服务。服务端 `[update-access]` 日志确认请求到达并返回 200。真实用户网络若同样把该域名代理到公网节点，会看到「更新服务尚未发布当前平台的版本」，需要把域名加入直连规则。
+- 边界：Windows 安装器本次只重建并核对包内字节一致（staging 与仓库逐字节一致），未在 Windows VM 重装或重跑真实设备 `--self-check`；更新通道仍为明文 HTTP，两平台与清单均未签名。
+- 证据：`desktop/artifacts/manual-test/update-push-20261123/`（`report.md`、`results/check-update.json`、`results/download-install.json`、`screenshots/`、`harness/`、`logs/`）。
+
+## 19. 2026-11-26 0.1.24 发布记录（已执行）
+
+- 内容：协议仍 20；自 0.1.23 以来累积的用户可见改进：图片预览标注（箭头/画框、6 色），点「完成」自动复制标注图并删除标注工具栏多余的「复制」；iPhone 投屏支持触控板滚动与 F3 截屏、USB 控制默认开启、默认窗口加大并移除顶部控制横幅；无投屏时手机→电脑剪贴板自动同步、投屏断开自动退出；打开图片详情不再放慢媒体列表刷新。只涉及渲染层 / Electron 主进程 / 桌面 Python，Tk 主应用不受影响。
+- macOS arm64：`desktop/build/Phone-Media-0.1.24-arm64.dmg`，**157,074,264 B**，SHA-256 `0cbdc2bc531f1a887f61d39c9464e803dcfd18a935124f5a65e5df6c01496695`（`hdiutil verify` VALID；dmg 内版本 0.1.24；包内 renderer `index-gyBHyKOU.js` `e5490592…` / `index-CkQ-kdVo.css` `3e24f623…` 与仓库逐字节一致）。
+- Windows x64：`desktop/artifacts/windows-desktop-20261103/build/installer/Phone Media Setup 0.1.24.exe`，**210,976,156 B**，SHA-256 `fceeb432e47e5d398f03126e75d2b5a971fb1b14780ef3e10c332ccc303a30ae`（NSIS 0.1.24.0，构建 206 秒，staging 724M，`.pyc` 0；包内 renderer 与仓库一致，`app.py` `a99e4367…`、`sidecar.py` `de82eec2…`）。
+- 上传与发布：`scp -P 32128` 到 `/Users/anduyin/charles_goods_data/tmp/pmd-0124/`，服务器复算大小与 SHA-256 和本地一致；Windows 包在服务器改名 `Phone-Media-0.1.24-x64.exe`；Windows 优先，`--operator hanshousang`；release notes「新增图片标注（箭头/画框、6 色，点「完成」自动复制带标注的图片）；iPhone 投屏支持触控板滚动与 F3 截屏、USB 控制默认开启、默认窗口加大并移除顶部控制横幅；无投屏时手机→电脑剪贴板自动同步，投屏断开后自动退出；修复打开图片详情后媒体列表刷新变慢。」；`publishedAt` 为 `2026-11-26T09:54:15Z`（windows/x64）与 `2026-11-26T09:54:28Z`（macos/arm64）。首次发布时 notes 文件尾随换行被写入清单，随后用无换行 notes 以同版本同文件幂等重发，`publishedAt` 保留、清单已无尾随换行。
+- 线上验收：`publish verify` 两平台 OK、`publish list` asset=ok；两平台 `currentVersion=0.1.23` 均返回 200、latestVersion 0.1.24 且 size/sha256 与产物一致，`currentVersion=0.1.24` 均返回 200 且 `asset=null`；linux→400、macos&arch=x64→404、POST→405（Allow: GET）；两个 asset HEAD 200 且 Content-Length 正确（Windows 210,976,156 / macOS 157,074,264）。
+- 限制（本轮按用户要求「不用回归测试」）：未做客户端安装版「检查更新 / 下载并安装」E2E，未在 Windows VM 重装安装器或重跑真实设备 `--self-check`；在线验收只覆盖接口清单与 asset HEAD（服务端发布时已按清单逐文件复核 SHA-256）。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。发布阶段未重启本机应用、未重启服务器业务代码、未提交 git。
+- 证据：`desktop/artifacts/manual-test/publish-0124-20261126/`（`report.md`、`results/local-artifacts.txt`、`results/server-verify.txt`、`results/api-check.txt`、`logs/release-notes.txt`）。
+
+## 20. 2026-11-27 0.1.25 发布记录（已执行）
+
+- 内容：协议仍 20；自 0.1.24 以来累积的用户可见改进：投屏新增录屏（开始/停止，结束后复制到剪贴板或另存为 MP4；直接封装原始视频流无需二次编码，单段最长 30 分钟或 500 MB，画面旋转自动结束，超过 150 MB 时提示另存）；Windows 版 iPhone 投屏新增纯 USB CoreDevice 通道（iOS 27+ HEVC 硬件解码 + 触控/滚轮/按键/中文输入/剪贴板，无需额外驱动或管理员权限；未内置运行时时回退 QuickTime USB H.264）；「投屏」入口不再依赖实验开关，设置页「显示实验入口」只控制「自动化脚本」。只涉及渲染层 / Electron 主进程 / 桌面 Python，Tk 主应用不受影响。
+- 版本：`npm version 0.1.25 --no-git-tag-version`（`desktop/package.json` 与 `package-lock.json` 均 0.1.25）；renderer 沿用 2026-11-27 11:03 构建的 `index-BwHj1GLH.js`（394,961 B，sha256 `e6f3aeb7…`）/ `index-BKLyism6.css`（72,154 B，`79722c43…`）。
+- 新增 Windows CoreDevice 运行时：`desktop/artifacts/coredevice-runtime-win32`，55 MB / 2451 文件，`manifest.json` 为 `platform=win32`、`arch=AMD64`、`python=3.12`、`pymobiledevice3=11.52.1`；构建时绕开本机代理直连 PyPI/files.pythonhosted（代理约 342 KB/s 且 urllib 并发会截断导致 hash mismatch，直连约 2.1 MB/s），并预置 wheel / copyleft 源码缓存。安装包内该目录与源目录 `diff -rq` 完全一致。
+- macOS arm64：`desktop/build/Phone-Media-0.1.25-arm64.dmg`，**157,098,677 B**，SHA-256 `12945ab1a1c78e34c6e0e6eb272008bae08da1cce10c0f766e31e3edbeab8566`（`hdiutil verify` VALID、dmg 内版本 0.1.25、`codesign --verify --deep --strict` 通过、包内 `.pyc` 0；包内 renderer / `app.py` `a99e4367…` / `sidecar.py` `518ae7c6…` 与仓库逐字节一致）。
+- Windows x64：`desktop/artifacts/windows-desktop-20261103/build/installer/Phone Media Setup 0.1.25.exe`，**224,008,805 B**，SHA-256 `5d99c26e6913c0c4338924a42aaabf8a2c536602d7dd840de801b6f65bced0fb`（NSIS 0.1.25.0，构建 301 秒，staging 779M，`.pyc` 0；包内 `sidecar.py`、`mirror_recorder.py`、renderer 与仓库一致）。**首次构建 EXIT=1**：自检把上游合法的 0 字节 `site-packages/pymobiledevice3/__init__.py` 当成缺文件；已在 `package_windows_app.sh` 增加只判存在的 `check_present()` 并用它替换该行检查，重建后 EXIT=0。
+- 上传与发布：`scp -P 32128` 到服务器 `/Users/anduyin/charles_goods_data/tmp/pmd-0125/`，服务器复算大小与 SHA-256 和本地一致；Windows 包在服务器改名 `Phone-Media-0.1.25-x64.exe`；Windows 优先，`--operator hanshousang`；release notes 为 `logs/release-notes.txt`（628 B，无尾随换行）；`publishedAt` 为 `2026-11-27T09:02:16Z`（windows/x64）与 `2026-11-27T09:02:17Z`（macos/arm64）；发布后删除服务器 tmp 目录。
+- 线上验收：`publish verify` 两平台 OK、`publish list` 两条 asset=ok；两平台 `currentVersion=0.1.24` 均返回 200、latestVersion 0.1.25 且 size/sha256 与产物一致，`currentVersion=0.1.25` 均返回 200 且 `asset=null`；linux→400、macos&arch=x64→404、POST→405（Allow: GET）；两个 asset HEAD 200 且 Content-Length 正确（Windows 224,008,805 / macOS 157,098,677）。共 17 项全部 PASS。
+- 限制（本轮按用户要求「不用回归」）：未做客户端「检查更新 / 下载并安装」E2E，未在 Windows VM 重装安装器，未跑真实设备 `--self-check`；本机安装版仍是 0.1.24，未重装 0.1.25。Windows iPhone 纯 USB CoreDevice 通道与投屏录屏均无本轮真机验证（Windows + iPhone 端到端从未验证）。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。发布阶段未重启本机应用、未重启服务器业务代码、未提交 git。
+- 证据：`desktop/artifacts/manual-test/publish-0125-20261127/`（`report.md`、`results/local-artifacts.txt`、`results/api-check.txt`、`results/server-verify.txt`、`logs/release-notes.txt`、`logs/publish.log`、`logs/package-windows.log`）。
+
+
+## 21. 2026-12-02 0.1.26 发布记录（已执行）
+
+- 内容：协议仍 20；自 0.1.25 以来累积的用户可见改动：iPhone 投屏新增手机声音（USB 采集，投屏 Dock 声音按钮可随时开关，首次使用按系统提示允许音频采集）；设备列表不再显示已离线设备（只隐藏 `offline` / `离线`，未授权/等待授权仍显示）；修复 iPhone 投屏声音首次授权等待超时与音频连接异常提示；设置 → AI / MCP 新增 iPhone 投屏（静态实现）。只涉及渲染层 / Electron 主进程 / 桌面 Python，Tk 主应用不受影响。
+- 版本：`npm version 0.1.26 --no-git-tag-version`（`desktop/package.json` 与 `package-lock.json` 均 0.1.26）；`npm run typecheck` rc=0、`npm run test:renderer` 267/267、`npm run build` 通过；renderer `index-BvovepSy.js`（403,840 B，sha256 `b184e257…`）/ `index-BKLyism6.css`（72,154 B，`79722c43…`）。
+- macOS arm64：`desktop/build/Phone-Media-0.1.26-arm64.dmg`，**157,132,799 B**，SHA-256 `4181603b2433ea00748439206cc3fb964bc41b4dfd3240239fff0ff720296066`（`hdiutil verify` VALID、dmg 内版本 0.1.26、包内 `app.py` `a99e4367…`、`sidecar.py` `b500d7db…`、`main.js` `b9e33cc7…`、`codesign --verify --deep --strict` 通过、`.pyc` 0）。
+- Windows x64：`desktop/artifacts/windows-desktop-20261103/build/installer/Phone Media Setup 0.1.26.exe`，**224,069,819 B**，SHA-256 `050571e15728746eba688603e9a3afe29b7058fe1c890263329ccd8f3a85f8c3`（NSIS 0.1.26.0，构建 251 秒，staging 779 MB，`.pyc` 0；命令 `bash scripts/package_windows_app.sh --no-build --wpd-helper-dir artifacts/windows-desktop-20261103/wpd-helper/bin/wpd`）。
+- 上传与发布：`scp -P 32128` 两个产物到服务器 `/Users/anduyin/charles_goods_data/tmp/`（未建子目录），服务器发布时复算 SHA-256 与本地一致；Windows 优先、macOS 其次，`--operator hanshousang`；release notes「iPhone 投屏新增手机声音：投屏窗口的声音按钮可随时开关，声音经 USB 采集播放到电脑；首次使用按系统提示允许音频采集。设备列表不再显示已离线的设备，只保留在线设备。修复 iPhone 投屏声音首次授权等待超时与音频连接异常提示；设置 - AI / MCP 新增 iPhone 投屏支持。」；`publishedAt` 为 `2026-12-02T03:04:48Z`（windows/x64）与 `2026-12-02T03:04:49Z`（macos/arm64）；发布后删除服务器 tmp 副本。
+- 线上验收：`publish verify` 两平台 OK、`publish list` 两条 `asset=ok`；两平台 `currentVersion=0.1.25` 均返回 200、latestVersion 0.1.26 且 size/sha256 与产物一致，`currentVersion=0.1.26` 均返回 200 且 `asset=null`；两个 asset HEAD 200 且 Content-Length 正确（Windows 224,069,819 / macOS 157,132,799）；响应头 `Cache-Control: no-store`。
+- 本机安装与清理：退出旧实例（含 artifacts 中残留的旧备份实例），把 `/Volumes/ExtSSD/Applications/Phone Media.app` 覆盖为 0.1.26（版本、`codesign`、`.pyc` 通过）；删除 9 个旧 `.app` 备份（约 2.6 GB）、7 个旧 `.dmg`（约 1 GB）与 25 个旧 `Setup*.exe`（含 0.1.12-pre-uninstall-fix，约 5.4 GB），只保留安装版、`desktop/build/Phone Media.app`、0.1.26 dmg/exe 及 sha256 文件；未删除源码与报告。
+- 限制（本轮按用户要求「不用测试」）：未做客户端「检查更新 / 下载并安装」E2E，未在 Windows VM 重装安装器，未跑真实设备 `--self-check`；安装版只做版本 / 签名 / `.pyc` 校验。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。发布阶段未重启服务器业务代码、未提交 git。
+- 证据：`desktop/artifacts/manual-test/publish-0126-20261202/`（`report.md`、`results/api-check.txt`、`results/server-verify.txt`）。

@@ -26,7 +26,7 @@ const unicodeOptions = {
   logFile: "C:\\Users\\晓丽\\AppData\\Roaming\\Phone Media\\logs\\update.log",
   readyFile: "C:\\Users\\晓丽\\AppData\\Local\\Temp\\pmd-update-4242.ready",
   goFile: "C:\\Users\\晓丽\\AppData\\Local\\Temp\\pmd-update-4242.go",
-  commandPath: "C:\\Users\\晓丽\\AppData\\Local\\Temp\\pmd-update-4242.cmd",
+  commandPath: "C:\\Users\\晓丽\\AppData\\Local\\Temp\\pmd update-4242.cmd",
 };
 
 test("shell 单引号转义路径中的空格与单引号", () => {
@@ -137,4 +137,43 @@ test("Windows VBScript 启动器：纯 ASCII，从环境变量取脚本路径并
   assert.ok(launcher.includes('If cmdPath = "" Then WScript.Quit 3'));
   assert.ok(launcher.includes(', 0, False'));
   assert.ok(launcher.includes("\r\n"));
+});
+
+/** 轻量校验本启动器使用的 VBScript 字符串字面量是否逐行闭合。 */
+function assertVbsStringConstantsClosed(script: string): void {
+  for (const [index, line] of script.split("\r\n").entries()) {
+    let quoted = false;
+    for (let i = 0; i < line.length; i += 1) {
+      if (line[i] !== '"') continue;
+      if (quoted && line[i + 1] === '"') {
+        i += 1; // VBScript 字符串内部的 "" 表示一个普通双引号。
+        continue;
+      }
+      quoted = !quoted;
+    }
+    assert.equal(quoted, false, `VBScript 第 ${index + 1} 行字符串常量未闭合：${line}`);
+  }
+}
+
+test("Windows VBScript 启动器：字符串闭合，cmd /s /c 路径保留双层引号", () => {
+  const launcher = buildWindowsLauncherScript();
+  assertVbsStringConstantsClosed(launcher);
+  const runLine = launcher.split("\r\n").find((line) => line.startsWith("sh.Run "));
+  assert.equal(
+    runLine,
+    'sh.Run "cmd.exe /d /s /c " & Chr(34) & Chr(34) & cmdPath & Chr(34) & Chr(34), 0, False',
+  );
+  assert.doesNotMatch(runLine ?? "", /"{3,}/u);
+
+  const expression = (runLine ?? "").slice("sh.Run ".length, -", 0, False".length);
+  const command = expression.split(" & ").map((part) => {
+    if (part === '"cmd.exe /d /s /c "') return "cmd.exe /d /s /c ";
+    if (part === "Chr(34)") return '"';
+    if (part === "cmdPath") return unicodeOptions.commandPath;
+    throw new Error(`未知 VBScript 表达式：${part}`);
+  }).join("");
+  assert.equal(
+    command,
+    `cmd.exe /d /s /c ""${unicodeOptions.commandPath}""`,
+  );
 });

@@ -8,6 +8,7 @@
 // 默认兼容 JPEG；--format h264 使用 VideoToolbox 输出带 PTS 的有界 Annex-B。
 // --max-short-edge 用于 H.264 的 1080p/720p；不放大、不通过 JPEG 中转。
 import Foundation
+import AudioToolbox
 import AVFoundation
 import CoreMediaIO
 import CoreImage
@@ -115,6 +116,35 @@ func fail(_ message: String, code: Int32 = 1) -> Never {
     exit(code)
 }
 
+func ensureAudioAccess() -> Bool {
+    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .authorized:
+        return true
+    case .denied, .restricted:
+        FileHandle.standardError.write(Data("[ios-capture] audio permission denied; video only\n".utf8))
+        return false
+    case .notDetermined:
+        FileHandle.standardError.write(Data("[ios-capture] requesting audio permission\n".utf8))
+        let semaphore = DispatchSemaphore(value: 0)
+        var granted = false
+        AVCaptureDevice.requestAccess(for: .audio) { allowed in
+            granted = allowed
+            semaphore.signal()
+        }
+        // 音频只是附加能力：用户没及时响应时不能把画面一起卡住。
+        if semaphore.wait(timeout: .now() + 10) == .timedOut {
+            FileHandle.standardError.write(Data("[ios-capture] audio permission timeout; video only\n".utf8))
+            return false
+        }
+        if !granted {
+            FileHandle.standardError.write(Data("[ios-capture] audio permission denied; video only\n".utf8))
+        }
+        return granted
+    @unknown default:
+        return false
+    }
+}
+
 func ensureCameraAccess() {
     switch AVCaptureDevice.authorizationStatus(for: .video) {
     case .authorized:
@@ -190,6 +220,9 @@ let jpegQuality = min(1.0, max(0.2, Double(argumentValue("--jpeg-quality") ?? ""
 let h264Output = argumentValue("--format") == "h264"
 let maxShortEdge = max(0, Int(argumentValue("--max-short-edge") ?? "") ?? 0)
 let videoBitrate = max(1_000_000, min(80_000_000, Int(argumentValue("--bitrate") ?? "") ?? 30_000_000))
+// 音频走独立回环 TCP，不混入 stdout 的 H.264 帧协议；参数缺省时保持纯视频。
+let audioPort = Int(argumentValue("--audio-port") ?? "") ?? 0
+let audioToken = argumentValue("--audio-token") ?? ""
 
 // stdout: 与 Android H.264 相同的有界帧协议；保留采集 PTS，不转 JPEG。
 final class H264Writer: @unchecked Sendable {
@@ -311,9 +344,154 @@ final class H264Writer: @unchecked Sendable {
     }
 }
 
+// iPhone 屏幕的 muxed 采集设备同时提供音频。这里用独立回环 TCP 把 48 kHz /
+// 双声道 / 16-bit 小端 PCM 交给 Python，避免和 stdout 的 H.264 帧协议混流。
+// Python 先监听并校验 token，本进程连上后先写 token 行与 16 字节 PMDA 头。
+final class AudioWriter: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    let queue = DispatchQueue(label: "pmd.ios.audio")
+    private let port: Int
+    private let token: String
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    private var disabled = false
+    private var loggedFormat = false
+
+    init(port: Int, token: String) {
+        self.port = port
+        self.token = token
+    }
+
+    private func integer<T: FixedWidthInteger>(_ value: T) -> Data {
+        var encoded = value.bigEndian
+        return withUnsafeBytes(of: &encoded) { Data($0) }
+    }
+
+    func connectToBridge() {
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(UInt16(port).bigEndian)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { disable("socket"); return }
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        let connected = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else {
+            close(fd)
+            disable("connect")
+            return
+        }
+        let stream = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try stream.write(contentsOf: Data((token + "\n").utf8))
+            let header = integer(UInt32(0x504d4441))
+                + integer(UInt16(1)) + integer(UInt16(1))
+                + integer(UInt32(48000)) + integer(UInt32(2))
+            try stream.write(contentsOf: header)
+            lock.lock()
+            handle = stream
+            lock.unlock()
+            FileHandle.standardError.write(Data("[ios-capture] audio connected\n".utf8))
+        } catch {
+            try? stream.close()
+            disable("handshake")
+        }
+    }
+
+    func disable(_ reason: String) {
+        lock.lock()
+        if disabled {
+            lock.unlock()
+            return
+        }
+        disabled = true
+        let stream = handle
+        handle = nil
+        lock.unlock()
+        try? stream?.close()
+        FileHandle.standardError.write(Data("[ios-capture] audio disabled reason=\(reason)\n".utf8))
+    }
+
+    func stop() {
+        lock.lock()
+        disabled = true
+        let stream = handle
+        handle = nil
+        lock.unlock()
+        try? stream?.close()
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        lock.lock()
+        let stream = handle
+        let unavailable = disabled
+        lock.unlock()
+        guard !unavailable, let stream = stream else { return }
+        guard CMSampleBufferDataIsReady(sampleBuffer),
+              let format = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee else {
+            return
+        }
+        if !loggedFormat {
+            loggedFormat = true
+            FileHandle.standardError.write(Data(
+                "[ios-capture] audio format id=\(asbd.mFormatID) rate=\(asbd.mSampleRate) channels=\(asbd.mChannelsPerFrame) bits=\(asbd.mBitsPerChannel) flags=\(asbd.mFormatFlags)\n".utf8
+            ))
+        }
+        // 播放端按固定 s16le 解释；格式不符时宁可不出声，也不送错字节。
+        guard asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mBitsPerChannel == 16,
+              asbd.mChannelsPerFrame == 2,
+              asbd.mSampleRate >= 47999 && asbd.mSampleRate <= 48001,
+              (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0,
+              (asbd.mFormatFlags & kAudioFormatFlagIsFloat) == 0,
+              (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) == 0,
+              (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0 else {
+            disable("format")
+            return
+        }
+        var blockBuffer: CMBlockBuffer?
+        var list = AudioBufferList()
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: &list,
+            bufferListSize: MemoryLayout<AudioBufferList>.size,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return }
+        var data = Data()
+        let buffers = UnsafeMutableAudioBufferListPointer(&list)
+        for buffer in buffers {
+            guard let bytes = buffer.mData, buffer.mDataByteSize > 0 else { continue }
+            data.append(bytes.assumingMemoryBound(to: UInt8.self), count: Int(buffer.mDataByteSize))
+        }
+        guard !data.isEmpty else { return }
+        do {
+            try stream.write(contentsOf: data)
+        } catch {
+            disable("write")
+        }
+    }
+}
+
 final class FrameWriter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let session = AVCaptureSession()
     private let output = AVCaptureVideoDataOutput()
+    private let audioOutput = AVCaptureAudioDataOutput()
+    private let audioWriter: AudioWriter?
     private let context = CIContext(options: [.useSoftwareRenderer: false])
     private let writeLock = NSLock()
     private let frameQueue = DispatchQueue(label: "pmd.ios.frames")
@@ -327,10 +505,13 @@ final class FrameWriter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     private var scaledPool: CVPixelBufferPool?
     private var scaledSize = (0, 0)
 
-    init(maxHeight: Int, targetFPS: Double, quality: Double) {
+    init(maxHeight: Int, targetFPS: Double, quality: Double, audioEnabled: Bool = true) {
         self.maxHeight = maxHeight
         self.interval = 1.0 / targetFPS
         self.quality = quality
+        self.audioWriter = (audioEnabled && audioPort > 0 && !audioToken.isEmpty)
+            ? AudioWriter(port: audioPort, token: audioToken)
+            : nil
     }
 
     func start(device: AVCaptureDevice) {
@@ -360,6 +541,26 @@ final class FrameWriter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                     connection.isVideoMirrored = false
                 }
             }
+            if let audioWriter = audioWriter {
+                // 与 Wormhole 相同：muxed 屏幕设备在同一 session 内同时提供视频和
+                // 音频。显式固定 48 kHz / 双声道 / 16-bit 小端，播放端不转码。
+                audioOutput.audioSettings = [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVSampleRateKey: 48000.0,
+                    AVNumberOfChannelsKey: 2,
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false,
+                    AVLinearPCMIsBigEndianKey: false,
+                    AVLinearPCMIsNonInterleaved: false,
+                ]
+                audioOutput.setSampleBufferDelegate(audioWriter, queue: audioWriter.queue)
+                if session.canAddOutput(audioOutput) {
+                    session.addOutput(audioOutput)
+                    audioWriter.connectToBridge()
+                } else {
+                    audioWriter.disable("output")
+                }
+            }
             session.commitConfiguration()
             session.startRunning()
             if !session.isRunning {
@@ -379,6 +580,7 @@ final class FrameWriter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         if session.isRunning {
             session.stopRunning()
         }
+        audioWriter?.stop()
         frameQueue.sync {
             stopped = true
             h264?.close()
@@ -452,7 +654,10 @@ final class FrameWriter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     }
 }
 
-let writer = FrameWriter(maxHeight: maxHeight, targetFPS: targetFPS, quality: jpegQuality)
+let audioEnabled = (audioPort > 0 && !audioToken.isEmpty) ? ensureAudioAccess() : false
+let writer = FrameWriter(
+    maxHeight: maxHeight, targetFPS: targetFPS, quality: jpegQuality, audioEnabled: audioEnabled
+)
 writer.start(device: device)
 
 var signalSources: [DispatchSourceSignal] = []

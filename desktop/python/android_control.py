@@ -29,6 +29,9 @@ SCROLL_MARGIN = 0.42
 SCROLL_STEP_MAX = 0.045
 # 步进间隔约 125 Hz，接近 60 fps 画面上看到的连续拖动。
 SCROLL_STEP_SECONDS = 0.008
+# 原生精确输入的节奏和时效；旧滚轮仍走原来的 8ms 兼容路径。
+SCROLL_LIVE_STEP_SECONDS = 0.004
+SCROLL_LIVE_MAX_AGE_MS = 32
 # 系统 wheel 已带惯性尾巴，手势空闲后取消而不是再触发 Android fling。
 SCROLL_IDLE_SECONDS = 0.045
 # 超过约 4 帧的旧位移宁可丢弃，不在用户停手后继续播放。
@@ -120,6 +123,12 @@ class AndroidControlChannel:
 
     def geometry(self) -> tuple[int, int]:
         return self._geometry()
+
+    @property
+    def has_active_touch(self) -> bool:
+        """AI 不能在用户已经按住时取得触点租约。"""
+        with self._write_lock:
+            return self._pressed_owner is not None
 
     def _position(self, x: float, y: float) -> bytes:
         width, height = self._geometry()
@@ -302,7 +311,9 @@ class AndroidSocketController:
         self._scroll_anchor = self._scroll_point
         self._scroll_start = self._scroll_point
         self._scroll_epoch = 0
+        self._scroll_extracted: tuple[float, float] | None = None
         self._scroll_last_input_at = 0.0
+        self._scroll_deadline: float | None = None
 
     @property
     def closed(self) -> bool:
@@ -321,7 +332,12 @@ class AndroidSocketController:
             self.channel.touch("down", event.get("x"), event.get("y"), self._owner)
             self.channel.touch("up", event.get("x"), event.get("y"), self._owner)
         elif kind == "scroll":
-            self._scroll(event.get("deltaX", 0), event.get("deltaY", 0), event.get("x", .5), event.get("y", .5))
+            finish = event.get("finish")
+            if finish in ("end", "cancel"):
+                self._interrupt_scroll(cancelled=finish == "cancel")
+            else:
+                self._scroll(event.get("deltaX", 0), event.get("deltaY", 0), event.get("x", .5), event.get("y", .5),
+                             event.get("budgetMs"))
         elif kind == "key":
             self._interrupt_scroll()
             self.channel.key(event.get("key"))
@@ -337,7 +353,12 @@ class AndroidSocketController:
         else:
             raise MirrorControlError("请使用持续触控操作。")
 
-    def _scroll(self, dx: object, dy: object, x: object = .5, y: object = .5) -> None:
+    def cancel_gesture(self) -> None:
+        """仅取消本租约手势；先 CANCEL 再 UP 清理，避免中止 AI 时产生惯性滑动。"""
+        self._interrupt_scroll()
+        self.channel.finish_scroll(self._owner, cancel=True)
+
+    def _scroll(self, dx: object, dy: object, x: object = .5, y: object = .5, budget_ms: object = None) -> None:
         """把滚轮量排进拖动队列，由后台线程逐步模拟真实手指。
 
         scrcpy 的 AXIS_VSCROLL 注入在部分厂商系统（HyperOS / Android 16）上不会
@@ -347,20 +368,41 @@ class AndroidSocketController:
         delta_x = _number(dx)
         delta_y = _number(dy)
         anchor = (_clamp_point(_unit(x)), _clamp_point(_unit(y)))
+        deadline = None
+        if budget_ms is not None:
+            budget = _number(budget_ms)
+            if not 0 < budget <= SCROLL_LIVE_MAX_AGE_MS:
+                raise MirrorControlError("投屏滚动时效不正确。")
+            deadline = time.monotonic() + budget / 1000
         self.channel.geometry()  # 还没拿到画面尺寸时直接报错，不进入队列。
         with self._scroll_lock:
             if self.closed:
                 raise MirrorControlError("Android 控制通道已断开，请重新连接投屏。")
             now = time.monotonic()
-            if now - self._scroll_last_input_at > SCROLL_MAX_PENDING_AGE_SECONDS:
+            if deadline is not None and deadline <= now:
+                return
+            if ((deadline is None) != (self._scroll_deadline is None)
+                or self._scroll_pending_expired(now)):
                 self._scroll_pending = [0.0, 0.0]
+                self._scroll_epoch += 1
             self._scroll_last_input_at = now
             if not self._scroll_active:
                 self._scroll_anchor = anchor
                 self._scroll_point = anchor
+            reversed_direction = False
             for axis, delta in enumerate((delta_x, delta_y)):
-                if self._scroll_pending[axis] * delta < 0:
+                if (self._scroll_pending[axis] * delta < 0
+                    or self._scroll_extracted is not None and self._scroll_extracted[axis] * delta < 0):
                     self._scroll_pending[axis] = 0.0
+                    reversed_direction = True
+            if reversed_direction:
+                self._scroll_epoch += 1
+                self._scroll_extracted = None
+            # 新一帧不能给上一帧没发完的位移续期。
+            self._scroll_deadline = (min(self._scroll_deadline, deadline)
+                                     if self._scroll_deadline is not None and deadline is not None
+                                     and _has_shift(self._scroll_pending) else deadline)
+            for axis, delta in enumerate((delta_x, delta_y)):
                 self._scroll_pending[axis] = _clamp_shift(self._scroll_pending[axis] + delta * SCROLL_CONTENT_RATIO)
             if self._scroll_thread is None or not self._scroll_thread.is_alive():
                 thread = threading.Thread(target=self._scroll_loop, name="pmd-android-scroll", daemon=True)
@@ -368,29 +410,35 @@ class AndroidSocketController:
                 thread.start()
         self._scroll_wake.set()
 
+    def _scroll_pending_expired(self, now: float) -> bool:
+        if self._scroll_deadline is not None:
+            return now >= self._scroll_deadline
+        return now - self._scroll_last_input_at > SCROLL_MAX_PENDING_AGE_SECONDS
+
     def _scroll_loop(self) -> None:
         last_step_at = 0.0
         while not self.closed:
             self._scroll_wake.clear()
             with self._scroll_lock:
-                if time.monotonic() - self._scroll_last_input_at > SCROLL_MAX_PENDING_AGE_SECONDS:
+                if self._scroll_pending_expired(time.monotonic()):
                     self._scroll_pending = [0.0, 0.0]
                 pending = _has_shift(self._scroll_pending)
                 active = self._scroll_active
+                interval = SCROLL_LIVE_STEP_SECONDS if self._scroll_deadline is not None else SCROLL_STEP_SECONDS
             if not pending:
                 if active:
                     self._end_scroll_gesture()
                 else:
                     self._scroll_wake.wait(1.0)
                 continue
-            remaining = SCROLL_STEP_SECONDS - (time.monotonic() - last_step_at)
+            remaining = interval - (time.monotonic() - last_step_at)
             if remaining > 0:
                 self._scroll_wake.wait(remaining)
                 continue
             with self._scroll_lock:
                 if self.closed:
                     return
-                if time.monotonic() - self._scroll_last_input_at > SCROLL_MAX_PENDING_AGE_SECONDS:
+                if self._scroll_pending_expired(time.monotonic()):
                     self._scroll_pending = [0.0, 0.0]
                 if not _has_shift(self._scroll_pending):
                     continue
@@ -402,20 +450,38 @@ class AndroidSocketController:
                     self._scroll_pending[0] = 0.0
                     self._scroll_pending[1] = 0.0
                 epoch = self._scroll_epoch
+                self._scroll_extracted = (step_x, step_y)
+                deadline = self._scroll_deadline
                 drained = not _has_shift(self._scroll_pending)
             try:
-                self._scroll_step(step_x, step_y, epoch)
+                if deadline is not None:
+                    self._scroll_step(step_x, step_y, epoch, deadline)
+                else:
+                    self._scroll_step(step_x, step_y, epoch)
                 last_step_at = time.monotonic()
             except MirrorControlError:
                 return
             if drained:
                 self._end_scroll_gesture()
 
-    def _scroll_step(self, step_x: float, step_y: float, epoch: int) -> None:
-        # 整步都在锁内完成：用户自己的 DOWN 走 _interrupt_scroll 拿同一把锁，
-        # 保证拖动线程不会在用户已经接管手指之后再插一条 MOVE 或 DOWN。
+    def _settle_scroll_touch_locked(self, epoch: int, deadline: float | None) -> bool:
+        # 等待首个 MOVE 时允许新的方向/松手作废这一步；真正写入时仍持同一把锁。
+        self._scroll_lock.release()
+        try:
+            time.sleep(SCROLL_GRAB_SETTLE_SECONDS)
+        finally:
+            self._scroll_lock.acquire()
+        if self.closed or epoch != self._scroll_epoch:
+            return False
+        if deadline is not None and deadline <= time.monotonic():
+            self._finish_scroll_locked(cancelled=True)
+            return False
+        return True
+
+    def _scroll_step(self, step_x: float, step_y: float, epoch: int, deadline: float | None = None) -> None:
         with self._scroll_lock:
-            if self.closed or epoch != self._scroll_epoch:
+            if self.closed or epoch != self._scroll_epoch or (deadline is not None and deadline <= time.monotonic()):
+                self._scroll_extracted = None
                 return
             x, y = self._scroll_point
             started = self._scroll_active
@@ -426,25 +492,30 @@ class AndroidSocketController:
                     self._scroll_start = (x, y)
                     # 在光标所指的控件上起手，而非固定触碰屏幕中心。
                     self.channel.touch("down", x, y, self._scroll_owner)
-                    # DOWN 与 MOVE 之间留出真实时间，否则系统会把整段手势压成一次跳跃。
-                    time.sleep(SCROLL_GRAB_SETTLE_SECONDS)
+                    if not self._settle_scroll_touch_locked(epoch, deadline):
+                        return
                 next_x = _clamp_point(x - step_x)
                 next_y = _clamp_point(y - step_y)
                 if (next_x, next_y) == (x, y):
                     # 触点已经顶到可拖动边界：原地抬手、回中心重新按下，继续同方向滚动。
                     self.channel.finish_scroll(self._scroll_owner, cancel=self._cancel_scroll_end())
                     x, y = self._scroll_anchor
-                    self._scroll_start = (x, y)
+                    self._scroll_point = self._scroll_start = (x, y)
                     self.channel.touch("down", x, y, self._scroll_owner)
-                    time.sleep(SCROLL_GRAB_SETTLE_SECONDS)
+                    if not self._settle_scroll_touch_locked(epoch, deadline):
+                        return
                     next_x = _clamp_point(x - step_x)
                     next_y = _clamp_point(y - step_y)
+                if self._scroll_point == self._scroll_start:
+                    self._scroll_horizontal = abs(step_x) > abs(step_y)
                 self._scroll_point = (next_x, next_y)
                 self.channel.touch("move", next_x, next_y, self._scroll_owner)
             except MirrorControlError:
                 self._scroll_active = False
                 self._scroll_point = (SCROLL_ANCHOR, SCROLL_ANCHOR)
                 raise
+            finally:
+                self._scroll_extracted = None
 
     def _cancel_scroll_end(self) -> bool:
         return not self._scroll_horizontal or abs(self._scroll_point[0] - self._scroll_start[0]) < SCROLL_HORIZONTAL_COMMIT_MIN
@@ -457,36 +528,31 @@ class AndroidSocketController:
                 if _has_shift(self._scroll_pending) or not self._scroll_active:
                     return
                 remaining = self._scroll_last_input_at + SCROLL_IDLE_SECONDS - time.monotonic()
-            if remaining <= 0:
-                break
+                if remaining <= 0:
+                    self._finish_scroll_locked(cancelled=False)
+                    return
             self._scroll_wake.wait(remaining)
-        with self._scroll_lock:
-            if not self._scroll_active or _has_shift(self._scroll_pending):
-                return
-            self._scroll_active = False
-            cancel = self._cancel_scroll_end()
-            # 下一次回到光标所指区域起手，不从上次终点贴着边界开始。
-            self._scroll_point = self._scroll_anchor
-            try:
-                self.channel.finish_scroll(self._scroll_owner, cancel=cancel)
-            except MirrorControlError:
-                pass
 
-    def _interrupt_scroll(self) -> None:
+    def _finish_scroll_locked(self, *, cancelled: bool) -> None:
+        cancel = cancelled or not self._scroll_active or self._cancel_scroll_end()
+        self._scroll_epoch += 1
+        self._scroll_extracted = None
+        self._scroll_pending = [0.0, 0.0]
+        self._scroll_deadline = None
+        self._scroll_active = False
+        self._scroll_point = self._scroll_anchor
+        try:
+            self.channel.finish_scroll(self._scroll_owner, cancel=cancel)
+        except MirrorControlError:
+            pass
+
+    def _interrupt_scroll(self, *, cancelled: bool = True) -> None:
         """用户开始自己的触控或旋转时，立刻放弃排队中的滚动量。
 
         同时取消本滚动租约，不影响新租约已经接管的触点。
         """
         with self._scroll_lock:
-            self._scroll_epoch += 1
-            self._scroll_pending[0] = 0.0
-            self._scroll_pending[1] = 0.0
-            self._scroll_active = False
-            self._scroll_point = self._scroll_anchor
-            try:
-                self.channel.finish_scroll(self._scroll_owner)
-            except MirrorControlError:
-                pass
+            self._finish_scroll_locked(cancelled=cancelled)
         self._scroll_wake.set()
 
     def close(self) -> None:

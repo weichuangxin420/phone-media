@@ -13,16 +13,20 @@ import {
   ClipboardCopyIcon,
   ClipboardPasteIcon,
   ExchangeIcon,
-  FullscreenIcon,
   HomeIcon,
   KeyboardIcon,
   PinIcon,
   PowerIcon,
+  PrepareIcon,
   RecentIcon,
+  RecordIcon,
   RefreshIcon,
   RotateIcon,
   SettingsIcon,
   SlidersIcon,
+  SpeakerIcon,
+  SpeakerMutedIcon,
+  StopRecordIcon,
   VolumeDownIcon,
   VolumeUpIcon,
 } from "./MirrorIcons";
@@ -30,6 +34,7 @@ import {
 interface DockButtonProps {
   label: string;
   pressed?: boolean;
+  tone?: "danger";
   disabled?: boolean;
   disabledHint?: string;
   onClick: () => void;
@@ -39,6 +44,7 @@ interface DockButtonProps {
 function DockButton({
   label,
   pressed,
+  tone,
   disabled = false,
   disabledHint,
   onClick,
@@ -53,6 +59,7 @@ function DockButton({
         aria-label={label}
         title={title}
         aria-pressed={pressed}
+        data-tone={tone}
         disabled={disabled}
         onClick={onClick}
       >
@@ -83,12 +90,19 @@ export interface MirrorDockProps {
   controlsHint: string;
   supportedKeys?: readonly MirrorKey[];
   alwaysOnTop: boolean;
-  fullscreen: boolean;
   keyboardOpen: boolean;
   textInputSupported: boolean;
   capturing: boolean;
   /** 没有活动投屏会话（设备已断开/切换）时禁用截屏，避免按钮看似可用。 */
   captureDeviceMissing: boolean;
+  recordingActive: boolean;
+  recordingBusy: boolean;
+  recordingStreamReady: boolean;
+  onToggleRecord: () => void;
+  /** iPhone 控制通道报告需要准备开发者镜像时才显示按钮，避免常驻横幅。 */
+  iosPrepareNeeded: boolean;
+  iosPrepareBusy: boolean;
+  onIosPrepare: () => void;
   reconnectDisabled: boolean;
   clipboardSupported: boolean;
   clipboardEnabled: boolean;
@@ -97,11 +111,14 @@ export interface MirrorDockProps {
   onOpenSettings: () => void;
   onClipboard: (action: MirrorClipboardRequest["action"]) => void;
   onTogglePin: () => void;
-  onToggleFullscreen: () => void;
   onKey: (key: MirrorKey) => void;
   onRotate: () => void;
   onCapture: () => void;
   onToggleKeyboard: () => void;
+  /** 当前会话带手机声音（Android / iPhone H.264）；没有时不显示喇叭按钮。 */
+  audioSupported: boolean;
+  audioMuted: boolean;
+  onToggleAudio: () => void;
   onReconnect: () => void;
 }
 
@@ -111,11 +128,17 @@ export function MirrorDock({
   controlsHint,
   supportedKeys,
   alwaysOnTop,
-  fullscreen,
   keyboardOpen,
   textInputSupported,
   capturing,
   captureDeviceMissing,
+  recordingActive,
+  recordingBusy,
+  recordingStreamReady,
+  onToggleRecord,
+  iosPrepareNeeded,
+  iosPrepareBusy,
+  onIosPrepare,
   reconnectDisabled,
   clipboardSupported,
   clipboardEnabled,
@@ -124,25 +147,42 @@ export function MirrorDock({
   onOpenSettings,
   onClipboard,
   onTogglePin,
-  onToggleFullscreen,
   onKey,
   onRotate,
   onCapture,
   onToggleKeyboard,
+  audioSupported,
+  audioMuted,
+  onToggleAudio,
   onReconnect,
 }: MirrorDockProps) {
-  const showScreenshot = deviceKind === "android";
+  const showScreenshot = deviceKind === "android" || deviceKind === "iphone";
   const disabled = !controlsEnabled;
   const androidDisabled = disabled || deviceKind !== "android";
   const androidHint = deviceKind === "iphone" ? "iPhone 暂不支持这个操作。" : controlsHint;
   const keyDisabled = (key: MirrorKey) => disabled || (supportedKeys !== undefined && !supportedKeys.includes(key));
   const keyHint = (key: MirrorKey) => !disabled && keyDisabled(key) ? "iPhone 暂不支持这个按键。" : controlsHint;
-  const captureDisabled = disabled || capturing || captureDeviceMissing;
+  // 截屏只依赖画面，不依赖控制开关：iPhone 关闭控制时也能复制当前画面。
+  const captureDisabled = capturing || captureDeviceMissing;
   const captureHint = captureDeviceMissing
     ? "没有活动的投屏设备，请先连接手机。"
     : capturing
       ? "正在截取屏幕…"
       : controlsHint;
+  const recordDisabled =
+    recordingBusy || (!recordingActive && (captureDeviceMissing || !recordingStreamReady));
+  const recordLabel = recordingBusy
+    ? recordingActive
+      ? "正在结束录屏…"
+      : "正在开始录屏…"
+    : recordingActive
+      ? "停止录屏"
+      : "开始录屏";
+  const recordHint = captureDeviceMissing
+    ? "没有活动的投屏设备，请先连接手机。"
+    : !recordingStreamReady
+      ? "请等待投屏画面就绪后再开始录屏。"
+      : "正在处理录屏…";
 
   return (
     <aside className="mirror-dock" role="toolbar" aria-orientation="vertical" aria-label="投屏控制">
@@ -154,16 +194,6 @@ export function MirrorDock({
       >
         <PinIcon />
       </DockButton>
-      <DockButton
-        label={fullscreen ? "退出全屏" : "全屏"}
-        pressed={fullscreen}
-        onClick={onToggleFullscreen}
-      >
-        <FullscreenIcon />
-      </DockButton>
-
-      <span className="mirror-dock-separator" aria-hidden="true" />
-
       <DockButton
         label="重新连接"
         disabled={reconnectDisabled}
@@ -231,15 +261,37 @@ export function MirrorDock({
 
       <span className="mirror-dock-separator" aria-hidden="true" />
 
-      {showScreenshot ? (
+      {iosPrepareNeeded ? (
         <DockButton
-          label={capturing ? "正在截屏" : "截屏到剪贴板（F3）"}
-          disabled={captureDisabled}
-          disabledHint={captureHint}
-          onClick={onCapture}
+          label={iosPrepareBusy ? "正在准备 USB 控制" : "准备 USB 控制（开发者镜像）"}
+          disabled={iosPrepareBusy}
+          disabledHint="正在准备，请保持手机解锁。"
+          onClick={onIosPrepare}
         >
-          <CameraIcon />
+          <PrepareIcon />
         </DockButton>
+      ) : null}
+      {showScreenshot ? (
+        <>
+          <DockButton
+            label={capturing ? "正在截屏" : "截屏到剪贴板（F3）"}
+            disabled={captureDisabled}
+            disabledHint={captureHint}
+            onClick={onCapture}
+          >
+            <CameraIcon />
+          </DockButton>
+          <DockButton
+            label={recordLabel}
+            pressed={recordingActive}
+            tone={recordingActive ? "danger" : undefined}
+            disabled={recordDisabled}
+            disabledHint={recordHint}
+            onClick={onToggleRecord}
+          >
+            {recordingActive ? <StopRecordIcon /> : <RecordIcon />}
+          </DockButton>
+        </>
       ) : null}
       <DockButton
         label={keyboardOpen ? "关闭键盘输入" : "键盘输入"}
@@ -251,9 +303,19 @@ export function MirrorDock({
         <KeyboardIcon />
       </DockButton>
 
+      {audioSupported ? (
+        <DockButton
+          label={audioMuted ? "打开手机声音" : "静音手机声音"}
+          pressed={!audioMuted}
+          onClick={onToggleAudio}
+        >
+          {audioMuted ? <SpeakerMutedIcon /> : <SpeakerIcon />}
+        </DockButton>
+      ) : null}
+
       {clipboardSupported ? <>
         <span className="mirror-dock-separator" aria-hidden="true" />
-        <DockButton label="复制手机文字到电脑" disabled={disabled || clipboardBusy}
+        <DockButton label="立即复制手机文字到电脑（投屏期间会自动同步）" disabled={disabled || clipboardBusy}
           disabledHint="请先连接手机持续控制。" onClick={() => onClipboard("copy")}>
           <ClipboardCopyIcon />
         </DockButton>
@@ -261,7 +323,7 @@ export function MirrorDock({
           disabledHint="请先连接手机持续控制。" onClick={() => onClipboard("paste")}>
           <ClipboardPasteIcon />
         </DockButton>
-        <DockButton label={clipboardEnabled ? "关闭剪贴板互通" : "开启剪贴板互通（纯文本，仅前台，会覆盖另一端文字）"}
+        <DockButton label={clipboardEnabled ? "关闭电脑文字自动到手机" : "开启电脑文字自动到手机（纯文本，仅前台，会覆盖手机剪贴板）"}
           pressed={clipboardEnabled} disabled={disabled || clipboardBusy} disabledHint="请先连接手机持续控制。"
           onClick={() => onClipboard(clipboardEnabled ? "disable" : "enable")}>
           <ExchangeIcon />

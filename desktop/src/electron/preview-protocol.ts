@@ -231,6 +231,9 @@ export class PreviewProtocol {
       "Accept-Ranges": "bytes",
       "Cache-Control": "no-store",
       "Content-Disposition": "inline",
+      // 标注导出需要把预览图画进 canvas：没有 CORS 头会污染画布，toDataURL 直接抛错。
+      // 协议只在主进程内的自定义 scheme 上使用，令牌是随机且一次性的，放开来源不会暴露额外文件。
+      "Access-Control-Allow-Origin": "*",
     };
     if (range === null) {
       const body = request.method === "HEAD" ? null : createFileStream(entry.filePath, null, request.signal);

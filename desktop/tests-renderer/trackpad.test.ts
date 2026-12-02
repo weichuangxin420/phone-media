@@ -13,6 +13,9 @@ import {
   accumulateLiveScroll,
   accumulateScroll,
   hasScrollCarry,
+  preciseScrollGain,
+  preciseScrollSpeedFactor,
+  softLimitScroll,
   takeScrollStep,
   trackpadStepInterval,
   wheelDeltaCss,
@@ -179,11 +182,11 @@ test("hasScrollCarry 按最小步长判断是否还要补发", () => {
 function harness(transport = "h264") {
   let now = 0, timerId = 0, allowed = true;
   const timers = new Map<number, { at: number; callback: () => void }>();
-  const sent: Array<{ at: number; deltaX: number; deltaY: number }> = [];
+  const sent: Array<{ at: number; deltaX: number; deltaY: number; remaining?: number }> = [];
   let sender = async () => {};
   const pump = new TrackpadScrollPump({
     transport, now: () => now, viewport: () => VIEWPORT, canSend: () => allowed,
-    send: async (step) => { sent.push({ at: now, ...step }); await sender(); },
+    send: async (step, remaining) => { sent.push({ at: now, ...step, remaining }); await sender(); },
     setTimer: (callback, delay) => { timers.set(++timerId, { at: now + delay, callback }); return timerId; },
     clearTimer: (id) => { timers.delete(id); },
   });
@@ -289,4 +292,48 @@ test("旧 MJPEG 仍保持 140ms 单飞和既有位移语义", async () => {
   const h = harness("mjpeg"); h.pump.push(0, 150); await h.advance(500);
   assert.deepEqual(h.sent.map((s) => s.at), [0, 140, 280]);
   close(h.sent.reduce((sum, s) => sum + s.deltaY * SPAN_Y, 0), 150, .1);
+});
+
+test("原始采样间隔区分快扫与慢滑，低速不放大，高速最多增益 20%", () => {
+  assert.equal(preciseScrollGain(.3), 1);
+  assert.equal(preciseScrollGain(4), 1.2);
+  assert.ok(preciseScrollSpeedFactor(0, 10, 8) > preciseScrollSpeedFactor(0, 10, 32));
+  assert.equal(preciseScrollSpeedFactor(10, 0, 100), preciseScrollSpeedFactor(10, 0, 16));
+  const limited = softLimitScroll({ x: 90, y: 360 }, VIEWPORT);
+  assert.ok(limited.y < 360);
+  close(limited.y / limited.x, 4);
+});
+
+test("原生快扫不会被削成相同位移，也不会在后续帧补播超限量", async () => {
+  const small = harness(), large = harness();
+  for (const [h, delta] of [[small, 180], [large, 360]] as const) {
+    h.pump.push(0, delta, { timestampMs: 10, ageMs: 3 });
+    await h.advance(200);
+    assert.equal(h.sent.length, 1);
+    assert.equal(h.sent[0].remaining, TRACKPAD_LIVE_MAX_AGE_MS - 3);
+    assert.ok(h.sent[0].deltaY * SPAN_Y < .24 * VIEWPORT.height);
+  }
+  assert.ok(large.sent[0].deltaY > small.sent[0].deltaY);
+});
+
+test("等待 IPC 的旧方向在反向或明确松手时丢弃，后到原生事件不延长时效", async () => {
+  const h = harness();
+  h.pump.push(0, 10, { timestampMs: 0, ageMs: 0 });
+  await h.advance(0);
+  h.pump.push(0, 200, { timestampMs: 4, ageMs: 0 });
+  h.pump.push(0, -10, { timestampMs: 5, ageMs: 0 });
+  await h.advance(16);
+  assert.ok(h.sent[1].deltaY < 0);
+  h.pump.push(0, 60, { timestampMs: 17, ageMs: 0 });
+  assert.equal(h.pump.clear(), true);
+  await h.advance(80);
+  assert.equal(h.sent.length, 2);
+
+  const stalled = harness();
+  stalled.pump.push(0, 3, { timestampMs: 0, ageMs: 20 });
+  stalled.stall(8);
+  stalled.pump.push(0, 3, { timestampMs: 26, ageMs: 0 });
+  stalled.stall(6);
+  await stalled.advance(0);
+  assert.equal(stalled.sent.length, 0);
 });

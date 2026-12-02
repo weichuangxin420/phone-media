@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
@@ -284,6 +285,63 @@ class AndroidControlTests(unittest.TestCase):
             self.wait_for_scroll()
         self.assertLessEqual(self.scroll_displacement(), SCROLL_STEP_MAX + 1e-3)
 
+    def test_live_release_invalidates_inflight_step_and_keeps_horizontal_commit(self):
+        for axis, expected in (("deltaX", [0, 2, 1]), ("deltaY", [0, 2, 3, 1])):
+            with self.subTest(axis=axis):
+                self.peer.packets.clear()
+                original = self.controller._scroll_step
+                waiting, resume, done = threading.Event(), threading.Event(), threading.Event()
+                count = 0
+
+                def pause_after_first(*args):
+                    nonlocal count
+                    count += 1
+                    if count == 1:
+                        original(*args)
+                        return
+                    waiting.set()
+                    try:
+                        resume.wait(1)
+                        original(*args)
+                    finally:
+                        done.set()
+
+                # Longer budget in this test isolates the release/epoch check from timer scheduling.
+                with patch("android_control.SCROLL_LIVE_MAX_AGE_MS", 500), \
+                     patch.object(self.controller, "_scroll_step", side_effect=pause_after_first):
+                    try:
+                        self.controller.send({"type": "scroll", axis: .5, "budgetMs": 300})
+                        self.assertTrue(waiting.wait(1))
+                        self.controller.send({"type": "scroll", "finish": "end"})
+                    finally:
+                        resume.set()
+                    self.assertTrue(done.wait(1))
+                    self.wait_for_scroll()
+                self.assertEqual([packet[1] for packet in self.scroll_packets()], expected)
+
+    def test_live_expired_step_never_presses_the_screen(self):
+        original = self.controller._scroll_step
+        finished = threading.Event()
+
+        def delayed(dx, dy, epoch, deadline):
+            time.sleep(max(0, deadline - time.monotonic()) + .002)
+            original(dx, dy, epoch, deadline)
+            finished.set()
+
+        with patch.object(self.controller, "_scroll_step", side_effect=delayed):
+            self.controller.send({"type": "scroll", "deltaY": .5, "budgetMs": 32})
+            self.assertTrue(finished.wait(1))
+            drained = False
+            timeout = time.monotonic() + 1
+            while not drained and time.monotonic() < timeout:
+                with self.controller._scroll_lock:
+                    drained = not any(self.controller._scroll_pending) and not self.controller._scroll_active
+                if not drained:
+                    time.sleep(.005)
+            self.assertTrue(drained)
+        self.barrier()
+        self.assertFalse(self.scroll_packets())
+
     def test_blur_cancels_a_scroll_without_releasing_a_different_lease(self):
         self.controller.send({"type": "scroll", "deltaX": 0, "deltaY": 3})
         time.sleep(.025)
@@ -308,6 +366,50 @@ class AndroidControlTests(unittest.TestCase):
         with self.controller._scroll_lock:
             self.assertAlmostEqual(self.controller._scroll_pending[1], -.1 * SCROLL_CONTENT_RATIO)
         self.controller._scroll_thread = None
+
+    def test_reversal_invalidates_a_whole_step_already_extracted_by_scroll_thread(self):
+        original = self.controller._scroll_step
+        extracted, resume = threading.Event(), threading.Event()
+
+        def pause_first(*args):
+            if not extracted.is_set():
+                extracted.set()
+                resume.wait(1)
+            return original(*args)
+
+        with patch("android_control.SCROLL_LIVE_MAX_AGE_MS", 500), \
+             patch.object(self.controller, "_scroll_step", side_effect=pause_first):
+            try:
+                self.controller.send({"type": "scroll", "deltaY": .08, "budgetMs": 500})
+                self.assertTrue(extracted.wait(1))
+                with self.controller._scroll_lock:
+                    self.assertEqual(self.controller._scroll_pending, [0.0, 0.0])
+                self.controller.send({"type": "scroll", "deltaY": -.08, "budgetMs": 500})
+            finally:
+                resume.set()
+            self.wait_for_scroll()
+        moves = [self.pointer_y(packet) for packet in self.scroll_packets() if packet[1] == 2]
+        self.assertEqual(len(moves), 1)
+        self.assertAlmostEqual(moves[0], .536, delta=.001)
+
+    def test_release_during_initial_touch_wait_sends_no_old_move(self):
+        started, resume = threading.Event(), threading.Event()
+
+        def pause(_seconds):
+            started.set()
+            resume.wait(1)
+
+        with patch("android_control.time", SimpleNamespace(monotonic=time.monotonic, sleep=pause)), \
+             patch("android_control.SCROLL_LIVE_MAX_AGE_MS", 500):
+            try:
+                self.controller.send({"type": "scroll", "deltaY": .08, "budgetMs": 500})
+                self.assertTrue(started.wait(1))
+                self.controller.send({"type": "scroll", "finish": "end"})
+            finally:
+                resume.set()
+            self.wait_for_scroll()
+            self.controller.close()
+        self.assertEqual([packet[1] for packet in self.scroll_packets()], [0, 3, 1])
 
     def test_user_touch_discards_pending_scroll(self):
         self.controller.send({"type": "scroll", "deltaX": 0, "deltaY": 4})

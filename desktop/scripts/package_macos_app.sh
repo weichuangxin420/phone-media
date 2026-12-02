@@ -95,6 +95,8 @@ fi
 
 [ -f "$DIST_DIR/index.html" ] || fail "缺少 dist/index.html"
 [ -f "$DIST_ELECTRON_DIR/electron/main.js" ] || fail "缺少 dist-electron/electron/main.js"
+[ -f "$DIST_ELECTRON_DIR/electron/mcp-server.js" ] || fail "缺少 MCP 运行时，请重新 npm run build"
+[ -f "$DIST_ELECTRON_DIR/electron/mcp-licenses.txt" ] || fail "缺少 MCP 依赖许可证，请重新 npm run build"
 
 # 与 package_windows_app.sh 相同的门禁：--no-build 复用现有产物时，dist 不能比
 # 源码旧，否则会把旧渲染层/主进程静默打进包（2026-11-04 的 Windows 旧包事故）。
@@ -270,6 +272,11 @@ plutil -replace CFBundleVersion -string "$VERSION" "$INFO_PLIST"
 # 采集 iPhone 屏幕会被 TCC 归到相机服务；没有用途说明时系统会直接拒绝。
 /usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 用于通过 USB 采集 iPhone 屏幕进行投屏显示（只读，不上传）。" "$INFO_PLIST"
+# 同一 muxed 采集设备也提供手机声音；macOS 可能按麦克风/音频采集服务弹权限。
+/usr/libexec/PlistBuddy -c "Delete :NSMicrophoneUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 用于采集 iPhone 投屏时的手机声音并在本机播放（不上传）。" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Delete :NSAudioCaptureUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :NSAudioCaptureUsageDescription string 用于采集 iPhone 投屏时的手机声音并在本机播放（不上传）。" "$INFO_PLIST"
 /usr/libexec/PlistBuddy -c "Delete :NSBluetoothAlwaysUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Add :NSBluetoothAlwaysUsageDescription string 用于通过蓝牙向当前选中的 iPhone 发送鼠标点击与滑动，不上传手机数据。" "$INFO_PLIST"
 if [ -f "$APP_RES/AppIcon.icns" ]; then

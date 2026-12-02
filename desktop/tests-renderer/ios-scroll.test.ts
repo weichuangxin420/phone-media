@@ -1,0 +1,264 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  IOS_SCROLL_IDLE_MS,
+  IOS_SCROLL_LIVE_MAX_AGE_MS,
+  IOS_SCROLL_LIVE_STEP_MAX,
+  IOS_SCROLL_STEP_MAX,
+  IOS_SCROLL_STEP_MS,
+  IOSScrollDrag,
+  type IOSScrollPoint,
+} from "../src/renderer/mirror/ios-scroll.ts";
+
+function close(actual: number, expected: number, epsilon = 1e-6): void {
+  assert.ok(
+    Math.abs(actual - expected) <= epsilon,
+    `expected ${actual} ≈ ${expected}`,
+  );
+}
+
+interface SentTouch {
+  at: number;
+  action: string;
+  x: number;
+  y: number;
+  remaining?: number;
+  from?: IOSScrollPoint;
+}
+
+function harness(live = false) {
+  let now = 0;
+  let timerId = 0;
+  let allowed = true;
+  const timers = new Map<number, { at: number; callback: () => void }>();
+  const sent: SentTouch[] = [];
+  const drag = new IOSScrollDrag({
+    live,
+    now: () => now,
+    canSend: () => allowed,
+    send: (action, point, remaining, from) => {
+      sent.push({ at: now, action, x: point.x, y: point.y, remaining, from });
+    },
+    setTimer: (callback, delay) => {
+      timers.set(++timerId, { at: now + delay, callback });
+      return timerId;
+    },
+    clearTimer: (id) => {
+      timers.delete(id);
+    },
+  });
+  function advance(ms: number): void {
+    const target = now + ms;
+    for (let iterations = 0; iterations < 1000; iterations++) {
+      const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > target) {
+        now = target;
+        return;
+      }
+      now = Math.max(now, next[1].at);
+      timers.delete(next[0]);
+      next[1].callback();
+    }
+    assert.fail("拖动手势发生了定时器忙循环");
+  }
+  return {
+    drag,
+    sent,
+    timers,
+    advance,
+    get now() {
+      return now;
+    },
+    allow(value: boolean) {
+      allowed = value;
+    },
+    jump(ms: number) {
+      now += ms;
+    },
+  };
+}
+
+function moves(sent: SentTouch[]): SentTouch[] {
+  return sent.filter((item) => item.action === "move");
+}
+
+test("一次滚动产生连续的按下、移动与抬手，位移等于输入增量", () => {
+  const h = harness();
+  h.drag.push(0, 0.1);
+  assert.deepEqual(h.sent.map((s) => s.action), ["down"]);
+  assert.deepEqual({ x: h.sent[0].x, y: h.sent[0].y }, { x: 0.5, y: 0.5 });
+  h.advance(500);
+  assert.equal(h.sent[0].action, "down");
+  assert.equal(h.sent.at(-1)!.action, "up");
+  const moved = moves(h.sent);
+  assert.ok(moved.length >= 2);
+  close(h.sent[0].y - h.sent.at(-1)!.y, 0.1);
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.drag.dragging, false);
+});
+
+test("单步不超过上限，大增量被拆成多步而不是一次跳远", () => {
+  const h = harness();
+  h.drag.push(0, 0.12);
+  h.advance(500);
+  const moved = moves(h.sent);
+  assert.ok(moved.length >= 2);
+  let previous = 0.5;
+  for (const item of moved) {
+    assert.ok(Math.abs(item.y - previous) <= IOS_SCROLL_STEP_MAX + 1e-9);
+    previous = item.y;
+  }
+  close(0.5 - previous, 0.12);
+});
+
+test("120Hz 触控板的小增量按 16ms 合并发送，不逐事件打设备", () => {
+  const h = harness();
+  for (let i = 0; i < 30; i++) {
+    h.drag.push(0, 0.0004);
+    h.advance(8);
+  }
+  h.advance(200);
+  const moved = moves(h.sent);
+  assert.ok(moved.length > 1);
+  for (let i = 1; i < moved.length; i++) {
+    assert.ok(moved[i].at - moved[i - 1].at >= IOS_SCROLL_STEP_MS);
+  }
+  close(0.5 - moved.at(-1)!.y, 30 * 0.0004);
+  assert.equal(h.sent.at(-1)!.action, "up");
+});
+
+test("反向输入先清掉旧方向的积压", () => {
+  const h = harness();
+  h.drag.push(0, 0.2);
+  h.drag.push(0, -0.05);
+  h.advance(500);
+  const moved = moves(h.sent);
+  assert.equal(moved.length, 1);
+  close(h.sent[0].y - moved[0].y, -0.05);
+  assert.equal(h.sent.at(-1)!.action, "up");
+});
+
+test("触点顶到边界时原地抬手并从中心重新按下继续滚动", () => {
+  const h = harness();
+  h.drag.push(0, 0.01, { x: 0.5, y: 0.08 });
+  h.advance(300);
+  assert.deepEqual(h.sent.map((s) => s.action), ["down", "up", "down", "move", "up"]);
+  close(h.sent[0].y, 0.08);
+  close(h.sent[1].y, 0.08);
+  close(h.sent[2].y, 0.5);
+  close(h.sent[3].y, 0.49);
+});
+
+test("控制不可用时立即取消手势，不会把触点留在屏幕上", () => {
+  const h = harness();
+  h.drag.push(0, 0.2);
+  h.allow(false);
+  h.advance(200);
+  assert.deepEqual(h.sent.map((s) => s.action), ["down", "cancel"]);
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.drag.dragging, false);
+  // 控制仍然关闭时新的滚动不会再按下。
+  h.drag.push(0, 0.2);
+  assert.deepEqual(h.sent.map((s) => s.action), ["down", "cancel"]);
+});
+
+test("长时间没有新输入时先结束旧手势再重新按下，不接旧积压", () => {
+  const h = harness();
+  h.drag.push(0, 0.01);
+  h.jump(IOS_SCROLL_IDLE_MS + 100);
+  h.drag.push(0, 0.01);
+  h.advance(500);
+  const actions = h.sent.map((s) => s.action);
+  assert.deepEqual(actions.slice(0, 2), ["down", "up"]);
+  assert.ok(actions.includes("down"));
+  assert.equal(actions.at(-1), "up");
+});
+
+test("clear 只在真的有手势时通知设备，dispose 后不再发送", () => {
+  const h = harness();
+  assert.equal(h.drag.clear(), false);
+  assert.equal(h.sent.length, 0);
+  h.drag.push(0, 0.05);
+  assert.equal(h.drag.clear(true), true);
+  assert.deepEqual(h.sent.map((s) => s.action), ["down", "cancel"]);
+  h.drag.dispose();
+  h.drag.push(0, 0.05);
+  assert.deepEqual(h.sent.map((s) => s.action), ["down", "cancel"]);
+  assert.equal(h.timers.size, 0);
+});
+
+test("滚动增量为非数字时被忽略", () => {
+  const h = harness();
+  h.drag.push(Number.NaN, Number.POSITIVE_INFINITY);
+  assert.equal(h.sent.length, 0);
+  h.drag.push(0, 0);
+  assert.equal(h.sent.length, 0);
+});
+
+test("新 MOVE 不等 80ms 抬手定时器，滚动中按 16ms 发送", () => {
+  const h = harness(true);
+  h.drag.push(0, .015);
+  h.advance(8);
+  h.drag.push(0, .015);
+  h.advance(8);
+  assert.deepEqual(moves(h.sent).map(({ at, remaining }) => [at, remaining]),
+    [[0, IOS_SCROLL_LIVE_MAX_AGE_MS], [16, IOS_SCROLL_LIVE_MAX_AGE_MS - 8]]);
+});
+
+test("原生松手立即结束，不补出排队的 MOVE 或晚到的孤立 DOWN", () => {
+  const h = harness(true);
+  h.drag.push(.04, 0, { x: .8, y: .6 });
+  h.advance(4);
+  h.drag.push(.07, 0);
+  h.drag.finish();
+  h.advance(200);
+  assert.deepEqual(h.sent.map(({ action, at }) => [action, at]), [["move", 0], ["up", 4]]);
+  assert.deepEqual(h.sent[0].from, { x: .8, y: .6 });
+  assert.equal(h.sent.at(-1)!.x, h.sent[0].x);
+  const stalled = harness(true);
+  stalled.drag.push(.07, 0, undefined, 20);
+  stalled.jump(50);
+  stalled.advance(200);
+  assert.deepEqual(stalled.sent, []);
+  assert.equal(stalled.drag.dragging, false);
+});
+
+test("原生触点撞边只发送 UP，下一帧带中心起点继续移动", () => {
+  const h = harness(true);
+  for (let frame = 0; frame < 4; frame++) {
+    h.drag.push(0, .025, { x: .5, y: .11 });
+    h.advance(frame === 3 ? 0 : IOS_SCROLL_STEP_MS);
+  }
+  assert.deepEqual(h.sent.map(({ action, at }) => [action, at]), [
+    ["move", 0], ["move", 16], ["up", 32], ["move", 48],
+  ]);
+  assert.deepEqual(h.sent.at(-1)!.from, { x: .5, y: .5 });
+  close(h.sent.at(-1)!.y, .475);
+  assert.equal(h.sent.at(-1)!.remaining, IOS_SCROLL_LIVE_MAX_AGE_MS);
+});
+
+test("撞边抬手后若没有新帧，不会自行重新按下", () => {
+  const h = harness(true);
+  for (let frame = 0; frame < 3; frame++) {
+    h.drag.push(0, .025, { x: .5, y: .11 });
+    h.advance(IOS_SCROLL_STEP_MS);
+  }
+  h.drag.finish();
+  h.advance(160);
+  assert.deepEqual(h.sent.map(({ action }) => action), ["move", "move", "up"]);
+});
+
+test("iPhone 原生限幅保留快慢差异，且大增量不会分多帧追赶", () => {
+  const displacement = (delta: number) => {
+    const h = harness(true);
+    h.drag.push(0, delta);
+    h.advance(200);
+    assert.equal(moves(h.sent).length, 1);
+    const result = .5 - moves(h.sent)[0].y;
+    assert.ok(result < IOS_SCROLL_LIVE_STEP_MAX);
+    return result;
+  };
+  assert.ok(displacement(.35) > displacement(.15));
+  close(displacement(.02), .02);
+});

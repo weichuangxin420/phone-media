@@ -27,7 +27,7 @@ export interface AppPreferences {
   gridDensity: GridDensity;
   /** 打开视频预览时是否默认静音。 */
   muteVideoPreview: boolean;
-  /** 是否显示实验功能入口（投屏、自动化脚本）。 */
+  /** 是否显示实验功能入口（自动化脚本）。 */
   experimentalFeatures: boolean;
   /**
    * Windows 上 iPhone 的优先连接通道：默认 WPD，也可切回 AFC。
@@ -44,6 +44,11 @@ export interface AppPreferences {
    * 目前只对 macOS 上的 Android 投屏生效；关闭后沿用逐次滚动的旧行为。
    */
   trackpadScroll: boolean;
+  /**
+   * iPhone 投屏控制：默认开启，只决定是否接受鼠标/键盘/剪贴板输入。
+   * USB 控制通道本身会在 iPhone 投屏时自动连接；关闭时仅查看画面。
+   */
+  iphoneMirrorControl: boolean;
   /** 「传输文字」和诊断日志使用的后端域名（只含 origin）。 */
   textApiOrigin: string;
 }
@@ -57,6 +62,7 @@ export const DEFAULT_PREFERENCES: Readonly<AppPreferences> = Object.freeze({
   iphoneChannel: "wpd",
   mirrorQuality: "native",
   trackpadScroll: true,
+  iphoneMirrorControl: true,
   textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
 });
 
@@ -132,6 +138,10 @@ export function normalizePreferences(value: unknown): AppPreferences {
       typeof source.trackpadScroll === "boolean"
         ? source.trackpadScroll
         : DEFAULT_PREFERENCES.trackpadScroll,
+    iphoneMirrorControl:
+      typeof source.iphoneMirrorControl === "boolean"
+        ? source.iphoneMirrorControl
+        : DEFAULT_PREFERENCES.iphoneMirrorControl,
     textApiOrigin: resolveStoredTextApiOrigin(source.textApiOrigin),
   };
 }

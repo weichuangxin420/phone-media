@@ -45,15 +45,17 @@ from mirror import (  # noqa: E402
     percentile_nearest_rank,
 )
 from mirror_control import AndroidInputController, MirrorControlError  # noqa: E402
-from android_control import AndroidSocketController, text_bytes  # noqa: E402
+from android_control import AndroidSocketController, SCROLL_LIVE_MAX_AGE_MS, text_bytes  # noqa: E402
+from android_mcp import AndroidMcpBridge, AndroidMcpError, IOSMcpSession  # noqa: E402
 from iphone_control import IOSInputController  # noqa: E402
 from coredevice_control import IOSCoreDeviceController  # noqa: E402
+from android_clipboard_watch import AndroidClipboardWatch  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-SIDECAR_PROTOCOL = 17
+SIDECAR_PROTOCOL = 20
 # 64 KiB Unicode 原文经 JSON 转义最坏约 384 KiB；仍在协议入口设置硬上限。
 MAX_REQUEST_LINE_CHARS = 512 * 1024
 PREVIEW_MAX_SIDE = 2560
@@ -63,6 +65,8 @@ THUMBNAIL_MIN_SIZE = (96, 64)
 THUMBNAIL_MAX_SIZE = (640, 480)
 MAX_PREVIEWS = 4
 PREVIEW_DIR = Path(tempfile.gettempdir()) / "phone-media-desktop" / "desktop-preview"
+MAX_RECORDINGS = 2
+RECORDING_DIR = Path(tempfile.gettempdir()) / "phone-media-desktop" / "mirror-recordings"
 # 媒体列表缓存：桌面端每 3 秒调用一次 media.list，Android 的完整 MediaStore
 # 查询在设备端启动 content 命令本身就约 1.2 秒。Provider 能提供廉价变更指纹
 # 时，只在指纹变化或到达兜底间隔后才真正查询；兜底间隔避免漏掉未监控目录、
@@ -145,6 +149,8 @@ _MEDIA_RECONCILE_RETRY_SECONDS = 5.0
 _MEDIA_RECONCILE_FAILED_AT = 0.0
 _PREVIEWS: dict[str, dict] = {}
 _PREVIEWS_LOCK = threading.Lock()
+_RECORDINGS: dict[str, dict] = {}
+_RECORDINGS_LOCK = threading.Lock()
 _WRITE_LOCK = threading.Lock()
 _STOP = threading.Event()
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pmd-rpc")
@@ -157,7 +163,10 @@ _CONTROL_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pmd-ct
 # devices.select 就会排队到客户端 30 秒超时（2026-11-16 设备切换失效事故）。
 # 单线程池同时保证同一时间只有一个启动请求在跑。
 _MIRROR_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pmd-mirror")
-_MIRROR_EXECUTOR_METHODS = frozenset({"mirror.start"})
+_MIRROR_EXECUTOR_METHODS = frozenset({"mirror.start", "clipboard.watch.start"})
+# 截图与有时长的 AI 手势不占用设备切换/取消所在的控制池。
+_MCP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pmd-mcp")
+_MCP_EXECUTOR_METHODS = frozenset({"mcp.capture", "mcp.interact"})
 _CONTROL_METHODS = frozenset(
     {
         "devices.select",
@@ -167,11 +176,19 @@ _CONTROL_METHODS = frozenset(
         "automation.stop",
         "mirror.stop",
         "mirror.status",
+        "mirror.record.start",
+        "mirror.record.stop",
+        "mirror.record.release",
         "mirror.input",
         "mirror.control.start",
         "mirror.control.stop",
         "mirror.clipboard.get",
         "mirror.clipboard.set",
+        "clipboard.watch.read",
+        "clipboard.watch.stop",
+        "mcp.configure",
+        "mcp.cancel",
+        "mcp.ios-policy",
         "shutdown",
     }
 )
@@ -188,7 +205,7 @@ def _shutdown_executors() -> None:
         if _EXECUTORS_SHUTDOWN:
             return
         _EXECUTORS_SHUTDOWN = True
-    for executor in (_MIRROR_EXECUTOR, _CONTROL_EXECUTOR, _EXECUTOR):
+    for executor in (_MCP_EXECUTOR, _MIRROR_EXECUTOR, _CONTROL_EXECUTOR, _EXECUTOR):
         try:
             executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
@@ -203,6 +220,11 @@ def _shutdown_executors() -> None:
 _PROTOCOL_FD = 0
 # 投屏会话是全局单例：同一时间只允许一个投屏窗口采集画面。
 _MIRROR = MirrorManager(on_warning=lambda code, warning_id: _emit_mirror_warning(code, warning_id))
+_ANDROID_MCP = AndroidMcpBridge(
+    lambda session_id, key: _MIRROR.android_session(session_id, key),
+    lambda: _active_device_key(),
+    ios_session_for=lambda session_id, key: _mcp_ios_session(session_id, key),
+)
 # Android / iPhone 输入控制器与当前投屏会话绑定；切换设备/停止投屏/退出时关闭。
 _MIRROR_CONTROL: AndroidInputController | AndroidSocketController | IOSInputController | IOSCoreDeviceController | None = None
 # 控制器只能服务创建时的会话/设备/代次；旧请求在创建期间遇到 stop/start 时
@@ -214,18 +236,73 @@ _MIRROR_CONTROL_LOCK = threading.Lock()
 _MIRROR_ROTATE_RESTART_DELAY_SECONDS = 1.5
 _MIRROR_ROTATE_LOCK = threading.Lock()
 _MIRROR_ROTATE_TOKEN = 0
+
+
+class _MirrorInputQueue(queue.Queue[dict]):
+    """普通输入之外只预留一条精确滚动收尾，所有操作仍按顺序消费。"""
+
+    def __init__(self, regular_limit: int) -> None:
+        super().__init__(maxsize=regular_limit + 1)
+        self._regular_limit = regular_limit
+
+    def _append_locked(self, item: dict) -> None:
+        if self._qsize() >= self.maxsize:
+            raise queue.Full
+        self._put(item)
+        self.unfinished_tasks += 1
+        self.not_empty.notify()
+
+    def _discard_locked(self, remove: Callable[[dict], bool]) -> int:
+        before = self._qsize()
+        self.queue = deque(item for item in self.queue if not remove(item))
+        count = before - self._qsize()
+        self.unfinished_tasks -= count
+        if count:
+            self.not_full.notify_all()
+            if not self.unfinished_tasks:
+                self.all_tasks_done.notify_all()
+        return count
+
+    def put_nowait(self, item: dict) -> None:
+        with self.not_full:
+            if self._qsize() >= self._regular_limit:
+                regular = sum(not _is_trackpad_release(queued["event"]) for queued in self.queue)
+                if regular >= self._regular_limit:
+                    raise queue.Full
+            self._append_locked(item)
+
+    def put_trackpad_release(self, item: dict) -> int:
+        def same_session(queued: dict) -> bool:
+            return (queued["session_id"] == item["session_id"] and queued["device_key"] == item["device_key"]
+                    and queued["generation"] == item["generation"] and queued["seq"] < item["seq"])
+
+        with self.not_full:
+            # 队列中尚未执行的轨迹可以作废；不能为了松手丢掉普通按键或鼠标输入。
+            dropped = self._discard_locked(lambda queued: same_session(queued) and _is_trackpad_motion(queued["event"]))
+            if not any(same_session(queued) and _is_trackpad_release(queued["event"]) for queued in self.queue):
+                self._append_locked(item)
+            return dropped
+
+    def put_legacy_touch_release(self, item: dict) -> None:
+        with self.not_full:
+            # 保持原先普通触控在过载时的释放语义，但不覆盖已接受的触控板收尾。
+            self._discard_locked(lambda queued: not _is_trackpad_release(queued["event"]))
+            self._append_locked(item)
+
+
 # 投屏输入按会话串行发送：渲染层高频触摸不能同步阻塞控制通道，也不能在
 # 停止投屏后又把排队中的旧输入发到设备。generation 在 start/stop 时递增，
 # 清空队列后已出队但尚未发送的旧条目会因代次不符被丢弃。
 _MIRROR_INPUT_MAX_QUEUE = 8
 _MIRROR_INPUT_LOCK = threading.Lock()
-_MIRROR_INPUT_QUEUE: queue.Queue[dict] = queue.Queue(maxsize=_MIRROR_INPUT_MAX_QUEUE)
+_MIRROR_INPUT_QUEUE = _MirrorInputQueue(_MIRROR_INPUT_MAX_QUEUE)
 _MIRROR_INPUT_WORKER: threading.Thread | None = None
 _MIRROR_INPUT_WORKER_LOCK = threading.Lock()
 _MIRROR_INPUT_GENERATION = 0
 _MIRROR_INPUT_SESSION_ID: str | None = None
 _MIRROR_INPUT_LAST_SEQ = 0
 _MIRROR_INPUT_LAST_SENT = 0
+_MIRROR_TRACKPAD_RELEASE_SEQ = 0
 # 成功启动的投屏会话起点：mirror.stop 日志用它给出 totalMs（含 start 等待首帧）。
 _MIRROR_SESSION_STARTED_AT: float | None = None
 # 渲染层约每秒轮询一次 mirror.status：只在明显变慢时记一条，并按 60 秒限频，
@@ -237,6 +314,34 @@ _MIRROR_STATUS_SLOW_LOGGED_AT: float | None = None
 # 画质值集合：attempt 日志对非法值只记 invalid，避免任意参数串进入日志。
 _MIRROR_QUALITIES = ("native", "1080p", "720p")
 _MIRROR_KINDS = ("android", "iphone")
+
+# 无投屏时的 Android 剪贴板同步：控制-only scrcpy 会话，只读手机剪贴板，
+# 不抓屏不编码。与投屏会话互斥（投屏自带同步），切设备/退出时关闭。
+_CLIPBOARD_WATCH: AndroidClipboardWatch | None = None
+_CLIPBOARD_WATCH_LOCK = threading.Lock()
+
+
+def _stop_clipboard_watch() -> bool:
+    global _CLIPBOARD_WATCH
+    with _CLIPBOARD_WATCH_LOCK:
+        watch, _CLIPBOARD_WATCH = _CLIPBOARD_WATCH, None
+    if watch is None:
+        return False
+    try:
+        watch.stop()
+    except Exception as exc:  # noqa: BLE001 - 清理失败不阻断切设备/退出
+        _log("clipboard.watch stop failed class=" + type(exc).__name__)
+    return True
+
+
+def _current_clipboard_watch(session_id: object) -> AndroidClipboardWatch:
+    with _CLIPBOARD_WATCH_LOCK:
+        watch = _CLIPBOARD_WATCH
+    if watch is None or not watch.active:
+        raise RuntimeError("手机剪贴板同步尚未启动。")
+    if not isinstance(session_id, str) or not session_id or watch.session_id != session_id:
+        raise RuntimeError("手机剪贴板同步会话已失效，请重新连接手机。")
+    return watch
 
 
 # ---------- 基础设施 ----------
@@ -417,9 +522,9 @@ class MirrorInputMetrics:
             if value > self._max_ms:
                 self._max_ms = value
 
-    def record_drop(self) -> None:
+    def record_drop(self, count: int = 1) -> None:
         with self._lock:
-            self._dropped += 1
+            self._dropped += count
 
     def maybe_flush(self, *, force: bool = False) -> bool:
         """收口窗口；无样本时不输出空行。"""
@@ -970,6 +1075,54 @@ def _register_preview(entry: dict) -> None:
         _PREVIEWS[entry["token"]] = entry
 
 
+def _release_recording_entry(entry: dict) -> None:
+    target = entry.get("path")
+    if isinstance(target, Path):
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _register_recording(info: dict) -> dict:
+    token = str(info.get("token") or "")
+    raw_path = info.get("path")
+    if not token or not isinstance(raw_path, (str, Path)):
+        raise RuntimeError("录屏文件尚未就绪。")
+    target = Path(raw_path)
+    entry = {
+        "token": token,
+        "path": target,
+        "size": max(0, int(info.get("size") or 0)),
+        "durationMs": max(0, int(info.get("durationMs") or 0)),
+        "width": info.get("width"),
+        "height": info.get("height"),
+        "autoStopReason": info.get("autoStopReason"),
+    }
+    with _RECORDINGS_LOCK:
+        if token in _RECORDINGS:
+            return dict(_RECORDINGS[token])
+        while len(_RECORDINGS) >= MAX_RECORDINGS:
+            oldest_token = next(iter(_RECORDINGS))
+            _release_recording_entry(_RECORDINGS.pop(oldest_token))
+        _RECORDINGS[token] = entry
+    return dict(entry)
+
+
+def _clear_all_recordings() -> None:
+    with _RECORDINGS_LOCK:
+        entries = list(_RECORDINGS.values())
+        _RECORDINGS.clear()
+    for entry in entries:
+        _release_recording_entry(entry)
+    try:
+        if RECORDING_DIR.is_dir():
+            for leftover in RECORDING_DIR.glob("*.mp4"):
+                leftover.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _write_preview_jpeg(source: Path, token: str) -> tuple[Path, int, int]:
     from PIL import Image, ImageOps  # noqa: PLC0415
 
@@ -1108,6 +1261,8 @@ def handle_devices_select(params: dict) -> dict:
     key = params.get("key")
     if not isinstance(key, str) or not key:
         raise RuntimeError("设备参数不正确。")
+    _ANDROID_MCP.interrupt()
+    _stop_clipboard_watch()
     select_started = time.monotonic()
     _connection_log("devices.select request target=" + _device_tag(key))
     provider = _provider()
@@ -1254,6 +1409,7 @@ def _bootstrap_media_cache(provider: object, active_key: str | None) -> None:
             "deviceKey": active_key,
             "revision": None,
             "fullAt": 0.0,
+            "scannedAt": None,  # 磁盘列表不冒充本次进程已完成扫描。
             "items": items,
             "payload": payload,
         }
@@ -1283,7 +1439,7 @@ def _media_cache_lookup(
     """取当前设备可用的缓存条目（不检查兜底期限）。
 
     指纹是判断「列表有没有变」的唯一便宜手段，但不是所有通道都提供：
-    AFC / WPD 只能整库枚举（WPD 约 6.5 秒），探测失败时也会得到 None。
+    WPD / 非 macOS AFC 无轻量指纹（WPD 约 6.5 秒），探测失败也会得到 None。
     这类情况不能按「无缓存」处理——否则 3 秒轮询每次都要排队做一次整库
     查询，45 秒客户端超时后重试还会继续堆在锁后面（实测单次等 218 秒）。
     因此 revision 为 None 时只按 deviceKey 复用缓存，由 15 秒兜底在后台
@@ -1324,6 +1480,7 @@ def _media_list_response(active_key: str | None, cached: dict) -> dict:
         "deviceKey": active_key,
         "items": cached.get("payload") or [],
         "refreshedAt": int(time.time() * 1000),
+        "scannedAt": cached.get("scannedAt"),
     }
 
 
@@ -1393,6 +1550,7 @@ def _run_full_media_list(
             "deviceKey": current_key,
             "items": [],
             "refreshedAt": int(time.time() * 1000),
+            "scannedAt": None,
         }
 
     scan_key = provider.active_device_key()
@@ -1405,17 +1563,18 @@ def _run_full_media_list(
 
     _log("media full scan start")
     started = time.monotonic()
+    # 缓存必须绑定扫描开始前的指纹。若扫描期间又新增媒体，下一次探测会
+    # 再次失效；不能把未扫描到的变化用“扫描后指纹”盖住，拖到兜底才发现。
+    full_revision = fallback_revision or _probe_media_revision(provider)
     items = provider.list_media()
+    scanned_at = int(time.time() * 1000)
     current_key = provider.active_device_key()
     current_epoch = _media_device_epoch()
     if current_key != scan_key or current_epoch != scan_epoch:
         return recover(current_key, current_epoch, allow_retry)
 
     payload = [_media_payload(item) for item in items]
-    # 查询结束后重新取样：查询期间目录可能又发生变化，用新指纹做缓存键，
-    # 避免下一次轮询误判为未变化。取样失败则退回查询前指纹；查询前也没有
-    # 指纹时不缓存。指纹探测本身也可能跨过一次切换，所以写缓存前再校验一次。
-    full_revision = _probe_media_revision(provider) or fallback_revision
+    # 指纹探测与查询都可能跨过设备切换，写缓存前仍须复核 key / epoch。
     final_key = provider.active_device_key()
     final_epoch = _media_device_epoch()
     if final_key != scan_key or final_epoch != scan_epoch:
@@ -1430,7 +1589,7 @@ def _run_full_media_list(
         committed = commit_key == scan_key and commit_epoch == scan_epoch
         if committed:
             _store_items(items, scan_key, scan_epoch)
-            # 无指纹也照样缓存：AFC / WPD 没有廉价变更指纹，整库查询一次要
+            # 无指纹也照样缓存：WPD / 非 macOS AFC 等通道整库查询一次要
             # 零点几秒到 6.5 秒；不缓存会让 3 秒轮询反复整库扫描、客户端
             # 45 秒超时后重试继续堆在锁后面。缓存只按 deviceKey 复用，
             # 15 秒兜底会在后台重新核对（见 _media_cache_lookup 注释）。
@@ -1438,6 +1597,7 @@ def _run_full_media_list(
                 "deviceKey": scan_key,
                 "revision": full_revision,
                 "fullAt": time.monotonic(),
+                "scannedAt": scanned_at,
                 "items": items,
                 "payload": payload,
             }
@@ -1451,6 +1611,7 @@ def _run_full_media_list(
         "deviceKey": scan_key,
         "items": payload,
         "refreshedAt": int(time.time() * 1000),
+        "scannedAt": scanned_at,
     }
 
 
@@ -1518,16 +1679,14 @@ def _schedule_media_reconcile(provider: object, active_key: str | None) -> None:
                     or _media_device_epoch() != scheduled_epoch
                 ):
                     return
-                cached = _media_cache_lookup(
-                    active_key,
-                    _probe_media_revision(provider),
-                )
+                revision = _probe_media_revision(provider)
+                cached = _media_cache_lookup(active_key, revision)
                 if cached is not None and _cache_is_fresh(cached):
                     return
                 _log("media reconcile start")
                 _run_full_media_list(
                     provider,
-                    None,
+                    revision,
                     expected_key=active_key,
                     expected_epoch=scheduled_epoch,
                 )
@@ -1935,7 +2094,9 @@ def handle_device_capture_screen(params: dict) -> dict:
         raise RuntimeError("获取 Android 当前屏幕失败。") from exc
     try:
         buffer = io.BytesIO()
-        image.convert("RGB").save(buffer, "PNG", optimize=True)
+        # 不用 optimize=True：1200×2670 上多花约 150 ms，而这张 PNG 只进剪贴板，
+        # 不值得为几 KB 体积拖慢整条截图链路。
+        image.convert("RGB").save(buffer, "PNG")
         png = buffer.getvalue()
         width, height = image.size
     except Exception as exc:  # noqa: BLE001
@@ -2542,6 +2703,7 @@ def _drain_mirror_input_queue() -> None:
             _MIRROR_INPUT_QUEUE.get_nowait()
         except queue.Empty:
             return
+        _MIRROR_INPUT_QUEUE.task_done()
 
 
 def _invalidate_mirror_input_queue() -> None:
@@ -2553,11 +2715,12 @@ def _invalidate_mirror_input_queue() -> None:
 def _invalidate_mirror_input_queue_locked() -> None:
     """调用方已持有输入锁；避免控制断开在同一非重入锁上自锁。"""
     global _MIRROR_INPUT_GENERATION, _MIRROR_INPUT_SESSION_ID
-    global _MIRROR_INPUT_LAST_SEQ, _MIRROR_INPUT_LAST_SENT
+    global _MIRROR_INPUT_LAST_SEQ, _MIRROR_INPUT_LAST_SENT, _MIRROR_TRACKPAD_RELEASE_SEQ
     _MIRROR_INPUT_GENERATION += 1
     _MIRROR_INPUT_SESSION_ID = None
     _MIRROR_INPUT_LAST_SEQ = 0
     _MIRROR_INPUT_LAST_SENT = 0
+    _MIRROR_TRACKPAD_RELEASE_SEQ = 0
     _drain_mirror_input_queue()
 
 
@@ -2602,7 +2765,9 @@ def _mirror_input_worker() -> None:
             continue
         sent = False
         started_at = time.perf_counter()
-        command = _mirror_input_command(item.get("event"))
+        event = item["event"]
+        command = _mirror_input_command(event)
+        trackpad_motion = _is_trackpad_motion(event)
         try:
             with _MIRROR_INPUT_LOCK:
                 if item.get("generation") != _MIRROR_INPUT_GENERATION:
@@ -2629,10 +2794,24 @@ def _mirror_input_worker() -> None:
                     continue
                 if item.get("session_id") != _MIRROR_INPUT_SESSION_ID:
                     continue
+                if trackpad_motion and item["seq"] < _MIRROR_TRACKPAD_RELEASE_SEQ:
+                    _MIRROR_INPUT_METRICS.record_drop()
+                    continue
                 _MIRROR_INPUT_LAST_SENT = int(item["seq"])
             if isinstance(controller, (IOSInputController, IOSCoreDeviceController)):
                 controller.set_geometry(status.get("width"), status.get("height"))
-            controller.send(item["event"])
+            deadline = item.get("expires_at")
+            if deadline is not None:
+                remaining_ms = (deadline - time.monotonic()) * 1000
+                if remaining_ms <= 0:
+                    _MIRROR_INPUT_METRICS.record_drop()
+                    continue
+                if event["type"] == "scroll":
+                    event = {**event, "budgetMs": min(event["budgetMs"], remaining_ms)}
+                elif isinstance(controller, (IOSCoreDeviceController, IOSInputController)):
+                    # helper 与 sidecar 同机，使用同一单调时钟；不得用新预算重播旧移动。
+                    event = {**event, "_deadlineMonotonic": deadline}
+            controller.send(event)
             sent = True
             input_ms = (time.perf_counter() - started_at) * 1000.0
             _MIRROR_INPUT_METRICS.record(command, input_ms)
@@ -2686,6 +2865,18 @@ def _ensure_mirror_input_worker() -> None:
         worker.start()
 
 
+def _is_trackpad_motion(event: dict) -> bool:
+    return (event.get("type") == "scroll" and "budgetMs" in event
+            or event.get("type") == "touch" and event.get("scrollGesture") is True
+            and event.get("action") == "move")
+
+
+def _is_trackpad_release(event: dict) -> bool:
+    return (event.get("type") == "scroll" and "finish" in event
+            or event.get("type") == "touch" and event.get("scrollGesture") is True
+            and event.get("action") in ("up", "cancel"))
+
+
 def _validate_mirror_input_params(params: dict) -> tuple[dict, str, str, int]:
     event = params.get("event")
     if not isinstance(event, dict):
@@ -2695,6 +2886,32 @@ def _validate_mirror_input_params(params: dict) -> tuple[dict, str, str, int]:
             value = event.get(axis)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
                 raise RuntimeError("投屏滚动起点不正确。")
+    if "finish" in event and (event.get("type") != "scroll" or event["finish"] not in ("end", "cancel")):
+        raise RuntimeError("投屏滚动收尾不正确。")
+    if "budgetMs" in event:
+        budget = event["budgetMs"]
+        if (event.get("type") != "scroll" or "finish" in event or isinstance(budget, bool)
+            or not isinstance(budget, (int, float)) or not 0 < budget <= SCROLL_LIVE_MAX_AGE_MS):
+            raise RuntimeError("投屏滚动时效不正确。")
+    if "scrollGesture" in event and (event["scrollGesture"] is not True or event.get("type") != "touch"
+        or event.get("action") not in ("move", "up", "cancel")):
+        raise RuntimeError("投屏触摸事件不正确。")
+    if event.get("scrollGesture") is True and event.get("action") == "move":
+        start = event.get("scrollFrom")
+        if not isinstance(start, dict):
+            raise RuntimeError("投屏滚动起点不正确。")
+        for point in (start, event):
+            for axis in ("x", "y"):
+                value = point.get(axis)
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+                    raise RuntimeError("投屏滚动坐标不正确。")
+    elif "scrollFrom" in event:
+        raise RuntimeError("投屏滚动起点不正确。")
+    if "expiresAtMs" in params:
+        expires = params["expiresAtMs"]
+        if (not _is_trackpad_motion(event) or isinstance(expires, bool) or not isinstance(expires, (int, float))
+            or not 0 < expires <= 9e15):
+            raise RuntimeError("投屏输入时效不正确。")
     device_key = params.get("deviceKey")
     if not isinstance(device_key, str) or not device_key:
         raise RuntimeError("投屏输入设备参数不正确。")
@@ -2775,6 +2992,12 @@ def _mirror_control_for_active_session(
     # 构造控制器不持锁：真实实现会启动子进程，旧实现持锁期间 stop/start
     # 只能排队，反而放大竞态窗口。
     if kind == "iphone":
+        ios_finder = getattr(_MIRROR, "ios_coredevice_session", None)
+        unified = ios_finder(session_id, device_key) if callable(ios_finder) else None
+        if unified is not None and ios_transport == "coredevice" and not prepare_image:
+            channel = unified.control_channel()
+            channel.set_geometry(status.get("width"), status.get("height"))
+            return channel
         if not allow_start_ios:
             raise RuntimeError("请先连接 iPhone 控制。")
         controller = (IOSInputController(identifier, str(device.get("name") or "iPhone"))
@@ -2849,6 +3072,9 @@ def _log_mirror_start_attempt(kind: str, quality: str, device: str) -> None:
 def handle_mirror_start(params: dict) -> dict:
     global _MIRROR_SESSION_STARTED_AT
     started_at = time.perf_counter()
+    _ANDROID_MCP.interrupt()
+    # 投屏会话自带剪贴板同步；后台 watch 必须让位，避免两条 scrcpy 会话同时抓。
+    _stop_clipboard_watch()
     # 新会话开始前作废旧队列：即使本次 start 最终失败，也不能把上一会话
     # 排队中的触摸事件发到新会话。
     _invalidate_mirror_input_queue()
@@ -2892,7 +3118,17 @@ def handle_mirror_start(params: dict) -> dict:
     if quality not in {"native", "1080p", "720p"}:
         _log_mirror_start_attempt(kind_label, "invalid", "invalid")
         raise RuntimeError("投屏画质参数不正确。")
-    _log_mirror_start_attempt(kind, quality, "ready")
+    prepare_image = params.get("prepareImage", False)
+    if not isinstance(prepare_image, bool):
+        _log_mirror_start_attempt(kind_label, quality_label, "invalid")
+        raise RuntimeError("镜像准备参数不正确。")
+    if prepare_image and (kind != "iphone" or sys.platform not in {"darwin", "win32"}):
+        _log_mirror_start_attempt(kind_label, quality_label, "blocked")
+        raise RuntimeError("只允许为当前 iPhone 显式准备开发者镜像。")
+    if prepare_image:
+        _log("mirror.start attempt kind=%s quality=%s device=ready prepare=1" % (kind, quality))
+    else:
+        _log_mirror_start_attempt(kind, quality, "ready")
     start_params = {
         "device_key": key,
         "device_kind": kind,
@@ -2906,16 +3142,18 @@ def handle_mirror_start(params: dict) -> dict:
         parameters = inspect.signature(_MIRROR.start).parameters
     except (TypeError, ValueError):
         parameters = {}
-    supports_adb_path = "adb_path" in parameters or any(
+    has_var_kw = any(
         parameter.kind is inspect.Parameter.VAR_KEYWORD
         for parameter in parameters.values()
     )
-    if supports_adb_path:
+    if "adb_path" in parameters or has_var_kw:
         start_params["adb_path"] = _resolve_adb_path()
     if kind == "android" and "prefer_h264" in parameters:
         start_params["prefer_h264"] = True
     if kind == "iphone" and "prefer_ios_h264" in parameters:
         start_params["prefer_ios_h264"] = True
+    if prepare_image and ("prepare_image" in parameters or has_var_kw):
+        start_params["prepare_image"] = True
     try:
         result = _MIRROR.start(**start_params)
     except Exception as exc:
@@ -2960,6 +3198,7 @@ def _stop_mirror_with_reason(reason: str) -> bool:
 def handle_mirror_stop(params: dict) -> dict:
     global _MIRROR_SESSION_STARTED_AT
     started_at = time.perf_counter()
+    _ANDROID_MCP.interrupt()
     session_started_at = _MIRROR_SESSION_STARTED_AT
     reason = normalize_stop_reason(params.get("reason"))
     # 先作废代次并清空队列，停止请求不会被仍在排队的旧输入拖在后面。
@@ -3031,8 +3270,20 @@ def _schedule_mirror_capture_restart(
 
 
 def handle_mirror_input(params: dict) -> dict:
-    global _MIRROR_INPUT_SESSION_ID, _MIRROR_INPUT_LAST_SEQ
+    global _MIRROR_INPUT_SESSION_ID, _MIRROR_INPUT_LAST_SEQ, _MIRROR_TRACKPAD_RELEASE_SEQ
     event, device_key, session_id, seq = _validate_mirror_input_params(params)
+    trackpad_release = _is_trackpad_release(event)
+    trackpad_motion = _is_trackpad_motion(event)
+    expires_at = None
+    if trackpad_motion:
+        received_at = time.monotonic()
+        remaining = event.get("budgetMs", SCROLL_LIVE_MAX_AGE_MS)
+        if "expiresAtMs" in params:
+            remaining = min(remaining, params["expiresAtMs"] - time.time() * 1000)
+        if remaining <= 0:
+            _MIRROR_INPUT_METRICS.record_drop()
+            return {"ok": True, "dropped": True}
+        expires_at = received_at + remaining / 1000
 
     # 在任何 status / 控制器操作之前固定代次。这条请求可能在控制器创建时
     # 暂停，期间用户 stop/start 换了会话；恢复后只能拒绝，绝不能改写或
@@ -3048,6 +3299,16 @@ def handle_mirror_input(params: dict) -> dict:
         or str(status.get("deviceKey") or "") != device_key
     ):
         raise RuntimeError("投屏会话已变化，请重新操作。")
+    if trackpad_motion or trackpad_release:
+        if event["type"] == "scroll":
+            if status.get("deviceKind") != "android" or status.get("transport") != "h264":
+                raise RuntimeError("当前投屏不支持原生滚动输入。")
+        elif status.get("deviceKind") != "iphone":
+            raise RuntimeError("当前投屏不支持原生触摸滚动。")
+
+    # 只有属于这个投屏会话的手动输入才作废 AI 的截图或手势。
+    # 在排队之前停止 AI，不等待队列实际发到手机才接管。
+    _ANDROID_MCP.interrupt(manual=True)
 
     # 同步确认控制器可创建（iPhone、设备已断开、缺少 adb 等在这里直接报错），
     # 但实际的 adb 发送交给单 worker，高频输入不阻塞控制通道。
@@ -3078,30 +3339,33 @@ def handle_mirror_input(params: dict) -> dict:
         if seq <= _MIRROR_INPUT_LAST_SEQ:
             # 重复/乱序的旧触摸事件直接丢弃，避免重放成第二次点击。
             return {}
+        if trackpad_release:
+            _MIRROR_TRACKPAD_RELEASE_SEQ = seq
         item = {
             "event": event,
             "device_key": device_key,
             "session_id": session_id,
             "seq": seq,
             "generation": _MIRROR_INPUT_GENERATION,
+            "expires_at": expires_at,
         }
         dropped = False
-        try:
-            _MIRROR_INPUT_QUEUE.put_nowait(item)
-        except queue.Full as exc:
-            # 滚轮在渲染层已按帧合并，队列满时只可能是 adb 单条发送慢于
-            # 连续滚动。丢掉最新一条滚动而不是弹错误提示：旧滚动仍会按序
-            # 执行，用户继续滚动时也不会被「输入过于频繁」打断。
-            if event.get("type") == "touch" and event.get("action") in {"up", "cancel"}:
-                # 抬起优先，不能因积压留下按住状态；清掉尚未发送的过时移动。
-                _drain_mirror_input_queue()
+        if trackpad_release:
+            count = _MIRROR_INPUT_QUEUE.put_trackpad_release(item)
+            if count:
+                _MIRROR_INPUT_METRICS.record_drop(count)
+        else:
+            try:
                 _MIRROR_INPUT_QUEUE.put_nowait(item)
-            elif event.get("type") == "scroll" or (event.get("type") == "touch" and event.get("action") == "move"):
-                _log("mirror input scroll dropped: queue full")
-                _MIRROR_INPUT_METRICS.record_drop()
-                dropped = True
-            else:
-                raise RuntimeError("投屏输入过于频繁，请稍候。") from exc
+            except queue.Full as exc:
+                if event.get("type") == "touch" and event.get("action") in {"up", "cancel"}:
+                    _MIRROR_INPUT_QUEUE.put_legacy_touch_release(item)
+                elif event.get("type") == "scroll" or (event.get("type") == "touch" and event.get("action") == "move"):
+                    _log("mirror input scroll dropped: queue full")
+                    _MIRROR_INPUT_METRICS.record_drop()
+                    dropped = True
+                else:
+                    raise RuntimeError("投屏输入过于频繁，请稍候。") from exc
         _MIRROR_INPUT_LAST_SEQ = seq
     _ensure_mirror_input_worker()
     if dropped:
@@ -3123,8 +3387,19 @@ def _mirror_control_state(status: dict) -> dict:
         target = (status.get("sessionId"), status.get("deviceKey"), generation)
         if isinstance(controller, (IOSInputController, IOSCoreDeviceController)) and owner == target and not controller.closed:
             return controller.status()
+    if status.get("active") and status.get("deviceKind") == "iphone":
+        ios_finder = getattr(_MIRROR, "ios_coredevice_session", None)
+        unified = ios_finder(status.get("sessionId"), status.get("deviceKey")) if callable(ios_finder) else None
+        if unified is not None:
+            try:
+                return unified.control_channel().status()
+            except MirrorError:
+                return {"supported": True, "ready": False, "phase": "error", "transport": "coredevice",
+                        "message": "iPhone USB 控制通道已断开，请重新连接投屏。", "hostName": "", "supportedKeys": []}
     android = status.get("deviceKind") == "android" and status.get("active")
-    supported = android or (status.get("deviceKind") == "iphone" and sys.platform == "darwin")
+    from coredevice_control import has_coredevice_runtime
+    ios_supported = status.get("deviceKind") == "iphone" and (sys.platform == "darwin" or has_coredevice_runtime())
+    supported = android or ios_supported
     return {"supported": bool(supported), "ready": bool(android),
             "phase": "connected" if android else "idle" if supported else "unsupported",
             "transport": "adb" if android else "coredevice" if supported else None,
@@ -3142,6 +3417,7 @@ def _validate_control_context(params: dict) -> tuple[str, str]:
 
 
 def handle_mirror_control_start(params: dict) -> dict:
+    started_at = time.perf_counter()
     transport = params.get("transport", "coredevice")
     prepare_image = params.get("prepareImage", False)
     if transport not in {"coredevice", "bluetooth_hid"} or not isinstance(prepare_image, bool) or (prepare_image and transport != "coredevice"):
@@ -3149,8 +3425,19 @@ def handle_mirror_control_start(params: dict) -> dict:
     with _MIRROR_INPUT_LOCK:
         generation = _MIRROR_INPUT_GENERATION
     key, session_id = _validate_control_context(params)
-    if prepare_image and (_MIRROR.status().get("deviceKind") != "iphone" or sys.platform != "darwin"):
-        raise RuntimeError("只允许为当前 macOS iPhone 显式准备开发者镜像。")
+    if _MIRROR.status().get("deviceKind") == "iphone":
+        _ANDROID_MCP.interrupt()
+    if prepare_image and (_MIRROR.status().get("deviceKind") != "iphone" or sys.platform not in {"darwin", "win32"}):
+        raise RuntimeError("只允许为当前 iPhone 显式准备开发者镜像。")
+    ios_finder = getattr(_MIRROR, "ios_coredevice_session", None)
+    unified = ios_finder(session_id, key) if callable(ios_finder) else None
+    if unified is not None and transport == "coredevice" and not prepare_image:
+        state = unified.control_channel().status()
+        _log(
+            "mirror.control.start unified=1 transport=%s phase=%s ready=%d ms=%.1f"
+            % (transport, state.get("phase", "?"), int(bool(state.get("ready"))), (time.perf_counter() - started_at) * 1000.0)
+        )
+        return state
     # Explicit retry/transport switch retires the previous lease before creating
     # a helper. Ordinary input/status requests must never start either transport.
     with _MIRROR_CONTROL_LOCK:
@@ -3164,11 +3451,25 @@ def handle_mirror_control_start(params: dict) -> dict:
             generation = _MIRROR_INPUT_GENERATION
     controller = _mirror_control_for_active_session(session_id, key, generation, allow_start_ios=True,
                                                      ios_transport=transport, prepare_image=prepare_image)
-    return controller.status() if isinstance(controller, (IOSInputController, IOSCoreDeviceController)) else _mirror_control_state(_MIRROR.status())
+    state = controller.status() if isinstance(controller, (IOSInputController, IOSCoreDeviceController)) else _mirror_control_state(_MIRROR.status())
+    _log(
+        "mirror.control.start unified=0 transport=%s prepare=%d phase=%s ready=%d ms=%.1f"
+        % (
+            transport,
+            int(prepare_image),
+            state.get("phase", "?"),
+            int(bool(state.get("ready"))),
+            (time.perf_counter() - started_at) * 1000.0,
+        )
+    )
+    return state
 
 
 def handle_mirror_control_stop(params: dict) -> dict:
     global _MIRROR_CONTROL, _MIRROR_CONTROL_OWNER
+    started_at = time.perf_counter()
+    _validate_control_context(params)
+    _ANDROID_MCP.interrupt()
     with _MIRROR_CONTROL_LOCK:
         with _MIRROR_INPUT_LOCK:
             _validate_control_context(params)
@@ -3177,6 +3478,7 @@ def handle_mirror_control_stop(params: dict) -> dict:
             _MIRROR_CONTROL = None
             _MIRROR_CONTROL_OWNER = None
     _close_controller_quietly(controller)
+    _log("mirror.control.stop done ms=%.1f" % ((time.perf_counter() - started_at) * 1000.0))
     return _mirror_control_state(_MIRROR.status())
 
 
@@ -3203,32 +3505,129 @@ def _maybe_warn_slow_mirror_status(
 def handle_mirror_status(params: dict) -> dict:
     started_at = time.perf_counter()
     status = _MIRROR.status()
+    rec = status.get("recording")
+    if isinstance(rec, dict) and isinstance(rec.get("completed"), dict):
+        completed = rec["completed"]
+        try:
+            entry = _register_recording(completed)
+            mark_reg = getattr(_MIRROR, "mark_completed_recording_registered", None)
+            if callable(mark_reg):
+                mark_reg(entry["token"])
+            rec = {
+                **rec,
+                "completed": {
+                    "token": entry["token"],
+                    "path": str(entry["path"]),
+                    "size": entry["size"],
+                    "durationMs": entry["durationMs"],
+                    "width": entry["width"],
+                    "height": entry["height"],
+                    "autoStopReason": entry["autoStopReason"],
+                },
+            }
+            status = {**status, "recording": rec}
+        except Exception:  # noqa: BLE001
+            pass
     result = {**status, "control": _mirror_control_state(status)}
     _maybe_warn_slow_mirror_status((time.perf_counter() - started_at) * 1000.0)
     return result
 
 
+def handle_mirror_record_start(params: dict) -> dict:
+    started_at = time.perf_counter()
+    key, session_id = _validate_control_context(params)
+    token = secrets.token_urlsafe(18)
+    RECORDING_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(RECORDING_DIR, 0o700)
+    except OSError:
+        pass
+    target = RECORDING_DIR / (token + ".mp4")
+    state = _MIRROR.start_recording(
+        session_id=session_id,
+        device_key=key,
+        recording_id=token,
+        target_path=target,
+    )
+    _log("mirror.record.start ok=1 ms=%.1f" % ((time.perf_counter() - started_at) * 1000.0))
+    return {
+        "recordingId": token,
+        "active": bool(state.get("active", True)),
+        "durationMs": int(state.get("durationMs") or 0),
+        "bytes": int(state.get("bytes") or 0),
+    }
+
+
+def handle_mirror_record_stop(params: dict) -> dict:
+    started_at = time.perf_counter()
+    key, session_id = _validate_control_context(params)
+    info = _MIRROR.stop_recording(session_id=session_id, device_key=key)
+    entry = _register_recording(info)
+    _log(
+        "mirror.record.stop ok=1 durationMs=%d bytes=%d ms=%.1f"
+        % (entry["durationMs"], entry["size"], (time.perf_counter() - started_at) * 1000.0)
+    )
+    return {
+        "token": entry["token"],
+        "path": str(entry["path"]),
+        "size": entry["size"],
+        "durationMs": entry["durationMs"],
+        "width": entry["width"],
+        "height": entry["height"],
+        "autoStopReason": entry["autoStopReason"],
+    }
+
+
+def handle_mirror_record_release(params: dict) -> dict:
+    token = params.get("token")
+    if not isinstance(token, str) or not (16 <= len(token) <= 128):
+        raise RuntimeError("录屏令牌不正确。")
+    with _RECORDINGS_LOCK:
+        entry = _RECORDINGS.pop(token, None)
+    if entry is not None:
+        _release_recording_entry(entry)
+    clear_completed = getattr(_MIRROR, "clear_completed_recording", None)
+    if callable(clear_completed):
+        clear_completed(token)
+    return {"released": True}
+
+
 def handle_mirror_clipboard_get(params: dict) -> dict:
+    started_at = time.perf_counter()
     key, session_id = _validate_control_context(params)
     copy = params.get("copy", False)
     if not isinstance(copy, bool):
         raise RuntimeError("剪贴板参数不正确。")
+    if copy and _MIRROR.status().get("deviceKind") == "iphone":
+        _ANDROID_MCP.interrupt(manual=True)
     channel = _mirror_clipboard_channel(session_id, key)
     text = channel.get_clipboard(copy=copy)
     _validate_control_context(params)  # 等待期间切设备，不把旧手机文字交给新窗口。
+    if copy:
+        _log(
+            "mirror.clipboard get copy=1 hasText=%d ms=%.1f"
+            % (int(text is not None), (time.perf_counter() - started_at) * 1000.0)
+        )
     return {"text": text}
 
 
 def handle_mirror_clipboard_set(params: dict) -> dict:
+    started_at = time.perf_counter()
     text = params.get("text")
-    text_bytes(text)
+    size = len(text_bytes(text))
     paste = params.get("paste", False)
     if not isinstance(paste, bool):
         raise RuntimeError("剪贴板参数不正确。")
     key, session_id = _validate_control_context(params)
+    if paste and _MIRROR.status().get("deviceKind") == "iphone":
+        _ANDROID_MCP.interrupt(manual=True)
     channel = _mirror_clipboard_channel(session_id, key)
     channel.set_clipboard(text, paste=paste)
     _validate_control_context(params)
+    _log(
+        "mirror.clipboard set paste=%d bytes=%d ms=%.1f"
+        % (int(paste), size, (time.perf_counter() - started_at) * 1000.0)
+    )
     return {"ok": True}
 
 
@@ -3236,6 +3635,12 @@ def _mirror_clipboard_channel(session_id: str, key: str):
     status = _MIRROR.status()
     if status.get("deviceKind") == "android":
         return _MIRROR.android_session(session_id, key).control_channel()
+    ios_finder = getattr(_MIRROR, "ios_coredevice_session", None)
+    unified = ios_finder(session_id, key) if callable(ios_finder) else None
+    if unified is not None:
+        channel = unified.control_channel()
+        if channel.status().get("clipboard") is True:
+            return channel
     with _MIRROR_INPUT_LOCK:
         generation = _MIRROR_INPUT_GENERATION
     controller = _mirror_control_for_active_session(session_id, key, generation)
@@ -3245,12 +3650,181 @@ def _mirror_clipboard_channel(session_id: str, key: str):
 
 
 def _stop_mirror_for_shutdown() -> None:
+    _stop_clipboard_watch()
+    _ANDROID_MCP.configure(None)
     _invalidate_mirror_input_queue()
     _close_mirror_control()
     try:
         _MIRROR.stop()
     except Exception:  # noqa: BLE001
         pass
+    _clear_all_recordings()
+
+
+def _mcp_ios_session(session_id: str, key: str) -> IOSMcpSession | None:
+    status = _MIRROR.status()
+    if status.get("deviceKind") != "iphone":
+        return None
+    if (sys.platform != "darwin" or not status.get("active") or status.get("transport") != "h264"
+            or status.get("sessionId") != session_id or status.get("deviceKey") != key):
+        raise AndroidMcpError("mirror_unavailable")
+    width, height = status.get("width"), status.get("height")
+    if type(width) is not int or type(height) is not int or not 0 < width < height:
+        raise AndroidMcpError("ios_portrait_required")
+    with _MIRROR_INPUT_LOCK:
+        generation = _MIRROR_INPUT_GENERATION
+    with _MIRROR_CONTROL_LOCK:
+        controller = _MIRROR_CONTROL
+        if (not isinstance(controller, IOSCoreDeviceController) or controller.closed
+                or _MIRROR_CONTROL_OWNER != (session_id, key, generation) or controller.status().get("ready") is not True):
+            raise AndroidMcpError("ios_control_required")
+    return IOSMcpSession(controller, width, height, generation)
+
+
+def _mcp_result(operation: Callable) -> dict:
+    try:
+        return operation()
+    except AndroidMcpError as exc:
+        return {"errorCode": exc.code}
+    except Exception:
+        # MCP 错误只能是固定码，不能携带 ADB 输出、设备 ID、路径或图片内容。
+        return {"errorCode": "internal_error"}
+
+
+def handle_mcp_configure(params: dict) -> dict:
+    def configure():
+        if set(params) != {"grant"}:
+            raise AndroidMcpError("invalid_request")
+        _ANDROID_MCP.configure(params.get("grant"))
+        return {"ok": True}
+    return _mcp_result(configure)
+
+
+def handle_mcp_cancel(params: dict) -> dict:
+    def cancel():
+        _ANDROID_MCP.cancel(params.get("grant"), params.get("operationId"))
+        return {"ok": True}
+    return _mcp_result(cancel)
+
+
+def handle_mcp_ios_policy(params: dict) -> dict:
+    def set_policy():
+        allowed, revision = params.get("allowed"), params.get("revision")
+        if (type(allowed) is not bool or type(revision) is not int or not 0 < revision < 2 ** 53
+                or set(params) != {"allowed", "revision", "deviceKey", "sessionId"}):
+            raise AndroidMcpError("invalid_request")
+        try:
+            key, session_id = _validate_control_context(params)
+        except RuntimeError:
+            raise AndroidMcpError("device_changed") from None
+        if sys.platform != "darwin" or _MIRROR.status().get("deviceKind") != "iphone":
+            raise AndroidMcpError("unsupported")
+        _ANDROID_MCP.set_ios_policy(session_id, key, allowed, revision)
+        return {"ok": True}
+    return _mcp_result(set_policy)
+
+
+def handle_mcp_capture(params: dict) -> dict:
+    def capture():
+        session_id, key = params.get("sessionId"), params.get("deviceKey")
+        if not isinstance(session_id, str) or not isinstance(key, str) or not key or not session_id:
+            raise AndroidMcpError("invalid_request")
+        png, metadata = _ANDROID_MCP.capture(params.get("grant"), session_id, key, params.get("operationId"))
+        # 仍复用已有的有界临时预览令牌，不把数 MB base64 塞进 2 MiB JSONL 管道。
+        token = secrets.token_urlsafe(18)
+        PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+        target = PREVIEW_DIR / (token + ".png")
+        # PNG 可能含敏感画面：只允许当前系统用户读取，并拒绝替换既有文件。
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(png)
+            _register_preview({"token": token, "path": target, "source": None, "cleanup": True})
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
+        return {**metadata, "token": token, "path": str(target), "size": len(png)}
+    return _mcp_result(capture)
+
+
+def handle_mcp_interact(params: dict) -> dict:
+    def interact():
+        event = params.get("event")
+        if not isinstance(event, dict):
+            raise AndroidMcpError("invalid_request")
+        return _ANDROID_MCP.interact(params.get("grant"), params.get("operationId"), event)
+    return _mcp_result(interact)
+
+
+def _clipboard_watch_device(params: dict) -> tuple[str, str, str]:
+    """校验设备参数并返回 (key, kind, identifier)；规则与 mirror.start 一致。"""
+    key = params.get("deviceKey")
+    if not isinstance(key, str) or not key:
+        raise RuntimeError("设备参数不正确。")
+    snapshot = _devices_snapshot()
+    if snapshot.get("activeKey") != key:
+        raise RuntimeError("设备已切换，请重新连接。")
+    device = next((item for item in snapshot["devices"] if item.get("key") == key), None)
+    if device is None:
+        raise RuntimeError("该设备已经断开，请刷新设备列表。")
+    kind = str(device.get("kind") or "")
+    if kind != "android":
+        raise RuntimeError("只有 Android 设备支持后台剪贴板同步。")
+    detail = str(device.get("detail") or "")
+    if "未授权" in detail or "离线" in detail:
+        raise RuntimeError("Android 设备未授权或离线，无法同步剪贴板。")
+    identifier = str(device.get("identifier") or "")
+    if not identifier:
+        raise RuntimeError("无法识别当前 Android 设备。")
+    return key, kind, identifier
+
+
+def handle_clipboard_watch_start(params: dict) -> dict:
+    global _CLIPBOARD_WATCH
+    session_id = params.get("sessionId")
+    if not isinstance(session_id, str) or not session_id:
+        raise RuntimeError("剪贴板同步参数不正确。")
+    key, _kind, identifier = _clipboard_watch_device(params)
+    _stop_clipboard_watch()
+    started_at = time.perf_counter()
+    watch = AndroidClipboardWatch(
+        identifier=identifier,
+        session_id=session_id,
+        adb_path=_resolve_adb_path(),
+    )
+    try:
+        watch.start()
+    except Exception:
+        watch.stop()
+        _log(
+            "clipboard.watch start failed ms=%.1f"
+            % ((time.perf_counter() - started_at) * 1000.0)
+        )
+        raise
+    with _CLIPBOARD_WATCH_LOCK:
+        _CLIPBOARD_WATCH = watch
+    _log(
+        "clipboard.watch start done ms=%.1f device=%s"
+        % ((time.perf_counter() - started_at) * 1000.0, _device_tag(key))
+    )
+    return {"active": True, "sessionId": session_id}
+
+
+def handle_clipboard_watch_read(params: dict) -> dict:
+    watch = _current_clipboard_watch(params.get("sessionId"))
+    return {"text": watch.get_clipboard(copy=False)}
+
+
+def handle_clipboard_watch_stop(params: dict) -> dict:
+    session_id = params.get("sessionId")
+    with _CLIPBOARD_WATCH_LOCK:
+        watch = _CLIPBOARD_WATCH
+    if watch is not None and (
+        not isinstance(session_id, str) or watch.session_id == session_id
+    ):
+        _stop_clipboard_watch()
+        return {"stopped": True}
+    return {"stopped": False}
 
 
 def handle_shutdown(params: dict) -> dict:
@@ -3277,6 +3851,11 @@ def handle_shutdown(params: dict) -> dict:
 
 
 HANDLERS = {
+    "mcp.configure": handle_mcp_configure,
+    "mcp.capture": handle_mcp_capture,
+    "mcp.interact": handle_mcp_interact,
+    "mcp.cancel": handle_mcp_cancel,
+    "mcp.ios-policy": handle_mcp_ios_policy,
     "ping": handle_ping,
     "devices.refresh": handle_devices_refresh,
     "devices.select": handle_devices_select,
@@ -3294,11 +3873,17 @@ HANDLERS = {
     "mirror.start": handle_mirror_start,
     "mirror.stop": handle_mirror_stop,
     "mirror.status": handle_mirror_status,
+    "mirror.record.start": handle_mirror_record_start,
+    "mirror.record.stop": handle_mirror_record_stop,
+    "mirror.record.release": handle_mirror_record_release,
     "mirror.control.start": handle_mirror_control_start,
     "mirror.control.stop": handle_mirror_control_stop,
     "mirror.input": handle_mirror_input,
     "mirror.clipboard.get": handle_mirror_clipboard_get,
     "mirror.clipboard.set": handle_mirror_clipboard_set,
+    "clipboard.watch.start": handle_clipboard_watch_start,
+    "clipboard.watch.read": handle_clipboard_watch_read,
+    "clipboard.watch.stop": handle_clipboard_watch_stop,
     "shutdown": handle_shutdown,
 }
 
@@ -3335,6 +3920,8 @@ def _dispatch_line(line: str) -> None:
     _debug("submit " + method + " #" + str(request_id))
     if method in _MIRROR_EXECUTOR_METHODS:
         executor = _MIRROR_EXECUTOR
+    elif method in _MCP_EXECUTOR_METHODS:
+        executor = _MCP_EXECUTOR
     elif method in _CONTROL_METHODS:
         executor = _CONTROL_EXECUTOR
     else:

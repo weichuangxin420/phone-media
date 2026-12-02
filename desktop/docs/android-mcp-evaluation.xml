@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 每题独立。使用已启用 MCP 的真实 Android 安全页面，只列工具和截图，不调用手机交互。 -->
+<evaluation>
+  <qa_pair>
+    <question>现在只想看手机画面，不允许控制手机。根据工具的只读声明发现合适的工具，并确认实际返回图片。只回答用到的工具名。</question>
+    <answer>phone_screenshot</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>取两张截图给只支持原图 PNG 的本机预览器。核对两次返回的图像 MIME 类型和文件签名相符。只回答 MIME 类型。</question>
+    <answer>image/png</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>客户端要把标注点叠在未缩放的截图上。获取原图，比较图像头中的宽高与同一响应的结构化宽高，两个维度是否都相等？只回答是或否。</question>
+    <answer>是</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>客户端拿不到应用所在电脑的临时目录。列出能读画面的工具并调用，检查两次响应是否有需要另外打开的本地文件路径。只回答有或无。</question>
+    <answer>无</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>用户正在等待画面稳定。连续抓取两张图，只比较供后续手势使用的标识，不对手机执行手势。即使像素未变化，两次标识是否相同？只回答是或否。</question>
+    <answer>否</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>要准备一次待批准的手势，但不真正执行。读取交互工具的必需参数，再调用截图工具，找出同时出现在截图结果和必需参数里的绑定字段。只回答字段名。</question>
+    <answer>captureId</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>需要预估截图之后最迟何时应重新观察。查交互工具对画面时效的说明，再获取一张图并按返回的毫秒时长折算。只回答时长的秒数，不含单位。</question>
+    <answer>60</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>同一客户端跨时区运行，不能把截图时间误当成本地时区。获取两张截图，检查两次记录的时间字符串，回答它们共同使用的 UTC 后缀（一个字符）。</question>
+    <answer>Z</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>要确认当前接口能否只凭一张图批量执行多个动作。只观察一张图、阅读交互工具的声明，回答每个截图凭证允许执行的动作个数，不实际执行。</question>
+    <answer>1</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>限制 AI 权限：界面观察可放行，改变手机状态的调用不得静默重试。核对两个工具的声明，再实际执行只读观察。只回答应当阻止自动重试的工具名。</question>
+    <answer>phone_interact</answer>
+  </qa_pair>
+</evaluation>

@@ -32,6 +32,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Literal, Sequence
 
 JPEG_SOI = b"\xff\xd8"
@@ -884,6 +885,8 @@ class MirrorSession:
         self._threads: list[threading.Thread] = []
         self._stderr_tail: deque[str] = deque(maxlen=12)
         self._started = False
+        self._stopped = False
+        self._stop_lock = threading.RLock()
         # 采集进程可以按需重建（屏幕旋转后 screenrecord 不会改帧尺寸），
         # generation 用来让旧读取线程在重建后静默退出，不把旧进程的 EOF
         # 当成新采集失败。
@@ -892,6 +895,9 @@ class MirrorSession:
         # 性能统计：start 时重置窗口；stop/重启/每 5 秒收口。
         self._started_at = 0.0
         self._stats = WindowStats(self._log)
+        self._record_lock = threading.Lock()
+        self._recorder: object | None = None
+        self._completed_recording: dict | None = None
 
     _STATS_COUNTER_ORDER = (
         "captured",
@@ -934,7 +940,133 @@ class MirrorSession:
             "error": self._error,
             "quality": self.quality,
             "transport": "mjpeg",
+            "recording": self.recording_status(),
         }
+
+    # ---------- 录屏 ----------
+
+    def _discard_completed_recording_locked(self) -> None:
+        old = self._completed_recording
+        self._completed_recording = None
+        if isinstance(old, dict) and not old.get("_registered"):
+            raw_path = old.get("path")
+            if isinstance(raw_path, str) and raw_path:
+                try:
+                    Path(raw_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _handle_recorder_auto_stop(self, result: dict) -> None:
+        with self._record_lock:
+            if self._recorder is not None and getattr(self._recorder, "recording_id", None) == result.get("token"):
+                self._recorder = None
+            self._discard_completed_recording_locked()
+            self._completed_recording = dict(result)
+        self._log(
+            "record auto-stopped reason=%s codec=%s frames=%s durationMs=%s bytes=%s"
+            % (
+                result.get("autoStopReason") or "auto",
+                result.get("codec") or "?",
+                result.get("frames", 0),
+                result.get("durationMs", 0),
+                result.get("size", 0),
+            )
+        )
+
+    def start_recording(self, recording_id: str, target_path: Path) -> dict:
+        from mirror_recorder import MjpegFfmpegRecorder
+
+        with self._record_lock:
+            if not self.active:
+                raise MirrorError("投屏尚未启动，无法开始录屏。")
+            if self._recorder is not None and getattr(self._recorder, "active", False):
+                raise MirrorError("当前已在录屏中。")
+            self._discard_completed_recording_locked()
+            with self._lock:
+                initial_jpeg = self._latest
+                width = self._width
+                height = self._height
+            ffmpeg = self._resolve_tool("ffmpeg", self._ffmpeg_path)
+            recorder = MjpegFfmpegRecorder(
+                recording_id=recording_id,
+                target_path=target_path,
+                ffmpeg_path=ffmpeg,
+                initial_jpeg=initial_jpeg,
+                width=width,
+                height=height,
+            )
+            self._recorder = recorder
+            self._log("record start codec=mjpeg-h264 size=%sx%s" % (width, height))
+            return recorder.status()
+
+    def stop_recording(self) -> dict:
+        with self._record_lock:
+            recorder = self._recorder
+            self._recorder = None
+            completed = self._completed_recording
+            self._completed_recording = None
+        if recorder is not None:
+            result = recorder.stop()
+            self._log(
+                "record stopped codec=%s frames=%s durationMs=%s bytes=%s size=%sx%s"
+                % (
+                    result.get("codec") or "?",
+                    result.get("frames", 0),
+                    result.get("durationMs", 0),
+                    result.get("size", 0),
+                    result.get("width") or "?",
+                    result.get("height") or "?",
+                )
+            )
+            return result
+        if completed is not None:
+            return dict(completed)
+        raise MirrorError("当前没有正在进行的录屏。")
+
+    def clear_completed_recording(self, recording_id: str | None = None) -> None:
+        with self._record_lock:
+            if self._completed_recording is None:
+                return
+            if recording_id is None or self._completed_recording.get("token") == recording_id:
+                self._completed_recording = None
+
+    def mark_completed_recording_registered(self, recording_id: str) -> None:
+        with self._record_lock:
+            if self._completed_recording is not None and self._completed_recording.get("token") == recording_id:
+                self._completed_recording["_registered"] = True
+
+    def recording_status(self) -> dict:
+        with self._record_lock:
+            recorder = self._recorder
+            completed = self._completed_recording
+        if recorder is not None and getattr(recorder, "active", False):
+            state = recorder.status()
+            state["completed"] = None
+            return state
+        return {
+            "active": False,
+            "recordingId": None,
+            "durationMs": 0,
+            "bytes": 0,
+            "completed": dict(completed) if isinstance(completed, dict) else None,
+        }
+
+    def _offer_recorder_jpeg(self, frame: bytes, width: int | None, height: int | None) -> None:
+        with self._record_lock:
+            recorder = self._recorder
+        if recorder is not None and hasattr(recorder, "offer_jpeg"):
+            recorder.offer_jpeg(frame, width, height)
+
+    def _abort_recording(self) -> None:
+        with self._record_lock:
+            recorder = self._recorder
+            self._recorder = None
+            self._discard_completed_recording_locked()
+        if recorder is not None:
+            try:
+                recorder.abort()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---------- 启停 ----------
 
@@ -1279,65 +1411,68 @@ class MirrorSession:
         return True
 
     def stop(self, reason: str = "") -> None:
-        if self._stop.is_set() and not self._started:
-            return
-        # 优先级：显式参数 > 启动失败/采集失败/管理器标记 > 用户主动停止。
-        reason_text = normalize_stop_reason(
-            reason or self._stop_reason or ("error" if self._error else "user")
-        )
-        self._stop.set()
-        self._first_frame.set()
-        with self._capture_lock:
-            self._capture_generation += 1
-            procs = self._procs
-            self._procs = []
-        with self._lock:
-            clients = list(self._clients)
-            self._clients.clear()
-        for client in clients:
-            try:
-                client.put_nowait(None)
-            except queue.Full:
-                pass
-        server = self._server
-        if server is not None:
-            try:
-                server.shutdown()
-            except OSError:
-                pass
-            try:
-                server.server_close()
-            except OSError:
-                pass
-        _terminate_processes(procs)
-        self._started = False
-        # 收口日志带 reason，便于区分用户关闭、设备切换、旋转重启与错误；
-        # 窗口内没有样本时 flush 不输出空行。
-        self._stats.flush(
-            reason=reason_text,
-            derive=self._stats_fields,
-            counter_order=self._STATS_COUNTER_ORDER,
-        )
-        total_ms = (
-            (time.perf_counter() - self._started_at) * 1000.0
-            if self._started_at
-            else 0.0
-        )
-        with self._lock:
-            frames = self._frames
-        # H.264 通道没有逐客户端写 socket 的字节计数，用编码字节兜底；平均
-        # fps/码率只是会话级观测值，不参与任何控制流程。
-        sent_bytes = max(self._sent_bytes, int(getattr(self, "_encoded_bytes", 0) or 0))
-        self._log(
-            "stopped reason=%s frames=%d totalMs=%s avgFps=%s avgKbps=%s"
-            % (
-                reason_text,
-                frames,
-                _format_ms(total_ms),
-                _format_ms(average_rate(frames, total_ms)),
-                _format_ms(average_kbps(sent_bytes, total_ms)),
+        with self._stop_lock:
+            if self._stopped or (self._stop.is_set() and not self._started):
+                return
+            self._stopped = True
+            # 优先级：显式参数 > 启动失败/采集失败/管理器标记 > 用户主动停止。
+            reason_text = normalize_stop_reason(
+                reason or self._stop_reason or ("error" if self._error else "user")
             )
-        )
+            self._stop.set()
+            self._first_frame.set()
+            self._abort_recording()
+            with self._capture_lock:
+                self._capture_generation += 1
+                procs = self._procs
+                self._procs = []
+            with self._lock:
+                clients = list(self._clients)
+                self._clients.clear()
+            for client in clients:
+                try:
+                    client.put_nowait(None)
+                except queue.Full:
+                    pass
+            server = self._server
+            if server is not None:
+                try:
+                    server.shutdown()
+                except OSError:
+                    pass
+                try:
+                    server.server_close()
+                except OSError:
+                    pass
+            _terminate_processes(procs)
+            self._started = False
+            # 收口日志带 reason，便于区分用户关闭、设备切换、旋转重启与错误；
+            # 窗口内没有样本时 flush 不输出空行。
+            self._stats.flush(
+                reason=reason_text,
+                derive=self._stats_fields,
+                counter_order=self._STATS_COUNTER_ORDER,
+            )
+            total_ms = (
+                (time.perf_counter() - self._started_at) * 1000.0
+                if self._started_at
+                else 0.0
+            )
+            with self._lock:
+                frames = self._frames
+            # H.264 通道没有逐客户端写 socket 的字节计数，用编码字节兜底；平均
+            # fps/码率只是会话级观测值，不参与任何控制流程。
+            sent_bytes = max(self._sent_bytes, int(getattr(self, "_encoded_bytes", 0) or 0))
+            self._log(
+                "stopped reason=%s frames=%d totalMs=%s avgFps=%s avgKbps=%s"
+                % (
+                    reason_text,
+                    frames,
+                    _format_ms(total_ms),
+                    _format_ms(average_rate(frames, total_ms)),
+                    _format_ms(average_kbps(sent_bytes, total_ms)),
+                )
+            )
 
     # ---------- 采集 ----------
 
@@ -1450,6 +1585,7 @@ class MirrorSession:
             if dimensions is not None:
                 self._width, self._height = dimensions
             self._last_publish_at = now
+        self._offer_recorder_jpeg(frame, self._width, self._height)
         self._first_frame.set()
         self._stats.count("encoded")
         publish_ms = (time.perf_counter() - started_at) * 1000.0
@@ -1601,6 +1737,13 @@ class MirrorSession:
     def authorized_path(self, path: str) -> bool:
         return path.split("?", 1)[0] == "/stream/" + self.token
 
+    def authorized_audio_path(self, path: str) -> bool:
+        """默认没有音频；Android / iPhone 的 H.264 会话覆盖成 /audio/<token>。"""
+        return False
+
+    def serve_audio_client(self, handler: http.server.BaseHTTPRequestHandler) -> None:
+        handler.send_error(404, "not found")
+
     def serve_client(self, handler: http.server.BaseHTTPRequestHandler) -> None:
         if not self._first_frame.wait(FIRST_FRAME_TIMEOUT_SECONDS):
             # 首帧前超时：Chromium 会重连，记一行便于把重连归因到启动慢。
@@ -1701,10 +1844,17 @@ class _MirrorRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
         session = getattr(self.server, "session", None)
-        if not isinstance(session, MirrorSession) or not session.authorized_path(self.path):
+        if not isinstance(session, MirrorSession):
             self.send_error(404, "not found")
             return
-        session.serve_client(self)
+        # 视频与音频各自独立的长连接；同一 token，其它路径一律 404。
+        if session.authorized_path(self.path):
+            session.serve_client(self)
+            return
+        if session.authorized_audio_path(self.path):
+            session.serve_audio_client(self)
+            return
+        self.send_error(404, "not found")
 
     def log_message(self, _format: str, *_args: object) -> None:
         return
@@ -1743,6 +1893,23 @@ class MirrorManager:
     def create_input_controller(self, session_id: str, device_key: str):
         return self.android_session(session_id, device_key).create_input_controller()
 
+    def ios_coredevice_session(self, session_id: str | None, device_key: str | None):
+        """返回当前活动的 Windows CoreDevice 视频+控制一体化会话；不匹配时返回 None。"""
+        if not session_id or not device_key:
+            return None
+        with self._lock:
+            session = self._session
+            if session is None or not session.active or not hasattr(session, "control_channel"):
+                return None
+            state = session.status()
+            if (
+                state.get("sessionId") != session_id
+                or state.get("deviceKey") != device_key
+                or state.get("deviceKind") != "iphone"
+            ):
+                return None
+            return session
+
     def start(
         self,
         *,
@@ -1755,6 +1922,7 @@ class MirrorManager:
         quality: str | None = "native",
         prefer_h264: bool = False,
         prefer_ios_h264: bool = False,
+        prepare_image: bool = False,
     ) -> dict:
         # 非法档位在停掉现有会话之前就拒绝，避免一次错误请求中断正在看的流。
         resolved_quality = normalize_quality(quality)
@@ -1779,6 +1947,8 @@ class MirrorManager:
                 previous.stop()
                 self._session = None
             session_type = MirrorSession
+            extra_options: dict = {}
+            allow_qt_fallback = False
             if device_kind == "android" and prefer_h264:
                 # Load lazily: android_video subclasses MirrorSession and reuses
                 # the same lifecycle and token-protected HTTP endpoint.
@@ -1791,12 +1961,31 @@ class MirrorManager:
 
                 session_type = IOSVideoSession
             if device_kind == "iphone" and sys.platform == "win32":
-                # Explicit start only. No USB probe, DLL load or driver changes
-                # happen during device discovery or normal media access.
-                from ios_quicktime import WindowsIOSVideoSession
+                # Prefer pure-usbmux CoreDevice (video + control, zero USB filter
+                # driver changes) when staged; automatically fall back to QuickTime
+                # when the attached iPhone runs iOS < 27.0.
+                from coredevice_control import has_coredevice_runtime
 
-                session_type = WindowsIOSVideoSession
-            warning_options = {"on_warning": self._on_warning} if device_kind == "iphone" and sys.platform == "win32" else {}
+                forced_backend = os.environ.get("PMD_WIN_IOS_BACKEND", "").strip().lower()
+                use_coredevice = forced_backend != "quicktime" and (
+                    has_coredevice_runtime() or forced_backend == "coredevice" or prepare_image
+                )
+                if use_coredevice:
+                    from ios_coredevice_video import WindowsCoreDeviceVideoSession
+
+                    session_type = WindowsCoreDeviceVideoSession
+                    extra_options = {
+                        "prepare_image": bool(prepare_image),
+                        "on_warning": self._on_warning,
+                    }
+                    allow_qt_fallback = not prepare_image and forced_backend != "coredevice"
+                    self._log("backend selected=coredevice-usb prepare=%d" % int(bool(prepare_image)))
+                else:
+                    from ios_quicktime import WindowsIOSVideoSession
+
+                    session_type = WindowsIOSVideoSession
+                    extra_options = {"on_warning": self._on_warning}
+                    self._log("backend selected=quicktime-usb prepare=0")
             session = session_type(
                 device_key=device_key,
                 device_kind=device_kind,
@@ -1806,7 +1995,7 @@ class MirrorManager:
                 ffmpeg_path=ffmpeg_path,
                 quality=resolved_quality,
                 log=self._log,
-                **warning_options,
+                **extra_options,
             )
             self._session = session
             self._starting = True
@@ -1814,15 +2003,62 @@ class MirrorManager:
         # 锁外启动：见 __init__ 里的说明。status()/stop() 不再被启动阻塞。
         try:
             result = session.start()
-        except Exception:
-            with self._lock:
-                self._starting = False
-                self._start_cancelled = False
-                if self._session is session:
-                    self._session = None
-            tag_stop_reason(session, "error")
-            session.stop()
-            raise
+        except Exception as start_exc:
+            from ios_coredevice_video import UnsupportedCoreDeviceIOSError
+
+            if allow_qt_fallback and isinstance(start_exc, UnsupportedCoreDeviceIOSError):
+                ios_ver = start_exc.ios_version
+                tag_stop_reason(session, "fallback")
+                session.stop()
+                with self._lock:
+                    if self._start_cancelled or self._session is not session:
+                        self._starting = False
+                        self._start_cancelled = False
+                        if self._session is session:
+                            self._session = None
+                        raise MirrorError("投屏已取消。") from None
+                    from ios_quicktime import WindowsIOSVideoSession
+
+                    self._log(
+                        "backend fallback from=coredevice-usb to=quicktime-usb reason=unsupported_ios ios=%s"
+                        % (ios_ver or "unknown")
+                    )
+                    session = WindowsIOSVideoSession(
+                        device_key=device_key,
+                        device_kind=device_kind,
+                        device_name=device_name,
+                        identifier=identifier,
+                        adb_path=adb_path,
+                        ffmpeg_path=ffmpeg_path,
+                        quality=resolved_quality,
+                        log=self._log,
+                        on_warning=self._on_warning,
+                    )
+                    self._session = session
+                try:
+                    result = session.start()
+                except Exception as qt_exc:
+                    with self._lock:
+                        self._starting = False
+                        self._start_cancelled = False
+                        if self._session is session:
+                            self._session = None
+                    tag_stop_reason(session, "error")
+                    session.stop()
+                    ver_text = f"iOS {ios_ver}" if ios_ver else "低于 iOS 27"
+                    raise MirrorError(
+                        f"检测到当前手机为 {ver_text}（免驱动纯 USB 投屏与控制需 iOS 27+）；"
+                        f"已自动回退旧版 iOS 的 QuickTime 通道但未就绪：{qt_exc}"
+                    ) from qt_exc
+            else:
+                with self._lock:
+                    self._starting = False
+                    self._start_cancelled = False
+                    if self._session is session:
+                        self._session = None
+                tag_stop_reason(session, "error")
+                session.stop()
+                raise
         with self._lock:
             self._starting = False
             cancelled = self._start_cancelled or self._session is not session
@@ -1886,3 +2122,42 @@ class MirrorManager:
                 "quality": None,
             }
         return session.status()
+
+    def start_recording(
+        self,
+        *,
+        session_id: str,
+        device_key: str,
+        recording_id: str,
+        target_path: Path,
+    ) -> dict:
+        with self._lock:
+            session = self._session
+            if session is None or not session.active:
+                raise MirrorError("投屏尚未启动，无法开始录屏。")
+            state = session.status()
+            if state.get("sessionId") != session_id or state.get("deviceKey") != device_key:
+                raise MirrorError("投屏会话已变化，请重新操作。")
+        return session.start_recording(recording_id, target_path)
+
+    def stop_recording(self, *, session_id: str, device_key: str) -> dict:
+        with self._lock:
+            session = self._session
+            if session is None:
+                raise MirrorError("投屏已停止，无法完成录屏。")
+            state = session.status()
+            if state.get("sessionId") != session_id or state.get("deviceKey") != device_key:
+                raise MirrorError("投屏会话已变化，请重新操作。")
+        return session.stop_recording()
+
+    def clear_completed_recording(self, recording_id: str | None = None) -> None:
+        with self._lock:
+            session = self._session
+        if session is not None and hasattr(session, "clear_completed_recording"):
+            session.clear_completed_recording(recording_id)
+
+    def mark_completed_recording_registered(self, recording_id: str) -> None:
+        with self._lock:
+            session = self._session
+        if session is not None and hasattr(session, "mark_completed_recording_registered"):
+            session.mark_completed_recording_registered(recording_id)

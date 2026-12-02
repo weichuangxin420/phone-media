@@ -305,12 +305,31 @@ echo "[3/6] 生成 512px 图标与多尺寸 installer.ico..."
 python3 "$SCRIPT_DIR/windows/make_icon.py" "$REPO_ROOT/assets/app-icon.png" "$BUILD_DIR/icon.png" "$BUILD_DIR/installer.ico"
 
 echo "[4/6] 复制 app、runtime、Providers 并清理 Python 缓存..."
-mkdir -p "$APP_DIR/dist" "$APP_DIR/dist-electron" "$APP_DIR/python"
+mkdir -p "$APP_DIR/dist" "$APP_DIR/dist-electron" "$APP_DIR/python" "$APP_DIR/coredevice_helper"
 cp -R "$DIST_DIR"/. "$APP_DIR/dist"/
 cp -R "$DIST_ELECTRON_DIR"/. "$APP_DIR/dist-electron"/
 cp -R "$DESKTOP_DIR/python"/. "$APP_DIR/python"/
+cp -R "$DESKTOP_DIR/coredevice_helper"/. "$APP_DIR/coredevice_helper"/
 cp "$DESKTOP_DIR/package.json" "$APP_DIR/package.json"
 python3 "$DESKTOP_DIR/scripts/prepare_android_video.py" "$APP_DIR/native"
+WIN_COREDEVICE_BUNDLE="${PMD_WIN_COREDEVICE_BUNDLE:-$DESKTOP_DIR/artifacts/coredevice-runtime-win32}"
+BUNDLED_WIN_COREDEVICE=0
+if [ -f "$WIN_COREDEVICE_BUNDLE/manifest.json" ]; then
+  python3 - "$WIN_COREDEVICE_BUNDLE/manifest.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if manifest.get("platform") != "win32" or manifest.get("pymobiledevice3") != "11.52.1":
+    raise SystemExit("Windows CoreDevice runtime manifest 不匹配（需要 platform=win32 且 pymobiledevice3=11.52.1）")
+PY
+  cp -R "$WIN_COREDEVICE_BUNDLE" "$APP_DIR/native/coredevice-runtime"
+  BUNDLED_WIN_COREDEVICE=1
+  echo "    已内置 Windows CoreDevice USB 投屏与控制运行时：$WIN_COREDEVICE_BUNDLE"
+else
+  echo "    提示：未发现 $WIN_COREDEVICE_BUNDLE（可用 prepare_coredevice_runtime.py --target-platform win32 生成），将保留 QuickTime 后备通道"
+fi
 cp "$BUILD_DIR/icon.png" "$APP_DIR/icon.png"
 cp "$BUILD_DIR/installer.ico" "$STAGING_DIR/installer.ico"
 # Provider .py 在 resources/ 下，AFC DLL 与 WPD 助手必须与它同级放在
@@ -414,6 +433,12 @@ check_required() {
   [ -s "$STAGING_DIR/$rel" ] || fail "staging 缺少必需文件或文件为空：$rel"
 }
 
+# 只校验存在：上游包里有合法的 0 字节文件（例如 pymobiledevice3 的 __init__.py）。
+check_present() {
+  local rel="$1"
+  [ -f "$STAGING_DIR/$rel" ] || fail "staging 缺少必需文件：$rel"
+}
+
 check_required "Phone Media.exe"
 check_required "installer.ico"
 check_required "resources/app.py"
@@ -432,11 +457,39 @@ check_required "resources/bin/wpd/Interop.PortableDeviceApiLib.dll"
 check_required "resources/app/dist/index.html"
 check_required "resources/app/dist-electron/electron/main.js"
 check_required "resources/app/dist-electron/electron/preload.js"
+check_required "resources/app/dist-electron/electron/mcp-server.js"
+check_required "resources/app/dist-electron/electron/mcp-licenses.txt"
 check_required "resources/app/python/sidecar.py"
+check_required "resources/app/python/audio_transport.py"
+check_required "resources/app/python/mirror.py"
+check_required "resources/app/python/mirror_recorder.py"
+check_required "resources/app/python/mirror_control.py"
 check_required "resources/app/python/android_video.py"
 check_required "resources/app/python/android_control.py"
+check_required "resources/app/python/android_clipboard_watch.py"
+check_required "resources/app/python/android_mcp.py"
 check_required "resources/app/python/h264_transport.py"
+check_required "resources/app/python/coredevice_control.py"
+check_required "resources/app/python/ios_coredevice_video.py"
 check_required "resources/app/python/ios_video.py"
+check_required "resources/app/coredevice_helper/bootstrap.py"
+check_required "resources/app/coredevice_helper/worker.py"
+check_required "resources/app/coredevice_helper/prepare.py"
+check_required "resources/app/coredevice_helper/policy.py"
+check_required "resources/app/coredevice_helper/runtime-profile.json"
+if [ "$BUNDLED_WIN_COREDEVICE" -eq 1 ]; then
+  check_required "resources/app/native/coredevice-runtime/manifest.json"
+  check_required "resources/app/native/coredevice-runtime/SOURCE-NOTICE.txt"
+  check_present "resources/app/native/coredevice-runtime/site-packages/pymobiledevice3/__init__.py"
+fi
+check_required "resources/app/python/ios_quicktime.py"
+check_required "resources/app/python/ios_quicktime_worker.py"
+check_required "resources/app/python/ios_quicktime_protocol.py"
+check_required "resources/app/python/ios_quicktime_runtime.py"
+check_required "resources/app/vendor/ios-quicktime/runtime.json"
+check_required "resources/app/vendor/ios-quicktime/quicktime-NOTICE.txt"
+check_required "resources/app/vendor/ios-quicktime/usb/core.py"
+check_required "resources/app/vendor/ios-quicktime/usb/backend/libusb0.py"
 check_required "resources/app/native/scrcpy-server.jar"
 check_required "resources/app/native/scrcpy-LICENSE.txt"
 check_required "resources/app/native/scrcpy-NOTICE.txt"
@@ -502,6 +555,19 @@ for rel in actual["pathDirs"]:
 PY
 then
   fail "runtime.json 校验失败"
+fi
+
+if ! python3 - "$DESKTOP_DIR/python" "$APP_DIR/vendor/ios-quicktime" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from ios_quicktime_runtime import verify_runtime
+
+verify_runtime(Path(sys.argv[2]))
+PY
+then
+  fail "vendor/ios-quicktime 运行时完整性校验失败"
 fi
 
 if ! python3 - "$APP_DIR/icon.png" "$STAGING_DIR/installer.ico" <<'PY'

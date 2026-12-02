@@ -967,9 +967,21 @@ body[data-platform="darwin"] .preview-top {
   overflow: hidden;
 }
 
+/* 缩放/平移作用在外框上：标注画布作为子元素跟着图片一起变换，
+   否则画布坐标系与图片坐标系会在缩放后错位。 */
+.preview-image-frame {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+  transform-origin: center center;
+  transition: transform 180ms var(--ease-quart);
+  will-change: transform;
+}
+
 .preview-image {
   /* <img> 带 width/height 属性时，只加 max-width/max-height 会把宽高分别夹住、
      导致人像截图被拉成横图；必须让宽高回到 auto，按真实比例 contain 缩放。 */
+  display: block;
   width: auto;
   height: auto;
   max-width: min(90vw, 100%);
@@ -979,8 +991,6 @@ body[data-platform="darwin"] .preview-top {
   box-shadow: var(--shadow-overlay);
   user-select: none;
   -webkit-user-drag: none;
-  transition: transform 180ms var(--ease-quart);
-  will-change: transform;
 }
 
 .preview-stage.is-grabbing {
@@ -988,14 +998,14 @@ body[data-platform="darwin"] .preview-top {
 }
 
 /* 拖动时 transform 每帧都在变，180ms 过渡会让图像明显落后鼠标；拖动期间关闭过渡。 */
-.preview-stage.is-grabbing .preview-image,
+.preview-stage.is-grabbing .preview-image-frame,
 .preview-stage.is-grabbing .preview-video {
   transition: none;
 }
 
 /* 切换上一项/下一项时缩放会从旧图的倍率复位到 100%：这一帧不要过渡，
    否则持久挂载的图片会在新图上是可见的“缩回”动画。 */
-.preview-stage.is-switching .preview-image {
+.preview-stage.is-switching .preview-image-frame {
   transition: none;
 }
 
@@ -2457,7 +2467,37 @@ body[data-platform="darwin"] .preview-top {
   border-color: var(--accent-strong);
 }
 
-/* 设置页：后端域名输入与诊断日志上传。 */
+/* 设置页：MCP 连接信息。 */
+.settings-mcp-details {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.settings-mcp-details p { margin: 0; }
+
+.settings-mcp-connection {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.settings-mcp-connection code { min-width: 0; flex: 1; }
+
+/* 设置页通用操作按钮。 */
+.settings-action {
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text-1);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.settings-action:hover { border-color: var(--line-strong); }
+.settings-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
 .settings-row-field {
   align-items: flex-start;
 }
@@ -2677,39 +2717,41 @@ body[data-platform="darwin"] .preview-top {
   font-size: 9.5px;
 }
 
+/* 窄窗紧凑版式只服务主窗口。投屏窗口打开设置时会临时撑到 560px 面板宽，
+   如果沿用这份版式，行内控件会被压成上下堆叠，和首页设置页看起来像两套界面。 */
 @media (max-width: 620px) {
-  .settings-overlay {
+  .app-shell .settings-overlay {
     padding: 12px;
   }
 
-  .settings-panel {
+  .app-shell .settings-panel {
     max-height: calc(100vh - 24px);
   }
 
-  .settings-header {
+  .app-shell .settings-header {
     padding: 16px 16px 14px;
   }
 
-  .settings-body {
+  .app-shell .settings-body {
     padding: 2px 16px 12px;
   }
 
-  .settings-row {
+  .app-shell .settings-row {
     flex-direction: column;
     align-items: flex-start;
     gap: 8px;
   }
 
-  .settings-help {
+  .app-shell .settings-help {
     max-width: none;
   }
 
-  .settings-footer {
+  .app-shell .settings-footer {
     flex-wrap: wrap;
     padding: 12px 16px;
   }
 
-  .settings-version {
+  .app-shell .settings-version {
     order: 3;
     flex-basis: 100%;
     margin-left: 0;
@@ -2785,6 +2827,111 @@ body[data-platform="darwin"] .preview-top {
   background: #fff;
   transform: translateX(12px);
 }
+
+/* ==========================================================================
+   图片标注（预览层）
+   --------------------------------------------------------------------------
+   画布覆盖在图片外框上，坐标按图片比例存归一化值，缩放/平移对外框整体生效。
+   工具栏沿用终端风格：1px 实线、方角、等宽标签，强调色只用于当前工具与主操作。
+   ========================================================================== */
+
+.preview-annotate-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  /* 非编辑态只负责显示已有标注，不能挡住图片双击/拖动。 */
+  pointer-events: none;
+  touch-action: none;
+  border-radius: 2px;
+}
+
+.preview-annotate-canvas.is-editing {
+  pointer-events: auto;
+  cursor: crosshair;
+}
+
+.annotation-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--surface-1);
+}
+
+.annotation-tools,
+.annotation-colors {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.annotation-tool,
+.annotation-action {
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition:
+    color 120ms var(--ease-quart),
+    border-color 120ms var(--ease-quart),
+    background 120ms var(--ease-quart);
+}
+
+.annotation-tool:hover,
+.annotation-action:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  color: var(--text-1);
+  background: var(--surface-2);
+}
+
+.annotation-tool.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.annotation-color {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.annotation-color.is-active {
+  /* 内层用底色描边、外层用强调色，深色色块在白底上也能看出选中。 */
+  box-shadow:
+    0 0 0 1px var(--surface-1),
+    0 0 0 2px var(--accent);
+}
+
+.annotation-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.annotation-action.is-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.annotation-action.is-primary:hover:not(:disabled) {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+  color: var(--on-accent);
+}
+
 
 .topbar-switch:disabled {
   opacity: 0.6;

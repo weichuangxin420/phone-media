@@ -269,6 +269,18 @@ Section "安装" SecInstall
     FindClose $0
 
   install_dir_ok:
+    ; 覆盖升级已有安装时，先结束残留在 $INSTDIR 下的辅助守护进程（如后台剪贴板
+    ; 同步拉起的 adb.exe server、hdc.exe），避免它们锁住 platform-tools / hdc 文件导致
+    ; File /r 覆盖失败。仅在确认目录归属（$R0 == "1"）时执行，不碰首次安装的目录。
+    ${If} $R0 == "1"
+      DetailPrint "结束安装目录内的残留辅助进程：$INSTDIR"
+      InitPluginsDir
+      SetOutPath "$PLUGINSDIR"
+      File /oname=pmd-stop-resident.ps1 "${RESIDENT_PS}"
+      nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\pmd-stop-resident.ps1" "$INSTDIR"'
+      Pop $0
+      Sleep 800
+    ${EndIf}
     SetOutPath "$INSTDIR"
     ; 先写标记再复制文件：即使复制中途失败，下一次安装仍能识别这是本应用
     ; 创建的目录；标记内容同时记录版本，便于人工审计。

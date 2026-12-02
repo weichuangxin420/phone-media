@@ -1010,7 +1010,15 @@ function PreviewOverlay({
         setAnnotating(false);
         return true;
       },
-      copy: copyCurrent,
+      copy: () => {
+        /* 编辑态按复制快捷键等于「完成」：导出当前标注图并退出编辑，
+           不再停在标注画布上。普通预览仍只复制、不改变界面。 */
+        if (annotating) {
+          finishAnnotating();
+          return;
+        }
+        copyCurrent();
+      },
       annotationActive: () => annotating,
     };
   }
@@ -1163,7 +1171,7 @@ function PreviewOverlay({
         </span>
         <span className="preview-hint">
           {annotating
-            ? "拖动绘制 · 完成自动复制 · Esc 退出"
+            ? "拖动绘制 · " + COPY_SHORTCUT_LABEL + " 复制并退出 · Esc 退出"
             : isImage
               ? shapes.length > 0
                 ? "已有标注 · 复制会导出标注图 · 滚轮缩放 · ← → 切换"

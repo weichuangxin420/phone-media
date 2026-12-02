@@ -39,7 +39,7 @@
 
 | 前端 | 技术栈 | 入口 | 说明 |
 | --- | --- | --- | --- |
-| Electron 桌面端 | Electron 45 + React 19 + TypeScript 5.9 + Vite 8 | `desktop/` | 当前主界面，包含投屏、控制、声音、标注、设置与更新；Python sidecar 复用仓库根目录的设备 Provider |
+| Electron 桌面端 | Electron 45 + React 19 + TypeScript 5.9 + Vite 8 | `desktop/` | 功能完整的桌面端，包含投屏、控制、声音、标注、设置与更新；Python sidecar 复用仓库根目录的设备 Provider |
 | Python/Tk 桌面端 | Python 3 + Tkinter | `app.py` | 原始桌面界面，包含媒体、传输文字、APK 安装与自动化脚本；不包含投屏 |
 
 ## 安装与运行

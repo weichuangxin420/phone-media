@@ -1,4 +1,5 @@
 """iPhone 投屏音频：命令参数、回环握手、PCM 门控、协议校验与降级；不依赖真机。"""
+import io
 import socket
 import struct
 import sys
@@ -6,6 +7,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from audio_transport import (
@@ -13,7 +15,7 @@ from audio_transport import (
     AUDIO_VERSION, audio_header_bytes,
 )
 from ios_video import (
-    AUDIO_ACCEPT_TIMEOUT_SECONDS, IOSVideoSession, iphone_video_command,
+    AUDIO_ACCEPT_TIMEOUT_SECONDS, AUDIO_PERMISSION_GRACE_SECONDS, IOSVideoSession, iphone_video_command,
 )
 from mirror import IPHONE_FIRST_FRAME_TIMEOUT_SECONDS, MirrorError
 
@@ -44,9 +46,9 @@ class IOSAudioTests(unittest.TestCase):
             device_name="测试手机", identifier="test",
         )
 
-    def start_audio(self, advertise: float = 0.3, accept: float = 1.0, handshake: float = 1.0):
+    def start_audio(self, first_pcm: float = 1.0, accept: float = 1.0, handshake: float = 1.0):
         session = self.session()
-        session._audio_advertise_timeout = advertise
+        session._audio_first_pcm_timeout = first_pcm
         session._audio_accept_timeout = accept
         session._audio_handshake_timeout = handshake
         session._start_audio_listener()
@@ -95,13 +97,14 @@ class IOSAudioTests(unittest.TestCase):
 
     def test_header_without_pcm_does_not_advertise_audio(self):
         # helper 可能握手成功但随后因格式守卫/写失败禁用音频；不能提前 advertise。
-        session, thread = self.start_audio(advertise=0.2)
+        session, thread = self.start_audio()
         client = self.connect(session)
         try:
             self.handshake(client, session)
             time.sleep(0.1)
             payload = session._session_payload("http://127.0.0.1/stream/token")
             self.assertNotIn("audioUrl", payload)
+            self.assertIsNone(session.status()["audioUrl"])
             self.assertFalse(session.authorized_audio_path("/audio/" + session.token))
             self.assertEqual(session._audio_broadcaster.stats()["bytes"], 0)
         finally:
@@ -111,7 +114,7 @@ class IOSAudioTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
 
     def test_eof_before_first_pcm_stays_silent_and_not_authorized(self):
-        session, thread = self.start_audio(advertise=0.3)
+        session, thread = self.start_audio()
         client = self.connect(session)
         self.handshake(client, session)
         client.close()
@@ -134,7 +137,7 @@ class IOSAudioTests(unittest.TestCase):
         }
         for name, header in cases.items():
             with self.subTest(field=name):
-                session, thread = self.start_audio(advertise=0.1)
+                session, thread = self.start_audio()
                 client = self.connect(session)
                 try:
                     client.sendall(
@@ -179,6 +182,7 @@ class IOSAudioTests(unittest.TestCase):
         thread.join(timeout=2)
         self.assertFalse(thread.is_alive())
         self.assertFalse(session.authorized_audio_path("/audio/" + session.token))
+        self.assertIsNone(session.status()["audioUrl"])
         session._publish_packet(0, b"video")
         self.assertGreaterEqual(session._frames, 1)
         self.assertFalse(session._error)
@@ -194,6 +198,7 @@ class IOSAudioTests(unittest.TestCase):
         self.assertTrue(session._audio_broadcaster._closed)
         self.assertFalse(session.authorized_audio_path("/audio/" + session.token))
         session._close_audio()
+        client.close()
         thread.join(timeout=1)
         self.assertFalse(thread.is_alive())
 
@@ -206,26 +211,61 @@ class IOSAudioTests(unittest.TestCase):
         self.assertFalse(session.authorized_audio_path("/audio/" + session.token))
 
     def test_accept_timeout_covers_permission_prompts(self):
-        # 首次投屏的摄像头/麦克风授权弹窗可能停留数十秒；音频 accept 期限必须
-        # 覆盖首帧预算，否则授权完成后整场会话会没有声音（CR P2-A 回归）。
-        self.assertGreaterEqual(AUDIO_ACCEPT_TIMEOUT_SECONDS, IPHONE_FIRST_FRAME_TIMEOUT_SECONDS)
+        self.assertGreaterEqual(AUDIO_ACCEPT_TIMEOUT_SECONDS,
+                                IPHONE_FIRST_FRAME_TIMEOUT_SECONDS + AUDIO_PERMISSION_GRACE_SECONDS)
 
-    def test_payload_without_audio_releases_listener_and_broadcaster(self):
-        session, thread = self.start_audio(advertise=0.05, accept=30.0)
+    def test_start_payload_never_waits_for_permission_and_late_pcm_updates_same_session(self):
+        session, thread = self.start_audio(accept=5.0)
         try:
+            started = time.monotonic()
             payload = session._session_payload("http://127.0.0.1/stream/token")
+            self.assertLess(time.monotonic() - started, .3)
             self.assertNotIn("audioUrl", payload)
-            self.assertIsNone(session._audio_listener)
-            self.assertTrue(session._audio_broadcaster._closed)
-            self.assertTrue(session._audio_finished.wait(1.0))
+            self.assertIsNotNone(session._audio_listener)
             self.assertFalse(session.authorized_audio_path("/audio/" + session.token))
-            thread.join(timeout=2)
-            self.assertFalse(thread.is_alive())
+            self.assertIsNone(session.status()["audioUrl"])
+            with self.connect(session) as client:
+                self.handshake(client, session, b"\x01\x02\x03\x04")
+                self.assertTrue(_wait_until(lambda: session.status()["audioUrl"] is not None))
+                self.assertTrue(thread.is_alive())
+                state = session.status()
+                self.assertEqual(state["sessionId"], payload["sessionId"])
+                self.assertEqual(state["audio"]["codec"], "pcm_s16le")
+                self.assertTrue(session.authorized_audio_path("/audio/" + session.token))
         finally:
             session._close_audio()
 
+    def test_helper_permission_denial_releases_pending_audio_listener(self):
+        session, thread = self.start_audio(accept=30.0)
+        try:
+            session._drain_native_stderr(SimpleNamespace(stderr=io.BytesIO(
+                b"[ios-capture] audio disabled reason=permission_denied\n")))
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(session._audio_finished.is_set())
+            self.assertIsNone(session._audio_listener)
+            self.assertIsNone(session.status()["audioUrl"])
+        finally:
+            session._close_audio()
+
+    def test_valid_header_without_pcm_expires_without_exposing_http_audio(self):
+        session, thread = self.start_audio(first_pcm=.15)
+        try:
+            with self.connect(session) as client:
+                self.handshake(client, session)
+                self.assertFalse(session._audio_finished.wait(.4), "首帧前已授权音频不能被过早关闭")
+                session._first_frame.set()
+                self.assertTrue(session._audio_finished.wait(2.0))
+                self.assertIsNone(session.status()["audioUrl"])
+                self.assertFalse(session.authorized_audio_path("/audio/" + session.token))
+                self.assertIsNone(session._audio_conn)
+        finally:
+            session._close_audio()
+        thread.join(timeout=1)
+        self.assertFalse(thread.is_alive())
+
     def test_wrong_token_is_rejected_and_not_advertised(self):
-        session, thread = self.start_audio(advertise=0.05, accept=5.0)
+        session, thread = self.start_audio(accept=5.0)
         client = self.connect(session)
         try:
             client.sendall(b"y" * 32 + b"\n" + audio_header_bytes())

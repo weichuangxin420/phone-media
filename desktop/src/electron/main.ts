@@ -2207,6 +2207,7 @@ function normalizeMirrorStatus(raw: unknown): MirrorStatus {
     typeof record.sentFrames === "number" && Number.isFinite(record.sentFrames)
       ? Math.max(0, Math.floor(record.sentFrames))
       : frames;
+  const audio = normalizeMirrorAudio(record.audioUrl, record.audio);
   return {
     active: record.active === true,
     sessionId: optionalMirrorText(record.sessionId, MAX_ID_LENGTH),
@@ -2219,6 +2220,7 @@ function normalizeMirrorStatus(raw: unknown): MirrorStatus {
     sentFrames,
     transport: record.transport === "h264" ? "h264" : "mjpeg",
     sourceFps: typeof record.sourceFps === "number" && Number.isFinite(record.sourceFps) ? record.sourceFps : undefined,
+    ...(record.audioUrl === undefined ? {} : { ...audio, audioUrl: audio.audioUrl ?? null }),
     error: optionalMirrorText(record.error, 400),
     control: record.control ? normalizeMirrorControlState(record.control) : undefined,
     recording: normalizeMirrorRecordingStatus(record.recording),

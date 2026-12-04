@@ -2706,10 +2706,11 @@ def _drain_mirror_input_queue() -> None:
         _MIRROR_INPUT_QUEUE.task_done()
 
 
-def _invalidate_mirror_input_queue() -> None:
+def _invalidate_mirror_input_queue() -> int:
     """作废当前会话的已排队/已出队输入；调用方随后再停止控制器。"""
     with _MIRROR_INPUT_LOCK:
         _invalidate_mirror_input_queue_locked()
+        return _MIRROR_INPUT_GENERATION
 
 
 def _invalidate_mirror_input_queue_locked() -> None:
@@ -2924,9 +2925,11 @@ def _validate_mirror_input_params(params: dict) -> tuple[dict, str, str, int]:
     return event, device_key, session_id, seq
 
 
-def _close_mirror_control() -> None:
+def _close_mirror_control(*, owner: tuple[str, str, int] | None = None) -> None:
     global _MIRROR_CONTROL, _MIRROR_CONTROL_OWNER
     with _MIRROR_CONTROL_LOCK:
+        if owner is not None and _MIRROR_CONTROL_OWNER != owner:
+            return
         controller = _MIRROR_CONTROL
         _MIRROR_CONTROL = None
         _MIRROR_CONTROL_OWNER = None
@@ -2944,6 +2947,33 @@ def _close_controller_quietly(controller: AndroidInputController | IOSInputContr
         controller.close()
     except Exception:  # noqa: BLE001
         pass
+
+
+def _preconnect_ios_mirror_control(identifier: str, owner: tuple[str, str, int]) -> bool:
+    """只给即将启动的同一台真实手机预连，不准备镜像、不等待 USB 就绪。"""
+    global _MIRROR_CONTROL, _MIRROR_CONTROL_OWNER
+    _, key, generation = owner
+    with _MIRROR_INPUT_LOCK:
+        if generation != _MIRROR_INPUT_GENERATION:
+            return False
+    if _active_device_key() != key:
+        return False
+    try:
+        controller = IOSCoreDeviceController(identifier, wait_for_initial_state=False)
+    except Exception as exc:
+        _log("mirror.control preconnect_failed class=" + type(exc).__name__)
+        # 控制故障不阻断图像；原有手动重试继续可用。
+        return False
+    current_key = _active_device_key()
+    with _MIRROR_CONTROL_LOCK:
+        with _MIRROR_INPUT_LOCK:
+            if (generation == _MIRROR_INPUT_GENERATION and current_key == key
+                    and _MIRROR_CONTROL is None):
+                _MIRROR_CONTROL = controller
+                _MIRROR_CONTROL_OWNER = owner
+                return True
+    _close_controller_quietly(controller)
+    return False
 
 
 def _mirror_control_for_active_session(
@@ -3077,7 +3107,7 @@ def handle_mirror_start(params: dict) -> dict:
     _stop_clipboard_watch()
     # 新会话开始前作废旧队列：即使本次 start 最终失败，也不能把上一会话
     # 排队中的触摸事件发到新会话。
-    _invalidate_mirror_input_queue()
+    generation = _invalidate_mirror_input_queue()
     _close_mirror_control()
     key = params.get("deviceKey")
     if not isinstance(key, str) or not key:
@@ -3154,9 +3184,22 @@ def handle_mirror_start(params: dict) -> dict:
         start_params["prefer_ios_h264"] = True
     if prepare_image and ("prepare_image" in parameters or has_var_kw):
         start_params["prepare_image"] = True
+    preconnected_owner = None
+
+    def preconnect(session_id: str) -> None:
+        nonlocal preconnected_owner
+        owner = (session_id, key, generation)
+        if _preconnect_ios_mirror_control(identifier, owner):
+            preconnected_owner = owner
+
+    if (kind == "iphone" and sys.platform == "darwin" and not prepare_image
+            and "on_ios_capture_starting" in parameters):
+        start_params["on_ios_capture_starting"] = preconnect
     try:
         result = _MIRROR.start(**start_params)
     except Exception as exc:
+        if preconnected_owner is not None:
+            _close_mirror_control(owner=preconnected_owner)
         _MIRROR_SESSION_STARTED_AT = None
         _log(
             "mirror.start failed ms=%.1f kind=%s quality=%s class=%s"

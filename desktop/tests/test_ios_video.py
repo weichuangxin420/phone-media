@@ -117,6 +117,15 @@ class IOSVideoTests(unittest.TestCase):
             session._read_video(self.process(b""))
         fail.assert_not_called()
 
+    def test_native_fps_diagnostics_keep_only_allowed_frequency_counters(self):
+        session = self.session()
+        safe = b"[ios-capture] video samples=301 avDrops=4 pacingDrops=2 pressureDrops=3 submitted=296 ms=5011"
+        process = Mock(stderr=io.BytesIO(b"secret phone identifier\n" + (safe + b"\n") * 25))
+        with patch.object(session, "_log") as log:
+            session._drain_native_stderr(process)
+        self.assertEqual(log.call_count, 20)
+        self.assertTrue(all(call.args == ("native " + safe.decode(),) for call in log.call_args_list))
+
     def test_stop_releases_cached_video_and_consumers(self):
         session = self.session()
         session._gop.append(b"frame")
@@ -168,6 +177,36 @@ class NativeGeometryTests(unittest.TestCase):
     def test_native_and_smaller_screens_are_not_enlarged(self):
         self.assertEqual(self.geometry(1206, 2622, 0), {"width": 1206, "height": 2622})
         self.assertEqual(self.geometry(640, 1136, 1080), {"width": 640, "height": 1136})
+
+
+@unittest.skipUnless(os.environ.get("PMD_IOS_CAPTURE_TEST"), "需要本次构建的 macOS 原生 helper")
+class NativeCapturePacingTests(unittest.TestCase):
+    def pace(self, points, fps=60):
+        result = subprocess.run([
+            os.environ["PMD_IOS_CAPTURE_TEST"], "--check-pacing", "--fps", str(fps),
+            "--pts", ",".join(map(str, points)),
+        ], capture_output=True, text=True, check=True, timeout=3)
+        return json.loads(result.stdout)
+
+    def test_60fps_capture_samples_do_not_depend_on_bunched_callback_arrivals(self):
+        pts = [100 + frame / 60 for frame in range(120)]
+        self.assertEqual(self.pace(pts), list(range(120)))
+        # Old limiter dropped the third frame of aligned callback bursts despite 60fps source PTS.
+        deadline = 0
+        old_admitted = []
+        for frame in range(len(pts)):
+            wall = 100 + (frame // 3 * 3 + 2) / 60 + frame % 3 * .001
+            if wall >= deadline - .002:
+                deadline = max(deadline + 1 / 60, wall)
+                old_admitted.append(frame)
+        self.assertEqual(old_admitted, [index for index in range(120) if index % 3 != 2])
+
+    def test_fast_source_respects_target_without_dropping_slow_source(self):
+        self.assertEqual(self.pace([frame / 120 for frame in range(120)]), list(range(0, 120, 2)))
+        self.assertEqual(self.pace([frame / 30 for frame in range(30)]), list(range(30)))
+
+    def test_no_duplicate_regressing_or_synthetic_frames_at_gap(self):
+        self.assertEqual(self.pace([0, 0, -1, .017, .010, 2.0, 2.0, 2.017]), [0, 3, 5, 7])
 
 
 if __name__ == "__main__":

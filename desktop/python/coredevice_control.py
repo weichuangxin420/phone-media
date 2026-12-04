@@ -158,6 +158,7 @@ class IOSCoreDeviceController:
         video_port: int | None = None,
         video_token: str | None = None,
         log: Callable[[str], None] | None = None,
+        wait_for_initial_state: bool = True,
     ) -> None:
         if not identifier:
             raise MirrorControlError("无法确认所选 iPhone，已拒绝启动控制。")
@@ -207,7 +208,8 @@ class IOSCoreDeviceController:
             raise MirrorControlError("无法启动 iPhone USB 控制组件。") from exc
         self._reader = threading.Thread(target=self._read, daemon=True, name="pmd-coredevice")
         self._reader.start()
-        self._seen.wait(2)
+        if wait_for_initial_state:
+            self._seen.wait(2)
 
     def _emit_log(self, message: str) -> None:
         fn = getattr(self, "_log_fn", None)

@@ -25,6 +25,7 @@ import {
   isApkFileName,
   isCaptureShortcut,
   mirrorConnectionSummary,
+  mirrorAudioUrl,
   mirrorQualityLabel,
 } from "../src/renderer/mirror/mirror-ui.ts";
 
@@ -36,6 +37,17 @@ const BASE_CONNECTION = {
   fps: 30,
   quality: "native" as const,
 };
+
+test("iPhone 音轨晚到或断开时只更新本会话的音频地址", () => {
+  const session = { sessionId: "s2", deviceKey: "iphone", audioUrl: "initial" };
+  const ownStatus = { sessionId: "s2", deviceKey: "iphone", active: true };
+  assert.equal(mirrorAudioUrl(session, ownStatus), "initial");
+  assert.equal(mirrorAudioUrl(session, { ...ownStatus, audioUrl: null }), undefined);
+  assert.equal(mirrorAudioUrl(session, { ...ownStatus, audioUrl: "ready" }), "ready");
+  assert.equal(mirrorAudioUrl(session, { ...ownStatus, sessionId: "s1", audioUrl: "old" }), "initial");
+  assert.equal(mirrorAudioUrl(session, { ...ownStatus, active: false, audioUrl: "ready" }), undefined);
+  assert.equal(mirrorAudioUrl(null, ownStatus), undefined);
+});
 
 test("mirrorConnectionSummary 拼出状态、设备名、分辨率、帧率与画质", () => {
   const summary = mirrorConnectionSummary(BASE_CONNECTION);

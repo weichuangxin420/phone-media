@@ -10,7 +10,7 @@
 
 1. 当前实现要求 macOS 或 Windows x64、iOS 27 或更新、受信任的 USB 有线连接（Windows 需安装 Apple Mobile Device / Apple Devices 自带的 `usbmux` 服务）及手机开发者模式。
 2. 打开实验功能与投屏：
-   - **macOS**：画面进入 streaming 后自动连接一次 USB 控制通道；设置页关闭「iPhone 投屏控制」后只查看画面。
+   - **macOS**：原生采集与普通 USB 控制同步启动；控制就绪和画面可用后才接受输入，失败时可在投屏窗口手动重试。设置页关闭「iPhone 投屏控制」后只查看画面。
    - **Windows**：点击投屏后直接拉起一体化的 CoreDevice USB 视频+控制会话（原生画质，WebCodecs HEVC 解码）；画面出来后鼠标点击/拖动、鼠标滚轮连续滚动、主页/音量/电源键、中文键盘输入、`Ctrl+C`/`Ctrl+V` 剪贴板及 `F3` 截屏均与 Android `scrcpy` 体验对齐。
    - 普通启动、设备发现和日常导图绝不会自动挂载镜像或启动 CoreDevice 通道。
 3. 提示缺少开发服务时：

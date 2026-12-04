@@ -19,7 +19,7 @@
 ### USB 投屏与控制
 
 - Android：通过 USB/ADB 使用 MediaCodec → H.264，目标上限 60 fps，支持原生分辨率、1080p、720p 三档；投屏窗口可点击、滑动、滚动、输入中文、使用手机按键与剪贴板。
-- iPhone：macOS 使用 AVFoundation/VideoToolbox 原生 USB 采集；Windows 提供 CoreDevice USB 通道，并保留 QuickTime 后备。支持触控、滚轮、键盘、剪贴板与画面声音。
+- iPhone：macOS 使用 AVFoundation/VideoToolbox 原生 USB 采集，普通 CoreDevice USB 控制并行启动；首次麦克风授权不阻塞画面。Windows 提供 CoreDevice USB 通道，并保留 QuickTime 后备。支持触控、滚轮、键盘、剪贴板与画面声音。
 - 投屏同时播放手机声音（Android 与 macOS iPhone），可在投屏窗口随时静音/恢复。
 - 窗口按画面比例自适应，支持全屏、置顶、截屏与 MP4 录屏。
 - 可选的本机 MCP 服务：显式开启后，本机 MCP 客户端可对正在投屏的设备截图、点击与滑动；默认关闭，不接入业务后端。

@@ -11,7 +11,22 @@ import {
   type MirrorQuality,
   type MirrorRecordingAutoStopReason,
   type MirrorRecordingSummary,
+  type MirrorSessionInfo,
+  type MirrorStatus,
 } from "../../shared/contract.ts";
+
+/** iPhone 可以先显示画面再接上声音；忽略上一会话迟到的状态。 */
+export function mirrorAudioUrl(
+  session: Pick<MirrorSessionInfo, "audioUrl" | "sessionId" | "deviceKey"> | null,
+  status: Pick<MirrorStatus, "active" | "audioUrl" | "sessionId" | "deviceKey"> | null,
+): string | undefined {
+  if (!session) return undefined;
+  if (status?.sessionId === session.sessionId && status.deviceKey === session.deviceKey) {
+    if (!status.active) return undefined;
+    if (status.audioUrl !== undefined) return status.audioUrl ?? undefined;
+  }
+  return session.audioUrl;
+}
 
 /** 画质菜单顺序：默认的原生画质排在最前面。 */
 export const MIRROR_QUALITY_CHOICES: readonly MirrorQuality[] = ["native", "1080p", "720p"];

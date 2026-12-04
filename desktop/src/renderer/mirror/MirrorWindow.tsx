@@ -73,6 +73,7 @@ import {
   SESSION_LOSS_CLOSE_ROUNDS,
   deviceSessionLost,
   iosControlInputEnabled,
+  mirrorAudioUrl,
   mirrorControlsHint,
   mirrorLossAction,
   nextDeviceLossRounds,
@@ -82,6 +83,7 @@ import {
 } from "./mirror-ui";
 
 const STATUS_POLL_MS = 2000;
+const IOS_CONTROL_START_POLL_MS = 250;
 const DEVICE_POLL_MS = 2500;
 const WHEEL_FLUSH_MS = 80;
 const WHEEL_STEP_PX = 100;
@@ -1677,10 +1679,11 @@ export function MirrorWindow() {
     });
   }, [session, handleImageLoad, handleStreamFailure]);
 
-  // 手机声音：Android / iPhone 的 H.264 会话自带 audioUrl，会话切换时停掉旧流再连新流。
+  // iPhone 音轨晚到时单独连接，不改视频会话也不重建画布。
+  const audioUrl = mirrorAudioUrl(session, status);
   useEffect(() => {
-    if (!session?.audioUrl) return;
-    const handle = playPcmAudio(session.audioUrl, {
+    if (!audioUrl) return;
+    const handle = playPcmAudio(audioUrl, {
       muted: audioMutedRef.current,
       onError: () => {
         showToast("手机声音播放失败，画面不受影响；重新打开投屏可恢复声音。", "error");
@@ -1694,7 +1697,7 @@ export function MirrorWindow() {
       handle.stop();
       if (audioRef.current === handle) audioRef.current = null;
     };
-  }, [session?.audioUrl]);
+  }, [audioUrl, showToast]);
 
   // 静音只调增益、不打断音频流；状态写回 localStorage 供下次投屏沿用。
   useEffect(() => {
@@ -2176,15 +2179,18 @@ export function MirrorWindow() {
     return unsubscribe;
   }, [showToast]);
 
+  const sessionControlPhase = status?.sessionId === session?.sessionId ? status?.control?.phase : undefined;
+  const waitingForIosControl = environment?.platform === "darwin" && session?.deviceKind === "iphone" &&
+    (sessionControlPhase === undefined || sessionControlPhase === "starting" || sessionControlPhase === "connecting");
   useEffect(() => {
     const timer = window.setInterval(() => {
       void refreshStatus();
-    }, STATUS_POLL_MS);
+    }, waitingForIosControl ? IOS_CONTROL_START_POLL_MS : STATUS_POLL_MS);
     void refreshStatus();
     return () => {
       window.clearInterval(timer);
     };
-  }, [refreshStatus]);
+  }, [refreshStatus, waitingForIosControl]);
 
   useEffect(() => {
     let disposed = false;
@@ -2386,7 +2392,7 @@ export function MirrorWindow() {
         scrollAnchor = anchor;
         pump.push(sample.deltaX, sample.deltaY, { timestampMs: sample.timestampMs, ageMs });
       } else if (nativeIosScroll) {
-        const picture = readPicture();
+        const picture = lastBounds;
         if (!picture) return;
         selectIOSScroll(nativeIosScroll);
         const gain = preciseScrollSpeedFactor(sample.deltaX, sample.deltaY, sample.timestampMs - lastNativeIosSample);
@@ -2984,7 +2990,7 @@ export function MirrorWindow() {
             void capture();
           }}
           onToggleKeyboard={toggleKeyboard}
-          audioSupported={Boolean(session?.audioUrl)}
+          audioSupported={Boolean(audioUrl)}
           audioMuted={audioMuted}
           onToggleAudio={() => setAudioMuted((current) => !current)}
           onReconnect={() => {

@@ -5,6 +5,7 @@ import {
   IOS_SCROLL_IDLE_MS,
   IOS_SCROLL_LIVE_MAX_AGE_MS,
   IOS_SCROLL_LIVE_STEP_MAX,
+  IOS_SCROLL_LIVE_STEP_MS,
   IOS_SCROLL_STEP_MAX,
   IOS_SCROLL_STEP_MS,
   IOSScrollDrag,
@@ -196,14 +197,38 @@ test("滚动增量为非数字时被忽略", () => {
   assert.equal(h.sent.length, 0);
 });
 
-test("新 MOVE 不等 80ms 抬手定时器，滚动中按 16ms 发送", () => {
+test("新 MOVE 不等 80ms 抬手定时器，按 USB 通道可消费的节奏发送", () => {
   const h = harness(true);
   h.drag.push(0, .015);
   h.advance(8);
   h.drag.push(0, .015);
-  h.advance(8);
+  h.advance(IOS_SCROLL_LIVE_STEP_MS - 8);
   assert.deepEqual(moves(h.sent).map(({ at, remaining }) => [at, remaining]),
-    [[0, IOS_SCROLL_LIVE_MAX_AGE_MS], [16, IOS_SCROLL_LIVE_MAX_AGE_MS - 8]]);
+    [[0, IOS_SCROLL_LIVE_MAX_AGE_MS], [IOS_SCROLL_LIVE_STEP_MS, IOS_SCROLL_LIVE_MAX_AGE_MS - IOS_SCROLL_LIVE_STEP_MS + 8]]);
+});
+
+test("原生首帧立即发送，太旧而来不及起手的帧不排队", () => {
+  const h = harness(true);
+  h.drag.push(0, .03, undefined, 16);
+  assert.deepEqual(h.sent, []);
+  h.drag.push(0, .02, undefined, 2);
+  assert.equal(h.sent[0]?.action, "move");
+  assert.equal(h.sent[0]?.remaining, IOS_SCROLL_LIVE_MAX_AGE_MS - 2);
+  close(h.sent[0].y, .48);
+});
+
+test("渲染线程阻塞后还会发送较新的采样，不补发排在前面的过期位移", () => {
+  const h = harness(true);
+  h.drag.push(0, .02);
+  h.advance(8);
+  h.drag.push(0, .06, undefined, 24);
+  h.advance(4);
+  h.drag.push(0, .025);
+  h.advance(IOS_SCROLL_LIVE_STEP_MS - 12);
+  const [, latest] = moves(h.sent);
+  assert.equal(latest?.at, IOS_SCROLL_LIVE_STEP_MS);
+  assert.equal(latest?.remaining, IOS_SCROLL_LIVE_MAX_AGE_MS - IOS_SCROLL_LIVE_STEP_MS + 12);
+  close(latest.y, .455);
 });
 
 test("原生松手立即结束，不补出排队的 MOVE 或晚到的孤立 DOWN", () => {
@@ -228,10 +253,10 @@ test("原生触点撞边只发送 UP，下一帧带中心起点继续移动", ()
   const h = harness(true);
   for (let frame = 0; frame < 4; frame++) {
     h.drag.push(0, .025, { x: .5, y: .11 });
-    h.advance(frame === 3 ? 0 : IOS_SCROLL_STEP_MS);
+    h.advance(frame === 3 ? 0 : IOS_SCROLL_LIVE_STEP_MS);
   }
   assert.deepEqual(h.sent.map(({ action, at }) => [action, at]), [
-    ["move", 0], ["move", 16], ["up", 32], ["move", 48],
+    ["move", 0], ["move", IOS_SCROLL_LIVE_STEP_MS], ["up", 2 * IOS_SCROLL_LIVE_STEP_MS], ["move", 3 * IOS_SCROLL_LIVE_STEP_MS],
   ]);
   assert.deepEqual(h.sent.at(-1)!.from, { x: .5, y: .5 });
   close(h.sent.at(-1)!.y, .475);
@@ -242,11 +267,22 @@ test("撞边抬手后若没有新帧，不会自行重新按下", () => {
   const h = harness(true);
   for (let frame = 0; frame < 3; frame++) {
     h.drag.push(0, .025, { x: .5, y: .11 });
-    h.advance(IOS_SCROLL_STEP_MS);
+    h.advance(IOS_SCROLL_LIVE_STEP_MS);
   }
   h.drag.finish();
   h.advance(160);
   assert.deepEqual(h.sent.map(({ action }) => action), ["move", "move", "up"]);
+});
+
+test("横滑撞边后在原轮播行续滑，轻微垂直漂移不会阻止碰边释放", () => {
+  const h = harness(true);
+  for (let frame = 0; frame < 4; frame++) {
+    h.drag.push(.025, .002, { x: .11, y: .71 });
+    h.advance(frame === 3 ? 0 : IOS_SCROLL_LIVE_STEP_MS);
+  }
+  assert.deepEqual(h.sent.map(({ action }) => action), ["move", "move", "up", "move"]);
+  assert.deepEqual(h.sent[3].from, { x: .5, y: h.sent[2].y });
+  close(h.sent[3].from!.y, .706);
 });
 
 test("iPhone 原生限幅保留快慢差异，且大增量不会分多帧追赶", () => {

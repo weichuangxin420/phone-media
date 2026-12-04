@@ -7,7 +7,7 @@
 1. USB 连接 iPhone，解锁并保持屏幕点亮；手机询问时选择“信任此电脑”。
 2. 通过 Finder、Dock 或 `open` 启动安装版 `Phone Media.app`，选中 iPhone，打开“投屏”。
 3. 首次采集的“摄像头”授权在 **Mac** 上出现。允许 Phone Media；若之前拒绝，在 Mac“系统设置 → 隐私与安全性 → 摄像头”中打开它，并按系统要求退出/重新打开应用。
-4. 2026-11-30 起同一 muxed 设备还提供手机声音；首次打开投屏时 macOS 可能再弹出“麦克风/音频采集”授权。拒绝只会导致没有声音，画面仍可用；可在 Mac“系统设置 → 隐私与安全性 → 麦克风”中重新打开。音频通道的等待期限与首帧预算对齐（90 秒），首次授权弹窗停留较久时不会提前放弃，授权完成并收到 PCM 后才开始出声；首帧后仍没有 PCM 会释放监听线程并保持无声（2026-12-01 CR 修复）。
+4. 同一 muxed 设备还提供手机声音。首次投屏时，helper 写出视频首个关键帧后再异步请求 macOS“麦克风/音频采集”授权；画面启动不等待音频授权或 PCM。授权后在同一次投屏里接入声音；只有收到经校验的实际 PCM 才显示声音按钮。拒绝、超出首帧后的约 30 秒等待预算，或音频握手与视频首帧都完成后 8 秒仍未收到 PCM，都只释放音频资源，画面仍可用；稍后允许权限可重新打开投屏恢复声音。已有授权时仍与视频一起采集，静音偏好不变。
 
 这是 Mac 上 AVFoundation 的采集授权，不是要求 iPhone 弹摄像头授权，也不需要给整个终端或开发工具开放相机或麦克风。Apple 的 [requestAccess 文档](https://developer.apple.com/documentation/avfoundation/avcapturedevice/requestaccess(for:completionhandler:))说明该 API 请求运行它的应用取得媒体采集权限；系统保存用户选择，可在系统设置中修改。
 
@@ -24,7 +24,7 @@
   → 显式枚举 muxed 通道，通过主 RunLoop 接收连接事件
   → 名称唯一匹配，在该进程内取得并绑定 uniqueID
   → AVCaptureVideoDataOutput → VideoToolbox H.264（保留采集 PTS）
-  → AVCaptureAudioDataOutput → 48 kHz / 双声道 / s16le PCM（可选，独立回环 TCP）
+  → AVCaptureAudioDataOutput → 48 kHz / 双声道 / s16le PCM（可选，首次授权在首个关键帧后异步请求）
   → 有界 GOP / 带随机令牌的 loopback 视频流
   → Electron WebCodecs → canvas（仅保留一张待绘制帧）
 ```
@@ -39,6 +39,8 @@
 
 - 设置页选择原生画质、1080p、720p；重开投屏或重新连接后生效。两档缩放限制**短边**为 1080 / 720，长边按比例计算，不放大原始画面。
 - 采集目标上限 60 fps，实际帧率由手机 USB 通道和当前画面决定；不重复静态帧伪造 60 fps。
+- H.264 用真实采集 PTS 限制帧率，不再因 USB 回调集中到达而按 Mac 回调时刻额外丢帧。原生档仅在采集报告可用的原生 NV12 格式时直送编码，否则保留既有 BGRA 路径；编码器支持时限制前瞻缓存。码率、分辨率档位与关键帧策略不变。
+- 原生 helper 在启动后的前 12 个 5 秒窗口记录 `samples`（收到的样本）、`avDrops`（AVFoundation 丢帧回调）、`pacingDrops`（限帧及无效 PTS）、`pressureDrops`（缩放或编码回压）和 `submitted`（提交编码）。这些计数用于区分 `sourceFps`（后端实际编码包速率）和渲染窗口实际绘制帧率，不记录画面内容或设备标识。
 - 编码器最多 3 张在途原始帧，缩放池最多 3 张缓冲；落后时丢新帧。禁止异步编码时反复覆盖同一块像素缓冲。
 - 每个编码包 ≤8 MiB；GOP ≤12 MiB / 120 包，每客户端 ≤8 包 / 12 MiB。慢客户端清空依赖并等关键帧，不把全部历史帧积压在内存。
 - 旧 helper 的 JPEG 模式仍可手动诊断，但桌面端默认使用 `--format h264`，不是 H.264 → JPEG → 浏览器的中转路径。

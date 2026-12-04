@@ -2,9 +2,9 @@
  * iOS 投屏的触控板滚动：把 wheel 的 CSS 像素增量累计成一次连续的触摸拖动。
  *
  * iPhone 的控制通道借助 HID 触摸模拟：DOWN 落在光标所在位置，之后以
- * 16ms 节奏向反方向 MOVE。macOS 精确滚动在系统报告松手时释放；没有 phase 的
+ * 约 16–18ms 节奏向反方向 MOVE。macOS 精确滚动在系统报告松手时释放；没有 phase 的
  * 鼠标滚轮用空闲计时兜底。滚动量以画面比例累计，触点顶到边缘时原地抬手、
- * 从中心重启；精确滚动只用下一帧仍有效的位移续接。
+ * 重新起手；精确滚动只用下一帧仍有效的位移，在同一行或列续接。
  *
  * 与 Android 的 scroll 语义对齐：增量 1.0 = 一格画面；正 deltaY 表示内容向上
  * 滚（手指向上拖），正 deltaX 表示内容向左滚（手指向左拖）。
@@ -12,8 +12,10 @@
 
 import { softLimitScroll, TRACKPAD_LIVE_MAX_AGE_MS } from "./trackpad.ts";
 
-/** 触摸移动的发送节奏；与 helper 的 MIN_TOUCH_INTERVAL（约 16ms）对齐。 */
+/** 兼容滚轮的发送节奏。 */
 export const IOS_SCROLL_STEP_MS = 16;
+/** CoreDevice 每两个 HID 报文至少隔 16.67ms，原生帧额外给 USB 写入留余量。 */
+export const IOS_SCROLL_LIVE_STEP_MS = 18;
 /** 单步最多 6% 画面，避免一帧跳太远被系统当成无效位移。 */
 export const IOS_SCROLL_STEP_MAX = 0.06;
 /** 原生精确帧使用渐进限幅，小于 helper 的单次位移上限（12%）。 */
@@ -22,6 +24,9 @@ export const IOS_SCROLL_LIVE_STEP_MAX = 0.11;
 export const IOS_SCROLL_IDLE_MS = 80;
 /** 触控板待发送位移最多存两帧；Windows 普通滚轮仍保留旧行为。 */
 export const IOS_SCROLL_LIVE_MAX_AGE_MS = TRACKPAD_LIVE_MAX_AGE_MS;
+// CoreDevice 起手需发送 CONTACT 和 MOVE；两者之间至少留一个 60 Hz HID 间隔。
+const IOS_SCROLL_LIVE_START_RESERVE_MS = Math.ceil(1000 / 60);
+const IOS_SCROLL_LIVE_SAMPLES_MAX = 8;
 /** 待发滚动量上限（画面比例），与 Android 常驻通道的积压上限同量级。 */
 export const IOS_SCROLL_PENDING_MAX = 0.35;
 /** 触点在中心 ±42% 内移动，离边缘至少保留 8%。 */
@@ -32,6 +37,10 @@ export const IOS_SCROLL_EPSILON = 1e-4;
 export interface IOSScrollPoint {
   x: number;
   y: number;
+}
+
+interface IOSScrollSample extends IOSScrollPoint {
+  capturedAt: number;
 }
 
 export type IOSScrollTouchAction = "down" | "move" | "up" | "cancel";
@@ -79,6 +88,16 @@ function samePoint(a: IOSScrollPoint, b: IOSScrollPoint): boolean {
   return a.x === b.x && a.y === b.y;
 }
 
+/** 长滑碰边时只重置被阻挡的主方向，横向轮播留在原行、纵向列表留在原列。 */
+function resumeTrack(point: IOSScrollPoint, next: IOSScrollPoint, dx: number, dy: number): IOSScrollPoint | null {
+  const blockedX = dx !== 0 && next.x === point.x;
+  const blockedY = dy !== 0 && next.y === point.y;
+  if (!samePoint(point, next) &&
+      !(blockedX && Math.abs(dx) >= 4 * Math.abs(dy)) &&
+      !(blockedY && Math.abs(dy) >= 4 * Math.abs(dx))) return null;
+  return { x: blockedX ? .5 : point.x, y: blockedY ? .5 : point.y };
+}
+
 /**
  * 单飞、可取消的拖动手势。外部只需要 push 滚动增量，类自己负责起手、
  * 分步移动、边缘重按与停手抬手。
@@ -86,10 +105,9 @@ function samePoint(a: IOSScrollPoint, b: IOSScrollPoint): boolean {
 export class IOSScrollDrag {
   private active = false;
   private pending: IOSScrollPoint = { x: 0, y: 0 };
+  private liveSamples: IOSScrollSample[] = [];
   private point: IOSScrollPoint = { x: .5, y: .5 };
   private lastInputAt = -Infinity;
-  // 记录最早的待发位移时间，不能用新事件把已经过期的积压续期。
-  private pendingSince = -Infinity;
   private lastStepAt = -Infinity;
   private timer: { id: number; due: number } | null = null;
   // 原生模式表示已入队过滚动帧，实际有无触点由设备端判断。
@@ -123,14 +141,30 @@ export class IOSScrollDrag {
       if (!this.begin(anchor, now)) return;
     }
     this.lastInputAt = now;
-    this.dropStale(now);
+    if (this.options.live) {
+      this.dropStale(now);
+      // 独立保存采样时间，阻塞后丢弃旧样本而不是让一个旧样本拖累整批新位移。
+      for (const sample of this.liveSamples) {
+        if (sample.x * dx < 0) sample.x = 0;
+        if (sample.y * dy < 0) sample.y = 0;
+      }
+      this.liveSamples = this.liveSamples.filter((sample) => sample.x !== 0 || sample.y !== 0);
+      if (this.liveSamples.length === IOS_SCROLL_LIVE_SAMPLES_MAX) this.liveSamples.shift();
+      this.liveSamples.push({ x: clamp(dx, 1), y: clamp(dy, 1), capturedAt: now - ageMs });
+      if (now - this.lastStepAt >= IOS_SCROLL_LIVE_STEP_MS) {
+        // 原生事件已在渲染线程；起手和不用等节拍的新帧无需绕 setTimeout(0)。
+        this.clearTimer();
+        this.tick();
+      } else {
+        this.schedule();
+      }
+      return;
+    }
     // 反向输入先把旧方向的积压清零，避免先抵消再响应。
     if (this.pending.x * dx < 0) this.pending.x = 0;
     if (this.pending.y * dy < 0) this.pending.y = 0;
-    if (this.pending.x === 0 && this.pending.y === 0) this.pendingSince = now - ageMs;
-    const limit = this.options.live ? 1 : IOS_SCROLL_PENDING_MAX;
-    this.pending.x = clamp(this.pending.x + dx, limit);
-    this.pending.y = clamp(this.pending.y + dy, limit);
+    this.pending.x = clamp(this.pending.x + dx, IOS_SCROLL_PENDING_MAX);
+    this.pending.y = clamp(this.pending.y + dy, IOS_SCROLL_PENDING_MAX);
     this.schedule();
   }
 
@@ -174,18 +208,27 @@ export class IOSScrollDrag {
     if (!this.active) return;
     this.active = false;
     this.pending = { x: 0, y: 0 };
-    if (this.timer !== null) {
-      this.options.clearTimer(this.timer.id);
-      this.timer = null;
-    }
+    this.liveSamples = [];
+    this.clearTimer();
     if (this.touching) this.options.send(action, this.point);
     this.touching = false;
   }
 
-  private dropStale(now: number): void {
-    if (this.options.live && now - this.pendingSince >= IOS_SCROLL_LIVE_MAX_AGE_MS) {
-      this.pending = { x: 0, y: 0 };
+  private clearTimer(): void {
+    if (this.timer !== null) {
+      this.options.clearTimer(this.timer.id);
+      this.timer = null;
     }
+  }
+
+  private dropStale(now: number): void {
+    const reserve = this.touching ? 0 : IOS_SCROLL_LIVE_START_RESERVE_MS;
+    this.liveSamples = this.liveSamples.filter(({ capturedAt }) =>
+      now - capturedAt < IOS_SCROLL_LIVE_MAX_AGE_MS - reserve);
+  }
+
+  private liveDelta(): IOSScrollPoint {
+    return this.liveSamples.reduce(({ x, y }, sample) => ({ x: x + sample.x, y: y + sample.y }), { x: 0, y: 0 });
   }
 
   private schedule(): void {
@@ -195,8 +238,8 @@ export class IOSScrollDrag {
       return;
     }
     const now = this.options.now();
-    const due = Math.max(now, hasPending(this.pending)
-      ? this.lastStepAt + IOS_SCROLL_STEP_MS
+    const due = Math.max(now, hasPending(this.options.live ? this.liveDelta() : this.pending)
+      ? this.lastStepAt + (this.options.live ? IOS_SCROLL_LIVE_STEP_MS : IOS_SCROLL_STEP_MS)
       : this.lastInputAt + IOS_SCROLL_IDLE_MS);
     // 新 MOVE 可以抢占原来仅用于抬手的 80ms 定时器。
     if (this.timer !== null) {
@@ -217,26 +260,33 @@ export class IOSScrollDrag {
       return;
     }
     const now = this.options.now();
-    this.dropStale(now);
-    if (!hasPending(this.pending)) {
+    if (this.options.live) this.dropStale(now);
+    const pending = this.options.live ? this.liveDelta() : this.pending;
+    if (!hasPending(pending)) {
       if (now - this.lastInputAt >= IOS_SCROLL_IDLE_MS) this.finish();
       else this.schedule();
       return;
     }
     const { x: stepX, y: stepY } = this.options.live
-      ? softLimitScroll(this.pending, { width: 1, height: 1 }, IOS_SCROLL_LIVE_STEP_MAX)
-      : { x: clamp(this.pending.x, IOS_SCROLL_STEP_MAX), y: clamp(this.pending.y, IOS_SCROLL_STEP_MAX) };
-    this.pending.x -= stepX;
-    this.pending.y -= stepY;
+      ? softLimitScroll({ x: clamp(pending.x, 1), y: clamp(pending.y, 1) }, { width: 1, height: 1 }, IOS_SCROLL_LIVE_STEP_MAX)
+      : { x: clamp(pending.x, IOS_SCROLL_STEP_MAX), y: clamp(pending.y, IOS_SCROLL_STEP_MAX) };
+    const remainingMs = this.options.live
+      ? IOS_SCROLL_LIVE_MAX_AGE_MS - (now - Math.min(...this.liveSamples.map(({ capturedAt }) => capturedAt)))
+      : undefined;
+    this.liveSamples = [];
+    this.pending = { x: pending.x - stepX, y: pending.y - stepY };
     if (this.options.live || !hasPending(this.pending)) this.pending = { x: 0, y: 0 };
     const shift = (point: IOSScrollPoint) => clampPoint({ x: point.x - stepX, y: point.y - stepY });
     let from = this.point;
     let next = shift(from);
-    if (samePoint(next, from)) {
+    const resume = this.options.live
+      ? resumeTrack(from, next, stepX, stepY)
+      : samePoint(next, from) ? { x: .5, y: .5 } : null;
+    if (resume !== null) {
       if (this.touching) this.options.send("up", this.point);
       const released = this.touching;
       this.touching = false;
-      from = this.point = { x: .5, y: .5 };
+      from = this.point = resume;
       next = shift(from);
       // UP 消耗一帧，让下一帧的新位移来续滑，不把过期的重按塞在 UP 后。
       if (this.options.live && released) next = from;
@@ -245,7 +295,6 @@ export class IOSScrollDrag {
     if (!samePoint(next, from)) {
       this.point = next;
       if (this.options.live) {
-        const remainingMs = IOS_SCROLL_LIVE_MAX_AGE_MS - (now - this.pendingSince);
         this.options.send("move", next, remainingMs, from);
         this.touching = true;
       } else {

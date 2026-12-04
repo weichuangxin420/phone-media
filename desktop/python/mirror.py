@@ -1923,6 +1923,7 @@ class MirrorManager:
         prefer_h264: bool = False,
         prefer_ios_h264: bool = False,
         prepare_image: bool = False,
+        on_ios_capture_starting: Callable[[str], None] | None = None,
     ) -> dict:
         # 非法档位在停掉现有会话之前就拒绝，避免一次错误请求中断正在看的流。
         resolved_quality = normalize_quality(quality)
@@ -2002,6 +2003,8 @@ class MirrorManager:
             self._start_cancelled = False
         # 锁外启动：见 __init__ 里的说明。status()/stop() 不再被启动阻塞。
         try:
+            if device_kind == "iphone" and prefer_ios_h264 and sys.platform == "darwin" and on_ios_capture_starting:
+                on_ios_capture_starting(session.token)
             result = session.start()
         except Exception as start_exc:
             from ios_coredevice_video import UnsupportedCoreDeviceIOSError

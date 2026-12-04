@@ -502,6 +502,9 @@ export interface MirrorStatus {
   quality: MirrorQuality | null;
   transport?: "mjpeg" | "h264";
   sourceFps?: number;
+  /** macOS iPhone 音轨可能晚于画面就绪；null 表示明确没有可用音轨。 */
+  audioUrl?: string | null;
+  audio?: MirrorSessionInfo["audio"];
   control?: MirrorControlState;
   clipboard?: MirrorClipboardState;
   recording?: MirrorRecordingStatus;

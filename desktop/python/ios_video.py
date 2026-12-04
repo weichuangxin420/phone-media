@@ -24,20 +24,19 @@ from mirror import (
     ios_capture_helper_path, normalize_quality, quality_profile,
 )
 
-# helper 在 startRunning 前就连接；握手成功只代表音频通道建立。与 Android 一致，
-# 只有收到首个 PCM 后才向渲染层 advertise，避免“按钮显示有声、实际无声”。
-AUDIO_ADVERTISE_TIMEOUT_SECONDS = 2.0
-# helper 要先通过摄像头 / 麦克风授权弹窗，才在 FrameWriter.start() 里连接音频端口，
-# 首次授权可能停留数十秒。accept 期限必须与首帧预算对齐，否则授权完成时音频
-# 监听早已超时，整场投屏都会没有声音（2026-12-01 CR P2-A）。
-AUDIO_ACCEPT_TIMEOUT_SECONDS = IPHONE_FIRST_FRAME_TIMEOUT_SECONDS
+# 麦克风首次授权在首个视频帧后异步请求，不阻塞 mirror.start。
+# 视频等待（可含摄像头系统授权）和音频授权等待均有上限。
+AUDIO_PERMISSION_GRACE_SECONDS = 30.0
+AUDIO_ACCEPT_TIMEOUT_SECONDS = IPHONE_FIRST_FRAME_TIMEOUT_SECONDS + AUDIO_PERMISSION_GRACE_SECONDS
 AUDIO_HANDSHAKE_TIMEOUT_SECONDS = 5.0
+AUDIO_FIRST_PCM_TIMEOUT_SECONDS = 8.0
 
-# helper stderr 可能包含设备名/路径；只转发固定前缀的音频诊断行（不含标识符），
+# helper stderr 可能包含设备名/路径；只转发固定前缀的采集诊断行（不含标识符），
 # 其余内容继续丢弃，避免把 AVFoundation 的原始信息写进日志。
 _NATIVE_STDERR_SAFE_PREFIXES = (
     "[ios-capture] audio ",
     "[ios-capture] started",
+    "[ios-capture] video samples=",
 )
 _NATIVE_STDERR_MAX_LINES = 20
 
@@ -89,7 +88,7 @@ class IOSVideoSession(H264StreamSession):
         self._audio_finished = threading.Event()
         self._audio_accept_timeout = AUDIO_ACCEPT_TIMEOUT_SECONDS
         self._audio_handshake_timeout = AUDIO_HANDSHAKE_TIMEOUT_SECONDS
-        self._audio_advertise_timeout = AUDIO_ADVERTISE_TIMEOUT_SECONDS
+        self._audio_first_pcm_timeout = AUDIO_FIRST_PCM_TIMEOUT_SECONDS
 
     def start(self) -> dict:
         if sys.platform != "darwin":
@@ -150,43 +149,32 @@ class IOSVideoSession(H264StreamSession):
 
     def _session_payload(self, url: str) -> dict:
         payload = super()._session_payload(url)
-        # 与 Android 一致：只有实际收到首个 PCM 才把声音告诉渲染层。helper 可能
-        # 已握手但随后因格式守卫/写失败禁用音频；若提前 advertise，界面会显示
-        # “有声”而 /audio 只有握手头、永远没有 PCM。
-        if self._audio_thread is not None:
-            if self._wait_for_audio(self._audio_advertise_timeout):
-                payload["audioUrl"] = f"http://127.0.0.1:{self._port}/audio/{self.token}"
-                payload["audio"] = {
-                    "codec": "pcm_s16le",
-                    "sampleRate": AUDIO_SAMPLE_RATE,
-                    "channels": AUDIO_CHANNELS,
-                }
-            else:
-                # helper 在首帧前就尝试连接音频；首帧已到仍没有 PCM，说明本会话
-                # 不会再有声音（权限被拒 / 格式守卫 / 握手失败）。释放监听线程，
-                # 否则它会在后台继续等满首帧预算。
-                self._log("capture audio unavailable; release listener")
-                self._close_audio()
+        # 首帧不等待可选音频；如果 PCM 晚到，随同会话的 status() 增量提供。
+        payload.update(self._audio_payload())
         return payload
 
-    def _wait_for_audio(self, timeout: float) -> bool:
-        deadline = time.monotonic() + timeout
-        while not self._audio_broadcaster.ready:
-            if self._audio_finished.is_set():
-                return False
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            self._audio_finished.wait(min(0.05, remaining))
-        return True
+    def _audio_payload(self) -> dict:
+        if not self._audio_ready():
+            return {}
+        return {
+            "audioUrl": f"http://127.0.0.1:{self._port}/audio/{self.token}",
+            "audio": {"codec": "pcm_s16le", "sampleRate": AUDIO_SAMPLE_RATE, "channels": AUDIO_CHANNELS},
+        }
+
+    def status(self) -> dict:
+        # null 是本会话权威的「未就绪/不可用」，与其他后端不报音频状态有别。
+        state = super().status()
+        state["audioUrl"] = None
+        state.update(self._audio_payload())
+        return state
+
+    def _audio_ready(self) -> bool:
+        return (self._audio_conn is not None and not self._stop.is_set()
+                and not self._audio_finished.is_set() and self._audio_broadcaster.ready)
 
     def authorized_audio_path(self, path: str) -> bool:
         # 连接已断（EOF/格式失败）后不再对新的 /audio 请求返回 200+头。
-        return (
-            self._audio_conn is not None
-            and self._audio_broadcaster.ready
-            and path.split("?", 1)[0] == "/audio/" + self.token
-        )
+        return self._audio_ready() and path.split("?", 1)[0] == "/audio/" + self.token
 
     def serve_audio_client(self, handler) -> None:
         self._audio_broadcaster.serve_client(handler)
@@ -209,7 +197,7 @@ class IOSVideoSession(H264StreamSession):
         self, conn: socket.socket, count: int, deadline: float | None = None,
     ) -> bytes:
         parts = bytearray()
-        while len(parts) < count and not self._stop.is_set():
+        while len(parts) < count and not self._stop.is_set() and not self._audio_finished.is_set():
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("audio handshake timed out")
             try:
@@ -240,16 +228,22 @@ class IOSVideoSession(H264StreamSession):
         conn: socket.socket | None = None
         try:
             deadline = time.monotonic() + self._audio_accept_timeout
-            while not self._stop.is_set():
+            first_video_observed = False
+            while not self._stop.is_set() and not self._audio_finished.is_set():
+                now = time.monotonic()
+                if self._first_frame.is_set() and not first_video_observed:
+                    first_video_observed = True
+                    deadline = min(deadline, now + AUDIO_PERMISSION_GRACE_SECONDS)
+                if now >= deadline:
+                    raise TimeoutError("audio connect timed out")
                 try:
                     conn, _ = listener.accept()
                     break
                 except socket.timeout:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("audio connect timed out")
-            if conn is None or self._stop.is_set():
+                    continue
+            if conn is None or self._stop.is_set() or self._audio_finished.is_set():
                 return
-            conn.settimeout(1.0)
+            conn.settimeout(0.25)
             handshake_deadline = time.monotonic() + self._audio_handshake_timeout
             token = self._read_audio_line(conn, handshake_deadline)
             if not hmac.compare_digest(token, self._audio_token):
@@ -262,10 +256,24 @@ class IOSVideoSession(H264StreamSession):
             ):
                 raise MirrorError("iPhone 返回了不支持的音频格式。")
             self._audio_conn = conn
+            # 已接受唯一合法 helper，播放由受 token 保护的 HTTP endpoint 提供。
+            self._audio_listener = None
+            listener.close()
             self._log("capture audio codec=pcm_s16le")
             pending = bytearray()
             started = False
-            while not self._stop.is_set():
+            first_pcm_deadline = time.monotonic() + IPHONE_FIRST_FRAME_TIMEOUT_SECONDS + self._audio_first_pcm_timeout
+            first_video_observed = False
+            while not self._stop.is_set() and not self._audio_finished.is_set():
+                if not started:
+                    now = time.monotonic()
+                    # 已授权时 helper 在 AVCaptureSession.startRunning() 前握手；给
+                    # 视频初始化留出时间，不提前断开原本可正常出声的音频通道。
+                    if self._first_frame.is_set() and not first_video_observed:
+                        first_video_observed = True
+                        first_pcm_deadline = min(first_pcm_deadline, now + self._audio_first_pcm_timeout)
+                    if now >= first_pcm_deadline:
+                        raise TimeoutError("audio first PCM timed out")
                 try:
                     chunk = conn.recv(8192)
                 except socket.timeout:
@@ -282,7 +290,7 @@ class IOSVideoSession(H264StreamSession):
                         started = True
                         self._log("capture audio pcm=started")
         except (OSError, EOFError, ValueError, TimeoutError, MirrorError) as exc:
-            if not self._stop.is_set():
+            if not self._stop.is_set() and not self._audio_finished.is_set():
                 self._log("audio failed class=%s error=%s" % (
                     type(exc).__name__, self._sanitize(str(exc)) or "-",
                 ))
@@ -314,6 +322,7 @@ class IOSVideoSession(H264StreamSession):
             self._audio_broadcaster.close()
 
     def _close_audio(self) -> None:
+        self._audio_finished.set()
         listener, self._audio_listener = self._audio_listener, None
         if listener is not None:
             try:
@@ -331,7 +340,6 @@ class IOSVideoSession(H264StreamSession):
             except OSError:
                 pass
         self._audio_broadcaster.close()
-        self._audio_finished.set()
         thread = self._audio_thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.0)
@@ -348,9 +356,12 @@ class IOSVideoSession(H264StreamSession):
                 raw = process.stderr.readline()
                 if not raw:
                     break
+                line = raw.decode("utf-8", "replace").strip()
+                if line.startswith("[ios-capture] audio disabled reason="):
+                    # 拒绝授权或采集初始化失败时，不必等后台 listener 空转到期限。
+                    self._close_audio()
                 if forwarded >= _NATIVE_STDERR_MAX_LINES:
                     continue
-                line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith(_NATIVE_STDERR_SAFE_PREFIXES):
                     continue
                 forwarded += 1

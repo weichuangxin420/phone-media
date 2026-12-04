@@ -215,6 +215,45 @@ class MirrorInputTests(unittest.TestCase):
 
     # ---------- mirror.start ----------
 
+    def test_macos_iphone_preconnect_is_owned_before_video_starts_and_cleaned_on_failure(self):
+        key = "iphone:udid"
+        control = mock.Mock()
+        test = self
+
+        class IOSManager(FakeMirrorManager):
+            def start(self, *, on_ios_capture_starting, **kwargs):
+                on_ios_capture_starting("starting-session")
+                test.assertIs(sidecar._MIRROR_CONTROL, control)
+                test.assertEqual(sidecar._MIRROR_CONTROL_OWNER[:2], ("starting-session", key))
+                raise RuntimeError("video failed")
+
+        with mock.patch.multiple(sidecar, _MIRROR=IOSManager(), _active_device_key=lambda: key,
+                                 _devices_snapshot=lambda: {**_snapshot(), "activeKey": key}), \
+                mock.patch.object(sidecar.sys, "platform", "darwin"), \
+                mock.patch.object(sidecar, "_resolve_adb_path", return_value=None), \
+                mock.patch.object(sidecar, "IOSCoreDeviceController", return_value=control) as spawn:
+            with self.assertRaisesRegex(RuntimeError, "video failed"):
+                sidecar.handle_mirror_start({"deviceKey": key})
+        spawn.assert_called_once_with("UDID", wait_for_initial_state=False)
+        control.close.assert_called_once_with()
+        self.assertIsNone(sidecar._MIRROR_CONTROL)
+        self.assertIsNone(sidecar._MIRROR_CONTROL_OWNER)
+
+    def test_macos_iphone_preconnect_late_spawn_is_closed(self):
+        key = "iphone:udid"
+        generation = sidecar._invalidate_mirror_input_queue()
+        control = mock.Mock()
+
+        def changed(*args, **kwargs):
+            sidecar._invalidate_mirror_input_queue()
+            return control
+
+        with mock.patch.object(sidecar, "_active_device_key", return_value=key), \
+                mock.patch.object(sidecar, "IOSCoreDeviceController", side_effect=changed):
+            self.assertFalse(sidecar._preconnect_ios_mirror_control("UDID", ("stale", key, generation)))
+        control.close.assert_called_once_with()
+        self.assertIsNone(sidecar._MIRROR_CONTROL)
+
     def test_start_passes_quality_and_resets_input_queue(self):
         manager = FakeMirrorManager()
         sidecar._MIRROR_INPUT_SESSION_ID = "stale"

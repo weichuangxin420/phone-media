@@ -87,6 +87,33 @@ export function normalizeShape(shape: AnnotationShape): AnnotationShape {
   return { ...shape, x0, y0, x1, y1 };
 }
 
+/** 撤销最后一条标注：数组尾部即最近一次绘制，空列表返回新的空数组。 */
+export function undoLastShape(shapes: readonly AnnotationShape[]): AnnotationShape[] {
+  return shapes.length === 0 ? [] : shapes.slice(0, -1);
+}
+
+/** 标注撤销快捷键的按键字段（不依赖 DOM KeyboardEvent，便于单测）。 */
+export interface AnnotationShortcutLike {
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+}
+
+/**
+ * 是否按下撤销快捷键：macOS 的 ⌘Z 与 Windows/Linux 的 Ctrl+Z 都接受；
+ * 带 Shift/Alt 的组合暂不支持，交给系统默认行为。
+ */
+export function isAnnotationUndoShortcut(event: AnnotationShortcutLike): boolean {
+  return (
+    (event.metaKey || event.ctrlKey) &&
+    !event.shiftKey &&
+    !event.altKey &&
+    event.key.toLowerCase() === "z"
+  );
+}
+
 /** 归一化跨度是否足够大，避免单击或抖动留下一个看不见的形状。 */
 export function isMeaningfulShape(shape: AnnotationShape): boolean {
   const span = Math.max(Math.abs(shape.x1 - shape.x0), Math.abs(shape.y1 - shape.y0));

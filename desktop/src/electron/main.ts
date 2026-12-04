@@ -1856,6 +1856,9 @@ function createMirrorWindow(hideHome: boolean): BrowserWindow {
       devTools: allowDevTools,
       // 投屏音频随画面自动播放：窗口一打开就该出声，不能要求用户先点一下。
       autoplayPolicy: "no-user-gesture-required",
+      // 投屏窗口不在前台（被其他窗口遮挡/应用切换）时仍要推进画面：
+      // Chromium 默认会节流后台窗口的定时器与渲染，关掉后解码/绘制保持原速。
+      backgroundThrottling: false,
     },
   });
   window.once("ready-to-show", () => {

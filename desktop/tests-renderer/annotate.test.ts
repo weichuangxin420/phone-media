@@ -9,9 +9,11 @@ import {
   arrowHeadPoints,
   clampUnit,
   exportScale,
+  isAnnotationUndoShortcut,
   isMeaningfulShape,
   normalizeShape,
   renderAnnotations,
+  undoLastShape,
   strokeWidthFor,
   type AnnotationContext,
   type AnnotationShape,
@@ -187,6 +189,27 @@ test("工具表只有箭头与画框", () => {
     ANNOTATION_TOOLS.map((tool) => tool.id),
     ["arrow", "rect"],
   );
+});
+
+test("undoLastShape 只撤销最后一条且不修改原数组", () => {
+  const first = shape({ color: "#e5484d" });
+  const second = shape({ tool: "rect", color: "#2563eb" });
+  const shapes = [first, second];
+  assert.deepEqual(undoLastShape(shapes), [first]);
+  assert.deepEqual(shapes, [first, second]);
+  assert.deepEqual(undoLastShape([]), []);
+  assert.equal(undoLastShape([first]).length, 0);
+});
+
+test("isAnnotationUndoShortcut 识别 ⌘Z / Ctrl+Z 并排除 Shift/Alt", () => {
+  const base = { key: "z", metaKey: false, ctrlKey: false, shiftKey: false, altKey: false };
+  assert.equal(isAnnotationUndoShortcut(base), false);
+  assert.equal(isAnnotationUndoShortcut({ ...base, metaKey: true }), true);
+  assert.equal(isAnnotationUndoShortcut({ ...base, ctrlKey: true }), true);
+  assert.equal(isAnnotationUndoShortcut({ ...base, key: "Z", metaKey: true }), true);
+  assert.equal(isAnnotationUndoShortcut({ ...base, metaKey: true, shiftKey: true }), false);
+  assert.equal(isAnnotationUndoShortcut({ ...base, metaKey: true, altKey: true }), false);
+  assert.equal(isAnnotationUndoShortcut({ ...base, key: "y", metaKey: true }), false);
 });
 
 test("exportScale 只在最长边超过上限时等比缩小", () => {

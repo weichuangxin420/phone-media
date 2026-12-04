@@ -48,6 +48,8 @@ import { useDeviceText } from "./text/useDeviceText";
 import brandIcon from "./assets/brand-icon.png";
 import {
   DEFAULT_ANNOTATION_COLOR,
+  isAnnotationUndoShortcut,
+  undoLastShape,
   type AnnotationShape,
   type AnnotationTool,
 } from "./preview/annotate";
@@ -87,6 +89,7 @@ const GRID_COLUMN_ESTIMATE = 4;
  */
 const IS_MAC_PLATFORM = /Mac/i.test(navigator.platform);
 const COPY_SHORTCUT_LABEL = IS_MAC_PLATFORM ? "⌘C" : "Ctrl+C";
+const UNDO_SHORTCUT_LABEL = IS_MAC_PLATFORM ? "⌘Z" : "Ctrl+Z";
 
 const DEVICE_POLL_INTERVAL_MS = 2000;
 /** 设备轮询失败后的重试间隔：2s → 4s → 8s → 16s 封顶，成功一次即重置。 */
@@ -681,6 +684,8 @@ function MediaCard({ item, index, selected, epoch, onSelect, onOpen, onThumbResu
 interface PreviewActions {
   /** 标注编辑态下退出编辑并返回 true；返回 false 时由主应用关闭预览。 */
   escape(): boolean;
+  /** 撤销最近一条标注；没有可撤销的形状时返回 false。 */
+  undo(): boolean;
   /** 复制当前视图：有标注时导出合成图，否则复制原图。 */
   copy(): void;
   /** 标注编辑态下暂停左右切换。 */
@@ -993,21 +998,35 @@ function PreviewOverlay({
   }, [onCopy, onCopyAnnotated, shapes]);
 
   /**
-   * 「完成」= 退出编辑并自动复制当前结果：有标注时导出标注图，没有标注时
-   * 复制的就是原图；用户不需要再点一次「复制」。Esc 只退出编辑、不碰剪贴板，
+   * 退出编辑时连同形状一起清空：预览必须回到原图，不能把标注画布当成交互结果
+   * 继续覆盖在图片上；重新进入标注也从空白开始。
+   */
+  const exitAnnotating = useCallback(() => {
+    setAnnotating(false);
+    setShapes([]);
+  }, []);
+
+  /**
+   * 「完成」= 复制当前结果后退出编辑：有标注时导出标注图，没有标注时复制的
+   * 就是原图；用户不需要再点一次「复制」。Esc 只退出编辑、不碰剪贴板，
    * 输入框里的中间态因此可以随时放弃。
    */
   const finishAnnotating = useCallback(() => {
-    setAnnotating(false);
     copyCurrent();
-  }, [copyCurrent]);
+    exitAnnotating();
+  }, [copyCurrent, exitAnnotating]);
 
   /* 每次渲染刷新操作句柄：全局快捷键总是拿到最新的标注状态。 */
   if (actionsRef !== undefined) {
     actionsRef.current = {
       escape: () => {
         if (!annotating) return false;
-        setAnnotating(false);
+        exitAnnotating();
+        return true;
+      },
+      undo: () => {
+        if (!annotating || shapes.length === 0) return false;
+        setShapes((current) => undoLastShape(current));
         return true;
       },
       copy: () => {
@@ -1171,7 +1190,7 @@ function PreviewOverlay({
         </span>
         <span className="preview-hint">
           {annotating
-            ? "拖动绘制 · " + COPY_SHORTCUT_LABEL + " 复制并退出 · Esc 退出"
+            ? "拖动绘制 · " + UNDO_SHORTCUT_LABEL + " 撤销 · " + COPY_SHORTCUT_LABEL + " 复制并退出 · Esc 退出"
             : isImage
               ? shapes.length > 0
                 ? "已有标注 · 复制会导出标注图 · 滚轮缩放 · ← → 切换"
@@ -1185,7 +1204,7 @@ function PreviewOverlay({
             shapeCount={shapes.length}
             onToolChange={setAnnotationTool}
             onColorChange={setAnnotationColor}
-            onUndo={() => setShapes((current) => current.slice(0, -1))}
+            onUndo={() => setShapes((current) => undoLastShape(current))}
             onClear={() => setShapes([])}
             onDone={finishAnnotating}
           />
@@ -2010,6 +2029,7 @@ export function App() {
       }
       const modifier = event.metaKey || event.ctrlKey;
       const copyShortcut = modifier && event.key.toLowerCase() === "c";
+      const undoShortcut = isAnnotationUndoShortcut(event);
       /* 预览是模态层：Esc/方向键/复制必须先于可编辑元素判断，
          否则焦点意外留在输入框时 Esc 无法关闭预览。 */
       if (previewRef.current) {
@@ -2020,6 +2040,11 @@ export function App() {
             actions.copy();
           } else {
             copyPreview();
+          }
+        } else if (undoShortcut) {
+          /* 只在标注编辑态拦截 ⌘Z / Ctrl+Z；普通预览继续走系统默认行为。 */
+          if (actions?.undo() ?? false) {
+            event.preventDefault();
           }
         } else if (event.key === "Escape") {
           event.preventDefault();

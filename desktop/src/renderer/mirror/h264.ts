@@ -300,7 +300,9 @@ export function playH264(
       if (!context || typeof VideoDecoder === "undefined") throw new Error("当前客户端不支持高清投屏，请更新客户端。");
       decoder = new VideoDecoder({
         output: (frame) => {
-          if (disposed || document.hidden) { frame.close(); return; }
+          // 后台也要继续解码：投屏窗口失焦/被遮挡时用户要求画面继续推进，
+          // 不能按 document.hidden 丢帧，否则窗口回到前台会停在最后一帧。
+          if (disposed) { frame.close(); return; }
           decoded += 1;
           if (pending) { pending.close(); dropped += 1; }
           pending = frame;
@@ -329,12 +331,8 @@ export function playH264(
         if (disposed) break;
         packets += 1;
         receivedBytes += header.size;
-        if (document.hidden) {
-          if (decoder.state === "configured") decoder.reset();
-          needsKey = true;
-          dropped += 1;
-          continue;
-        }
+        // 后台继续解码（见上方 output 注释）：以前这里按 document.hidden 重置
+        // 解码器并等待关键帧，窗口回到前台会有一段时间停在旧画面。
         // A reconnect can deliver a whole GOP in one HTTP read. Yield to the
         // decoder instead of treating this normal burst as a broken/slow stream.
         // Only a decoder that remains stuck for 250ms forces keyframe recovery.

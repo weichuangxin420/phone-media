@@ -22,6 +22,9 @@ import {
   nextDeviceLossRounds,
   sameMirrorPhysicalDevice,
   shouldAutoConnectIosControl,
+  shouldRetryIosAutoControl,
+  iosAutoControlRetryDelayMs,
+  IOS_AUTO_CONTROL_MAX_ATTEMPTS,
   isApkFileName,
   isCaptureShortcut,
   mirrorConnectionSummary,
@@ -284,6 +287,47 @@ test("iPhone 自动连接 USB 控制：只在画面出来后、未试过且通�
   assert.equal(shouldAutoConnectIosControl({ ...base, controlSupported: null }), false);
   // 明确不支持 USB 控制时不白试。
   assert.equal(shouldAutoConnectIosControl({ ...base, controlSupported: false }), false);
+});
+
+test("iPhone 自动控制重试：仅 error 时退避重试，有上限且不抢用户主动断开", () => {
+  const base = {
+    deviceKind: "iphone" as const,
+    phase: "streaming" as const,
+    controlPhase: "error",
+    controlSupported: true,
+    attempts: 1,
+  };
+  assert.equal(shouldRetryIosAutoControl(base), true);
+  assert.equal(shouldRetryIosAutoControl({ ...base, controlPhase: "idle" }), false);
+  // 本会话曾经连上过控制，helper 中途退出留下 idle 时要接回。
+  assert.equal(shouldRetryIosAutoControl({ ...base, controlPhase: "idle", everConnected: true }), true);
+  assert.equal(shouldRetryIosAutoControl({ ...base, controlPhase: "stopped" }), false);
+  // 需要用户准备开发者镜像、开发者模式/信任/系统版本不满足时不空转 helper。
+  assert.equal(shouldRetryIosAutoControl({ ...base, controlNeedsPreparation: true }), false);
+  assert.equal(
+    shouldRetryIosAutoControl({ ...base, controlMessage: "请先在 iPhone 设置中开启开发者模式，再重新连接。" }),
+    false,
+  );
+  assert.equal(
+    shouldRetryIosAutoControl({ ...base, controlMessage: "当前纯 USB 投屏与高级控制需要 iOS 27 或更新版本。" }),
+    false,
+  );
+  assert.equal(shouldRetryIosAutoControl({ ...base, controlPhase: "connected" }), false);
+  assert.equal(shouldRetryIosAutoControl({ ...base, controlPhase: "starting" }), false);
+  assert.equal(shouldRetryIosAutoControl({ ...base, attempts: IOS_AUTO_CONTROL_MAX_ATTEMPTS }), false);
+  assert.equal(shouldRetryIosAutoControl({ ...base, phase: "connecting" }), false);
+  assert.equal(shouldRetryIosAutoControl({ ...base, deviceKind: "android" }), false);
+  assert.equal(shouldRetryIosAutoControl({ ...base, controlSupported: false }), false);
+  assert.equal(shouldRetryIosAutoControl({ ...base, controlSupported: undefined }), false);
+  // 首次立即发起，第 2/3/4 次按 1.5/3/6 秒退避，之后保持 6 秒且不会返回负数。
+  assert.equal(iosAutoControlRetryDelayMs(1), 0);
+  assert.equal(iosAutoControlRetryDelayMs(2), 1500);
+  assert.equal(iosAutoControlRetryDelayMs(3), 3000);
+  assert.equal(iosAutoControlRetryDelayMs(4), 6000);
+  assert.equal(iosAutoControlRetryDelayMs(9), 6000);
+  assert.equal(iosAutoControlRetryDelayMs(0), 0);
+  assert.equal(iosAutoControlRetryDelayMs(Number.NaN), 0);
+  assert.equal(IOS_AUTO_CONTROL_MAX_ATTEMPTS, 4);
 });
 
 test("会话结束需要连续两轮确认才退出投屏", () => {

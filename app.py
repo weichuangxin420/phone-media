@@ -1680,6 +1680,10 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
         self.adb_lock = threading.RLock()
         self.records: dict[str, AndroidMediaRecord] = {}
         self.thumbnail_attempted_ids: set[str] = set()
+        # MediaStore 的 _size 偶尔落后于文件实际大小（例如 vivo 截图会在
+        # JPEG 尾部追加元数据），下载校验通过后按 item id 记住设备端 stat
+        # 得到的真实大小，避免同一文件每次都被误判为下载不完整。
+        self.pull_size_overrides: dict[str, int] = {}
         self.device_identity: str | None = target_serial
         self.connection_state = "unknown"
         self.last_device: AndroidDevice | None = None
@@ -1894,6 +1898,7 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
             if device.serial != self.device_identity:
                 self.records.clear()
                 self.thumbnail_attempted_ids.clear()
+                self.pull_size_overrides.clear()
                 self.device_identity = device.serial
                 self.device_properties_loaded = False
                 self.android_version = ""
@@ -2078,6 +2083,39 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
             # 不能影响原有列表的正确性。
             return None
 
+    def _expected_download_size(self, item: MediaItem) -> int:
+        override = self.pull_size_overrides.get(item.id)
+        if override is not None and override > 0:
+            return override
+        return item.size
+
+    @staticmethod
+    def _parse_remote_file_size(stdout: str) -> int | None:
+        for line in reversed(stdout.splitlines()):
+            candidate = line.strip()
+            if candidate.isdigit():
+                return int(candidate)
+        return None
+
+    def _remote_file_size(self, record: AndroidMediaRecord) -> int:
+        script = "stat -c %s " + shlex.quote(record.remote_path)
+        try:
+            result = self._run_adb(
+                ["shell", script],
+                serial=record.serial,
+                timeout=15,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "无法读取手机端文件大小，请保持手机连接后重试。"
+            ) from exc
+        if result.returncode != 0:
+            raise RuntimeError("无法读取手机端文件大小，请保持手机连接后重试。")
+        remote_size = self._parse_remote_file_size(result.stdout)
+        if remote_size is None:
+            raise RuntimeError("无法读取手机端文件大小，请保持手机连接后重试。")
+        return remote_size
+
     def _record(self, item: MediaItem) -> AndroidMediaRecord:
         record = self.records.get(item.id)
         if record is None:
@@ -2086,8 +2124,11 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
 
     def _pull_to(self, item: MediaItem, destination: Path) -> Path:
         record = self._record(item)
+        expected_size = self._expected_download_size(item)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.exists() and (item.size <= 0 or destination.stat().st_size == item.size):
+        if destination.exists() and (
+            expected_size <= 0 or destination.stat().st_size == expected_size
+        ):
             return destination
         partial = destination.with_name(f"{destination.name}.part")
         partial.unlink(missing_ok=True)
@@ -2099,9 +2140,21 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
         if result.returncode != 0 or not partial.exists():
             partial.unlink(missing_ok=True)
             raise RuntimeError(result.stderr.strip() or f"无法读取 {item.filename}")
-        if item.size > 0 and partial.stat().st_size != item.size:
-            partial.unlink(missing_ok=True)
-            raise RuntimeError("Android 媒体下载不完整，请保持手机连接后重试。")
+        pulled_size = partial.stat().st_size
+        if expected_size > 0 and pulled_size != expected_size:
+            # MediaStore 的 _size 可能落后于文件实际大小：以设备端 stat 的
+            # 结果为准。设备端大小与本地拉取结果不一致时才判定下载不完整。
+            try:
+                remote_size = self._remote_file_size(record)
+            except RuntimeError:
+                partial.unlink(missing_ok=True)
+                raise
+            if pulled_size != remote_size:
+                partial.unlink(missing_ok=True)
+                raise RuntimeError(
+                    "Android 媒体下载不完整（手机端文件与媒体记录不一致），请刷新媒体列表后重试。"
+                )
+            self.pull_size_overrides[item.id] = remote_size
         partial.replace(destination)
         return destination
 
@@ -2280,6 +2333,7 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
         self._stop_apk_install()
         self.records.clear()
         self.thumbnail_attempted_ids.clear()
+        self.pull_size_overrides.clear()
         self.device_identity = self.target_serial
         self.connection_state = "unknown"
         self.last_device = None

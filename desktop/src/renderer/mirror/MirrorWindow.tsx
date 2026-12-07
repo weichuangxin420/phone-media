@@ -79,6 +79,9 @@ import {
   nextDeviceLossRounds,
   nextSessionLossRounds,
   shouldAutoConnectIosControl,
+  shouldRetryIosAutoControl,
+  iosAutoControlRetryDelayMs,
+  IOS_AUTO_CONTROL_MAX_ATTEMPTS,
   isCaptureShortcut,
 } from "./mirror-ui";
 
@@ -950,6 +953,24 @@ export function MirrorWindow() {
   }, [buildInputRequest, enqueueIOSRequest]);
   iosTouchSenderRef.current = sendIOSTouch;
 
+  const autoControlStateRef = useRef<{
+    sessionId: string | null;
+    attempts: number;
+    everConnected: boolean;
+    userStopped: boolean;
+    timer: number | null;
+    noticeShown: boolean;
+  }>({ sessionId: null, attempts: 0, everConnected: false, userStopped: false, timer: null, noticeShown: false });
+
+  const clearAutoControlTimer = useCallback(() => {
+    const state = autoControlStateRef.current;
+    if (state.timer !== null) {
+      window.clearTimeout(state.timer);
+      state.timer = null;
+    }
+  }, []);
+  useEffect(() => clearAutoControlTimer, [clearAutoControlTimer]);
+
   const toggleIOSControl = useCallback(async (transport: "coredevice" | "bluetooth_hid" = "coredevice", prepareImage = false, silent = false) => {
     const current = sessionRef.current;
     if (!current || current.deviceKind !== "iphone" || controlBusyRef.current || clipboardBusy) return;
@@ -958,6 +979,11 @@ export function MirrorWindow() {
     setControlBusy(true);
     const control = latestStatusRef.current?.control;
     const disconnect = !prepareImage && control?.transport === transport && ["starting", "pairing", "connecting", "connected"].includes(control.phase);
+    if (transport === "coredevice") {
+      // 用户主动断开后自动重连不能把控制权抢回；手动点连接会清掉这个标记。
+      autoControlStateRef.current.userStopped = disconnect;
+      if (disconnect) clearAutoControlTimer();
+    }
     try {
       await iosDrainRef.current;
       if (sessionRef.current?.sessionId !== current.sessionId) return;
@@ -968,34 +994,132 @@ export function MirrorWindow() {
     } catch (failure) {
       // 自动连接失败不打扰只想看画面的用户；手动点按钮时才提示。
       if (!silent) showToast(errorMessage(failure, "连接 iPhone 控制失败。"), "error");
+      // start 请求本身失败时侧车状态可能还停在 idle；刷新后重试 effect 才能
+      // 看到 error 并继续退避重试。
+      try {
+        await refreshStatus();
+      } catch {
+        // 状态刷新失败会由下一轮轮询恢复，不在本次失败路径上再抛。
+      }
     } finally { controlBusyRef.current = false; setControlBusy(false); }
-  }, [cancelGesture, clipboardBusy, refreshStatus, showToast]);
+  }, [cancelGesture, clearAutoControlTimer, clipboardBusy, refreshStatus, showToast]);
 
   /*
-   * iPhone 投屏默认自动连接 USB 控制通道；设置页的「iPhone 投屏控制」开关只
-   * 决定是否接受输入，不影响这条通道。每个会话最多自动尝试一次，失败后留给
-   * 用户点「连接 USB 控制」手动重连；蓝牙后备与开发者镜像准备仍需显式操作。
+   * iPhone 投屏默认自动连接 USB 控制通道，并让控制连接和画面连接保持同步：
+   * 画面连上后自动发起；自动连接失败或连接中途断开（error）时按 1.5/3/6 秒
+   * 退避重试，最多 4 次；用户主动断开（idle/stopped）后不再抢回控制权。
+   * 设置页的「iPhone 投屏控制」开关只决定是否接受输入，不影响这条通道；
+   * 蓝牙后备与开发者镜像准备仍需显式操作。
    */
-  const autoControlSessionRef = useRef<string | null>(null);
   useEffect(() => {
     if (session === null || session.deviceKind !== "iphone") return;
-    // 有别的控制/剪贴板请求在飞时先不占掉本会话唯一一次自动尝试。
-    if (controlBusy || clipboardBusy) return;
-    const attempted = autoControlSessionRef.current === session.sessionId;
-    if (
-      !shouldAutoConnectIosControl({
-        deviceKind: session.deviceKind,
-        phase,
-        controlPhase: status?.control?.phase,
-        controlSupported: status?.control?.supported,
-        attempted,
-      })
-    ) {
+    let auto = autoControlStateRef.current;
+    if (auto.sessionId !== session.sessionId) {
+      clearAutoControlTimer();
+      auto = {
+        sessionId: session.sessionId,
+        attempts: 0,
+        everConnected: false,
+        userStopped: false,
+        timer: null,
+        noticeShown: false,
+      };
+      autoControlStateRef.current = auto;
+    }
+    const controlPhase = status?.control?.phase;
+    const controlReady = status?.control?.ready === true;
+    if (controlReady && controlPhase === "connected") {
+      auto.everConnected = true;
+      clearAutoControlTimer();
       return;
     }
-    autoControlSessionRef.current = session.sessionId;
-    void toggleIOSControl("coredevice", false, true);
-  }, [phase, session, status?.control?.phase, status?.control?.supported, controlBusy, clipboardBusy, toggleIOSControl]);
+    if (auto.userStopped) {
+      clearAutoControlTimer();
+      return;
+    }
+    if (auto.timer !== null) return;
+    // 有别的控制/剪贴板请求在飞时先不发起，避免和手动操作抢同一条通道。
+    if (controlBusy || clipboardBusy) return;
+    const controlSupported = status?.control?.supported;
+    let nextAttempt = 0;
+    if (
+      auto.attempts === 0 &&
+      !auto.everConnected &&
+      shouldAutoConnectIosControl({
+        deviceKind: session.deviceKind,
+        phase,
+        controlPhase,
+        controlSupported,
+        attempted: false,
+      })
+    ) {
+      nextAttempt = 1;
+    } else if (
+      shouldRetryIosAutoControl({
+        deviceKind: session.deviceKind,
+        phase,
+        controlPhase,
+        controlSupported,
+        attempts: auto.attempts,
+        controlNeedsPreparation: status?.control?.needsPreparation,
+        controlMessage: status?.control?.message,
+        everConnected: auto.everConnected,
+      })
+    ) {
+      nextAttempt = auto.attempts + 1;
+    }
+    if (nextAttempt === 0) {
+      const terminalError =
+        controlPhase === "error" &&
+        !shouldRetryIosAutoControl({
+          deviceKind: session.deviceKind,
+          phase,
+          controlPhase,
+          controlSupported,
+          attempts: auto.attempts,
+          controlNeedsPreparation: status?.control?.needsPreparation,
+          controlMessage: status?.control?.message,
+          everConnected: auto.everConnected,
+        });
+      const autoFailed =
+        controlPhase === "error" || (controlPhase === "idle" && auto.everConnected);
+      if (
+        autoFailed &&
+        !auto.noticeShown &&
+        (auto.attempts >= IOS_AUTO_CONTROL_MAX_ATTEMPTS || terminalError)
+      ) {
+        auto.noticeShown = true;
+        showToast(
+          "USB 控制自动连接未成功，可在右侧 Dock 点「重新连接」或「准备 USB 控制（开发者镜像）」重试。",
+          "error",
+        );
+      }
+      return;
+    }
+    auto.attempts = nextAttempt;
+    const delay = iosAutoControlRetryDelayMs(nextAttempt);
+    if (delay <= 0) {
+      void toggleIOSControl("coredevice", false, true);
+      return;
+    }
+    auto.timer = window.setTimeout(() => {
+      autoControlStateRef.current.timer = null;
+      void toggleIOSControl("coredevice", false, true);
+    }, delay);
+  }, [
+    clipboardBusy,
+    clearAutoControlTimer,
+    controlBusy,
+    phase,
+    session,
+    showToast,
+    status?.control?.phase,
+    status?.control?.ready,
+    status?.control?.message,
+    status?.control?.needsPreparation,
+    status?.control?.supported,
+    toggleIOSControl,
+  ]);
 
   /*
    * 开关关闭时撤销已经开启的「剪贴板互通」（电脑文字自动到手机）：它会持续

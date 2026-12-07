@@ -352,7 +352,7 @@ export interface IosAutoControlInput {
    * 的场景误弹连接失败提示。
    */
   controlSupported: boolean | null | undefined;
-  /** 本会话是否已经自动尝试过；失败后不无限重试，交给用户手动重连。 */
+  /** 本会话是否已经由自动流程发起过连接（首次判断用；后续重试见 shouldRetryIosAutoControl）。 */
   attempted: boolean;
 }
 
@@ -360,7 +360,8 @@ export interface IosAutoControlInput {
  * iPhone 投屏是否要自动连接 USB 控制通道。
  *
  * 只在画面已经出来（streaming）、设备支持、控制通道尚未建立或刚停止、
- * 且本会话还没自动试过时触发一次。蓝牙后备与开发者镜像准备都需要用户
+ * 且本会话还没自动试过时触发首次连接；失败或中途断开的退避重试由
+ * shouldRetryIosAutoControl 判定。蓝牙后备与开发者镜像准备仍需要用户
  * 显式操作，自动流程不碰。
  */
 export function shouldAutoConnectIosControl(input: IosAutoControlInput): boolean {
@@ -369,6 +370,74 @@ export function shouldAutoConnectIosControl(input: IosAutoControlInput): boolean
   if (input.attempted) return false;
   const controlPhase = input.controlPhase ?? "idle";
   return controlPhase === "idle" || controlPhase === "stopped";
+}
+
+/** 一个投屏会话内自动连接控制通道的最大发起次数（首次 + 重试）。 */
+export const IOS_AUTO_CONTROL_MAX_ATTEMPTS = 4;
+const IOS_AUTO_CONTROL_RETRY_DELAYS_MS = [1500, 3000, 6000] as const;
+
+/**
+ * 第 {@code attempt} 次自动发起控制连接前要等的毫秒数（从 1 开始计数）。
+ *
+ * 首次立即发起；失败后的重试按 1.5 / 3 / 6 秒退避，给 USB 重新枚举和
+ * 控制进程加载留出时间，也避免连续启动多个 helper 进程。
+ */
+export function iosAutoControlRetryDelayMs(attempt: number): number {
+  if (!Number.isFinite(attempt) || attempt <= 1) return 0;
+  const index = Math.min(
+    Math.floor(attempt) - 2,
+    IOS_AUTO_CONTROL_RETRY_DELAYS_MS.length - 1,
+  );
+  return IOS_AUTO_CONTROL_RETRY_DELAYS_MS[Math.max(0, index)];
+}
+
+export interface IosAutoControlRetryInput {
+  deviceKind: DeviceKind | null;
+  phase: MirrorPhase;
+  controlPhase: string | null | undefined;
+  controlSupported: boolean | null | undefined;
+  /** 本会话内已经自动发起过几次控制连接。 */
+  attempts: number;
+  /** 失败原因是需要用户先准备开发者镜像；自动重试没有意义。 */
+  controlNeedsPreparation?: boolean | null;
+  /** 侧车给的失败文案，用来识别开发者模式/信任/系统版本这类确定性错误。 */
+  controlMessage?: string | null;
+  /** 本会话曾经连上过控制通道；用于识别 helper 中途退出后的 idle。 */
+  everConnected?: boolean;
+}
+
+/** 这些失败必须先由用户操作，自动重启 helper 不会恢复。 */
+const IOS_AUTO_CONTROL_TERMINAL_MARKERS = [
+  "开发者模式",
+  "信任此电脑",
+  "需要 iOS 27",
+  "未发现 iPhone 开发控制服务",
+] as const;
+
+export function isIosAutoControlTerminalError(
+  input: Pick<IosAutoControlRetryInput, "controlNeedsPreparation" | "controlMessage">,
+): boolean {
+  if (input.controlNeedsPreparation === true) return true;
+  const message = input.controlMessage ?? "";
+  return IOS_AUTO_CONTROL_TERMINAL_MARKERS.some((marker) => message.includes(marker));
+}
+
+/**
+ * 自动连接失败或连接中途断开后，是否要在投屏会话仍存活时自动重试。
+ *
+ * 只处理 {@code error}：idle / stopped 表示用户主动停止或还没开始，自动
+ * 流程不能把控制权抢回来。达到 {@link IOS_AUTO_CONTROL_MAX_ATTEMPTS} 后停止，
+ * 避免设备确实不可用时无限启动 helper 进程。
+ */
+export function shouldRetryIosAutoControl(input: IosAutoControlRetryInput): boolean {
+  if (input.deviceKind !== "iphone" || input.phase !== "streaming") return false;
+  if (input.controlSupported !== true) return false;
+  const recoverable =
+    input.controlPhase === "error" ||
+    (input.controlPhase === "idle" && input.everConnected === true);
+  if (!recoverable) return false;
+  if (input.controlPhase === "error" && isIosAutoControlTerminalError(input)) return false;
+  return input.attempts < IOS_AUTO_CONTROL_MAX_ATTEMPTS;
 }
 
 export interface MirrorControlsHintInput {

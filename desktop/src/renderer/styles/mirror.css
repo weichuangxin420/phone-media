@@ -858,14 +858,23 @@ body[data-platform="win32"] .mirror-topbar {
 /* 设置页打开时窗口会按 560px 面板撑宽，遮罩用不透明底色，避免画面两侧透出黑边。 */
 .mirror-shell .settings-overlay {
   background: var(--bg);
-  /* macOS 交通灯是原生绘制、始终压在网页之上：顶部留出 36px 顶栏 + 8px 间隙，
-     面板从 44px 开始，圆角和 PREFERENCES 标题就不会被三个按钮压住。
-     面板宽度、内边距与行内布局沿用首页设置页，不再套用首页的窄窗紧凑版式。 */
-  padding: 44px 12px 12px;
+  /* 系统标题栏的 Windows 没有网页内交通灯，默认只留 12px 呼吸边距。 */
+  padding: 12px;
   place-items: start center;
 }
 
 .mirror-shell .settings-panel {
   box-shadow: none;
+  max-height: calc(100vh - 24px);
+}
+
+/* macOS 交通灯是原生绘制、始终压在网页之上：顶部留出 36px 顶栏 + 8px 间隙，
+   面板从 44px 开始，圆角和 PREFERENCES 标题就不会被三个按钮压住。
+   面板宽度、内边距与行内布局沿用首页设置页，不再套用首页的窄窗紧凑版式。 */
+body[data-platform="darwin"] .mirror-shell .settings-overlay {
+  padding: 44px 12px 12px;
+}
+
+body[data-platform="darwin"] .mirror-shell .settings-panel {
   max-height: calc(100vh - 56px);
 }

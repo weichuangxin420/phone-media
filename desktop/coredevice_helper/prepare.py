@@ -191,20 +191,46 @@ class UnsupportedIOSVersionError(ValueError):
         self.ios_version = _safe_ios_version(ios_version)
 
 
-async def resolve_usb_serial(identifier: str) -> str:
+# 开始 iOS 投屏采集时手机 USB 会短暂重新枚举（实测约 1–3 秒）；CoreDevice
+# 控制进程如果恰好在这段时间里查设备，会误报 usb_device_not_found 并整场投屏
+# 都连不上。首次查不到时在窗口内轮询，等设备重新出现。
+USB_DISCOVERY_WAIT_SECONDS = 8.0
+USB_DISCOVERY_POLL_SECONDS = 0.4
+
+
+async def resolve_usb_serial(
+    identifier: str,
+    *,
+    wait_seconds: float = USB_DISCOVERY_WAIT_SECONDS,
+    log_cb=None,
+) -> str:
     """Resolve the exact case-preserved serial reported by usbmuxd on a wired USB link."""
     from policy import canonical_udid_match
     from pymobiledevice3.usbmux import select_devices_by_connection_type
 
     if not identifier:
         raise RuntimeError("device_required")
-    usb_devices = await select_devices_by_connection_type("USB")
-    matches = [dev for dev in usb_devices if canonical_udid_match(getattr(dev, "serial", ""), identifier)]
-    if not matches:
-        raise RuntimeError("usb_device_not_found")
-    if len(matches) > 1:
-        raise RuntimeError("ambiguous_usb_device")
-    return str(matches[0].serial)
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    attempts = 0
+    waiting_logged = False
+    while True:
+        attempts += 1
+        usb_devices = await select_devices_by_connection_type("USB")
+        matches = [dev for dev in usb_devices if canonical_udid_match(getattr(dev, "serial", ""), identifier)]
+        if matches:
+            if len(matches) > 1:
+                raise RuntimeError("ambiguous_usb_device")
+            if waiting_logged and callable(log_cb):
+                log_cb("check_device usb_recovered attempts=%d" % attempts)
+            return str(matches[0].serial)
+        now = time.monotonic()
+        if now >= deadline:
+            raise RuntimeError("usb_device_not_found")
+        if not waiting_logged:
+            waiting_logged = True
+            if callable(log_cb):
+                log_cb("check_device usb_waiting attempts=%d" % attempts)
+        await asyncio.sleep(min(USB_DISCOVERY_POLL_SECONDS, max(0.0, deadline - now)))
 
 
 async def check_usb_lockdown(
@@ -218,7 +244,7 @@ async def check_usb_lockdown(
     from pymobiledevice3.lockdown import create_using_usbmux
 
     started = time.monotonic()
-    exact_serial = await resolve_usb_serial(identifier)
+    exact_serial = await resolve_usb_serial(identifier, log_cb=log_cb)
     lockdown = await create_using_usbmux(serial=exact_serial, connection_type="USB", autopair=False)
     try:
         raw_ver = getattr(lockdown, "product_version", None) or (getattr(lockdown, "all_values", None) or {}).get("ProductVersion") or ""

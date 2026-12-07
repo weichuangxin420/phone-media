@@ -25,6 +25,7 @@ OUT_DIR="$BUILD_DIR/installer"
 DIST_DIR="$DESKTOP_DIR/dist"
 DIST_ELECTRON_DIR="$DESKTOP_DIR/dist-electron"
 DO_BUILD=1
+ALLOW_NO_COREDEVICE=0
 
 usage() {
   cat <<'EOF'
@@ -39,6 +40,8 @@ usage() {
                              scripts/build_windows_wpd_helper.ps1 构建，macOS 不能自行伪造
   --hdc-dir <目录>           鸿蒙 hdc.exe 所在目录（可含同目录 DLL/NOTICE）；默认
                              desktop/artifacts/toolchains/hdc-windows，也可用 PHONE_MEDIA_HDC_DIR
+  --allow-no-coredevice      缺少 Windows CoreDevice 运行时时仍继续打包（仅用于验证
+                             QuickTime 后备通道；默认缺少该运行时直接失败，避免静默降级）
   --apple-usb-driver-dir <目录>
                              Apple USB 驱动原始包目录（需含 driver/appleusb.inf 等 5 个文件）；
                              默认 dist/windows/apple-usb-driver-x64-538.0.0.0，也可用
@@ -133,6 +136,10 @@ while [ "$#" -gt 0 ]; do
       need_value "$@"
       DIST_ELECTRON_DIR="$2"
       shift 2
+      ;;
+    --allow-no-coredevice)
+      ALLOW_NO_COREDEVICE=1
+      shift
       ;;
     -h|--help)
       usage
@@ -327,8 +334,10 @@ PY
   cp -R "$WIN_COREDEVICE_BUNDLE" "$APP_DIR/native/coredevice-runtime"
   BUNDLED_WIN_COREDEVICE=1
   echo "    已内置 Windows CoreDevice USB 投屏与控制运行时：$WIN_COREDEVICE_BUNDLE"
+elif [ "$ALLOW_NO_COREDEVICE" -eq 1 ]; then
+  echo "    警告：未发现 $WIN_COREDEVICE_BUNDLE，按 --allow-no-coredevice 继续；iPhone 投屏将走需要 libusb0 过滤驱动的 QuickTime 后备通道"
 else
-  echo "    提示：未发现 $WIN_COREDEVICE_BUNDLE（可用 prepare_coredevice_runtime.py --target-platform win32 生成），将保留 QuickTime 后备通道"
+  fail "缺少 Windows CoreDevice 运行时：$WIN_COREDEVICE_BUNDLE/manifest.json。缺它时 Windows 上 iPhone 投屏/控制会静默降级为需要 libusb0 过滤驱动的 QuickTime 原型。请先运行 scripts/prepare_coredevice_runtime.py --target-platform win32 --python-version 3.12 artifacts/coredevice-runtime-win32 生成；仅在明确接受降级时使用 --allow-no-coredevice。"
 fi
 cp "$BUILD_DIR/icon.png" "$APP_DIR/icon.png"
 cp "$BUILD_DIR/installer.ico" "$STAGING_DIR/installer.ico"
@@ -339,6 +348,31 @@ printf '%s\n' '{"pythonPath":"runtime/python.exe","pathDirs":["runtime","ffmpeg/
 
 mkdir -p "$APP_DIR/runtime" "$RESOURCES_DIR/bin/wpd" "$APP_DIR/ffmpeg/bin" "$APP_DIR/platform-tools"
 cp -R "$WINDOWS_RUNTIME/runtime"/. "$APP_DIR/runtime"/
+if [ "$BUNDLED_WIN_COREDEVICE" -eq 1 ]; then
+  # 必须只匹配 python312.dll 这类带次版本号的 DLL；python3.dll 是 stable ABI
+  # forwarder，名字里没有次版本号，会让下面的正则无法解析版本。
+  WINDOWS_PYTHON_DLL="$(find "$APP_DIR/runtime" -maxdepth 1 -type f -name 'python3[0-9]*.dll' -print -quit)"
+  [ -n "$WINDOWS_PYTHON_DLL" ] || fail "Windows runtime 缺少 python3*.dll，无法校验 CoreDevice 运行时的 Python 版本"
+  python3 - "$APP_DIR/native/coredevice-runtime/manifest.json" "$WINDOWS_PYTHON_DLL" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+match = re.fullmatch(r"python(3)(\d+)\.dll", Path(sys.argv[2]).name)
+if not match:
+    raise SystemExit("无法从 " + Path(sys.argv[2]).name + " 解析 Windows Python 版本")
+runtime_version = match.group(1) + "." + match.group(2)
+manifest_version = str(manifest.get("python") or "")
+if manifest_version != runtime_version:
+    raise SystemExit(
+        "Windows CoreDevice runtime 的 Python 版本与安装包 runtime 不一致："
+        + "manifest=" + manifest_version + " runtime=" + runtime_version
+        + "；请用 prepare_coredevice_runtime.py 重新生成对应版本的运行时"
+    )
+PY
+fi
 cp -R "$WINDOWS_RUNTIME/bin"/. "$RESOURCES_DIR/bin"/
 cp -R "$WPD_HELPER_DIR"/. "$RESOURCES_DIR/bin/wpd"/
 cp -R "$WINDOWS_RUNTIME/platform-tools"/. "$APP_DIR/platform-tools"/

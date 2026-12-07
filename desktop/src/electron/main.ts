@@ -898,6 +898,63 @@ function windowIconOptions(): { icon?: string } {
   return existsSync(iconPath) ? { icon: iconPath } : {};
 }
 
+const WINDOW_WORK_AREA_MARGIN = 24;
+
+/** Windows 没有应用菜单，用 Ctrl+Q 对齐 macOS 的 ⌘Q；每个窗口都要注册。 */
+function installWindowsCtrlQShortcut(window: BrowserWindow): void {
+  if (process.platform !== "win32") return;
+  // Windows 没有应用菜单，用 Ctrl+Q 对齐 macOS 的 ⌘Q；Ctrl+W 等其它组合保持
+  // Chromium 默认行为，避免误关窗口。投屏隐藏首页时主窗口不在前台，因此每个
+  // 窗口都要注册。
+  window.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown" || !input.control || input.alt || input.shift || input.meta) return;
+    if (input.key.toLowerCase() !== "q") return;
+    event.preventDefault();
+    void shutdownAndExit(0);
+  });
+}
+
+/**
+ * 把有边框窗口夹回当前显示器工作区。
+ *
+ * macOS 的 hiddenInset 外框≈内容；Windows 使用系统边框，若只按 1280×820 创建，
+ * 在 1366×768 或 150% 缩放下底部会超出工作区。创建后按工作区减去安全边距
+ * 收缩并平移，避免首屏内容/提示落在屏幕外。
+ */
+function clampWindowToWorkArea(window: BrowserWindow): void {
+  if (window.isDestroyed() || window.isFullScreen() || window.isMaximized()) return;
+  const display = screen.getDisplayMatching(window.getBounds());
+  const bounds = window.getBounds();
+  const maxWidth = Math.max(320, display.workArea.width - WINDOW_WORK_AREA_MARGIN * 2);
+  const maxHeight = Math.max(240, display.workArea.height - WINDOW_WORK_AREA_MARGIN * 2);
+  // Electron 会按最小尺寸把 setBounds 抬回去。只有最小窗口连工作区都放不下时
+  // 才放宽最小尺寸；否则优先保留用户/默认最小高度，宁愿牺牲 24px 边距。
+  let [minWidth, minHeight] = window.getMinimumSize();
+  if (minWidth > display.workArea.width || minHeight > display.workArea.height) {
+    window.setMinimumSize(Math.min(minWidth, maxWidth), Math.min(minHeight, maxHeight));
+    [minWidth, minHeight] = window.getMinimumSize();
+  }
+  const width = Math.min(
+    Math.max(bounds.width, minWidth),
+    Math.max(minWidth, maxWidth),
+  );
+  const height = Math.min(
+    Math.max(bounds.height, minHeight),
+    Math.max(minHeight, maxHeight),
+  );
+  const x = Math.min(
+    Math.max(bounds.x, display.workArea.x),
+    Math.max(display.workArea.x, display.workArea.x + display.workArea.width - width),
+  );
+  const y = Math.min(
+    Math.max(bounds.y, display.workArea.y),
+    Math.max(display.workArea.y, display.workArea.y + display.workArea.height - height),
+  );
+  if (width !== bounds.width || height !== bounds.height || x !== bounds.x || y !== bounds.y) {
+    window.setBounds({ x, y, width, height });
+  }
+}
+
 function createMainWindow(): BrowserWindow {
   const isMac = process.platform === "darwin";
   // 开发态与自检保留 DevTools；打包后的生产运行禁用。
@@ -907,6 +964,8 @@ function createMainWindow(): BrowserWindow {
     height: 820,
     minWidth: 980,
     minHeight: 640,
+    // 与 macOS 一样按内容尺寸创建：Windows 有系统边框，不能用外框尺寸冒充内容。
+    useContentSize: true,
     show: false,
     title: APP_TITLE,
     backgroundColor: WINDOW_BACKGROUND,
@@ -926,8 +985,10 @@ function createMainWindow(): BrowserWindow {
   });
   window.once("ready-to-show", () => {
     logPerformance("window-shown");
+    clampWindowToWorkArea(window);
     if (!window.isDestroyed() && !window.isVisible()) window.show();
   });
+  installWindowsCtrlQShortcut(window);
   window.on("close", (event) => {
     // 主窗口关闭即退出整个应用（含自动化控制台与在运行的脚本）；
     // 自检模式保留原有 window-all-closed 失败判定路径。
@@ -1677,6 +1738,8 @@ function createAutomationWindow(): BrowserWindow {
     height: 760,
     minWidth: 760,
     minHeight: 560,
+    // 与控制台内容尺寸对齐；Windows 系统边框不应计入 980×760。
+    useContentSize: true,
     show: false,
     title: AUTOMATION_WINDOW_TITLE,
     backgroundColor: WINDOW_BACKGROUND,
@@ -1694,7 +1757,9 @@ function createAutomationWindow(): BrowserWindow {
       devTools: allowDevTools,
     },
   });
+  installWindowsCtrlQShortcut(window);
   window.once("ready-to-show", () => {
+    clampWindowToWorkArea(window);
     if (!window.isDestroyed() && !window.isVisible()) window.show();
   });
   // 页面里的 <title> 不覆盖控制台窗口标题，便于用户/自动化工具区分两个窗口。
@@ -1861,6 +1926,7 @@ function createMirrorWindow(hideHome: boolean): BrowserWindow {
       backgroundThrottling: false,
     },
   });
+  installWindowsCtrlQShortcut(window);
   window.once("ready-to-show", () => {
     if (window.isDestroyed() || window.isVisible()) return;
     window.show();
@@ -4778,7 +4844,9 @@ async function checkCopyToClipboard(window: BrowserWindow, probe: SelfCheckPrevi
             // 清空失败时不敢把旧剪贴板里的图片算作本次复制结果。
         }
     }
-    const clicked = await evalInRenderer(window, `(() => { const button = document.querySelector(".preview-actions button.button"); if (button === null) return false; button.click(); return true; })()`);
+    // 标注功能加入后第一个 .button 是「标注」；必须按文案找「复制」，否则自检会误进
+    // 标注态，随后 Esc 只退出标注而不关闭预览，产生假失败。
+    const clicked = await evalInRenderer(window, `(() => { const buttons = [...document.querySelectorAll(".preview-actions button.button")]; const button = buttons.find((candidate) => (candidate.textContent || "").includes("复制")); if (button === null) return false; button.click(); return true; })()`);
     let copied = null;
     if (clicked !== true) {
         copied = false;

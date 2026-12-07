@@ -573,9 +573,11 @@ export function SettingsPage({
               <div className="settings-label">
                 <span className="settings-label-text">投屏画质</span>
                 <span className="settings-help">
-                  仅影响投屏窗口：原生画质按手机分辨率采集，1080p / 720p 更省带宽
-                  {environment?.platform === "win32" ? "（Windows 下 iPhone 仅支持原生画质）" : ""}
-                  。修改后重开投屏或重新连接生效。
+                  仅影响投屏窗口：原生画质按手机分辨率采集，1080p / 720p 更省带宽。
+                  {environment?.platform === "win32"
+                    ? " Windows 下 iPhone 仅支持原生画质，1080p / 720p 只对 Android 生效。"
+                    : ""}
+                  修改后重开投屏或重新连接生效。
                 </span>
               </div>
               <div className="settings-segmented" role="group" aria-label="投屏画质">
@@ -626,7 +628,11 @@ export function SettingsPage({
                   <span className="settings-label-text">iPhone 投屏控制</span>
                   <span className="settings-help">
                     默认开启，只影响 iPhone 投屏窗口：开启后才能用鼠标、滚轮、键盘与纯文本剪贴板
-                    操作手机。USB 控制通道在投屏时自动连接；首次需要准备开发者镜像时，可在投屏窗口按提示一键准备。
+                    操作手机。USB 控制通道随投屏自动连接，断开后会自动重连；首次需要准备开发者镜像时，
+                    可在投屏窗口按提示一键准备。
+                    {environment?.platform === "win32"
+                      ? " Windows 端 iPhone 投屏暂不支持声音，并使用 HEVC 视频解码，需要系统安装 HEVC 视频扩展。"
+                      : ""}
                   </span>
                 </div>
                 <button

@@ -495,6 +495,40 @@ class VideoWorkerTests(unittest.IsolatedAsyncioTestCase):
             ddi_dl.assert_not_called()
             self.assertTrue(any("result=unsupported_ios ios=18.2" in line for line in logs))
 
+    async def test_resolve_usb_serial_waits_for_transient_usb_reenumeration(self):
+        # 投屏采集启动时 iOS 会短暂重枚举 USB；helper 首次查不到不能直接失败。
+        usb = mock.AsyncMock(side_effect=[
+            [],
+            [SimpleNamespace(serial="00008130-001A2B3C4D5E6F70", connection_type="USB")],
+        ])
+        logs: list[str] = []
+        with mock.patch("pymobiledevice3.usbmux.select_devices_by_connection_type", new=usb), \
+             mock.patch.object(prepare.asyncio, "sleep", new=mock.AsyncMock()):
+            resolved = await prepare.resolve_usb_serial(
+                "00008130001a2b3c4d5e6f70", log_cb=logs.append
+            )
+        self.assertEqual(resolved, "00008130-001A2B3C4D5E6F70")
+        self.assertEqual(usb.await_count, 2)
+        self.assertTrue(any("usb_waiting" in line for line in logs))
+        self.assertTrue(any("usb_recovered attempts=2" in line for line in logs))
+
+    async def test_resolve_usb_serial_reports_not_found_after_wait_window(self):
+        usb = mock.AsyncMock(return_value=[])
+        clock = [0.0]
+
+        def monotonic() -> float:
+            clock[0] += prepare.USB_DISCOVERY_WAIT_SECONDS
+            return clock[0]
+
+        sleep = mock.AsyncMock()
+        with mock.patch("pymobiledevice3.usbmux.select_devices_by_connection_type", new=usb), \
+             mock.patch.object(prepare, "time", SimpleNamespace(monotonic=monotonic)), \
+             mock.patch.object(prepare.asyncio, "sleep", new=sleep):
+            with self.assertRaisesRegex(RuntimeError, "usb_device_not_found"):
+                await prepare.resolve_usb_serial("00008130001a2b3c4d5e6f70")
+        self.assertEqual(usb.await_count, 1)
+        sleep.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()

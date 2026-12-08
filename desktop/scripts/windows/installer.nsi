@@ -315,6 +315,19 @@ Section "安装" SecInstall
     WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneMediaDesktop" "NoModify" 1
     WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneMediaDesktop" "NoRepair" 1
     WriteRegStr HKCU "Software\Phone Media" "InstallDir" "$INSTDIR"
+
+    ; ---- .apk「打开方式」（只登记为可选程序，不抢系统默认） ----
+    ; 用户可在资源管理器「打开方式」里选择 Phone Media；双击仍走系统默认程序。
+    WriteRegStr HKCU "Software\Classes\.apk\OpenWithProgids" "PhoneMedia.Apk" ""
+    WriteRegStr HKCU "Software\Classes\PhoneMedia.Apk" "" "Phone Media APK 安装包"
+    WriteRegStr HKCU "Software\Classes\PhoneMedia.Apk" "FriendlyTypeName" "Phone Media APK 安装包"
+    WriteRegStr HKCU "Software\Classes\PhoneMedia.Apk\DefaultIcon" "" "$\"$INSTDIR\installer.ico$\""
+    WriteRegStr HKCU "Software\Classes\PhoneMedia.Apk\shell\open" "" "用 Phone Media 安装到 Android"
+    WriteRegStr HKCU "Software\Classes\PhoneMedia.Apk\shell\open\command" "" "$\"$INSTDIR\Phone Media.exe$\" $\"%1$\""
+    WriteRegStr HKCU "Software\Classes\Applications\Phone Media.exe\SupportedTypes" ".apk" ""
+    WriteRegStr HKCU "Software\Classes\Applications\Phone Media.exe\FriendlyAppName" "" "Phone Media"
+    WriteRegStr HKCU "Software\Classes\Applications\Phone Media.exe\shell\open\command" "" "$\"$INSTDIR\Phone Media.exe$\" $\"%1$\""
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
     Goto install_done
 
   install_marker_failed:
@@ -379,6 +392,13 @@ Section "Uninstall"
 
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoneMediaDesktop"
     DeleteRegKey HKCU "Software\Phone Media"
+    ; 只删除本应用登记的 .apk「打开方式」值和 ProgID，不碰 .apk 默认处理程序。
+    ; 如果用户曾在「打开方式」里勾选始终使用并写入 UserChoice，Windows 不允许
+    ; 卸载程序清理该键；卸载后双击 .apk 会提示重新选择程序，需用户在系统里改回。
+    DeleteRegValue HKCU "Software\Classes\.apk\OpenWithProgids" "PhoneMedia.Apk"
+    DeleteRegKey HKCU "Software\Classes\PhoneMedia.Apk"
+    DeleteRegKey HKCU "Software\Classes\Applications\Phone Media.exe"
+    System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
     Goto uninstall_delete_files
 
   uninstall_delete_files:

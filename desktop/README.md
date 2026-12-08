@@ -38,7 +38,7 @@ desktop/
 ├── native/macos/                 # iOS 屏幕采集与 Classic Bluetooth HID helper、权限声明
 ├── src/renderer/
 │   ├── App.tsx                   # 设备栏、媒体网格、懒加载缩略图、预览层、键盘交互
-│   ├── apk/                      # APK 拖放安装：拖放状态机、覆盖层与安装状态条
+│   ├── apk/                      # APK 拖放与系统「打开方式」安装：状态机、覆盖层与安装状态条
 │   ├── text/                     # 传输文字：按设备草稿、发送/获取、焦点链面板
 │   ├── automation/               # 自动化控制台：窗口根组件、会话状态机、有界日志、组件与样式
 │   ├── mirror/                   # 投屏：独立窗口、真实设备画面、状态与重连
@@ -169,6 +169,8 @@ sidecar ──> automation_backend.py ──> 脚本子进程（独立进程组 
 - 视频：复制完整原文件并保留文件名，超过 150 MB 明确中文拒绝；macOS 写入 `public.file-url` + 视频类型 + 文件数据并校验长度，Windows 走 PowerShell 文件剪贴板，Linux 走 `wl-copy` / `xclip` 的 `text/uri-list`；临时文件统一放在系统临时目录的 `clipboard-files/`，每次先清空旧文件；
 - Android 无单选媒体时：`Command+C` 改走 `adb exec-out screencap -p` 获取一张当前屏幕（PNG，≤20 MB），写系统图片剪贴板；有单选时仍优先复制媒体；iPhone / HarmonyOS 无单选时提示「先选择一张媒体再复制。」；
 - APK 拖放安装（仅当前选中的真实 Android）：拖入时显示「松开安装 APK 到 <设备名>」，一次一个 `.apk`；主进程校验绝对路径、后缀与 `PK` 文件头，sidecar 执行 `adb -s <serial> install -r`（600 秒超时），安装目标在开始前固定，切换设备不改变目标；安装期间显示状态条并通过 `apk.event` 推送 installing / succeeded / failed；关闭应用或目标设备断开时终止安装子进程；iPhone / HarmonyOS 不暴露安装能力；
+- APK「打开方式」安装（2026-12-08，macOS + Windows 安装器）：Finder 右键 `.apk` →「打开方式」选 Phone Media，或 Windows 资源管理器「打开方式」选 Phone Media，即交给**当前选中的真实 Android** 安装。macOS 在 `Info.plist` 声明 `.apk` 文档类型（`Viewer` + `LSHandlerRank=Alternate`）并由打包脚本 `lsregister -f` 登记；Windows 安装器只在 `HKCU\Software\Classes` 写 `.apk\OpenWithProgids`、`PhoneMedia.Apk` ProgID 与 `Applications\Phone Media.exe`（`SupportedTypes`、`FriendlyAppName`、`shell\open\command`），卸载只删自身键值，不写默认处理程序。主进程从 macOS `open-file`、Windows 冷启动 `process.argv`、已运行实例 `second-instance` 三条路径取文件，校验绝对路径/`.apk`/`PK` 头后缓冲到渲染层 ready，再复用既有的拖放安装流程（设备列表未就绪最多等 20 秒，就绪后留 1.5 秒自动选中）；iPhone/HarmonyOS/无设备给中文提示，安装开始后目标固定，重复打开提示「已有 APK 正在安装」。
+- 「打开方式」已知边界：不主动设默认处理程序；当系统里没有其他 `.apk` 处理程序时，macOS 会把 Phone Media 作为唯一候选设为默认（可在 Finder「显示简介」里改回）；小米/HyperOS 的「USB 安装提示」需要机主点「继续安装」，否则 `adb` 报 `INSTALL_FAILED_USER_RESTRICTED`；如果用户在 Windows「打开方式」里勾选始终使用，系统会把选择记在 `UserChoice`，卸载程序无法清理，卸载后双击 `.apk` 会提示重新选择；Windows 端本轮只完成静态实现与安装器脚本，未在 Windows 真机验证。
 - 以上能力均绑定真实设备 Provider，不读取整段视频进内存，状态事件不含设备 ID 或 APK 路径。
 
 ## 投屏（USB 画面，Android USB 控制 / iPhone 独立控制）
@@ -268,6 +270,8 @@ sidecar ──> mirror.py ──> android_video.py → ADB → MediaCodec（Andr
 **2026-11-11 18:50 重建与复验**：CR 修复 + 投屏 UI/日志 + 并行 H.264 改动一起重新构建并安装（renderer `index-BJEnVC5X.js` `ee6081a0…` / `index-NMcMeLbS.css` `84bbdaa1…`，`sidecar.py` `96770e2f…`、`mirror.py` `2fe0f642…`、`app.py` `fbe0dcc0…`）。`npm run typecheck` rc=0、`test:renderer` **121/121**、根 `tests` **180 OK (skipped=17)**、`desktop/tests` **379 OK (skipped=2)**（顺带修掉 `desktop/tests/test_sidecar_automation.py:283` 一处协议 11 断言的多余缩进，该语法错误曾让两个测试模块整体 import 失败；注意 `desktop/tests` 要在仓库根目录用 `python3 -m unittest discover -s desktop/tests` 运行）。安装版 + 真实 Android（Xiaomi 14 / `d490e50d`）`--self-check` **PASS**（10/10、1 设备 / 100 项 / 28 缩略图 0 失败、`durationMs=6490`、协议 11）；投屏窗口在安装版内实测新 UI（顶栏 46px、设备 chip 两行、Dock 34px、横向溢出 0）并输出首个性能窗口 `fps=28.8 firstFrameMs=993.1 decodeFps=27.0 displayFps=27.0`（H.264 传输），异常 0。Windows 安装器同步重建为 **210,798,399 B** sha256 **`9cc31788ff5625fd4b5e236fdfe639da7d9b9f1c673a6f24b630fb4de8c17e10`**（staging 与仓库逐字节一致、`.pyc` 0），Windows 11 Arm64 VM 内静默安装（`COPY_EXIT=0` / `INSTALL_EXIT=0` / `INSTALLED=yes`）并启动成功；VM 无 USB 透传，未重跑真实设备 self-check。证据 `artifacts/manual-test/mirror-cr-final-20261111/`（`self-check.*`、`runtime/results/mirror-480x1013.png`、`windows/`），报告见 CR 报告 §10.6。
 
 ## 打包与安装（macOS）
+
+2026-12-08 按 APK「打开方式」安装重建并覆盖安装 **0.1.28**：renderer `index-BO_xbLcs.js`（sha256 `b99b7083bfd307d3cfafcf10d240c01503d14a5464ed7c6c8f160f8584eed530`，410,502 B）/ `index-B7lk8kv6.css`（`e5ac2a8bafbc800444f6bfca60b9079c663c3c2580df5103e355c780239fc999`，72,313 B）、`dist-electron/electron/main.js`（`c00e188566bc9cb371c410e1033e1cffdbe31e48595c910548036f17d1ce0d2e`）、`preload.js`（`a2f4430b55be18c67e07301be88a1648f195855e17ecb6a60e6e55a58b6805ab`）、`contract.js`（`a7ca7a1579ec7f3f5454f2b866f002969bbf161e33fe084b8371ba632928aed1`）；`app.py` `d38df2d1…`、`sidecar.py` `b2fcd50c…` 未变，协议仍 20。`npm run typecheck` rc=0、`test:renderer` **283/283**、`desktop/tests` **631 OK (skipped=6)**。安装版在真实 Xiaomi 14（`d490e50d`）完成两轮系统「打开方式」安装（已运行实例与冷启动均成功，含 MIUI「USB 安装提示」人工确认），详见上文「APK 安装」与 `artifacts/manual-test/apk-open-with-20261208/`；Windows 安装器未重建（当前机器缺 Windows Electron/runtime 资产），只做了 NSIS/argv 静态实现；独立静态复核（2026-12-08，task-96）未发现 P0/P1，Windows「打开方式」注册已补 `Applications\Phone Media.exe\shell\open\command` 与 `FriendlyAppName`，其余 P2 为文档/证据表述。
 
 2026-12-04 按用户要求实现「标注撤销 / 退出清空」与「Android 投屏后台继续」后重新打包并覆盖安装 0.1.26（同版本号）：renderer `index-C45X5TFt.js`（sha256 `374f27314597e107085d47c8359eca83e06964b73c5ea14e9fbe84399173d7fd`，406.47 kB）/ `index-BKLyism6.css`（`79722c43…`，72,154 B）、`dist-electron/electron/main.js` `b3305773…`、`app.py` `a99e4367…`、`sidecar.py` `b2fcd50c…`、协议 20、`codesign --verify --deep --strict` 通过、`.pyc` 0；`npm run typecheck` 通过、`test:renderer` **274/274**、`desktop/tests` 未变；安装包与仓库 renderer/main 逐字节一致。真实 Android 上标注回归 34/34、投屏后台四阶段持续出画，详见 `artifacts/manual-test/annotation-undo-exit-20261204/report.md` 与 `artifacts/manual-test/mirror-background-20261204/report.md`。
 

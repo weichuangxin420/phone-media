@@ -9,7 +9,7 @@
  *   loadThumbnail / openPreview / releasePreview / copyImage / reportReady、
  *   自动化脚本控制台（打开/选择脚本/运行/停止/状态/事件推送）、
  *   传输文字（主进程 GET/POST 真实后端、成功后写系统剪贴板）、
- *   视频文件剪贴板、Android 当前屏幕截图，以及 APK 拖放安装（非阻塞事件）；
+ *   视频文件剪贴板、Android 当前屏幕截图，以及 APK 拖放/系统“打开方式”安装（非阻塞事件）；
  * - 通过 SidecarClient 复用 Python 侧真实设备与媒体能力；
  * - --self-check 自检模式：显示窗口、等待渲染层 ready、轮询 __PMD_STATE__、
  *   截图并输出 DESKTOP_SELF_CHECK_OK / FAIL。
@@ -67,6 +67,7 @@ import {
   type AutomationDevice,
   type AutomationEvent,
   type ApkInstallEvent,
+  type ApkOpenRequest,
   type AutomationState,
   type AutomationStatus,
   type CopyResult,
@@ -107,6 +108,7 @@ import { buildDiagnosticPayload, type DiagnosticLogFile } from "../shared/diagno
 import { clipboardWatchTarget } from "../shared/clipboard-watch";
 import { MirrorClipboard, checkedClipboardText, type ClipboardContext } from "./mirror-clipboard";
 import { MacosTrackpadFilter, normalizeTrackpadBounds } from "./macos-trackpad";
+import { findApkPathInArgv } from "./apk-open-args";
 import { normalizeTextApiOrigin, textApiLogsUrl, textApiMessageUrl } from "../shared/text-api";
 import {
   UPDATE_ASSET_MAX_BYTES,
@@ -415,6 +417,8 @@ const mirrorWarnings = new MirrorWarningNotifier(async (warning) => {
 }, (message) => console.error(message));
 let rendererReady = false;
 let rendererReadyResolver: (() => void) | null = null;
+/** 系统“打开方式”交来的 APK：渲染层 ready 前先缓冲，避免冷启动时丢请求。 */
+let pendingApkOpenRequest: ApkOpenRequest | null = null;
 let lastRendererState: RendererState | null = null;
 let selfCheckSettled = false;
 let selfCheckWatchdog: NodeJS.Timeout | null = null;
@@ -4258,6 +4262,44 @@ function validateApkPath(pathValue: unknown): string {
     }
     return trimmed;
 }
+/** 渲染层 ready 后把系统“打开方式”请求转发给主窗口；发送失败时保留以便下次重试。 */
+function flushPendingApkOpen(): void {
+    if (!rendererReady || pendingApkOpenRequest === null)
+        return;
+    const window = mainWindow;
+    if (window === null || window.isDestroyed() || window.webContents.isDestroyed())
+        return;
+    const request = pendingApkOpenRequest;
+    pendingApkOpenRequest = null;
+    try {
+        window.webContents.send(IPC.apkOpenRequest, request);
+    }
+    catch {
+        pendingApkOpenRequest = request;
+    }
+}
+/**
+ * 处理 macOS open-file / Windows second-instance 传来的文件路径。
+ * 只处理 .apk；路径在校验后交给渲染层，由渲染层按当前选中 Android 走既有安装流程。
+ */
+function queueApkOpenPath(filePath: string): void {
+    if (IS_SELF_CHECK)
+        return;
+    if (typeof filePath !== "string" || filePath.trim().length === 0)
+        return;
+    if (path.extname(filePath).toLowerCase() !== ".apk")
+        return;
+    let request: ApkOpenRequest;
+    try {
+        request = { path: validateApkPath(filePath), error: null };
+    }
+    catch (error) {
+        request = { path: "", error: describeError(error) };
+    }
+    pendingApkOpenRequest = request;
+    focusMainWindow();
+    flushPendingApkOpen();
+}
 /** 把 APK 安装到当前 Android 设备；立即返回，结果由 apk.event 推送。 */
 async function handleInstallApk(requestValue: unknown): Promise<{ started: boolean }> {
     const record = expectRecord(requestValue, "APK 安装参数不正确。");
@@ -4289,6 +4331,7 @@ function markRendererReady() {
     rendererReadyResolver = null;
     if (resolver !== null)
         resolver();
+    flushPendingApkOpen();
 }
 function waitForRendererReady(timeoutMs: number): Promise<void> {
     if (rendererReady)
@@ -5122,9 +5165,21 @@ function bootstrap() {
         return;
     }
     installSecurityGuards();
-    app.on("second-instance", () => {
-        focusMainWindow();
+    // macOS 的“打开方式”会在 ready 前派发 open-file；先缓冲，等渲染层 ready 再投递。
+    app.on("open-file", (event, filePath) => {
+        event.preventDefault();
+        queueApkOpenPath(filePath);
     });
+    // Windows 双击 .apk 关联时，新实例把命令行交给已运行实例；冷启动则直接读 process.argv。
+    app.on("second-instance", (_event, argv, workingDirectory) => {
+        focusMainWindow();
+        const apkPath = findApkPathInArgv(argv, workingDirectory.length > 0 ? workingDirectory : process.cwd());
+        if (apkPath !== null)
+            queueApkOpenPath(apkPath);
+    });
+    const startupApkPath = findApkPathInArgv(process.argv, process.cwd());
+    if (startupApkPath !== null)
+        queueApkOpenPath(startupApkPath);
     app.on("window-all-closed", () => {
         if (IS_SELF_CHECK && !selfCheckSettled) {
             selfCheckReport.ok = false;

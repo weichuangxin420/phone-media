@@ -71,6 +71,8 @@ export const IPC = {
   cancelApkInstall: "pmd:cancel-apk-install",
   /** 主进程 -> 渲染层的 APK 安装事件（ipcRenderer.on，不是 invoke）。 */
   apkEvent: "pmd:apk-event",
+  /** 主进程 -> 渲染层：用户通过系统“打开方式”交给应用的 APK；路径已由主进程校验。 */
+  apkOpenRequest: "pmd:apk-open-request",
   /** 投屏：打开/聚焦独立的投屏窗口；请求可带 hideHome。 */
   mirrorOpenWindow: "pmd:mirror-open-window",
   /** 投屏：开始当前真实设备的 USB 有线投屏。 */
@@ -353,6 +355,12 @@ export type ApkInstallStatus = "installing" | "succeeded" | "failed";
 /** 主进程 -> 渲染层的 APK 安装事件；error 只含中文提示，不含路径或设备 ID/序列号。 */
 export interface ApkInstallEvent {
   status: ApkInstallStatus;
+  error: string | null;
+}
+
+/** 主进程 -> 渲染层：系统“打开方式”请求；error 非空时 path 为空，安装目标仍取当前选中 Android。 */
+export interface ApkOpenRequest {
+  path: string;
   error: string | null;
 }
 
@@ -767,6 +775,8 @@ export interface DesktopBridge {
   cancelApkInstall(): Promise<ApkCancelResult>;
   /** 订阅 APK 安装事件；返回退订函数。 */
   onApkEvent(listener: (event: ApkInstallEvent) => void): () => void;
+  /** 订阅系统“打开方式”交给应用的 APK；返回退订函数。 */
+  onApkOpenRequest(listener: (request: ApkOpenRequest) => void): () => void;
   /** 打开（或聚焦）独立投屏窗口；request 省略时按隐藏首页兼容旧调用。 */
   openMirrorWindow(request?: MirrorOpenWindowRequest): Promise<void>;
   /** 开始对当前选中设备投屏；失败时 reject 中文错误。 */

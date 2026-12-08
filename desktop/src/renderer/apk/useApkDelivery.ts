@@ -1,13 +1,14 @@
 /**
- * APK 拖放安装：拖入覆盖提示、安装中状态与 onApkEvent 结果更新。
+ * APK 拖放/系统“打开方式”安装：覆盖提示、安装中状态与 onApkEvent 结果更新。
  *
- * 只有当前选中设备是可用 Android（kind=android 且有真实设备 ID）时才接受拖放；
+ * 只有当前选中设备是可用 Android（kind=android 且有真实设备 ID）时才接受；
  * 主进程会再校验一次路径/.apk/PK 头和当前设备，这里只负责交互与中文反馈。
  * 安装目标在 drop 时固定，安装期间切换设备不会改变目标（与 Tk 版一致）。
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DragEvent as ReactDragEvent } from "react";
 import type { ApkInstallEvent, DeviceInfo } from "../../shared/contract";
+import { decideApkOpen } from "./apkOpen";
 
 export type ApkToastTone = "info" | "success" | "error";
 
@@ -93,6 +94,7 @@ function hasDraggedFiles(event: ReactDragEvent<HTMLDivElement>): boolean {
 export function useApkDelivery(
   activeDevice: DeviceInfo | null,
   pushToast: ApkPushToast,
+  deviceListReady: boolean,
 ): ApkDeliveryController {
   const [dragActive, setDragActive] = useState(false);
   const [install, setInstall] = useState<ApkInstallView | null>(null);
@@ -104,6 +106,13 @@ export function useApkDelivery(
   deviceRef.current = activeDevice;
   const activeKeyRef = useRef<string | null>(activeDevice?.key ?? null);
   activeKeyRef.current = activeDevice?.key ?? null;
+  const deviceListReadyRef = useRef(deviceListReady);
+  deviceListReadyRef.current = deviceListReady;
+  /* 系统“打开方式”交来的 APK：设备列表未就绪时暂存，ready 后按当前选中设备安装。 */
+  const pendingOpenPathRef = useRef<string | null>(null);
+  const openStartedAtRef = useRef(0);
+  const openPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const attemptOpenRef = useRef<() => void>(() => undefined);
 
   /** 安装终态或启动失败时清理超时计时器，避免残留定时器误报超时。 */
   const clearResultTimeout = useCallback(() => {
@@ -213,6 +222,85 @@ export function useApkDelivery(
     },
     [pushToast, resetInstall, clearResultTimeout],
   );
+
+  const clearOpenPoll = useCallback(() => {
+    if (openPollTimerRef.current !== null) {
+      window.clearInterval(openPollTimerRef.current);
+      openPollTimerRef.current = null;
+    }
+  }, []);
+
+  const clearOpenRequest = useCallback(() => {
+    pendingOpenPathRef.current = null;
+    clearOpenPoll();
+  }, [clearOpenPoll]);
+
+  /**
+   * 尝试消费“打开方式”请求：目标 Android 可用就复用拖放安装流程；
+   * 设备列表还没回来就每 250 ms 复查一次，避免冷启动时把请求误判成不支持。
+   */
+  const attemptOpenInstall = useCallback(() => {
+    const filePath = pendingOpenPathRef.current;
+    if (filePath === null) {
+      return;
+    }
+    if (pendingRef.current !== null) {
+      pendingOpenPathRef.current = null;
+      clearOpenPoll();
+      pushToast(BUSY_MESSAGE, "info");
+      return;
+    }
+    const decision = decideApkOpen(
+      deviceRef.current,
+      deviceListReadyRef.current,
+      Date.now() - openStartedAtRef.current,
+    );
+    if (decision.action === "wait") {
+      if (openPollTimerRef.current === null) {
+        openPollTimerRef.current = window.setInterval(() => attemptOpenRef.current(), 250);
+      }
+      return;
+    }
+    pendingOpenPathRef.current = null;
+    clearOpenPoll();
+    if (decision.action === "reject") {
+      pushToast(decision.message, "error");
+      return;
+    }
+    const target = apkTargetOf(deviceRef.current);
+    if (target === null) {
+      pushToast(SUPPORTED_MESSAGE, "error");
+      return;
+    }
+    startInstall(target, filePath);
+  }, [clearOpenPoll, pushToast, startInstall]);
+  attemptOpenRef.current = attemptOpenInstall;
+
+  /* 主进程把系统“打开方式”请求转发进来；错误文案由主进程校验后提供。 */
+  useEffect(() => {
+    const unsubscribe = window.desktop.onApkOpenRequest((request) => {
+      if (request.error !== null && request.error.length > 0) {
+        clearOpenRequest();
+        pushToast(request.error, "error");
+        return;
+      }
+      if (request.path.length === 0) {
+        return;
+      }
+      pendingOpenPathRef.current = request.path;
+      openStartedAtRef.current = Date.now();
+      if (pendingRef.current !== null) {
+        pendingOpenPathRef.current = null;
+        pushToast(BUSY_MESSAGE, "info");
+        return;
+      }
+      attemptOpenRef.current();
+    });
+    return unsubscribe;
+  }, [clearOpenRequest, pushToast]);
+
+  /* 卸载时清掉“打开方式”轮询，避免在已卸载组件上更新状态。 */
+  useEffect(() => () => clearOpenPoll(), [clearOpenPoll]);
 
   const handleDragEnter = useCallback(
     (event: ReactDragEvent<HTMLDivElement>) => {

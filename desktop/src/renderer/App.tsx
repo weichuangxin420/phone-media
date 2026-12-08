@@ -2160,7 +2160,7 @@ export function App() {
   const activeDevice = devices.find((device) => device.key === activeKey) ?? null;
   activeDeviceRef.current = activeDevice;
   const text = useDeviceText(activeDevice, pushToast, preferences.textApiOrigin);
-  const apk = useApkDelivery(activeDevice, pushToast);
+  const apk = useApkDelivery(activeDevice, pushToast, !devicesLoading);
   const previewIndex = preview ? items.findIndex((item) => item.id === preview.itemId) : -1;
   const previewItem = previewIndex >= 0 ? items[previewIndex] : null;
   const photoCount = items.filter((item) => item.kind === "image").length;

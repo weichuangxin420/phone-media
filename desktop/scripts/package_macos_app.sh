@@ -269,6 +269,16 @@ plutil -replace CFBundleDisplayName -string "$APP_NAME" "$INFO_PLIST"
 plutil -replace CFBundleIdentifier -string "local.phone-media-desktop.ts" "$INFO_PLIST"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$INFO_PLIST"
 plutil -replace CFBundleVersion -string "$VERSION" "$INFO_PLIST"
+# .apk「打开方式」：声明 Viewer 角色与 Alternate 排名，只作为可选的打开方式，
+# 不抢系统默认处理程序；主进程通过 app.on("open-file") 接收路径。
+/usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$INFO_PLIST" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string APK 安装包" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Viewer" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Alternate" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions array" "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:0 string apk" "$INFO_PLIST"
 # 采集 iPhone 屏幕会被 TCC 归到相机服务；没有用途说明时系统会直接拒绝。
 /usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 用于通过 USB 采集 iPhone 屏幕进行投屏显示（只读，不上传）。" "$INFO_PLIST"
@@ -307,5 +317,10 @@ if [ -n "$TARGET_DIR" ]; then
   INSTALLED_APP="$TARGET_DIR/$APP_NAME.app"
   rm -rf "$INSTALLED_APP"
   ditto "$APP_BUNDLE" "$INSTALLED_APP"
+  # 让 LaunchServices 立即登记 .apk「打开方式」；不刷新时新包可能要等系统下次扫描。
+  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [ -x "$LSREGISTER" ]; then
+    "$LSREGISTER" -f "$INSTALLED_APP" >/dev/null 2>&1 || echo "    警告：LaunchServices 登记失败，可在「打开方式」中手动选择 Phone Media"
+  fi
   echo "==> 已安装：$INSTALLED_APP"
 fi

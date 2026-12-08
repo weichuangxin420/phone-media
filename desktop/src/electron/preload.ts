@@ -15,6 +15,7 @@ import {
   type ApkInstallEvent,
   type ApkInstallRequest,
   type ApkInstallStartResult,
+  type ApkOpenRequest,
   type AutomationEvent,
   type AutomationRunRequest,
   type AutomationState,
@@ -146,6 +147,15 @@ const bridge: DesktopBridge = {
     ipcRenderer.on(IPC.apkEvent, handler);
     return () => {
       ipcRenderer.removeListener(IPC.apkEvent, handler);
+    };
+  },
+  onApkOpenRequest: (listener: (request: ApkOpenRequest) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: ApkOpenRequest): void => {
+      listener(payload);
+    };
+    ipcRenderer.on(IPC.apkOpenRequest, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC.apkOpenRequest, handler);
     };
   },
   // 整个 request 原样转发（hideHome 缺省时主进程按 true 兼容旧调用）。

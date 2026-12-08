@@ -2,11 +2,11 @@ import type { MirrorTrackpadBounds, NativeTrackpadSample } from "../shared/contr
 
 export interface NativeTrackpadStats {
   physicalEvents: number;
-  momentumDropped: number;
+  momentumForwarded: number;
   endedEvents: number;
   inputDropped: number;
 }
-type WheelCallback = (phase: number, dx: number, dy: number, timestampMs: number, ageMs: number, x: number, y: number) => void;
+type WheelCallback = (phase: number, dx: number, dy: number, timestampMs: number, ageMs: number, x: number, y: number, momentum: boolean) => void;
 export interface NativeTrackpadFilter {
   apiVersion: number;
   start(handle: Buffer, x: number, y: number, width: number, height: number, onWheel: WheelCallback): void;
@@ -32,18 +32,18 @@ export class MacosTrackpadFilter {
   private readonly platform: string;
   private readonly load: () => NativeTrackpadFilter;
   private receive?: (sample: Omit<NativeTrackpadSample, "sessionId">) => void;
-  private readonly onWheel: WheelCallback = (kind, deltaX, deltaY, timestampMs, ageMs, x, y) => {
+  private readonly onWheel: WheelCallback = (kind, deltaX, deltaY, timestampMs, ageMs, x, y, momentum) => {
     const phase = kind === 0 ? "update" : kind === 1 ? "end" : kind === 2 ? "cancel" : null;
-    if (!this.active || !phase || ![deltaX, deltaY, timestampMs, ageMs, x, y].every(Number.isFinite)
+    if (!this.active || !phase || typeof momentum !== "boolean" || ![deltaX, deltaY, timestampMs, ageMs, x, y].every(Number.isFinite)
       || ageMs < 0 || x < 0 || x > 1 || y < 0 || y > 1) return;
-    this.receive?.({ phase, deltaX, deltaY, timestampMs, capturedAtMs: Date.now() - ageMs, x, y });
+    this.receive?.({ phase, deltaX, deltaY, timestampMs, capturedAtMs: Date.now() - ageMs, x, y, momentum });
   };
   constructor(platform: string, load: () => NativeTrackpadFilter) { this.platform = platform; this.load = load; }
   configure(enabled: boolean, handle: Buffer, bounds: MirrorTrackpadBounds, receive: NonNullable<MacosTrackpadFilter["receive"]>): boolean {
     if (!enabled || this.platform !== "darwin") { this.stop(); return false; }
     this.native ??= this.load();
     try {
-      if (this.native.apiVersion !== 2) throw new Error("Incompatible trackpad addon");
+      if (this.native.apiVersion !== 3) throw new Error("Incompatible trackpad addon");
       this.receive = receive;
       this.native.start(handle, bounds.x, bounds.y, bounds.width, bounds.height, this.onWheel);
       this.active = true;

@@ -687,6 +687,8 @@ export interface NativeTrackpadSample {
   capturedAtMs: number;
   x: number;
   y: number;
+  /** 手指抬起后由 macOS 生成的系统惯性事件；沿用同一手势，不再叠加速度增益。 */
+  momentum?: boolean;
 }
 
 /**

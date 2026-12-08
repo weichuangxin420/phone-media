@@ -56,6 +56,8 @@ import { MIRROR_RENDER_WINDOW_MS, MirrorRenderWindow } from "./metrics";
 import {
   TrackpadScrollPump,
   TRACKPAD_LIVE_MAX_AGE_MS,
+  TRACKPAD_MOMENTUM_MAX_MS,
+  momentumScrollScale,
   preciseScrollSpeedFactor,
   wheelDeltaCss,
   type TrackpadViewport,
@@ -2471,6 +2473,8 @@ export function MirrorWindow() {
           iosControlInputEnabled(preferences.iphoneMirrorControl, status?.control?.ready)));
     let nativeAndroidActive = false;
     let lastNativeIosSample = -Infinity;
+    let momentumStartedAt = -Infinity;
+    let momentumCutoff = false;
     const finishAndroidScroll = (finish: "end" | "cancel") => {
       const active = pump?.clear();
       const shouldRelease = active || nativeAndroidActive;
@@ -2502,6 +2506,8 @@ export function MirrorWindow() {
       if (disposed || !current || sample.sessionId !== current.sessionId ||
         current.sessionId !== sessionRef.current?.sessionId) return;
       if (sample.phase !== "update") {
+        momentumStartedAt = -Infinity;
+        momentumCutoff = false;
         if (nativeAndroidActive) finishAndroidScroll(sample.phase);
         lastNativeIosSample = -Infinity;
         nativeIosScroll?.finish(sample.phase === "cancel");
@@ -2511,17 +2517,39 @@ export function MirrorWindow() {
       const ageMs = Math.max(0, Date.now() - sample.capturedAtMs);
       if (ageMs >= TRACKPAD_LIVE_MAX_AGE_MS) return;
       const anchor = { x: sample.x, y: sample.y };
+      const momentum = sample.momentum === true;
+      let deltaX = sample.deltaX;
+      let deltaY = sample.deltaY;
+      if (momentum) {
+        if (momentumCutoff) return;
+        if (momentumStartedAt === -Infinity || sample.timestampMs < momentumStartedAt) {
+          momentumStartedAt = sample.timestampMs;
+        }
+        const elapsed = Math.max(0, sample.timestampMs - momentumStartedAt);
+        if (elapsed >= TRACKPAD_MOMENTUM_MAX_MS) {
+          momentumCutoff = true;
+          if (nativeAndroidActive) finishAndroidScroll("end");
+          nativeIosScroll?.finish(false);
+          return;
+        }
+        const scale = momentumScrollScale(elapsed);
+        deltaX *= scale;
+        deltaY *= scale;
+      } else {
+        momentumStartedAt = -Infinity;
+        momentumCutoff = false;
+      }
       if (pump) {
         nativeAndroidActive = true;
         scrollAnchor = anchor;
-        pump.push(sample.deltaX, sample.deltaY, { timestampMs: sample.timestampMs, ageMs });
+        pump.push(deltaX, deltaY, { timestampMs: sample.timestampMs, ageMs, momentum });
       } else if (nativeIosScroll) {
         const picture = lastBounds;
         if (!picture) return;
         selectIOSScroll(nativeIosScroll);
-        const gain = preciseScrollSpeedFactor(sample.deltaX, sample.deltaY, sample.timestampMs - lastNativeIosSample);
+        const gain = momentum ? 1 : preciseScrollSpeedFactor(deltaX, deltaY, sample.timestampMs - lastNativeIosSample);
         lastNativeIosSample = sample.timestampMs;
-        nativeIosScroll.push(gain * sample.deltaX / picture.width, gain * sample.deltaY / picture.height, anchor, ageMs);
+        nativeIosScroll.push(gain * deltaX / picture.width, gain * deltaY / picture.height, anchor, ageMs);
       }
     }) : undefined;
     syncNative(nativeEnabled);

@@ -37,17 +37,33 @@ export const TRACKPAD_LIVE_CARRY_STEPS = 2;
 /** 原生精确事件最多积攒这一帧的位移，交给常驻控制通道细分。 */
 const TRACKPAD_PRECISE_STEP_MAX = .24;
 const TRACKPAD_PRECISION_SPEED = .35; // CSS px/ms；慢滑保持原始位移。
-const TRACKPAD_FULL_GAIN_SPEED = 4;  // CSS px/ms；快滑增益不超过 1.20。
-const TRACKPAD_PRECISE_GAIN = .20;
+const TRACKPAD_FULL_GAIN_SPEED = 4;  // CSS px/ms；快滑增益不超过 1.10。
+const TRACKPAD_PRECISE_GAIN = .10;
 
 export interface TrackpadTiming {
   /** 原始事件的单调时钟（毫秒）；只比较同一来源的时间差。 */
   timestampMs: number;
   /** 输入送达此进程以前已消耗的时间，不与 timestampMs 使用同一时钟。 */
   ageMs: number;
+  /** 手指抬起后的系统惯性；速度已经由系统算好，不再叠加速度增益。 */
+  momentum?: boolean;
 }
 
 /** 补偿快扫，不把速度或加速度窗口延伸到松手以后。 */
+/** 系统惯性最多延续 450ms；最后 120ms 渐隐，避免页面滑得过久或突然停。 */
+export const TRACKPAD_MOMENTUM_MAX_MS = 450;
+export const TRACKPAD_MOMENTUM_FADE_MS = 120;
+
+/** 惯性按时间线性渐隐；0 表示这次惯性已经该结束。 */
+export function momentumScrollScale(elapsedMs: number): number {
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return 1;
+  if (elapsedMs >= TRACKPAD_MOMENTUM_MAX_MS) return 0;
+  const fadeStart = TRACKPAD_MOMENTUM_MAX_MS - TRACKPAD_MOMENTUM_FADE_MS;
+  if (elapsedMs <= fadeStart) return 1;
+  return Math.max(0, Math.min(1,
+    (TRACKPAD_MOMENTUM_MAX_MS - elapsedMs) / TRACKPAD_MOMENTUM_FADE_MS));
+}
+
 export function preciseScrollGain(speed: number): number {
   if (!Number.isFinite(speed)) return 1;
   const ratio = Math.max(0, Math.min(1, (speed - TRACKPAD_PRECISION_SPEED) /
@@ -269,7 +285,7 @@ export class TrackpadScrollPump {
     const viewport = this.options.viewport();
     this.lastInputAt = now;
     if (precise && timing) {
-      const gain = preciseScrollSpeedFactor(x, y, timing.timestampMs - this.lastSampleAt);
+      const gain = timing.momentum ? 1 : preciseScrollSpeedFactor(x, y, timing.timestampMs - this.lastSampleAt);
       this.lastSampleAt = timing.timestampMs;
       const carry = { x: this.carry.x * x < 0 ? 0 : this.carry.x, y: this.carry.y * y < 0 ? 0 : this.carry.y };
       if (carry.x === 0 && carry.y === 0) this.pendingSince = now - timing.ageMs;

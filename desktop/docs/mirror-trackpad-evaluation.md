@@ -160,7 +160,7 @@ iPhone 的 HID 通道本身支持连续触摸（helper `input` 的 `touch down/m
 ## 10. macOS 原生触控板速度与松手（2026-11-30）
 
 - AppKit 局部监听把带阶段的精确输入和 `Ended` / `Cancelled` 送到同一投屏会话，过滤 macOS `momentumPhase`。手势从实际画面内起手（扣掉留边）。普通滚轮、Ctrl/Cmd 修饰的滚动、其他窗口、Windows 和 Tk 不进这条链路。依据：[NSEvent.phase](https://developer.apple.com/documentation/appkit/nsevent/phase)、[NSEvent.momentumPhase](https://developer.apple.com/documentation/appkit/nsevent/momentumphase)、[NSEvent.timestamp](https://developer.apple.com/documentation/appkit/nsevent/timestamp)。
-- 两端按原始采样的像素差和时间差计算速度。低于 0.35 CSS px/ms 不加速，至 4 CSS px/ms 平滑过渡到 1.20 倍。过大位移渐进压缩，不把压缩掉的量顺延；Android 渲染层每帧上限趋近 24% 画面，iPhone 趋近 11%。32ms 是原生位移的链路时效预算，不是画面响应延迟的实测值。
+- 两端按原始采样的像素差和时间差计算速度。低于 0.35 CSS px/ms 不加速，至 4 CSS px/ms 平滑过渡到 1.10 倍（2026-12-08 按用户反馈从 1.20 下调）。过大位移渐进压缩，不把压缩掉的量顺延；Android 渲染层每帧上限趋近 24% 画面，iPhone 趋近 11%。32ms 是原生位移的链路时效预算，不是画面响应延迟的实测值。
 - Android H.264 中每个设备侧的 MOVE 仍不超过 4.5% 画面，精确输入以 4ms 最小间隔细分；松手立即放弃未发小步，纵向取消，达到阈值的横滑正常抬手完成分页。iPhone 新 MOVE 按约 16ms 调度，不等待 80ms 的空闲抬手；优先接原生松手，USB helper 只在实际已经发送的坐标释放，不回放缺失的轨迹。
 - 离线验证：前端 261 项全部通过；桌面 Python 583 项入组，580 通过、3 跳过，另外 13 项会操作真实设备的用例主动排除。原生模块完成签名并在独立的真实 Electron 窗口句柄上验证安装、更新范围和卸载监听；未触发真实双指事件或驱动手机。macOS 本地试用包另行生成，未覆盖当前安装版或发布。
 - 真机验收：在 Android 和 iPhone 分别试列表慢滑、快扫后立即松手、反方向接着滑、轮播左右翻页；关注松手后的运动是否来自手机 App 自己的惯性/吸附，以及移动时有没有追赶或回弹。未把离线结果视为真机手感已达标。
@@ -177,3 +177,14 @@ iPhone 的 HID 通道本身支持连续触摸（helper `input` 的 `touch down/m
 - 原生精确输入在满足节拍时立即发送，不再走 `setTimeout(0)`；连续帧按 18ms 发送，为 CoreDevice 最小 16.67ms HID 间隔和 USB 写入留出余量。兼容滚轮和 Android 仍沿用原节拍。
 - 每个原生样本独立计算 32ms 时效，过滤过期样本后保留同一批中的新位移；起手还要给 CONTACT → MOVE 留够一个 HID 间隔。松手仍清空未发位移，边缘释放后必须有新样本才能续滑。
 - iPhone 原生手势碰边后只重置被阻挡的轴，横向轮播接着在原来一行滚动、纵向列表接着在原来一列滚动。离线回归覆盖起手时效、旧样本不影响新样本、续滑轨迹和 Android 既有行为；未经新的真机体验验收。
+
+## 11. 系统惯性延续（2026-12-08，按用户要求暂停）
+
+用户明确要求「双指带速度下滑，手指结束后页面继续滑动，也就是惯性」。此前原生滤镜把 `momentumPhase != 0` 的系统惯性全部丢弃，停手即停；本轮改为把同一精确手势的系统惯性转发给投屏会话，不再由 AppKit 交给 Chromium。
+
+- `desktop/native/macos/pmd_trackpad_filter.m`：`apiVersion` 2 → 3；回调增加第 8 个 `momentum` 参数；手指 `NSEventPhaseEnded` 不再立即结束，延迟 50ms 补发 `WHEEL_END`（`gestureToken` 防止旧定时器影响新手势）；随后到达的 `momentumPhase` Began/Changed 映射为 `WHEEL_UPDATE`（`momentum=true`），Ended/Cancelled 映射为 `WHEEL_END`/`WHEEL_CANCEL`，只转发已经捕获的同一窗口手势，其它窗口和 Ctrl/Cmd 缩放仍走原路径。
+- `desktop/src/electron/macos-trackpad.ts` 与 `desktop/src/shared/contract.ts`：原生样本带 `momentum`，`apiVersion` 必须为 3；`desktop/src/renderer/mirror/trackpad.ts` 对惯性样本不再叠加速度增益，新增 `TRACKPAD_MOMENTUM_MAX_MS=450` 与 `TRACKPAD_MOMENTUM_FADE_MS=120`，按系统时间戳截断并让最后 120ms 线性渐隐；非惯性输入继续走原精确速度模型。
+- 快滑增益按用户反馈从 1.20 下调到 1.10（`TRACKPAD_PRECISE_GAIN .20 → .10`），避免「速度因子太大」。
+- 真机日志曾记录单次手势 `physical=487 momentum=1044 ended=36 stale_or_full=0`，sidecar 在 5 秒窗口收到 137 条连续 scroll、p50 0.1ms，证明系统惯性确实进入投屏控制通道；用户随后反馈持续时间偏长，因此增加 450ms 上限与 120ms 渐隐。
+- 测试：`npm run test:renderer` **285/285**（新增惯性样本不叠加速度增益、450ms 截断与渐隐），`npm run typecheck` rc=0；安装版 0.1.29/0.1.30 在真实 Android 与 iPhone 投屏窗口上实际使用过。
+- 状态：用户随后表示「触控板先这样吧」，本轮暂停继续调参；尚未在 Windows 触控板、蓝牙 HID 或真实双指高速惯性上做独立量化验收，手感最终以用户实际使用为准。

@@ -340,9 +340,15 @@ final class H264Writer: @unchecked Sendable {
                 refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &encoder)
             guard result == noErr, let session = encoder else { fail("无法创建 H.264 编码器。", code: 12) }
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+            // Python 侧会把 SPS 的 max_num_reorder_frames 写成 0；只有编码器
+            // 确实关闭帧重排时才安全。属性失败宁可终止会话，也不生成错误 VUI。
+            guard VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse) == noErr else {
+                fail("H.264 编码器无法关闭帧重排，不能使用低延迟投屏。", code: 12)
+            }
             // 不让硬件编码器利用多张输入作前瞻缓存。旧编码器不支持时仍使用实时模式。
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 1 as CFNumber)
+            if VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 1 as CFNumber) != noErr {
+                FileHandle.standardError.write(Data("[ios-capture] MaxFrameDelayCount unsupported\n".utf8))
+            }
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: max(1, Int(fps)) as CFNumber)

@@ -59,21 +59,24 @@ test("满队列保留所有按键和普通 UP，原生收尾只占一个额外�
 test("AppKit 数据映射到相容 IPC，并只在已经配置的窗口会话内发送", () => {
   let report!: Parameters<NativeTrackpadFilter["start"]>[5];
   const native: NativeTrackpadFilter = {
-    apiVersion: 2,
+    apiVersion: 3,
     start: (_handle, _x, _y, _w, _h, callback) => { report = callback; },
     stop() {},
-    stats: () => ({ physicalEvents: 1, momentumDropped: 0, endedEvents: 1, inputDropped: 0 }),
+    stats: () => ({ physicalEvents: 1, momentumForwarded: 1, endedEvents: 1, inputDropped: 0 }),
   };
   const filter = new MacosTrackpadFilter("darwin", () => native);
   const received: Array<Omit<NativeTrackpadSample, "sessionId">> = [];
   assert.equal(filter.configure(true, Buffer.alloc(8), { x: 0, y: 0, width: 600, height: 900 }, (sample) => received.push(sample)), true);
-  report(0, -20, 0, 50, 3, .3, .6);
-  report(0, -20, 0, 50, 3, 1.3, .6);
-  report(1, 0, 0, 55, 100, .3, .6);
+  report(0, -20, 0, 50, 3, .3, .6, false);
+  report(0, -20, 0, 50, 3, 1.3, .6, false);
+  report(1, 0, 0, 55, 100, .3, .6, false);
+  report(0, -8, 0, 58, 0, .3, .6, true);
+  report(1, 0, 0, 60, 0, .3, .6, true);
+  report(0, -8, 0, 61, 0, .3, .6, undefined as unknown as boolean);
   filter.stop();
-  report(0, -20, 0, 57, 0, .3, .6);
-  assert.deepEqual(received.map(({ phase, deltaX, timestampMs }) => [phase, deltaX, timestampMs]),
-    [["update", -20, 50], ["end", 0, 55]]);
-  assert.throws(() => new MacosTrackpadFilter("darwin", () => ({ ...native, apiVersion: 1 }))
+  report(0, -20, 0, 57, 0, .3, .6, false);
+  assert.deepEqual(received.map(({ phase, deltaX, timestampMs, momentum }) => [phase, deltaX, timestampMs, momentum]),
+    [["update", -20, 50, false], ["end", 0, 55, false], ["update", -8, 58, true], ["end", 0, 60, true]]);
+  assert.throws(() => new MacosTrackpadFilter("darwin", () => ({ ...native, apiVersion: 2 }))
     .configure(true, Buffer.alloc(8), { x: 0, y: 0, width: 1, height: 1 }, () => {}), /Incompatible/);
 });

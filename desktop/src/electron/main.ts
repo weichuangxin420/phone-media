@@ -2866,11 +2866,11 @@ function handleMirrorRenderLog(value: unknown): void {
   const stats = normalized.stats;
   const trackpad = mirrorTrackpad.stats();
   if (trackpad !== null) {
-    const key = trackpad.physicalEvents + ":" + trackpad.momentumDropped + ":" + trackpad.endedEvents + ":" + trackpad.inputDropped;
+    const key = trackpad.physicalEvents + ":" + trackpad.momentumForwarded + ":" + trackpad.endedEvents + ":" + trackpad.inputDropped;
     if (key !== mirrorTrackpadStatsKey) {
       mirrorTrackpadStatsKey = key;
-      logPerformance("mirror.trackpad", "physical=" + trackpad.physicalEvents + " momentum_dropped="
-        + trackpad.momentumDropped + " ended=" + trackpad.endedEvents + " stale_or_full=" + trackpad.inputDropped);
+      logPerformance("mirror.trackpad", "physical=" + trackpad.physicalEvents + " momentum="
+        + trackpad.momentumForwarded + " ended=" + trackpad.endedEvents + " stale_or_full=" + trackpad.inputDropped);
     }
   }
   // 渲染层每 5 秒一条：累计进会话汇总，会话结束时给出最低 fps 与最大解码 p95。

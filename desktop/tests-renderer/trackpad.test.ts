@@ -9,10 +9,13 @@ import {
   TRACKPAD_STEP_INTERVAL_H264_MS,
   TRACKPAD_STEP_INTERVAL_SWIPE_MS,
   TRACKPAD_LIVE_MAX_AGE_MS,
+  TRACKPAD_MOMENTUM_FADE_MS,
+  TRACKPAD_MOMENTUM_MAX_MS,
   TrackpadScrollPump,
   accumulateLiveScroll,
   accumulateScroll,
   hasScrollCarry,
+  momentumScrollScale,
   preciseScrollGain,
   preciseScrollSpeedFactor,
   softLimitScroll,
@@ -294,14 +297,36 @@ test("旧 MJPEG 仍保持 140ms 单飞和既有位移语义", async () => {
   close(h.sent.reduce((sum, s) => sum + s.deltaY * SPAN_Y, 0), 150, .1);
 });
 
-test("原始采样间隔区分快扫与慢滑，低速不放大，高速最多增益 20%", () => {
+test("系统惯性按 450ms 截断，最后 120ms 线性渐隐", () => {
+  const fadeStart = TRACKPAD_MOMENTUM_MAX_MS - TRACKPAD_MOMENTUM_FADE_MS;
+  assert.equal(momentumScrollScale(0), 1);
+  assert.equal(momentumScrollScale(fadeStart), 1);
+  close(momentumScrollScale(fadeStart + TRACKPAD_MOMENTUM_FADE_MS / 2), .5);
+  assert.equal(momentumScrollScale(TRACKPAD_MOMENTUM_MAX_MS), 0);
+  assert.equal(momentumScrollScale(TRACKPAD_MOMENTUM_MAX_MS + 10), 0);
+  assert.equal(momentumScrollScale(-1), 1);
+});
+
+test("原始采样间隔区分快扫与慢滑，低速不放大，高速最多增益 10%", () => {
   assert.equal(preciseScrollGain(.3), 1);
-  assert.equal(preciseScrollGain(4), 1.2);
+  assert.equal(preciseScrollGain(4), 1.1);
   assert.ok(preciseScrollSpeedFactor(0, 10, 8) > preciseScrollSpeedFactor(0, 10, 32));
   assert.equal(preciseScrollSpeedFactor(10, 0, 100), preciseScrollSpeedFactor(10, 0, 16));
   const limited = softLimitScroll({ x: 90, y: 360 }, VIEWPORT);
   assert.ok(limited.y < 360);
   close(limited.y / limited.x, 4);
+});
+
+test("系统惯性样本沿用原始位移，不再叠加速度增益", async () => {
+  const normal = harness(), momentum = harness();
+  normal.pump.push(0, 100, { timestampMs: 8, ageMs: 0 });
+  momentum.pump.push(0, 100, { timestampMs: 8, ageMs: 0, momentum: true });
+  await normal.advance(20);
+  await momentum.advance(20);
+  assert.equal(normal.sent.length, 1);
+  assert.equal(momentum.sent.length, 1);
+  close(momentum.sent[0].deltaY * SPAN_Y, 100, .5);
+  assert.ok(normal.sent[0].deltaY > momentum.sent[0].deltaY);
 });
 
 test("原生快扫不会被削成相同位移，也不会在后续帧补播超限量", async () => {

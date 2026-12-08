@@ -1,10 +1,10 @@
 #pragma once
 #include <stdbool.h>
 
-/* 只丢弃系统惯性；普通鼠标滚轮的 phase/momentumPhase 均为 0，必须保留。
- * 不按 delta 大小/递减趋势猜测，否则会误杀缓慢的真实双指移动。 */
-static inline bool pmd_drop_trackpad_momentum(bool enabled, bool target_window,
-                                             bool inside_picture, bool modified,
-                                             unsigned long momentum_phase) {
-    return enabled && target_window && inside_picture && !modified && momentum_phase != 0;
+/* 系统惯性是同一精确手势的延续：只转发已捕获手势的 momentum 事件。
+ * 普通鼠标滚轮的 phase/momentumPhase 均为 0，必须保留；不按 delta 大小猜测。 */
+static inline bool pmd_forward_trackpad_momentum(bool enabled, bool target_window,
+                                                 bool gesture_open, bool modified,
+                                                 unsigned long momentum_phase) {
+    return enabled && target_window && gesture_open && !modified && momentum_phase != 0;
 }

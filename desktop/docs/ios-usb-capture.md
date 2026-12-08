@@ -13,6 +13,8 @@
 
 开发包使用 ad-hoc 签名。重新打包后代码签名的要求可能变化：系统设置中旧的开关即使显示打开，新版仍可能重新申请授权。应根据当前系统提示确认 Phone Media 的权限；不直接编辑 TCC 数据库，不重置其他应用权限。2026-11-04 的签名失配已由 tccd 日志证实，经用户明确同意后通过系统设置为新版确认并重启。
 
+从 DSH/终端 shell 直接运行 `Contents/MacOS/Electron` 做调试时，macOS 会把摄像头 TCC 授权归因到 responsible 进程（例如 `com.deepseek.dsh`），而不是 Phone Media；responsible 进程若没有摄像头 entitlement，系统会直接拒绝且不弹窗，日志为 `Policy disallows prompt ... kTCCServiceCamera denied`。需要 CDP 时也应通过 LaunchServices 启动：`env -u ELECTRON_RUN_AS_NODE PMD_ARTIFACTS_DIR=... open -a '/Applications/Phone Media.app' --args --remote-debugging-port=9333 --user-data-dir=...`；正常 Finder/Dock 启动不受影响。
+
 ## 原生会话
 
 入口为 `desktop/native/macos/pmd_ios_capture.swift`，Python 会话为 `desktop/python/ios_video.py`，生命周期与本机 HTTP 服务复用 `mirror.py`；H.264 分帧和背压在 `h264_transport.py`，与 Android 共用。
@@ -45,6 +47,18 @@
 - 每个编码包 ≤8 MiB；GOP ≤12 MiB / 120 包，每客户端 ≤8 包 / 12 MiB。慢客户端清空依赖并等关键帧，不把全部历史帧积压在内存。
 - 旧 helper 的 JPEG 模式仍可手动诊断，但桌面端默认使用 `--format h264`，不是 H.264 → JPEG → 浏览器的中转路径。
 - 单独启动画面不会启用控制。2026-11-12 起可显式连接独立 CoreDevice USB 控制（iOS 27+、开发者模式及镜像），支持中文与纯文本剪贴板；蓝牙 HID 仍为后备。见 [iPhone USB 高级控制](ios-coredevice-control.md)。
+
+### 低延迟 SPS VUI（2026-12-08）
+
+iPhone 的 VideoToolbox 编码器输出 H.264 时没有在 SPS VUI 里声明 `max_num_reorder_frames=0` / `max_dec_frame_buffering=1`。macOS WebCodecs 的硬件解码器按 Level 5.1 的最大 DPB（1206×2622 为 14 帧）等待重排，`decode_p50` 因此约为 `14 / 实际帧率`：历史会话 202 个窗口的中位数为 **279.4 ms**（231–558 ms），`decode_p50 × sourceFps / 1000` 中位数 13.46 帧；同机 Android 为 2.3 ms。解码队列峰值只有 1–2、`resets=0`，主线程与 Media 线程空闲，确认是解码器 DPB 缓冲而不是采集/USB/渲染瓶颈。
+
+修复只在 iPhone 配置包进入 `H264StreamSession` 前重写 SPS：`desktop/python/h264_sps.py` 的 `rewrite_low_latency_config(data)` 解析 Annex B SPS（支持 High profile、scaling list、VUI/HRD），无 VUI 时插入最小 VUI，无 `bitstream_restriction` 时补上 restriction；保留原 `max_num_ref_frames`，写入 `reorder=0, buffering=max(refs,1)`（既满足 H.264 的 DPB 约束，又不为当前 refs=1 的 iPhone 码流增加延迟）。PPS/SEI/其他 NAL 与原始 3/4 字节起始码保留，改写后用同一解析器自检，失败或异常原样返回，重复调用幂等。`desktop/python/ios_video.py` 只在 `CONFIG_FLAG` 包调用它并每会话只记一次日志，Android 路径与帧数据不变。
+
+额外前置保护：helper 在创建编码器时检查 `VTSessionSetProperty(AllowFrameReordering=false)` 的返回值，失败就终止会话，避免在编码器实际允许 B 帧时写入 `reorder=0` 的错误 VUI；`MaxFrameDelayCount` 不受支持时只记 stderr 并继续（本机实测 `AllowFrameReordering=0`、`MaxFrameDelayCount=-12900`）。
+
+验证：`desktop/tests/test_h264_sps.py` **11/11**（新增 refs=2、已有 VUI 无 restriction、3 字节起始码、重写异常回退、每会话一次日志）；当前无设备时全量 `desktop/tests` **629 OK (skipped=9)**，有设备基线需在设备恢复后复跑。安装版 0.1.30 在真实 iPhone（00008150-000648420EC0401C，iOS 27.2.1，1206×2622）上两次会话共 117 个 5 秒窗口 `decode_p50` 中位数 **1.8 ms**（1.5–4.0）、p95 中位数 **2.9 ms**（2.4–11.7），日志同时出现 `sps low-latency=1` 与 `mirror.decoder configured ... hw=prefer-hardware`；较修复前约 **155 倍**下降。0.1.31 包含上述 refs/B 帧前置保护与测试，未能再次真机复测（交付时 iPhone/Android 均离线），证据仍来自 0.1.30 的同一码流路径。证据：`desktop/artifacts/ios-latency-20261208/report.md`（含 WebCodecs 基准、独立复核 P0/P1/P2、真实复测、TCC 启动注意事项与限制）。
+
+限制：未用高速摄像机测端到端人眼延迟；只验证 macOS / Electron 45 / 本机 VideoToolbox 硬件解码器，Windows 与软件解码路径未跑真实 iPhone；helper 的前置保护未在 0.1.31 连接的 iPhone 上重新跑完整会话（设备离线），但 `AllowFrameReordering=false` 属性已在同机 VideoToolbox 上独立返回 0。`m50755` 要求的「默认不采集声音 / iPhone 不请求麦克风」尚未在本轮实现。
 
 ### Windows 研究边界（2026-11-11）
 

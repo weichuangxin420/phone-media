@@ -18,7 +18,8 @@ from audio_transport import (
     AUDIO_CHANNELS, AUDIO_FORMAT_S16LE, AUDIO_FRAME_BYTES, AUDIO_HEADER,
     AUDIO_MAGIC, AUDIO_SAMPLE_RATE, AUDIO_VERSION, PcmAudioBroadcaster,
 )
-from h264_transport import H264StreamSession, MAX_PACKET_BYTES
+from h264_sps import rewrite_low_latency_config
+from h264_transport import CONFIG_FLAG, H264StreamSession, MAX_PACKET_BYTES
 from mirror import (
     MirrorError, IPHONE_FIRST_FRAME_TIMEOUT_SECONDS, _CREATION_FLAGS,
     ios_capture_helper_path, normalize_quality, quality_profile,
@@ -89,6 +90,21 @@ class IOSVideoSession(H264StreamSession):
         self._audio_accept_timeout = AUDIO_ACCEPT_TIMEOUT_SECONDS
         self._audio_handshake_timeout = AUDIO_HANDSHAKE_TIMEOUT_SECONDS
         self._audio_first_pcm_timeout = AUDIO_FIRST_PCM_TIMEOUT_SECONDS
+        self._sps_low_latency_logged = False
+
+    def _publish_packet(self, flags: int, data: bytes) -> None:
+        # VideoToolbox 默认不在 SPS VUI 写低延迟重排信息；不改码流的话，
+        # macOS WebCodecs 硬件解码器会按 Level 最大 DPB 缓冲（本机约 230–300 ms）。
+        # 只在配置包上重写 SPS，PPS、关键帧和帧数据保持原样。
+        if flags & CONFIG_FLAG:
+            try:
+                data, rewritten = rewrite_low_latency_config(data)
+            except Exception:  # 重写失败必须退回原配置包，不能中断视频读取线程
+                rewritten = False
+            if rewritten and not self._sps_low_latency_logged:
+                self._log("sps low-latency=1")
+                self._sps_low_latency_logged = True
+        super()._publish_packet(flags, data)
 
     def start(self) -> dict:
         if sys.platform != "darwin":

@@ -373,14 +373,17 @@ export function shouldAutoConnectIosControl(input: IosAutoControlInput): boolean
 }
 
 /** 一个投屏会话内自动连接控制通道的最大发起次数（首次 + 重试）。 */
-export const IOS_AUTO_CONTROL_MAX_ATTEMPTS = 4;
-const IOS_AUTO_CONTROL_RETRY_DELAYS_MS = [1500, 3000, 6000] as const;
+export const IOS_AUTO_CONTROL_MAX_ATTEMPTS = 6;
+// 首次立即发起；失败后 1.5 → 3 → 6 → 6 → 6 秒，累计约 22.5 秒。
+// 覆盖 CoreDevice 媒体会话被视频采集短暂占用时的约 20 秒释放窗口。
+const IOS_AUTO_CONTROL_RETRY_DELAYS_MS = [1500, 3000, 6000, 6000, 6000] as const;
 
 /**
  * 第 {@code attempt} 次自动发起控制连接前要等的毫秒数（从 1 开始计数）。
  *
- * 首次立即发起；失败后的重试按 1.5 / 3 / 6 秒退避，给 USB 重新枚举和
- * 控制进程加载留出时间，也避免连续启动多个 helper 进程。
+ * 首次立即发起；失败后的重试按 1.5 / 3 / 6 秒退避（6 秒档持续到第 6 次），
+ * 给 USB 重新枚举、控制进程加载和媒体会话释放留出时间，也避免连续启动
+ * 多个 helper 进程。
  */
 export function iosAutoControlRetryDelayMs(attempt: number): number {
   if (!Number.isFinite(attempt) || attempt <= 1) return 0;

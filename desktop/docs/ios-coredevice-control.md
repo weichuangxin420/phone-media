@@ -10,7 +10,7 @@
 
 1. 当前实现要求 macOS 或 Windows x64、iOS 27 或更新、受信任的 USB 有线连接（Windows 需安装 Apple Mobile Device / Apple Devices 自带的 `usbmux` 服务）及手机开发者模式。
 2. 打开实验功能与投屏：
-   - **macOS**：原生采集与普通 USB 控制同步启动；控制就绪和画面可用后才接受输入，失败时可在投屏窗口手动重试。设置页关闭「iPhone 投屏控制」后只查看画面。
+   - **macOS**：原生采集先启动；视频首帧成功后才预连独立 CoreDevice 控制 helper（2026-12-09 起，避免控制辅助媒体会话被视频流顶掉），控制就绪和画面可用后才接受输入，失败时自动重试最多 6 次并可在投屏窗口手动重试。设置页关闭「iPhone 投屏控制」后只查看画面。
    - **Windows**：点击投屏后直接拉起一体化的 CoreDevice USB 视频+控制会话（原生画质，WebCodecs HEVC 解码）；画面出来后鼠标点击/拖动、鼠标滚轮连续滚动、主页/音量/电源键、中文键盘输入、`Ctrl+C`/`Ctrl+V` 剪贴板及 `F3` 截屏均与 Android `scrcpy` 体验对齐。
    - 普通启动、设备发现和日常导图绝不会自动挂载镜像或启动 CoreDevice 通道。
 3. 提示缺少开发服务时：
@@ -38,6 +38,10 @@
 - 镜像配置 `persistence=0` / `nonce_persistence=0`；不主动重启手机验证该配置，也不在退出时卸载镜像。
 - Windows `--video` 模式与 HID 共用同一条 `DisplayService` 会话（不额外打开竞争流），实时发送每帧回执、20 Hz RCTL 速率反馈、1 Hz RTCP RR 保活以及丢包时的限频 RTCP PLI 关键帧恢复，并持有 `PreventUserIdleDisplaySleep` 防息屏断言。
 - 关闭先释放触点和键盘，再关本应用的连接。若 DDI 返回明确绑定本会话 UUID 的数字 token，才按 token 停止；当前真机 DDI 不返回 token，因此仅关闭自己的接收端，由手机在 RTCP 超时后回收会话（可能延迟约 20 秒）。**绝不调用全局 stopAll，也不猜测别人的 token**。
+
+## 连接失败与重试（2026-12-09）
+
+macOS 的控制 helper 会在 `mirror.control coredevice connect ready` 后依赖一条 AuxiliaryMedia 媒体会话完成 HID 认证。若控制先于视频采集建立，视频 helper 启动时会接管 DisplayService，控制侧 `check_alive` 报 `stream_stalled`；之后在新的控制 helper 中又会看到已有媒体会话，重试返回 `media_session_in_use`。因此预连回调必须在视频首帧之后触发；渲染层自动重试为 6 次（首次立即，之后 1.5 / 3 / 6 / 6 / 6 秒，约 22.5 秒），覆盖手机侧约 20 秒的会话释放窗口。确定性错误（开发者模式、信任、iOS 版本、缺少开发控制服务）仍不自动重试。
 
 ## 构建独立运行时
 

@@ -145,6 +145,26 @@ class IOSVideoTests(unittest.TestCase):
             self.assertEqual(result["transport"], "h264")
             manager.stop()
 
+    def test_manager_starts_control_preconnect_only_after_video_start(self):
+        order = []
+
+        def start_video(_session):
+            order.append("video")
+            return {"transport": "h264"}
+
+        def start_control(_token):
+            order.append("control")
+
+        with patch("mirror.sys.platform", "darwin"), \
+                patch.object(IOSVideoSession, "start", start_video), \
+                patch.object(IOSVideoSession, "stop"):
+            manager = MirrorManager()
+            manager.start(device_key="iphone:test", device_kind="iphone", device_name="测试手机",
+                          identifier="test", prefer_ios_h264=True,
+                          on_ios_capture_started=start_control)
+            self.assertEqual(order, ["video", "control"])
+            manager.stop()
+
     def test_start_permission_timeout_cleans_up_process_and_server(self):
         session = self.session()
         process = self.process(b"")

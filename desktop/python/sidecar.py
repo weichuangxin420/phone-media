@@ -3055,7 +3055,7 @@ def _close_controller_quietly(controller: AndroidInputController | IOSInputContr
 
 
 def _preconnect_ios_mirror_control(identifier: str, owner: tuple[str, str, int]) -> bool:
-    """只给即将启动的同一台真实手机预连，不准备镜像、不等待 USB 就绪。"""
+    """视频首帧已出后，为同一台真实手机预连控制；不等待 USB 就绪。"""
     global _MIRROR_CONTROL, _MIRROR_CONTROL_OWNER
     _, key, generation = owner
     with _MIRROR_INPUT_LOCK:
@@ -3298,8 +3298,8 @@ def handle_mirror_start(params: dict) -> dict:
             preconnected_owner = owner
 
     if (kind == "iphone" and sys.platform == "darwin" and not prepare_image
-            and "on_ios_capture_starting" in parameters):
-        start_params["on_ios_capture_starting"] = preconnect
+            and "on_ios_capture_started" in parameters):
+        start_params["on_ios_capture_started"] = preconnect
     try:
         result = _MIRROR.start(**start_params)
     except Exception as exc:

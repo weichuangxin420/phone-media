@@ -319,15 +319,17 @@ test("iPhone 自动控制重试：仅 error 时退避重试，有上限且不抢
   assert.equal(shouldRetryIosAutoControl({ ...base, deviceKind: "android" }), false);
   assert.equal(shouldRetryIosAutoControl({ ...base, controlSupported: false }), false);
   assert.equal(shouldRetryIosAutoControl({ ...base, controlSupported: undefined }), false);
-  // 首次立即发起，第 2/3/4 次按 1.5/3/6 秒退避，之后保持 6 秒且不会返回负数。
+  // 首次立即发起，第 2/3/4/5/6 次按 1.5/3/6/6/6 秒退避，之后保持 6 秒且不会返回负数。
   assert.equal(iosAutoControlRetryDelayMs(1), 0);
   assert.equal(iosAutoControlRetryDelayMs(2), 1500);
   assert.equal(iosAutoControlRetryDelayMs(3), 3000);
   assert.equal(iosAutoControlRetryDelayMs(4), 6000);
+  assert.equal(iosAutoControlRetryDelayMs(5), 6000);
+  assert.equal(iosAutoControlRetryDelayMs(6), 6000);
   assert.equal(iosAutoControlRetryDelayMs(9), 6000);
   assert.equal(iosAutoControlRetryDelayMs(0), 0);
   assert.equal(iosAutoControlRetryDelayMs(Number.NaN), 0);
-  assert.equal(IOS_AUTO_CONTROL_MAX_ATTEMPTS, 4);
+  assert.equal(IOS_AUTO_CONTROL_MAX_ATTEMPTS, 6);
 });
 
 test("会话结束需要连续两轮确认才退出投屏", () => {

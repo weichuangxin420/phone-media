@@ -248,14 +248,14 @@ class MirrorInputTests(unittest.TestCase):
 
     # ---------- mirror.start ----------
 
-    def test_macos_iphone_preconnect_is_owned_before_video_starts_and_cleaned_on_failure(self):
+    def test_macos_iphone_preconnect_is_owned_after_video_starts_and_cleaned_on_failure(self):
         key = "iphone:udid"
         control = mock.Mock()
         test = self
 
         class IOSManager(FakeMirrorManager):
-            def start(self, *, on_ios_capture_starting, **kwargs):
-                on_ios_capture_starting("starting-session")
+            def start(self, *, on_ios_capture_started, **kwargs):
+                on_ios_capture_started("starting-session")
                 test.assertIs(sidecar._MIRROR_CONTROL, control)
                 test.assertEqual(sidecar._MIRROR_CONTROL_OWNER[:2], ("starting-session", key))
                 raise RuntimeError("video failed")

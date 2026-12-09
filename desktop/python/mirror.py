@@ -1923,7 +1923,7 @@ class MirrorManager:
         prefer_h264: bool = False,
         prefer_ios_h264: bool = False,
         prepare_image: bool = False,
-        on_ios_capture_starting: Callable[[str], None] | None = None,
+        on_ios_capture_started: Callable[[str], None] | None = None,
     ) -> dict:
         # 非法档位在停掉现有会话之前就拒绝，避免一次错误请求中断正在看的流。
         resolved_quality = normalize_quality(quality)
@@ -2003,9 +2003,15 @@ class MirrorManager:
             self._start_cancelled = False
         # 锁外启动：见 __init__ 里的说明。status()/stop() 不再被启动阻塞。
         try:
-            if device_kind == "iphone" and prefer_ios_h264 and sys.platform == "darwin" and on_ios_capture_starting:
-                on_ios_capture_starting(session.token)
             result = session.start()
+            # 控制 helper 必须等视频采集真正启动后再连接：先起控制会让它抢占
+            # DisplayService 会话，视频 helper 启动时把它顶掉，随后控制侧只能
+            # 看到 media_session_in_use。预连只作为启动加速，失败不影响画面。
+            if device_kind == "iphone" and prefer_ios_h264 and sys.platform == "darwin" and on_ios_capture_started:
+                try:
+                    on_ios_capture_started(session.token)
+                except Exception as callback_exc:  # noqa: BLE001 - 控制预连不阻断画面
+                    self._log("mirror.control preconnect_callback_failed class=%s" % type(callback_exc).__name__)
         except Exception as start_exc:
             from ios_coredevice_video import UnsupportedCoreDeviceIOSError
 

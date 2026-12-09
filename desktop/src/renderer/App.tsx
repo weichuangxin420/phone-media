@@ -2213,7 +2213,6 @@ export function App() {
             <BrandGlyph />
           </span>
           <span className="brand-title">Phone Media</span>
-          <span className="brand-badge">TS 桌面端</span>
         </div>
         <div className="topbar-spacer" />
         {mirrorEntryVisible ? (

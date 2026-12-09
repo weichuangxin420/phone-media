@@ -12,12 +12,11 @@ function age(timestamp: number, now: number): string {
   return Math.floor(minutes / 60) + " 小时前";
 }
 
-export function formatMediaRefresh(checkedAt: number | null, scannedAt: number | null, now: number): string {
+export function formatMediaRefresh(checkedAt: number | null, now: number): string {
   // React 的显示时钟每 5 秒更新，可能落后于刚收到的结果；不能把这几秒的
   // 正常差值当成“尚未检查”。真正的未来时间已在主进程接收边界拒绝。
   const checked = normalizeScannedAt(checkedAt, Number.MAX_SAFE_INTEGER);
   if (checked === null) return "等待首次检查";
-  const scanned = normalizeScannedAt(scannedAt, Number.MAX_SAFE_INTEGER);
   const clock = Number.isFinite(now) ? now : checked;
-  return "检查 " + age(checked, clock) + " · 扫描 " + (scanned === null ? "待核对" : age(scanned, clock));
+  return "上次检查 " + age(checked, clock);
 }

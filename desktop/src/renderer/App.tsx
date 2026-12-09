@@ -1252,7 +1252,6 @@ export function App() {
   const [mediaLoading, setMediaLoading] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
-  const [lastScannedAt, setLastScannedAt] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [preview, setPreview] = useState<OpenPreviewState | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -1483,7 +1482,6 @@ export function App() {
         });
       }
       setLastCheckedAt(snapshot.refreshedAt);
-      setLastScannedAt(snapshot.scannedAt);
       setMediaError(null);
       setMediaLoading(false);
     },
@@ -1522,7 +1520,6 @@ export function App() {
         closePreview();
         setMedia(null);
         setLastCheckedAt(null);
-        setLastScannedAt(null);
         setMediaError(null);
       }
       setDevices(snapshot.devices);
@@ -2258,7 +2255,7 @@ export function App() {
           <span className="status-dot" data-tone={statusTone} />
           <span>{statusText}</span>
         </div>
-        <span className="status-meta">{formatMediaRefresh(lastCheckedAt, lastScannedAt, clock)}</span>
+        <span className="status-meta">{formatMediaRefresh(lastCheckedAt, clock)}</span>
       </header>
 
       <div className="workspace">

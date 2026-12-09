@@ -177,7 +177,7 @@ class IOSCoreDeviceController:
         self._started_at = time.perf_counter()
         self._state = {"supported": True, "ready": False, "phase": "starting", "transport": "coredevice",
                        "message": "正在连接 iPhone USB 控制…", "hostName": "", "supportedKeys": [],
-                       "textInput": False, "clipboard": False, "needsPreparation": False}
+                       "textInput": False, "clipboard": False, "nativeScroll": False, "needsPreparation": False}
         env = dict(os.environ, PMD_COREDEVICE_ID=identifier, PMD_COREDEVICE_RUNTIME=str(runtime),
                    PYTHONDONTWRITEBYTECODE="1")
         args = [sys.executable, "-I", "-B", str(helper)]
@@ -296,6 +296,7 @@ class IOSCoreDeviceController:
                     supportedKeys=keys,
                     textInput=ready and item.get("textInput") is True,
                     clipboard=ready and item.get("clipboard") is True,
+                    nativeScroll=ready and item.get("nativeScroll") is True,
                 )
                 self._seen.set()
                 if ready or phase == "error":
@@ -350,10 +351,11 @@ class IOSCoreDeviceController:
                             phase="error",
                             textInput=False,
                             clipboard=False,
+                            nativeScroll=False,
                             message="iPhone USB 控制组件已退出，请重新连接控制。",
                         )
                     else:
-                        self._state.update(ready=False, textInput=False, clipboard=False)
+                        self._state.update(ready=False, textInput=False, clipboard=False, nativeScroll=False)
                 for event, response in self._pending.values():
                     response.update(ok=False, code="not_ready")
                     event.set()
@@ -384,7 +386,7 @@ class IOSCoreDeviceController:
                     # A timed-out write may still reach the phone. Never reuse this
                     # lease: EOF triggers release/cleanup, and no replay is attempted.
                     self._state.update(ready=False, phase="error", textInput=False, clipboard=False,
-                                       message=ERRORS["TimeoutError"])
+                                       nativeScroll=False, message=ERRORS["TimeoutError"])
                     self._emit_log("coredevice rpc_timeout op=%s timeoutMs=%d" % (_safe_token(op), int(timeout * 1000)))
                     try:
                         self._process.stdin.close()
@@ -449,7 +451,7 @@ class IOSCoreDeviceController:
             if self._closed:
                 return
             self._closed = True
-            self._state.update(ready=False, phase="stopped", textInput=False, clipboard=False,
+            self._state.update(ready=False, phase="stopped", textInput=False, clipboard=False, nativeScroll=False,
                                message="iPhone USB 控制已停止。")
         if hasattr(self, "_ready_or_done"):
             self._ready_or_done.set()

@@ -5,6 +5,7 @@ import io
 from pathlib import Path
 import plistlib
 import ssl
+import struct
 import sys
 from types import SimpleNamespace
 import unittest
@@ -24,7 +25,8 @@ if AVAILABLE:
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
     def controller(self):
         c = worker.Controller("unit-test-selected-phone")
-        c.hid = SimpleNamespace(send_keyboard=mock.AsyncMock(), send_touchscreen=mock.AsyncMock())
+        c.hid = SimpleNamespace(send_keyboard=mock.AsyncMock(), send_touchscreen=mock.AsyncMock(),
+                                send_report=mock.AsyncMock())
         c.keyboard_id, c.touch_id = 101, 257
         return c
 
@@ -201,6 +203,163 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await c.input({"type": "touch", "action": "cancel", "x": .5, "y": .4, "scrollGesture": True})
         self.assertTrue(c.pressed)
         c.hid.send_touchscreen.assert_awaited_once()
+
+    def native_controller(self):
+        c = self.controller()
+        c.native_scroll_id = 1281
+        c.native_scroll_supported = True
+        return c
+
+    @staticmethod
+    def sent_reports(c):
+        return [call.args[1] for call in c.hid.send_report.call_args_list]
+
+    async def test_native_scroll_begin_preserves_contract_direction_and_device_hub_gaps(self):
+        c = self.native_controller()
+        with mock.patch.object(worker.asyncio, "sleep", new=mock.AsyncMock()) as pause, \
+             mock.patch.object(worker.native_scroll, "mach_absolute_time", return_value=7):
+            await c.input({"type": "native_scroll", "phase": "begin", "x": .5, "y": .5,
+                           "deltaX": 5, "deltaY": -7})
+        reports = self.sent_reports(c)
+        self.assertEqual([report[0] for report in reports], [19, 7, 7])
+        self.assertEqual([report[1] for report in reports[1:]], [0x80, 0x01])
+        self.assertEqual(struct.unpack_from("<b", reports[2], 3)[0], 5)
+        self.assertEqual(struct.unpack_from("<b", reports[2], 4)[0], -7)
+        self.assertEqual([call.args[0] for call in pause.call_args_list], [.02, .02])
+        self.assertTrue(c.native_scroll_active)
+
+    async def test_native_scroll_change_and_momentum_sequence(self):
+        c = self.native_controller()
+        with mock.patch.object(worker.asyncio, "sleep", new=mock.AsyncMock()), \
+             mock.patch.object(worker.native_scroll, "mach_absolute_time", return_value=1):
+            await c.native_scroll({"phase": "begin", "x": .5, "y": .5, "deltaX": 1, "deltaY": 1})
+            c.hid.send_report.reset_mock()
+            await c.native_scroll({"phase": "change", "x": .5, "y": .5, "deltaX": -3, "deltaY": 4})
+            await c.native_scroll({"phase": "change", "x": .5, "y": .5, "deltaX": 8,
+                                   "deltaY": 0, "momentum": True})
+            await c.native_scroll({"phase": "change", "x": .5, "y": .5, "deltaX": 6,
+                                   "deltaY": 0, "momentum": True})
+        reports = self.sent_reports(c)
+        self.assertEqual([(report[1], report[2]) for report in reports],
+                         [(0x02, 0), (0x04, 0), (0x00, 2), (0x00, 1)])
+        self.assertEqual(struct.unpack_from("<b", reports[0], 3)[0], -3)
+        self.assertEqual(struct.unpack_from("<b", reports[0], 4)[0], 4)
+        self.assertEqual(struct.unpack_from("<b", reports[2], 3)[0], 8)
+        self.assertEqual(struct.unpack_from("<b", reports[3], 3)[0], 6)
+
+    async def test_native_scroll_end_keeps_momentum_window_then_releases(self):
+        c = self.native_controller()
+        with mock.patch.object(worker.asyncio, "sleep", new=mock.AsyncMock()):
+            await c.native_scroll({"phase": "begin", "x": .5, "y": .5, "deltaX": 1, "deltaY": 1})
+            c.hid.send_report.reset_mock()
+            await c.native_scroll({"phase": "end", "x": .5, "y": .5})
+            self.assertTrue(c.native_scroll_active)
+            self.assertTrue(c.native_scroll_ended)
+            self.assertEqual([report[1] for report in self.sent_reports(c)], [0x04])
+            c.hid.send_report.reset_mock()
+            await c.native_scroll({"phase": "end", "x": .5, "y": .5})
+        self.assertFalse(c.native_scroll_active)
+        self.assertFalse(c.native_scroll_ended)
+        self.assertEqual([report[1] for report in self.sent_reports(c)], [0x04])
+
+    async def test_native_scroll_end_accepts_null_deltas_and_releases(self):
+        c = self.native_controller()
+        with mock.patch.object(worker.asyncio, "sleep", new=mock.AsyncMock()):
+            await c.native_scroll({"phase": "begin", "x": .5, "y": .5, "deltaX": 1, "deltaY": 1})
+            c.hid.send_report.reset_mock()
+            await c.native_scroll({"phase": "end", "x": .5, "y": .5,
+                                   "deltaX": None, "deltaY": None})
+            self.assertTrue(c.native_scroll_active)
+            self.assertTrue(c.native_scroll_ended)
+            await c.native_scroll({"phase": "end", "x": .5, "y": .5,
+                                   "deltaX": None, "deltaY": None})
+        self.assertFalse(c.native_scroll_active)
+        self.assertEqual([report[1] for report in self.sent_reports(c)], [0x04, 0x04]);
+
+    async def test_native_scroll_end_after_momentum_releases_without_extra_phase(self):
+        c = self.native_controller()
+        with mock.patch.object(worker.asyncio, "sleep", new=mock.AsyncMock()):
+            await c.native_scroll({"phase": "begin", "x": .5, "y": .5, "deltaX": 1, "deltaY": 1})
+            await c.native_scroll({"phase": "change", "x": .5, "y": .5, "deltaX": 2,
+                                   "deltaY": 0, "momentum": True})
+            c.hid.send_report.reset_mock()
+            await c.native_scroll({"phase": "end", "x": .5, "y": .5})
+        self.assertFalse(c.native_scroll_active)
+        self.assertEqual([report[1] for report in self.sent_reports(c)], [0x04])
+
+    async def test_native_scroll_cancel_always_sends_end_and_clears(self):
+        c = self.native_controller()
+        with mock.patch.object(worker.asyncio, "sleep", new=mock.AsyncMock()):
+            await c.native_scroll({"phase": "begin", "x": .5, "y": .5, "deltaX": 1, "deltaY": 1})
+            c.hid.send_report.reset_mock()
+            await c.native_scroll({"phase": "cancel", "x": .5, "y": .5})
+            self.assertFalse(c.native_scroll_active)
+            self.assertEqual([report[1] for report in self.sent_reports(c)], [0x04])
+            c.hid.send_report.reset_mock()
+            await c.native_scroll({"phase": "cancel", "x": .5, "y": .5})
+        self.assertEqual([report[1] for report in self.sent_reports(c)], [0x04])
+
+    async def test_native_scroll_change_without_active_gesture_is_ignored(self):
+        c = self.native_controller()
+        await c.native_scroll({"phase": "change", "x": .5, "y": .5,
+                               "deltaX": 3, "deltaY": 0})
+        await c.native_scroll({"phase": "end", "x": .5, "y": .5})
+        c.hid.send_report.assert_not_called()
+
+    async def test_native_scroll_rejects_invalid_events_before_sending(self):
+        c = self.native_controller()
+        cases = [
+            {"phase": "update", "x": .5, "y": .5, "deltaX": 1, "deltaY": 1},
+            {"phase": "begin", "x": .5, "y": .5, "deltaX": 1, "deltaY": 1, "momentum": True},
+            {"phase": "begin", "x": 1.2, "y": .5, "deltaX": 1, "deltaY": 1},
+            {"phase": "begin", "x": .5, "y": .5, "deltaX": 1},
+            {"phase": "change", "x": .5, "y": .5, "deltaX": 1, "deltaY": 1,
+             "momentum": 1},
+        ]
+        for event in cases:
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                await c.native_scroll(event)
+        c.hid.send_report.assert_not_called()
+
+    async def test_native_scroll_unsupported_raises_without_touching_hid(self):
+        c = self.controller()
+        with self.assertRaisesRegex(ValueError, "unsupported_input"):
+            await c.input({"type": "native_scroll", "phase": "begin", "x": .5, "y": .5,
+                           "deltaX": 1, "deltaY": 1})
+        c.hid.send_report.assert_not_called()
+
+    async def test_native_scroll_write_failure_attempts_end_and_resets(self):
+        c = self.native_controller()
+        c.hid.send_report.side_effect = [None, None, OSError(), None]
+        with mock.patch.object(worker.asyncio, "sleep", new=mock.AsyncMock()), \
+             self.assertRaises(OSError):
+            await c.native_scroll({"phase": "begin", "x": .5, "y": .5,
+                                   "deltaX": 1, "deltaY": 1})
+        reports = self.sent_reports(c)
+        self.assertEqual(reports[-1][1], 0x04)
+        self.assertFalse(c.native_scroll_active)
+        self.assertFalse(c.native_scroll_ended)
+
+    def test_native_scroll_surface_requires_0x501_trackpad_hint(self):
+        display = {"displayId": 1, "uniqueId": "display"}
+        c = worker.Controller("unit")
+        c._apply_hid_services({"connectedServices": [
+            {"_ServiceID": 257, "displayUUID": "display"},
+            {"_ServiceID": 1281, "DeviceTypeHint": "Trackpad"},
+        ]}, display)
+        self.assertEqual(c.touch_id, 257)
+        self.assertEqual(c.native_scroll_id, 1281)
+        self.assertTrue(c.native_scroll_supported)
+        for services in (
+            [{"_ServiceID": 257, "displayUUID": "display"}],
+            [{"_ServiceID": 257, "displayUUID": "display"},
+             {"_ServiceID": 1281, "DeviceTypeHint": "Keyboard"}],
+        ):
+            with self.subTest(services=services):
+                missing = worker.Controller("unit")
+                missing._apply_hid_services({"connectedServices": services}, display)
+                self.assertIsNone(missing.native_scroll_id)
+                self.assertFalse(missing.native_scroll_supported)
 
     async def test_idle_static_video_is_not_a_disconnect(self):
         aux = worker.AuxiliaryMedia(mock.Mock(), 1)

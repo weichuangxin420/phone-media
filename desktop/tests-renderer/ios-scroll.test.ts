@@ -11,6 +11,14 @@ import {
   IOSScrollDrag,
   type IOSScrollPoint,
 } from "../src/renderer/mirror/ios-scroll.ts";
+import {
+  NATIVE_IOS_SCROLL_COALESCE_MS,
+  NATIVE_IOS_SCROLL_IDLE_MS,
+  NativeIOSScroll,
+  nativeIOSScrollSupported,
+  type NativeIOSScrollEvent,
+} from "../src/renderer/mirror/native-ios-scroll.ts";
+import type { MirrorControlState } from "../src/shared/contract.ts";
 
 function close(actual: number, expected: number, epsilon = 1e-6): void {
   assert.ok(
@@ -297,4 +305,242 @@ test("iPhone 原生限幅保留快慢差异，且大增量不会分多帧追赶"
   };
   assert.ok(displacement(.35) > displacement(.15));
   close(displacement(.02), .02);
+});
+
+interface SentNativeScroll {
+  at: number;
+  phase: NativeIOSScrollEvent["phase"];
+  x: number;
+  y: number;
+  deltaX: number;
+  deltaY: number;
+  momentum?: true;
+}
+
+function nativeHarness() {
+  let now = 0;
+  let timerId = 0;
+  let allowed = true;
+  const timers = new Map<number, { at: number; callback: () => void }>();
+  const sent: SentNativeScroll[] = [];
+  const scroll = new NativeIOSScroll({
+    now: () => now,
+    canSend: () => allowed,
+    send: (event) => sent.push({
+      at: now,
+      phase: event.phase,
+      x: event.x,
+      y: event.y,
+      deltaX: event.deltaX,
+      deltaY: event.deltaY,
+      ...(event.momentum === true ? { momentum: true as const } : {}),
+    }),
+    setTimer: (callback, delay) => {
+      timers.set(++timerId, { at: now + delay, callback });
+      return timerId;
+    },
+    clearTimer: (id) => {
+      timers.delete(id);
+    },
+  });
+  function advance(ms: number): void {
+    const target = now + ms;
+    for (let iterations = 0; iterations < 1000; iterations++) {
+      const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > target) {
+        now = target;
+        return;
+      }
+      now = Math.max(now, next[1].at);
+      timers.delete(next[0]);
+      next[1].callback();
+    }
+    assert.fail("原生滚动发生了定时器忙循环");
+  }
+  return {
+    scroll,
+    sent,
+    timers,
+    advance,
+    get now() {
+      return now;
+    },
+    allow(value: boolean) {
+      allowed = value;
+    },
+  };
+}
+
+test("原生滚动首帧立即 begin，并携带首帧契约方向位移", () => {
+  const h = nativeHarness();
+  h.scroll.push(12, -8, { x: .25, y: .75 });
+  assert.deepEqual(h.sent, [{ at: 0, phase: "begin", x: .25, y: .75, deltaX: 12, deltaY: -8 }]);
+  assert.equal(h.scroll.dragging, true);
+});
+
+test("原生滚动 20ms 合并 change，首帧之后按窗口发送", () => {
+  const h = nativeHarness();
+  h.scroll.push(10, 0);
+  h.advance(8);
+  h.scroll.push(2, 1);
+  h.advance(8);
+  h.scroll.push(3, 2);
+  assert.deepEqual(h.sent.map((item) => item.phase), ["begin"]);
+  h.advance(NATIVE_IOS_SCROLL_COALESCE_MS - 16);
+  assert.deepEqual(h.sent.map((item) => item.phase), ["begin", "change"]);
+  assert.deepEqual({ at: h.sent[1].at, deltaX: h.sent[1].deltaX, deltaY: h.sent[1].deltaY },
+    { at: 20, deltaX: 5, deltaY: 3 });
+  h.advance(8);
+  h.scroll.push(1, 0);
+  h.advance(NATIVE_IOS_SCROLL_COALESCE_MS - 8);
+  assert.equal(h.sent[2].at, 40);
+  assert.equal(h.sent[2].deltaX, 1);
+});
+
+test("原生滚动手松开立即 end，80ms 后补第二次 end 释放", () => {
+  const h = nativeHarness();
+  h.scroll.push(10, 2);
+  h.advance(10);
+  h.scroll.finish();
+  assert.deepEqual(
+    h.sent.map(({ at, phase, deltaX, deltaY }) => [at, phase, deltaX, deltaY]),
+    [[0, "begin", 10, 2], [10, "end", 0, 0]],
+  );
+  assert.equal(h.scroll.dragging, true);
+  h.advance(NATIVE_IOS_SCROLL_IDLE_MS - 1);
+  assert.equal(h.sent.filter((item) => item.phase === "end").length, 1);
+  h.advance(1);
+  assert.equal(h.sent.filter((item) => item.phase === "end").length, 2);
+  assert.equal(h.sent.at(-1)!.at, 10 + NATIVE_IOS_SCROLL_IDLE_MS);
+  assert.equal(h.scroll.dragging, false);
+  assert.equal(h.timers.size, 0);
+});
+
+test("原生滚动惯性继续用 change，不重新 begin；安静 80ms 后第二次 end", () => {
+  const h = nativeHarness();
+  h.scroll.push(10, 0);
+  h.scroll.finish();
+  h.advance(10);
+  h.scroll.push(4, 0, { x: .5, y: .5 }, true);
+  h.advance(10);
+  assert.deepEqual(
+    h.sent.map(({ at, phase, deltaX, momentum }) => [at, phase, deltaX, momentum === true]),
+    [[0, "begin", 10, false], [0, "end", 0, false], [20, "change", 4, true]],
+  );
+  assert.equal(h.sent.filter((item) => item.phase === "begin").length, 1);
+  h.advance(NATIVE_IOS_SCROLL_IDLE_MS - 10);
+  assert.equal(h.sent.filter((item) => item.phase === "end").length, 2);
+  assert.equal(h.sent.at(-1)!.at, 90);
+  assert.equal(h.scroll.dragging, false);
+});
+
+
+test("原生滚动第二次 finish 立即 end 释放，不等待 80ms", () => {
+  const h = nativeHarness();
+  h.scroll.push(10, 0);
+  h.scroll.finish();
+  h.advance(10);
+  h.scroll.push(3, 0, undefined, true);
+  h.advance(10);
+  h.scroll.finish();
+  assert.equal(h.sent.at(-1)!.phase, "end");
+  assert.equal(h.sent.at(-1)!.at, 20);
+  assert.equal(h.sent.at(-1)!.deltaX, 0);
+  assert.equal(h.scroll.dragging, false);
+  assert.equal(h.timers.size, 0);
+});
+
+test("手指按住超过 80ms 时保留手势，空闲不伪造 end", () => {
+  const h = nativeHarness();
+  h.scroll.push(6, 0);
+  h.advance(NATIVE_IOS_SCROLL_IDLE_MS * 3);
+  assert.deepEqual(h.sent.map((item) => item.phase), ["begin"]);
+  assert.equal(h.scroll.dragging, true);
+  h.scroll.push(2, 0);
+  assert.equal(h.sent.filter((item) => item.phase === "begin").length, 1);
+  h.advance(NATIVE_IOS_SCROLL_COALESCE_MS);
+  assert.equal(h.sent.at(-1)!.phase, "change");
+  assert.equal(h.scroll.dragging, true);
+});
+
+test("没有松手样本时保持手势；显式 finish 后才补正常双 end", () => {
+  const h = nativeHarness();
+  h.scroll.push(6, 0);
+  h.advance(NATIVE_IOS_SCROLL_IDLE_MS);
+  assert.deepEqual(h.sent.map((item) => item.phase), ["begin"]);
+  h.scroll.finish();
+  assert.deepEqual(h.sent.map((item) => item.phase), ["begin", "end"]);
+  h.advance(NATIVE_IOS_SCROLL_IDLE_MS);
+  assert.equal(h.sent.filter((item) => item.phase === "end").length, 2);
+  assert.equal(h.sent.at(-1)!.at, 2 * NATIVE_IOS_SCROLL_IDLE_MS);
+  assert.equal(h.scroll.dragging, false);
+  assert.equal(h.timers.size, 0);
+});
+
+test("原生滚动忽略非法位移，并限幅锚点与单帧位移", () => {
+  const h = nativeHarness();
+  h.scroll.push(Number.NaN, 1);
+  h.scroll.push(1, Number.POSITIVE_INFINITY);
+  h.scroll.push(0, 0);
+  assert.equal(h.sent.length, 0);
+  h.scroll.push(5_000, -5_000, { x: 2, y: -3 }, true);
+  assert.deepEqual(
+    h.sent.map(({ phase, x, y, deltaX, deltaY, momentum }) => [phase, x, y, deltaX, deltaY, momentum]),
+    [["begin", 1, 0, 4_000, -4_000, undefined]],
+  );
+  h.advance(20);
+  h.scroll.push(0.5, -0.5, { x: Number.NaN, y: Number.NaN });
+  assert.deepEqual(
+    h.sent.at(-1),
+    { at: 20, phase: "change", x: 1, y: 0, deltaX: 0.5, deltaY: -0.5 },
+  );
+});
+
+test("原生滚动取消/销毁立即 cancel，不等待 80ms", () => {
+  const h = nativeHarness();
+  h.scroll.push(10, 0);
+  h.advance(5);
+  assert.equal(h.scroll.clear(true), true);
+  assert.deepEqual(
+    h.sent.map(({ at, phase, deltaX }) => [at, phase, deltaX]),
+    [[0, "begin", 10], [5, "cancel", 0]],
+  );
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.scroll.dragging, false);
+  h.scroll.push(2, 0);
+  assert.equal(h.sent.at(-1)!.phase, "begin");
+  h.scroll.dispose();
+  assert.equal(h.sent.at(-1)!.phase, "cancel");
+  assert.equal(h.sent.at(-1)!.deltaX, 0);
+  const count = h.sent.length;
+  h.scroll.push(3, 0);
+  assert.equal(h.sent.length, count);
+});
+
+test("控制不可用时原生滚动在下一次输入或释放时 cancel", () => {
+  const h = nativeHarness();
+  h.scroll.push(10, 0);
+  h.allow(false);
+  h.advance(NATIVE_IOS_SCROLL_IDLE_MS * 2);
+  assert.equal(h.sent.filter((item) => item.phase === "cancel").length, 0);
+  h.scroll.push(5, 0);
+  assert.equal(h.sent.at(-1)!.phase, "cancel");
+  assert.equal(h.scroll.dragging, false);
+  h.allow(true);
+  h.scroll.push(7, 0);
+  assert.equal(h.sent.at(-1)!.phase, "begin");
+  assert.equal(h.sent.filter((item) => item.phase === "begin").length, 2);
+});
+
+test("nativeScroll 能力为 false 时保持合成触摸回退", () => {
+  const control = (
+    nativeScroll: boolean | undefined,
+    transport: MirrorControlState["transport"] = "coredevice",
+  ): Pick<MirrorControlState, "transport" | "nativeScroll"> => ({ transport, nativeScroll });
+  assert.equal(nativeIOSScrollSupported("iphone", control(true)), true);
+  assert.equal(nativeIOSScrollSupported("iphone", control(false)), false);
+  assert.equal(nativeIOSScrollSupported("iphone", control(undefined)), false);
+  assert.equal(nativeIOSScrollSupported("iphone", control(true, "bluetooth_hid")), false);
+  assert.equal(nativeIOSScrollSupported("android", control(true)), false);
+  assert.equal(nativeIOSScrollSupported(null, control(true)), false);
 });

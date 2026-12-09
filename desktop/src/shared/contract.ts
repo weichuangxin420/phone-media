@@ -573,6 +573,8 @@ export interface MirrorControlState {
   textInput?: boolean;
   clipboard?: boolean;
   needsPreparation?: boolean;
+  /** 当前 CoreDevice 控制通道支持原生滚动；只有 true 时才发送 native_scroll。 */
+  nativeScroll?: boolean;
 }
 
 /** 投屏窗口可注入的 Android 按键。 */
@@ -620,6 +622,19 @@ export type MirrorInputEvent =
       budgetMs?: number;
       /** 精确手势结束；不是额外滚动量。 */
       finish?: "end" | "cancel" }
+  | {
+      type: "native_scroll";
+      /** begin 起手；change 携带合并后的位移；end 进入惯性等待；cancel 丢弃手势。 */
+      phase: "begin" | "change" | "end" | "cancel";
+      /** 手机画面内的归一化锚点，0..1。 */
+      x: number;
+      y: number;
+      /** UI 契约的 DOM 滚轮方向位移；正数表示内容向上/向左滚，后端按此方向直接发送。end/cancel 恒为 0。 */
+      deltaX: number;
+      deltaY: number;
+      /** 手指抬起后的系统惯性，只有 change 允许。 */
+      momentum?: true;
+    }
   | { type: "key"; key: MirrorKey }
   | { type: "text"; text: string }
   | { type: "rotate" };

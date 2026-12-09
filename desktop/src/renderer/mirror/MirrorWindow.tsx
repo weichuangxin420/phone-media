@@ -63,6 +63,7 @@ import {
   type TrackpadViewport,
 } from "./trackpad";
 import { IOSScrollDrag } from "./ios-scroll";
+import { NativeIOSScroll, nativeIOSScrollSupported } from "./native-ios-scroll";
 import {
   apkDragBanner,
   apkDropDecision,
@@ -437,7 +438,7 @@ export function MirrorWindow() {
   });
   const trackpadPumpRef = useRef<TrackpadScrollPump | null>(null);
   const cancelTrackpadRef = useRef<(() => void) | null>(null);
-  const iosScrollRef = useRef<IOSScrollDrag | null>(null);
+  const iosScrollRef = useRef<IOSScrollDrag | NativeIOSScroll | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
   const rotateWatchRef = useRef<number | null>(null);
@@ -642,7 +643,8 @@ export function MirrorWindow() {
   const buildInputRequest = useCallback(
     (event: MirrorInputEvent, expiresAtMs?: number): MirrorInputRequest | null => {
       const trackpadRelease = event.type === "scroll" && event.finish !== undefined ||
-        event.type === "touch" && event.scrollGesture && (event.action === "up" || event.action === "cancel");
+        event.type === "touch" && event.scrollGesture && (event.action === "up" || event.action === "cancel") ||
+        event.type === "native_scroll" && (event.phase === "end" || event.phase === "cancel");
       if (!trackpadRelease && !canControl()) {
         return null;
       }
@@ -2438,6 +2440,9 @@ export function MirrorWindow() {
       return { left, top, width, height };
     };
 
+    // 原生滚动：只有后端明确上报 CoreDevice nativeScroll 能力时才把原始 AppKit 位移
+    // 交给设备；否则继续把触控板位移换算成合成触摸（旧行为）。
+    const nativeIOSScrollActive = iosTrackpad && nativeIOSScrollSupported(deviceKind, status?.control);
     const iosScroll = iosWheelScroll
       ? new IOSScrollDrag({
           now: () => performance.now(),
@@ -2449,19 +2454,34 @@ export function MirrorWindow() {
           clearTimer: (id) => window.clearTimeout(id),
         })
       : null;
-    const nativeIosScroll = iosTrackpad ? new IOSScrollDrag({
-      live: true,
-      now: () => performance.now(),
-      canSend: canDispatchWheel,
-      send: (action, { x, y }, remainingMs, scrollFrom) => {
-        if (current?.sessionId === sessionRef.current?.sessionId) {
-          void sendInput({ type: "touch", action, x, y, scrollGesture: true, ...(scrollFrom ? { scrollFrom } : {}) }, remainingMs);
-        }
-      },
-      setTimer: (callback, delay) => window.setTimeout(callback, delay),
-      clearTimer: (id) => window.clearTimeout(id),
-    }) : null;
-    const selectIOSScroll = (next: IOSScrollDrag | null) => {
+    const iosTrackpadScroll: IOSScrollDrag | NativeIOSScroll | null = iosTrackpad
+      ? nativeIOSScrollActive
+        ? new NativeIOSScroll({
+            now: () => performance.now(),
+            canSend: canDispatchWheel,
+            send: (nativeEvent) => {
+              if (current?.sessionId === sessionRef.current?.sessionId) {
+                // 原生滚动走普通输入队列，不经过 HID 触摸合成器。
+                void sendInput(nativeEvent);
+              }
+            },
+            setTimer: (callback, delay) => window.setTimeout(callback, delay),
+            clearTimer: (id) => window.clearTimeout(id),
+          })
+        : new IOSScrollDrag({
+            live: true,
+            now: () => performance.now(),
+            canSend: canDispatchWheel,
+            send: (action, { x, y }, remainingMs, scrollFrom) => {
+              if (current?.sessionId === sessionRef.current?.sessionId) {
+                void sendInput({ type: "touch", action, x, y, scrollGesture: true, ...(scrollFrom ? { scrollFrom } : {}) }, remainingMs);
+              }
+            },
+            setTimer: (callback, delay) => window.setTimeout(callback, delay),
+            clearTimer: (id) => window.clearTimeout(id),
+          })
+      : null;
+    const selectIOSScroll = (next: IOSScrollDrag | NativeIOSScroll | null) => {
       if (iosScrollRef.current === next) return;
       iosScrollRef.current?.clear(true);
       iosScrollRef.current = next;
@@ -2510,7 +2530,7 @@ export function MirrorWindow() {
         momentumCutoff = false;
         if (nativeAndroidActive) finishAndroidScroll(sample.phase);
         lastNativeIosSample = -Infinity;
-        nativeIosScroll?.finish(sample.phase === "cancel");
+        iosTrackpadScroll?.finish(sample.phase === "cancel");
         return;
       }
       if (!canDispatchWheel()) return;
@@ -2518,6 +2538,12 @@ export function MirrorWindow() {
       if (ageMs >= TRACKPAD_LIVE_MAX_AGE_MS) return;
       const anchor = { x: sample.x, y: sample.y };
       const momentum = sample.momentum === true;
+      if (iosTrackpadScroll instanceof NativeIOSScroll) {
+        // DOM 滚轮方向位移不换算、不限幅：设备端自己完成滚动与惯性。
+        selectIOSScroll(iosTrackpadScroll);
+        iosTrackpadScroll.push(sample.deltaX, sample.deltaY, anchor, momentum);
+        return;
+      }
       let deltaX = sample.deltaX;
       let deltaY = sample.deltaY;
       if (momentum) {
@@ -2529,7 +2555,7 @@ export function MirrorWindow() {
         if (elapsed >= TRACKPAD_MOMENTUM_MAX_MS) {
           momentumCutoff = true;
           if (nativeAndroidActive) finishAndroidScroll("end");
-          nativeIosScroll?.finish(false);
+          if (iosTrackpadScroll instanceof IOSScrollDrag) iosTrackpadScroll.finish(false);
           return;
         }
         const scale = momentumScrollScale(elapsed);
@@ -2543,13 +2569,13 @@ export function MirrorWindow() {
         nativeAndroidActive = true;
         scrollAnchor = anchor;
         pump.push(deltaX, deltaY, { timestampMs: sample.timestampMs, ageMs, momentum });
-      } else if (nativeIosScroll) {
+      } else if (iosTrackpadScroll instanceof IOSScrollDrag) {
         const picture = lastBounds;
         if (!picture) return;
-        selectIOSScroll(nativeIosScroll);
+        selectIOSScroll(iosTrackpadScroll);
         const gain = momentum ? 1 : preciseScrollSpeedFactor(deltaX, deltaY, sample.timestampMs - lastNativeIosSample);
         lastNativeIosSample = sample.timestampMs;
-        nativeIosScroll.push(gain * deltaX / picture.width, gain * deltaY / picture.height, anchor, ageMs);
+        iosTrackpadScroll.push(gain * deltaX / picture.width, gain * deltaY / picture.height, anchor, ageMs);
       }
     }) : undefined;
     syncNative(nativeEnabled);
@@ -2637,10 +2663,10 @@ export function MirrorWindow() {
       pump?.dispose();
       if (pump && trackpadPumpRef.current === pump) trackpadPumpRef.current = null;
       iosScroll?.dispose();
-      nativeIosScroll?.dispose();
-      if (iosScrollRef.current === iosScroll || iosScrollRef.current === nativeIosScroll) iosScrollRef.current = null;
+      iosTrackpadScroll?.dispose();
+      if (iosScrollRef.current === iosScroll || iosScrollRef.current === iosTrackpadScroll) iosScrollRef.current = null;
     };
-  }, [canControl, environment?.platform, phase, preferences.iphoneMirrorControl, preferences.trackpadScroll, sendInput, session?.deviceKind, session?.sessionId, session?.transport, settingsOpen, showToast, status?.control?.ready, status?.width, status?.height]);
+  }, [canControl, environment?.platform, phase, preferences.iphoneMirrorControl, preferences.trackpadScroll, sendInput, session?.deviceKind, session?.sessionId, session?.transport, settingsOpen, showToast, status?.control?.ready, status?.control?.nativeScroll, status?.control?.transport, status?.width, status?.height]);
 
   useEffect(() => {
     const onClipboardKey = (event: KeyboardEvent) => {

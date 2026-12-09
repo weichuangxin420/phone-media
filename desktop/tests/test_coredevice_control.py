@@ -70,7 +70,7 @@ class BridgeTests(unittest.TestCase):
         c = object.__new__(bridge.IOSCoreDeviceController)
         c._lock, c._write_lock = threading.RLock(), threading.Lock()
         c._pending, c._next_id, c._closed, c._landscape = {}, 0, False, False
-        c._state = {"ready": True, "phase": "connected"}
+        c._state = {"ready": True, "phase": "connected", "nativeScroll": False}
         c._seen = threading.Event()
         c._reader = mock.Mock()
         c._process = mock.Mock()
@@ -93,6 +93,24 @@ class BridgeTests(unittest.TestCase):
                     "supportedKeys": ["copy", "delete", "not-a-key"]})
         self.assertEqual(c.status()["supportedKeys"], ["copy", "delete"])
         self.assertTrue(c.status()["textInput"])
+
+    def test_native_scroll_only_after_connected(self):
+        c = self.controller()
+        self.assertFalse(c.status().get("nativeScroll"))
+        c._consume({"event": "state", "phase": "connecting", "ready": True, "nativeScroll": True})
+        self.assertFalse(c.status()["nativeScroll"])
+        c._consume({"event": "state", "phase": "connected", "ready": True, "nativeScroll": True,
+                    "clipboard": True, "textInput": True, "supportedKeys": []})
+        self.assertTrue(c.status()["nativeScroll"])
+        c._consume({"event": "state", "phase": "error", "code": "services_unavailable"})
+        self.assertFalse(c.status()["nativeScroll"])
+
+    def test_close_clears_native_scroll(self):
+        c = self.controller()
+        c._state["nativeScroll"] = True
+        c.close()
+        self.assertFalse(c.status()["nativeScroll"])
+        self.assertEqual(c.status()["phase"], "stopped")
 
     def test_unicode_request_does_not_go_to_shell_or_argv(self):
         c = self.controller()

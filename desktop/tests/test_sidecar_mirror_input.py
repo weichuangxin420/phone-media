@@ -85,6 +85,37 @@ class FakeController:
         self.release.set()
 
 
+class FakeIOSController:
+    instances = []
+
+    def __init__(self, native_scroll=True):
+        self.native_scroll = native_scroll
+        self.sent = []
+        self.closed = False
+        self.block = False
+        self.send_started = threading.Event()
+        self.send_finished = threading.Event()
+        self.release = threading.Event()
+        FakeIOSController.instances.append(self)
+
+    def status(self):
+        return {"ready": True, "phase": "connected", "nativeScroll": self.native_scroll}
+
+    def send(self, event):
+        self.sent.append(event)
+        self.send_started.set()
+        if self.block:
+            self.release.wait(5.0)
+        self.send_finished.set()
+
+    def set_geometry(self, _width, _height):
+        pass
+
+    def close(self):
+        self.closed = True
+        self.release.set()
+
+
 def _snapshot():
     return {
         "activeKey": "android:serial",
@@ -182,14 +213,16 @@ class MirrorInputTests(unittest.TestCase):
         sidecar._invalidate_mirror_input_queue()
         sidecar._MIRROR_CONTROL = None
         FakeController.instances = []
+        FakeIOSController.instances = []
 
     def tearDown(self):
-        for controller in FakeController.instances:
+        for controller in (*FakeController.instances, *FakeIOSController.instances):
             controller.release.set()
         sidecar._invalidate_mirror_input_queue()
         sidecar._close_mirror_control()
         sidecar._PROVIDER = self._saved_provider
         FakeController.instances = []
+        FakeIOSController.instances = []
 
     def _context(self, manager, adb_path="/usr/bin/adb"):
         return mock.patch.multiple(
@@ -406,6 +439,131 @@ class MirrorInputTests(unittest.TestCase):
                     self._send(_payload({"type": "scroll", "deltaX": 0, "deltaY": .1, "budgetMs": budget}))
             with self.assertRaisesRegex(RuntimeError, "时效不正确"):
                 self._send({**_payload({"type": "key", "key": "home"}), "expiresAtMs": time.time() * 1000})
+
+    @staticmethod
+    def _native_event(phase="begin", **extra):
+        event = {"type": "native_scroll", "phase": phase, "x": .5, "y": .5,
+                 "deltaX": 4, "deltaY": -6}
+        event.update(extra)
+        return event
+
+    def test_native_scroll_validation_rejects_bad_phase_momentum_coordinates_and_delta(self):
+        for phase in ("begin", "change", "end", "cancel"):
+            sidecar._validate_mirror_input_params(_payload(self._native_event(phase)))
+        sidecar._validate_mirror_input_params(_payload(self._native_event(
+            "change", momentum=True, deltaX=0, deltaY=0)))
+        bad = [
+            self._native_event("update"),
+            self._native_event("begin", momentum=True),
+            self._native_event("begin", momentum=1),
+            self._native_event("begin", x=float("nan")),
+            self._native_event("begin", y=True),
+            self._native_event("begin", deltaX=None),
+            self._native_event("begin", deltaY=20000),
+            {"type": "native_scroll", "phase": "change", "x": .5, "y": .5, "deltaY": 1},
+        ]
+        for event in bad:
+            with self.subTest(event=event), self.assertRaises(RuntimeError):
+                sidecar._validate_mirror_input_params(_payload(event))
+
+    def test_native_scroll_expiry_is_120ms_and_release_never_expires(self):
+        begin = self._native_event("begin")
+        self.assertEqual(sidecar._mirror_input_expiry_ms(begin, {}), 120)
+        self.assertEqual(sidecar._mirror_input_expiry_ms(self._native_event("change"), {}), 120)
+        self.assertIsNone(sidecar._mirror_input_expiry_ms(self._native_event("end"), {}))
+        self.assertIsNone(sidecar._mirror_input_expiry_ms(self._native_event("cancel"), {}))
+        self.assertLessEqual(
+            sidecar._mirror_input_expiry_ms(begin, {"expiresAtMs": time.time() * 1000 + 25}), 25)
+
+    def test_native_scroll_is_iphone_only_and_requires_capability(self):
+        begin = self._native_event("begin")
+        android = FakeMirrorManager(_active_status())
+        with self._context(android), self.assertRaisesRegex(RuntimeError, "仅适用于 iPhone"):
+            self._send(_payload(begin))
+        iphone = FakeMirrorManager(_active_status(key="iphone:udid", kind="iphone"))
+        unavailable = FakeIOSController(native_scroll=False)
+        with self._context(iphone), mock.patch.object(
+            sidecar, "_mirror_control_for_active_session", return_value=unavailable
+        ):
+            with self.assertRaisesRegex(RuntimeError, "不支持原生"):
+                self._send(_payload(begin, key="iphone:udid"))
+        available = FakeIOSController(native_scroll=True)
+        with self._context(iphone), mock.patch.object(
+            sidecar, "_mirror_control_for_active_session", return_value=available
+        ):
+            self.assertEqual(self._send(_payload(begin, key="iphone:udid")), {"ok": True})
+            self.assertTrue(_wait_until(lambda: available.sent == [begin]))
+        self.assertEqual(FakeController.instances, [])
+
+    def test_native_scroll_two_ends_are_both_queued_without_dedupe(self):
+        queue_ = sidecar._MirrorInputQueue(1)
+        change = self._native_event("change")
+        first_end = self._native_event("end")
+        second_end = self._native_event("end")
+
+        def item(event, seq):
+            return {"event": event, "session_id": "s", "device_key": "iphone:udid",
+                    "generation": 1, "seq": seq}
+
+        queue_.put_nowait(item(change, 1))
+        self.assertEqual(queue_.put_native_release(item(first_end, 2)), 0)
+        self.assertEqual(queue_.put_native_release(item(second_end, 3)), 0)
+        self.assertEqual([queue_.get_nowait()["event"]["phase"] for _ in range(3)],
+                         ["change", "end", "end"])
+
+    def test_native_scroll_cancel_wins_and_clears_queued_native_frames(self):
+        queue_ = sidecar._MirrorInputQueue(4)
+
+        def item(phase, seq, **extra):
+            return {"event": self._native_event(phase, **extra), "session_id": "s",
+                    "device_key": "iphone:udid", "generation": 1, "seq": seq}
+
+        queue_.put_nowait(item("begin", 1))
+        queue_.put_nowait(item("change", 2))
+        queue_.put_native_release(item("end", 3))
+        queue_.put_native_release(item("end", 4))
+        self.assertEqual(queue_.put_native_release(item("cancel", 5)), 4)
+        self.assertEqual(queue_.get_nowait()["event"]["phase"], "cancel")
+        self.assertTrue(queue_.empty())
+
+    def test_native_scroll_two_ends_preserve_momentum_frames_between_them(self):
+        manager = FakeMirrorManager(_active_status(key="iphone:udid", kind="iphone"))
+        controller = FakeIOSController(native_scroll=True)
+        with self._context(manager), mock.patch.object(
+            sidecar, "_mirror_control_for_active_session", return_value=controller
+        ), mock.patch.object(sidecar, "_ensure_mirror_input_worker", lambda: None):
+            sidecar._invalidate_mirror_input_queue()
+            frames = [
+                (1, self._native_event("begin")),
+                (2, self._native_event("change")),
+                (3, self._native_event("end")),
+                (4, self._native_event("change", momentum=True)),
+                (5, self._native_event("end")),
+            ]
+            for seq, event in frames:
+                self.assertEqual(self._send(_payload(event, seq, key="iphone:udid")), {"ok": True})
+            self.assertEqual(sidecar._MIRROR_TRACKPAD_RELEASE_SEQ, 3)
+            self.assertEqual(sidecar._MIRROR_NATIVE_END_SEQ, 3)
+            queued = [entry["event"]["phase"] for entry in sidecar._MIRROR_INPUT_QUEUE.queue]
+        self.assertEqual(queued, ["begin", "change", "end", "change", "end"])
+
+    def test_native_scroll_frame_drops_like_scroll_when_queue_is_full(self):
+        manager = FakeMirrorManager(_active_status(key="iphone:udid", kind="iphone"))
+        controller = FakeIOSController(native_scroll=True)
+        with self._context(manager), mock.patch.object(
+            sidecar, "_mirror_control_for_active_session", return_value=controller
+        ):
+            controller.block = True
+            try:
+                self._send(_payload({"type": "key", "key": "home"}, 1, key="iphone:udid"))
+                self.assertTrue(controller.send_started.wait(1))
+                for seq in range(2, 10):
+                    self._send(_payload({"type": "key", "key": "home"}, seq, key="iphone:udid"))
+                self.assertEqual(sidecar._MIRROR_INPUT_QUEUE.qsize(), 8)
+                result = self._send(_payload(self._native_event("begin"), 10, key="iphone:udid"))
+            finally:
+                controller.release.set()
+        self.assertEqual(result, {"ok": True, "dropped": True})
 
     def test_input_requires_event_device_session_and_seq(self):
         manager = FakeMirrorManager(_active_status())

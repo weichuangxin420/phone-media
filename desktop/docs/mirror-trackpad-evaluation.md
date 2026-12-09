@@ -188,3 +188,12 @@ iPhone 的 HID 通道本身支持连续触摸（helper `input` 的 `touch down/m
 - 真机日志曾记录单次手势 `physical=487 momentum=1044 ended=36 stale_or_full=0`，sidecar 在 5 秒窗口收到 137 条连续 scroll、p50 0.1ms，证明系统惯性确实进入投屏控制通道；用户随后反馈持续时间偏长，因此增加 450ms 上限与 120ms 渐隐。
 - 测试：`npm run test:renderer` **285/285**（新增惯性样本不叠加速度增益、450ms 截断与渐隐），`npm run typecheck` rc=0；安装版 0.1.29/0.1.30 在真实 Android 与 iPhone 投屏窗口上实际使用过。
 - 状态：用户随后表示「触控板先这样吧」，本轮暂停继续调参；尚未在 Windows 触控板、蓝牙 HID 或真实双指高速惯性上做独立量化验收，手感最终以用户实际使用为准。
+
+## 12. iPhone 原生双指滚动（2026-12-09）
+
+用户要求「ios触控板双指滚动 也改成原生」。此前的 Android 路径不变；iPhone 在控制就绪时由 `nativeScroll` 能力决定是否走 CoreDevice 原生滚动，失败时仍保留合成 HID 触摸回退。
+
+- 协议：CoreDevice `0x501`（`_ServiceID=1281`，DeviceTypeHint=Trackpad）。先发送 19 字节 AbsolutePointerReport（report id 19）把指针定位到画面内，再发送 21 字节 ScrollReport（report id 7）：phase `0x80` may-begin、`0x01` began、`0x02` changed、`0x04` ended、`0x00` momentum，位移为 UI 契约方向的 int8（正数内容上移/左移，worker 不再取负），加速度为 16.16，时间戳取 `mach_absolute_time()` 原始 tick。手指抬起后由系统 momentum 接管；渲染层合并约 20ms 的输入，并在首个 end 后等待系统惯性、第二个 end 释放。
+- 实现：新增 `desktop/coredevice_helper/native_scroll.py`；`worker.py` 在连接枚举时识别 0x501 并发送 pointer/may-begin/began/changed/ended/momentum，异常时补发 ended；`coredevice_control.py` 透传 `nativeScroll`；`sidecar.py` 只接受 iPhone、校验 120ms 时效和双 end，队列满时优先保留 release；渲染层新增 `native-ios-scroll.ts`，`MirrorInputEvent` 增加 `native_scroll` 类型，`MirrorWindow.tsx`/`input.ts` 按能力选择原生或回退。
+- 验证：`npm run typecheck` rc=0；`npm run test:renderer` **299/299**；`desktop/tests` 全量 **671 OK (skipped=6)**。安装版 0.1.32 在真实 iPhone（00008150-000648420EC0401C，iOS 27.2.1，1206×2622）用 CDP 直接发送 +40/5 帧与 -40/5 帧两组滚动，同花顺自选列表正向序列内容上移，反向序列部分回滚（受 App 惯性/回弹影响，未逐像素复原）；`nativeScroll=true`，`inputErrors=0`、`dropped=0`，5 秒窗口 16 条输入、p50 0.5ms / p95 41.5ms（首个 begin 约 43ms）。证据 `desktop/artifacts/native-scroll-20261209/`。
+- 限制：真机入口是 CDP 模拟的输入事件，物理触控板 NSEvent 尚未自动覆盖；未注入真实 momentum，惯性由 iOS 对 ScrollReport 自行处理；Windows 未构建/未真机；控制连接因既有 `media_session_in_use` 重试 3 次、约 27 秒后才成功，不是本轮新增问题。

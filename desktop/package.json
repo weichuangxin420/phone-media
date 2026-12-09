@@ -1,7 +1,7 @@
 {
   "name": "phone-media-desktop-ts",
   "productName": "Phone Media",
-  "version": "0.1.31",
+  "version": "0.1.32",
   "private": true,
   "description": "Phone Media TypeScript 桌面前端（Electron + React），复用 Python 设备/媒体 Provider。",
   "main": "dist-electron/electron/main.js",

@@ -242,7 +242,8 @@ class _MirrorInputQueue(queue.Queue[dict]):
     """普通输入之外只预留一条精确滚动收尾，所有操作仍按顺序消费。"""
 
     def __init__(self, regular_limit: int) -> None:
-        super().__init__(maxsize=regular_limit + 1)
+        # 两个预留槽：普通 release 一个，原生滚动的首次/最终 end 各需要一个。
+        super().__init__(maxsize=regular_limit + 2)
         self._regular_limit = regular_limit
 
     def _append_locked(self, item: dict) -> None:
@@ -283,6 +284,56 @@ class _MirrorInputQueue(queue.Queue[dict]):
                 self._append_locked(item)
             return dropped
 
+
+    def put_native_release(self, item: dict) -> int:
+        """入队原生滚动 end/cancel：不按普通 touch release 去重。
+
+        Device Hub 的一次惯性滚动会发两个 end：第一个 0x04 保持 active 接
+        momentum，第二个才真正释放。两次 end 都可能在 worker 忙时排队，若按
+        普通 release 去重会丢掉第二次，helper 会永远停在 momentum 等待。
+        cancel 是终态：清掉同会话已排队的原生事件后优先入队。
+        """
+        def same_session(queued: dict) -> bool:
+            return (queued["session_id"] == item["session_id"] and queued["device_key"] == item["device_key"]
+                    and queued["generation"] == item["generation"] and queued["seq"] < item["seq"])
+
+        phase = item["event"].get("phase")
+        if phase == "cancel":
+            with self.not_full:
+                dropped = self._discard_locked(
+                    lambda queued: same_session(queued) and queued["event"].get("type") == "native_scroll"
+                )
+                try:
+                    self._append_locked(item)
+                except queue.Full:
+                    # 极端混合队列：作废同会话任一 release 给 cancel 让位。
+                    if not self._discard_locked(
+                        lambda queued: same_session(queued) and _is_trackpad_release(queued["event"])
+                    ):
+                        raise
+                    self._append_locked(item)
+                return dropped
+
+        with self.not_full:
+            if any(same_session(queued) and _is_trackpad_release(queued["event"])
+                   and queued["event"].get("type") == "native_scroll"
+                   and queued["event"].get("phase") == "cancel" for queued in self.queue):
+                return 0
+            try:
+                self._append_locked(item)
+            except queue.Full:
+                # 不能丢掉先前已排队的 native end；先作废过时的原生运动或
+                # 非原生 release，给第二次 end 让位。
+                if not self._discard_locked(
+                    lambda queued: same_session(queued) and (
+                        _is_trackpad_motion(queued["event"])
+                        or (_is_trackpad_release(queued["event"])
+                            and queued["event"].get("type") != "native_scroll"))
+                ):
+                    return 0
+                self._append_locked(item)
+            return 0
+
     def put_legacy_touch_release(self, item: dict) -> None:
         with self.not_full:
             # 保持原先普通触控在过载时的释放语义，但不覆盖已接受的触控板收尾。
@@ -294,6 +345,9 @@ class _MirrorInputQueue(queue.Queue[dict]):
 # 停止投屏后又把排队中的旧输入发到设备。generation 在 start/stop 时递增，
 # 清空队列后已出队但尚未发送的旧条目会因代次不符被丢弃。
 _MIRROR_INPUT_MAX_QUEUE = 8
+# 原生滚动 begin 在 helper 内要先发 pointer + 0x80 + 0x01（约 40ms），
+# 不能沿用 Android 精确滚动的 32ms 时效，否则第一帧会在出队前被丢掉。
+NATIVE_SCROLL_LIVE_MAX_AGE_MS = 120
 _MIRROR_INPUT_LOCK = threading.Lock()
 _MIRROR_INPUT_QUEUE = _MirrorInputQueue(_MIRROR_INPUT_MAX_QUEUE)
 _MIRROR_INPUT_WORKER: threading.Thread | None = None
@@ -303,6 +357,7 @@ _MIRROR_INPUT_SESSION_ID: str | None = None
 _MIRROR_INPUT_LAST_SEQ = 0
 _MIRROR_INPUT_LAST_SENT = 0
 _MIRROR_TRACKPAD_RELEASE_SEQ = 0
+_MIRROR_NATIVE_END_SEQ = 0
 # 成功启动的投屏会话起点：mirror.stop 日志用它给出 totalMs（含 start 等待首帧）。
 _MIRROR_SESSION_STARTED_AT: float | None = None
 # 渲染层约每秒轮询一次 mirror.status：只在明显变慢时记一条，并按 60 秒限频，
@@ -480,6 +535,9 @@ def _mirror_input_command(event: object) -> str:
     if kind == "touch":
         action = str(event.get("action") or "")
         return "touch." + action if action else "touch"
+    if kind == "native_scroll":
+        phase = str(event.get("phase") or "")
+        return "native_scroll." + phase if phase else "native_scroll"
     if kind == "key":
         key = str(event.get("key") or "")
         return "key." + key if key else "key"
@@ -2717,11 +2775,13 @@ def _invalidate_mirror_input_queue_locked() -> None:
     """调用方已持有输入锁；避免控制断开在同一非重入锁上自锁。"""
     global _MIRROR_INPUT_GENERATION, _MIRROR_INPUT_SESSION_ID
     global _MIRROR_INPUT_LAST_SEQ, _MIRROR_INPUT_LAST_SENT, _MIRROR_TRACKPAD_RELEASE_SEQ
+    global _MIRROR_NATIVE_END_SEQ
     _MIRROR_INPUT_GENERATION += 1
     _MIRROR_INPUT_SESSION_ID = None
     _MIRROR_INPUT_LAST_SEQ = 0
     _MIRROR_INPUT_LAST_SENT = 0
     _MIRROR_TRACKPAD_RELEASE_SEQ = 0
+    _MIRROR_NATIVE_END_SEQ = 0
     _drain_mirror_input_queue()
 
 
@@ -2866,16 +2926,40 @@ def _ensure_mirror_input_worker() -> None:
         worker.start()
 
 
+def _is_native_scroll_live(event: dict) -> bool:
+    """原生滚动只有 begin/change 需要时效；end/cancel 必须立即放行。"""
+    return (event.get("type") == "native_scroll"
+            and event.get("phase") in ("begin", "change"))
+
+
 def _is_trackpad_motion(event: dict) -> bool:
     return (event.get("type") == "scroll" and "budgetMs" in event
             or event.get("type") == "touch" and event.get("scrollGesture") is True
-            and event.get("action") == "move")
+            and event.get("action") == "move"
+            or _is_native_scroll_live(event) and event.get("phase") == "change")
 
 
 def _is_trackpad_release(event: dict) -> bool:
     return (event.get("type") == "scroll" and "finish" in event
             or event.get("type") == "touch" and event.get("scrollGesture") is True
-            and event.get("action") in ("up", "cancel"))
+            and event.get("action") in ("up", "cancel")
+            or event.get("type") == "native_scroll"
+            and event.get("phase") in ("end", "cancel"))
+
+
+def _mirror_input_expiry_ms(event: dict, params: dict) -> float | None:
+    """返回排队时效；None 表示这条输入不过期（原生 end/cancel、普通输入）。"""
+    if event.get("type") == "native_scroll":
+        if event.get("phase") not in ("begin", "change"):
+            return None
+        remaining = NATIVE_SCROLL_LIVE_MAX_AGE_MS
+    elif _is_trackpad_motion(event):
+        remaining = event.get("budgetMs", SCROLL_LIVE_MAX_AGE_MS)
+    else:
+        return None
+    if "expiresAtMs" in params:
+        remaining = min(remaining, params["expiresAtMs"] - time.time() * 1000)
+    return remaining
 
 
 def _validate_mirror_input_params(params: dict) -> tuple[dict, str, str, int]:
@@ -2908,9 +2992,30 @@ def _validate_mirror_input_params(params: dict) -> tuple[dict, str, str, int]:
                     raise RuntimeError("投屏滚动坐标不正确。")
     elif "scrollFrom" in event:
         raise RuntimeError("投屏滚动起点不正确。")
+    if event.get("type") == "native_scroll":
+        phase = event.get("phase")
+        if phase not in ("begin", "change", "end", "cancel"):
+            raise RuntimeError("原生触控板滚动阶段不正确。")
+        for axis in ("x", "y"):
+            value = event.get(axis)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+                raise RuntimeError("原生触控板滚动坐标不正确。")
+        momentum = event.get("momentum", False)
+        if not isinstance(momentum, bool) or (momentum and phase != "change"):
+            raise RuntimeError("原生触控板滚动惯性参数不正确。")
+        for axis in ("deltaX", "deltaY"):
+            value = event.get(axis)
+            if phase in ("begin", "change") and value is None:
+                raise RuntimeError("原生触控板滚动位移不正确。")
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+                or not -10000 <= value <= 10000
+            ):
+                raise RuntimeError("原生触控板滚动位移不正确。")
     if "expiresAtMs" in params:
         expires = params["expiresAtMs"]
-        if (not _is_trackpad_motion(event) or isinstance(expires, bool) or not isinstance(expires, (int, float))
+        if (not (_is_trackpad_motion(event) or _is_native_scroll_live(event))
+            or isinstance(expires, bool) or not isinstance(expires, (int, float))
             or not 0 < expires <= 9e15):
             raise RuntimeError("投屏输入时效不正确。")
     device_key = params.get("deviceKey")
@@ -3314,19 +3419,17 @@ def _schedule_mirror_capture_restart(
 
 def handle_mirror_input(params: dict) -> dict:
     global _MIRROR_INPUT_SESSION_ID, _MIRROR_INPUT_LAST_SEQ, _MIRROR_TRACKPAD_RELEASE_SEQ
+    global _MIRROR_NATIVE_END_SEQ
     event, device_key, session_id, seq = _validate_mirror_input_params(params)
     trackpad_release = _is_trackpad_release(event)
     trackpad_motion = _is_trackpad_motion(event)
     expires_at = None
-    if trackpad_motion:
-        received_at = time.monotonic()
-        remaining = event.get("budgetMs", SCROLL_LIVE_MAX_AGE_MS)
-        if "expiresAtMs" in params:
-            remaining = min(remaining, params["expiresAtMs"] - time.time() * 1000)
+    remaining = _mirror_input_expiry_ms(event, params)
+    if remaining is not None:
         if remaining <= 0:
             _MIRROR_INPUT_METRICS.record_drop()
             return {"ok": True, "dropped": True}
-        expires_at = received_at + remaining / 1000
+        expires_at = time.monotonic() + remaining / 1000
 
     # 在任何 status / 控制器操作之前固定代次。这条请求可能在控制器创建时
     # 暂停，期间用户 stop/start 换了会话；恢复后只能拒绝，绝不能改写或
@@ -3342,6 +3445,8 @@ def handle_mirror_input(params: dict) -> dict:
         or str(status.get("deviceKey") or "") != device_key
     ):
         raise RuntimeError("投屏会话已变化，请重新操作。")
+    if event.get("type") == "native_scroll" and status.get("deviceKind") != "iphone":
+        raise RuntimeError("原生触控板滚动仅适用于 iPhone 投屏。")
     if trackpad_motion or trackpad_release:
         if event["type"] == "scroll":
             if status.get("deviceKind") != "android" or status.get("transport") != "h264":
@@ -3360,6 +3465,10 @@ def handle_mirror_input(params: dict) -> dict:
     )
     if controller is None:
         raise RuntimeError("投屏控制不可用。")
+    if event.get("type") == "native_scroll":
+        controller_status = controller.status() if callable(getattr(controller, "status", None)) else {}
+        if controller_status.get("nativeScroll") is not True:
+            raise RuntimeError("当前 iPhone 不支持原生触控板滚动，请使用合成触摸滚动。")
 
     # 控制器创建期间会话可能已经停止或切换；提交队列前再核对一次。
     status = _MIRROR.status()
@@ -3383,7 +3492,19 @@ def handle_mirror_input(params: dict) -> dict:
             # 重复/乱序的旧触摸事件直接丢弃，避免重放成第二次点击。
             return {}
         if trackpad_release:
-            _MIRROR_TRACKPAD_RELEASE_SEQ = seq
+            if event.get("type") == "native_scroll":
+                if event.get("phase") == "cancel":
+                    _MIRROR_NATIVE_END_SEQ = 0
+                    _MIRROR_TRACKPAD_RELEASE_SEQ = seq
+                elif _MIRROR_NATIVE_END_SEQ == 0:
+                    # 只有第一次 end 作废之前的物理滚动帧；momentum change 的
+                    # seq 更大，必须继续放行，最终 end 不能再更新这个阈值。
+                    _MIRROR_NATIVE_END_SEQ = seq
+                    _MIRROR_TRACKPAD_RELEASE_SEQ = seq
+            else:
+                _MIRROR_TRACKPAD_RELEASE_SEQ = seq
+        elif event.get("type") == "native_scroll" and event.get("phase") == "begin":
+            _MIRROR_NATIVE_END_SEQ = 0
         item = {
             "event": event,
             "device_key": device_key,
@@ -3394,7 +3515,10 @@ def handle_mirror_input(params: dict) -> dict:
         }
         dropped = False
         if trackpad_release:
-            count = _MIRROR_INPUT_QUEUE.put_trackpad_release(item)
+            if event.get("type") == "native_scroll":
+                count = _MIRROR_INPUT_QUEUE.put_native_release(item)
+            else:
+                count = _MIRROR_INPUT_QUEUE.put_trackpad_release(item)
             if count:
                 _MIRROR_INPUT_METRICS.record_drop(count)
         else:
@@ -3403,7 +3527,7 @@ def handle_mirror_input(params: dict) -> dict:
             except queue.Full as exc:
                 if event.get("type") == "touch" and event.get("action") in {"up", "cancel"}:
                     _MIRROR_INPUT_QUEUE.put_legacy_touch_release(item)
-                elif event.get("type") == "scroll" or (event.get("type") == "touch" and event.get("action") == "move"):
+                elif event.get("type") in {"scroll", "native_scroll"} or (event.get("type") == "touch" and event.get("action") == "move"):
                     _log("mirror input scroll dropped: queue full")
                     _MIRROR_INPUT_METRICS.record_drop()
                     dropped = True

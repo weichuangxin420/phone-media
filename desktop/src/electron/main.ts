@@ -2195,6 +2195,30 @@ function normalizeMirrorInputEvent(raw: unknown): MirrorInputEvent {
         ...(finish !== undefined ? { finish } : {}),
       };
     }
+    case "native_scroll": {
+      const phase = record.phase;
+      if (phase !== "begin" && phase !== "change" && phase !== "end" && phase !== "cancel") {
+        throw new Error("投屏原生滚动动作不正确。");
+      }
+      const momentum = record.momentum;
+      if (momentum !== undefined && momentum !== true) throw new Error("投屏原生滚动惯性标记不正确。");
+      // 惯性只属于 change；end/cancel 的位移必须为 0，由渲染层保证，后端仍可据此释放手势。
+      if (momentum === true && phase !== "change") throw new Error("投屏原生滚动惯性标记不正确。");
+      const deltaX = expectFiniteNumber(record.deltaX, "投屏原生滚动参数不正确。");
+      const deltaY = expectFiniteNumber(record.deltaY, "投屏原生滚动参数不正确。");
+      if (Math.abs(deltaX) > 4_000 || Math.abs(deltaY) > 4_000) {
+        throw new Error("投屏原生滚动参数不正确。");
+      }
+      return {
+        type: "native_scroll",
+        phase,
+        x: expectUnitNumber(record.x, "投屏原生滚动锚点不正确。"),
+        y: expectUnitNumber(record.y, "投屏原生滚动锚点不正确。"),
+        deltaX,
+        deltaY,
+        ...(momentum === true ? { momentum: true as const } : {}),
+      };
+    }
     case "key": {
       const key = record.key;
       if (typeof key !== "string" || !(MIRROR_KEYS as readonly string[]).includes(key)) {
@@ -2266,6 +2290,7 @@ function normalizeMirrorControlState(raw: unknown): MirrorControlState {
     textInput: record.textInput === true,
     clipboard: record.clipboard === true,
     needsPreparation: record.needsPreparation === true,
+    nativeScroll: record.nativeScroll === true,
   };
 }
 

@@ -80,3 +80,51 @@ test("AppKit 数据映射到相容 IPC，并只在已经配置的窗口会话内
   assert.throws(() => new MacosTrackpadFilter("darwin", () => ({ ...native, apiVersion: 2 }))
     .configure(true, Buffer.alloc(8), { x: 0, y: 0, width: 1, height: 1 }, () => {}), /Incompatible/);
 });
+
+test("原生滚动的 end/cancel 清掉未发送轨迹，cancel 优先替换手势", () => {
+  const queue: MirrorInputRequest[] = [];
+  const enqueue = (seq: number, event: MirrorInputEvent) => appendControlRequest(queue, request(seq, event));
+  const begin: MirrorInputEvent = { type: "native_scroll", phase: "begin", x: .5, y: .5, deltaX: 10, deltaY: 0 };
+  const change: MirrorInputEvent = { type: "native_scroll", phase: "change", x: .5, y: .5, deltaX: 4, deltaY: 0, momentum: true };
+  const end: MirrorInputEvent = { type: "native_scroll", phase: "end", x: .5, y: .5, deltaX: 0, deltaY: 0 };
+  const cancel: MirrorInputEvent = { type: "native_scroll", phase: "cancel", x: .5, y: .5, deltaX: 0, deltaY: 0 };
+  enqueue(1, begin);
+  enqueue(2, change);
+  enqueue(3, end);
+  assert.deepEqual(queue.map(({ seq }) => seq), [3]);
+  enqueue(4, begin);
+  enqueue(5, change);
+  enqueue(6, cancel);
+  assert.deepEqual(queue.map(({ seq }) => seq), [3, 6]);
+});
+
+test("原生滚动两次 end 都保留，满队列优先淘汰 native_scroll change", () => {
+  const queue: MirrorInputRequest[] = [];
+  const begin: MirrorInputEvent = { type: "native_scroll", phase: "begin", x: .5, y: .5, deltaX: 10, deltaY: 0 };
+  const change: MirrorInputEvent = { type: "native_scroll", phase: "change", x: .5, y: .5, deltaX: 4, deltaY: 0 };
+  const end: MirrorInputEvent = { type: "native_scroll", phase: "end", x: .5, y: .5, deltaX: 0, deltaY: 0 };
+  appendControlRequest(queue, request(1, begin));
+  appendControlRequest(queue, request(2, change));
+  for (let seq = 3; seq <= 8; seq++) appendControlRequest(queue, request(seq, { type: "key", key: "home" }));
+  assert.equal(queue.length, 8);
+  assert.equal(appendControlRequest(queue, request(9, { type: "key", key: "home" })), true);
+  assert.equal(queue.some(({ seq }) => seq === 2), false);
+  assert.equal(queue.length, 8);
+  assert.equal(appendControlRequest(queue, request(10, end)), true);
+  assert.equal(appendControlRequest(queue, request(11, end)), true);
+  assert.deepEqual(queue.map(({ seq }) => seq).slice(-2), [10, 11]);
+  assert.equal(appendControlRequest(queue, request(12, { type: "key", key: "home" })), false);
+});
+
+test("满队列时原生滚动的 cancel 替换排队手势而不丢失", () => {
+  const queue: MirrorInputRequest[] = [];
+  for (let seq = 1; seq <= 8; seq++) appendControlRequest(queue, request(seq, { type: "key", key: "back" }));
+  const end: MirrorInputEvent = { type: "native_scroll", phase: "end", x: .5, y: .5, deltaX: 0, deltaY: 0 };
+  const cancel: MirrorInputEvent = { type: "native_scroll", phase: "cancel", x: .5, y: .5, deltaX: 0, deltaY: 0 };
+  assert.equal(appendControlRequest(queue, request(9, end)), true);
+  assert.equal(appendControlRequest(queue, request(10, cancel)), true);
+  const last = queue.at(-1)!;
+  assert.equal(last.seq, 10);
+  assert.equal(last.event.type, "native_scroll");
+  assert.equal(last.event.type === "native_scroll" ? last.event.phase : null, "cancel");
+});

@@ -33,6 +33,7 @@ from pymobiledevice3.remote.core_device.screen_capture_service import ScreenCapt
 from pymobiledevice3.remote.rsd_tunnel import PreferredRsdTunnel
 from pymobiledevice3.services.power_assertion import PowerAssertionService
 
+import native_scroll
 from policy import (
     MAX_LINE_BYTES, _is_key_nal, choose_display, depacketize_hevc,
     hevc_codec_string_from_sps, number, owned_stream_tokens,
@@ -45,6 +46,7 @@ SERVICES = (DisplayService.SERVICE_NAME, UniversalHIDServiceService.SERVICE_NAME
 MIN_TOUCH_INTERVAL = 1 / 60
 MAX_TOUCH_STEP = 0.12
 TRACKPAD_TOUCH_MARGIN = 0.08
+NATIVE_SCROLL_FRAME_GAP_SECONDS = 0.02
 MCP_PNG_LIMIT = 20 * 1024 * 1024
 MCP_DISPLAY_CHECK_INTERVAL = 0.2
 CONFIG_FLAG = 1 << 63
@@ -577,6 +579,11 @@ class Controller:
         self.last_touch_at = 0.0
         self.pressed = False
         self.trackpad_pressed = False
+        self.native_scroll_id: int | None = None
+        self.native_scroll_supported = False
+        self.native_scroll_active = False
+        self.native_scroll_ended = False
+        self.native_scroll_momentum_started = False
         self.mcp_touch_owner: str | None = None
         self.mcp_display_identity: tuple[int, object] | None = None
         self.mcp_last_display_check = 0.0
@@ -658,7 +665,7 @@ class Controller:
         self.stack.push_async_callback(self.aux.close)
         await self.aux.open()
         self.hid = await self.stack.enter_async_context(UniversalHIDServiceService(rsd))
-        self.touch_id = touchscreen_id(await self.hid.list_connected_services(), display)
+        self._apply_hid_services(await self.hid.list_connected_services(), display)
         self.keyboard_id = await self.hid.create_keyboard_service(
             service_id=0x70000000 | (uuid.uuid4().int & 0xFFFFFF),
             product="Phone Media USB Keyboard", manufacturer="Phone Media",
@@ -677,7 +684,126 @@ class Controller:
         )
         emit({"event": "state", "phase": "connected", "ready": True,
               "supportedKeys": list(KEYBOARD_KEYS) + (list(BUTTONS) if self.buttons else []),
-              "clipboard": self.clipboard, "textInput": self.clipboard})
+              "clipboard": self.clipboard, "textInput": self.clipboard,
+              "nativeScroll": self.native_scroll_supported})
+
+    def _apply_hid_services(self, reply, display):
+        """Bind the touchscreen and the 0x501 trackpad surface from one enumeration."""
+        self.touch_id = touchscreen_id(reply, display)
+        self.native_scroll_id = native_scroll.native_scroll_service_id(reply)
+        self.native_scroll_supported = self.native_scroll_id is not None
+        if not self.native_scroll_supported:
+            self._native_scroll_reset()
+
+    def _native_scroll_reset(self) -> None:
+        self.native_scroll_active = False
+        self.native_scroll_ended = False
+        self.native_scroll_momentum_started = False
+
+    async def _native_scroll_pointer(self, x, y) -> None:
+        await self.hid.send_report(
+            self.native_scroll_id,
+            native_scroll.build_absolute_pointer_report(x, y),
+        )
+
+    async def _native_scroll_frame(self, phase, *, momentum=0, delta_x=0, delta_y=0) -> None:
+        await self.hid.send_report(
+            self.native_scroll_id,
+            native_scroll.build_scroll_report(
+                phase, momentum=momentum, delta_x=delta_x, delta_y=delta_y
+            ),
+        )
+
+    async def _native_scroll_finish(self, *, force=False, quiet=False) -> None:
+        """Send the phase-0x04 cleanup frame and reset local state before I/O."""
+        service_id = self.native_scroll_id
+        was_active = self.native_scroll_active
+        self._native_scroll_reset()
+        if service_id is None or not (force or was_active):
+            return
+        try:
+            await self.hid.send_report(
+                service_id, native_scroll.build_scroll_report(native_scroll.PHASE_END)
+            )
+        except BaseException:
+            if not quiet:
+                raise
+
+    async def native_scroll(self, event) -> None:
+        """Drive the trackpad-style gesture surface with native scroll frames."""
+        if not self.native_scroll_supported or self.native_scroll_id is None:
+            raise ValueError("unsupported_input")
+        phase = event.get("phase")
+        if phase not in {"begin", "change", "end", "cancel"}:
+            raise ValueError("invalid_input")
+        momentum = event.get("momentum", False)
+        if not isinstance(momentum, bool) or (momentum and phase != "change"):
+            raise ValueError("invalid_input")
+        x, y = number(event.get("x"), 0, 1), number(event.get("y"), 0, 1)
+        if phase in {"begin", "change"}:
+            delta_x = number(event.get("deltaX"), -10000, 10000)
+            delta_y = number(event.get("deltaY"), -10000, 10000)
+        else:
+            # end/cancel 不携带滚动量；显式 null 也归一化为 0，避免清理路径
+            # 在 try 之前抛错而漏发 0x04。
+            delta_x = 0
+            delta_y = 0
+        try:
+            if phase == "cancel":
+                await self._native_scroll_finish(force=True)
+                return
+            if phase == "begin":
+                if self.native_scroll_active:
+                    await self._native_scroll_finish()
+                self.native_scroll_active = True
+                self.native_scroll_ended = False
+                self.native_scroll_momentum_started = False
+                # Device Hub spaces the pointer and both phase openers by a HID
+                # frame; three back-to-back reports are coalesced or dropped.
+                await self._native_scroll_pointer(x, y)
+                await asyncio.sleep(NATIVE_SCROLL_FRAME_GAP_SECONDS)
+                await self._native_scroll_frame(native_scroll.PHASE_MAY_BEGIN)
+                await asyncio.sleep(NATIVE_SCROLL_FRAME_GAP_SECONDS)
+                await self._native_scroll_frame(
+                    native_scroll.PHASE_BEGIN, delta_x=delta_x, delta_y=delta_y
+                )
+                return
+            if phase == "change":
+                if not self.native_scroll_active:
+                    return
+                if momentum:
+                    if not self.native_scroll_ended:
+                        await self._native_scroll_frame(native_scroll.PHASE_END)
+                        self.native_scroll_ended = True
+                    momentum_kind = (
+                        native_scroll.MOMENTUM_CONTINUE
+                        if self.native_scroll_momentum_started
+                        else native_scroll.MOMENTUM_START
+                    )
+                    self.native_scroll_momentum_started = True
+                    await self._native_scroll_frame(
+                        native_scroll.PHASE_MOMENTUM,
+                        momentum=momentum_kind,
+                        delta_x=delta_x,
+                        delta_y=delta_y,
+                    )
+                else:
+                    await self._native_scroll_frame(
+                        native_scroll.PHASE_CHANGE, delta_x=delta_x, delta_y=delta_y
+                    )
+                return
+            if not self.native_scroll_active:
+                return
+            # The first end keeps the gesture alive so macOS momentum frames can
+            # follow; the second end (or a momentum end) releases local state.
+            await self._native_scroll_frame(native_scroll.PHASE_END)
+            if self.native_scroll_ended:
+                self._native_scroll_reset()
+            else:
+                self.native_scroll_ended = True
+        except BaseException:
+            await self._native_scroll_finish(quiet=True)
+            raise
 
     async def touch(self, x, y, down, landscape=False, *, deadline=None, trackpad=False):
         x, y = number(x, 0, 1), number(y, 0, 1)
@@ -934,6 +1060,8 @@ class Controller:
                 await self.release(force=True)
             x, y = event.get("x"), event.get("y")
             await self.touch(x, y, action in {"down", "move"}, landscape)
+        elif kind == "native_scroll":
+            await self.native_scroll(event)
         elif kind in {"tap", "long_press"}:
             duration = 30 if kind == "tap" else number(event.get("durationMs", 600), 500, 2000)
             point = (event.get("x"), event.get("y"))
@@ -978,6 +1106,9 @@ class Controller:
             await asyncio.gather(self.keep_awake_task, return_exceptions=True)
             self.keep_awake_task = None
         if self.hid:
+            if self.native_scroll_active:
+                with suppress(Exception):
+                    await asyncio.wait_for(self._native_scroll_finish(quiet=True), 0.6)
             if self.pressed:
                 with suppress(Exception):
                     await asyncio.wait_for(self.release(force=True), 0.8)

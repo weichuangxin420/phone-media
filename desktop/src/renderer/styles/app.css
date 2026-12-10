@@ -2936,3 +2936,268 @@ body[data-platform="darwin"] .preview-top {
 .topbar-switch:disabled {
   opacity: 0.6;
 }
+
+/* ---------- iOS 应用安装对话框 ---------- */
+
+.ios-install-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(29, 28, 25, 0.34);
+}
+
+.ios-install-panel {
+  width: min(560px, 100%);
+  max-height: min(680px, calc(100vh - 48px));
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface-1);
+  box-shadow: var(--shadow-overlay);
+  outline: none;
+}
+
+.ios-install-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 20px 22px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.ios-install-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.ios-install-title {
+  margin: 5px 0 0;
+  font-family: var(--font-mono);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  color: var(--text-1);
+}
+
+.ios-install-subtitle {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.ios-install-close {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+  margin: 2px 0 0;
+}
+
+.ios-install-close:hover:not(:disabled) {
+  border-color: var(--accent-ring);
+  color: var(--text-1);
+}
+
+.ios-install-close:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.ios-install-body {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 22px 20px;
+}
+
+.ios-install-label {
+  display: block;
+  margin: 0 0 7px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.ios-install-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 11px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface-1);
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ios-install-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.ios-install-input:disabled {
+  opacity: 0.65;
+}
+
+.ios-install-help {
+  margin: 8px 0 0;
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--text-3);
+}
+
+.ios-install-progress {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--accent);
+  background: var(--surface-2);
+}
+
+.ios-install-progress[data-status="failed"] {
+  border-left-color: var(--danger);
+}
+
+.ios-install-progress[data-status="succeeded"] {
+  border-left-color: var(--success, var(--accent));
+}
+
+.ios-install-progress-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-1);
+}
+
+.ios-install-app {
+  flex: none;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.ios-install-bar {
+  position: relative;
+  height: 3px;
+  margin-top: 10px;
+  overflow: hidden;
+  background: var(--surface-3);
+}
+
+.ios-install-bar > span {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  transition: width 180ms var(--ease-quart);
+}
+
+.ios-install-bar[data-indeterminate="true"] > span {
+  width: 30%;
+  animation: ios-install-indeterminate 1.1s ease-in-out infinite;
+}
+
+@keyframes ios-install-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(390%); }
+}
+
+.ios-install-error {
+  margin: 9px 0 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.ios-install-done {
+  margin: 9px 0 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+.ios-install-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 22px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.ios-install-note {
+  max-width: 60%;
+  font-size: 9.5px;
+  line-height: 1.5;
+  color: var(--text-3);
+}
+
+.ios-install-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+
+@media (max-width: 620px) {
+  .ios-install-overlay {
+    padding: 12px;
+  }
+
+  .ios-install-panel {
+    max-height: calc(100vh - 24px);
+  }
+
+  .ios-install-header,
+  .ios-install-body {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  .ios-install-footer {
+    flex-wrap: wrap;
+    padding: 12px 16px;
+  }
+
+  .ios-install-note {
+    max-width: none;
+    flex-basis: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ios-install-bar[data-indeterminate="true"] > span {
+    animation: none;
+    width: 100%;
+    opacity: 0.35;
+  }
+}

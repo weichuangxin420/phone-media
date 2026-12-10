@@ -28,6 +28,7 @@ import secrets
 import select
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -78,6 +79,11 @@ MAX_CLIPBOARD_VIDEO_BYTES = 150 * 1024 * 1024
 MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024
 # APK 安装事件：installing / succeeded / failed；事件不含设备 ID 与 APK 路径。
 APK_EVENT = "apk.event"
+# iOS 应用安装事件：resolving / downloading / installing / succeeded / failed。
+# 事件只带应用名、版本、进度与中文错误，不包含设备 ID、IPA 路径或源链接。
+IOS_APP_EVENT = "ios.app-event"
+# 下载 38 MB IPA + 安装通常十几秒到一分钟；给慢网络和系统安装留足余量。
+IOS_APP_INSTALL_TIMEOUT_SECONDS = 900
 # 投屏输入入队成功后 adb 失败无法走 RPC 响应，改为推送带会话上下文的事件；
 # 渲染层按当前 session 过滤，避免旧会话的失败提示弹到新会话。
 MIRROR_INPUT_ERROR_EVENT = "mirror.input-error"
@@ -172,6 +178,8 @@ _CONTROL_METHODS = frozenset(
         "devices.select",
         "apk.install",
         "apk.cancel",
+        "ios.app.install",
+        "ios.app.cancel",
         "automation.run",
         "automation.stop",
         "mirror.stop",
@@ -2049,6 +2057,17 @@ _APK_TARGET_IDENTIFIER = ""
 # 之前看到该事件时必须直接放弃，不能装完再报取消。
 _APK_CANCEL_EVENT = threading.Event()
 
+# iOS 应用安装同样是非阻塞任务：sidecar 只拉起独立的 ios_app_install.py，
+# 由它下载/校验 IPA 并调用 ideviceinstaller；取消/退出时杀整个进程组。
+_IOS_APP_LOCK = threading.RLock()
+_IOS_APP_ACTIVE = False
+_IOS_APP_CANCELLED = False
+_IOS_APP_CANCEL_REASON = ""
+_IOS_APP_TARGET_KEY: str | None = None
+_IOS_APP_TARGET_IDENTIFIER = ""
+_IOS_APP_PROCESS: subprocess.Popen | None = None
+_IOS_APP_WORK_DIR: Path | None = None
+
 
 def _has_cjk(text: str) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in text)
@@ -2418,6 +2437,302 @@ def handle_apk_cancel(params: dict) -> dict:
     cancel_event.set()
     _stop_apk_processes(target_key)
     return {"cancelled": True}
+
+
+def _emit_ios_app_event(
+    status: str,
+    progress: int | None = None,
+    app_name: str | None = None,
+    version: str | None = None,
+    error: str | None = None,
+) -> None:
+    """推送 iOS 应用安装状态；事件不含设备 ID、路径或源链接。"""
+    if _STOP.is_set():
+        return
+    data: dict = {"status": status}
+    if progress is not None:
+        data["progress"] = max(0, min(100, int(progress)))
+    else:
+        data["progress"] = None
+    if app_name:
+        data["appName"] = str(app_name)[:120]
+    else:
+        data["appName"] = None
+    if version:
+        data["version"] = str(version)[:80]
+    else:
+        data["version"] = None
+    if error:
+        data["error"] = str(error)[:300]
+    else:
+        data["error"] = None
+    try:
+        _write_frame({"event": IOS_APP_EVENT, "data": data})
+    except Exception:
+        pass
+
+
+def _ios_app_workdir_remove(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def _kill_ios_app_process(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except (OSError, ProcessLookupError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def _drain_ios_app_stderr(proc: subprocess.Popen) -> None:
+    stream = proc.stderr
+    if stream is None:
+        return
+    try:
+        for line in stream:
+            text = " ".join(str(line).split())[:400]
+            if text:
+                _debug("ios install stderr: " + text)
+    except (OSError, ValueError):
+        pass
+
+
+def _ios_app_install_worker(
+    device_key: str,
+    identifier: str,
+    source_url: str,
+    work_dir: Path,
+) -> None:
+    """独立子进程执行下载/校验/安装；stdout 的 JSON 行转成主进程事件。"""
+    global _IOS_APP_ACTIVE, _IOS_APP_CANCELLED, _IOS_APP_CANCEL_REASON
+    global _IOS_APP_TARGET_KEY, _IOS_APP_PROCESS, _IOS_APP_WORK_DIR
+    terminal = False
+    failure: str | None = None
+    cancelled = False
+    process: subprocess.Popen | None = None
+    timer: threading.Timer | None = None
+    stderr_thread: threading.Thread | None = None
+    try:
+        with _IOS_APP_LOCK:
+            if _IOS_APP_CANCELLED:
+                cancelled = True
+            else:
+                script = Path(__file__).resolve().parent / "ios_app_install.py"
+                if not script.is_file():
+                    failure = "iOS 安装组件缺失，请重新安装 Phone Media。"
+                else:
+                    command = [
+                        sys.executable,
+                        "-u",
+                        str(script),
+                        "--device",
+                        identifier,
+                        "--source",
+                        source_url,
+                        "--work-dir",
+                        str(work_dir),
+                    ]
+                    process = subprocess.Popen(
+                        command,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        bufsize=1,
+                        start_new_session=True,
+                        env=dict(
+                            os.environ,
+                            PYTHONDONTWRITEBYTECODE="1",
+                            PYTHONIOENCODING="utf-8",
+                        ),
+                    )
+                    _IOS_APP_PROCESS = process
+        if failure is not None:
+            _emit_ios_app_event("failed", error=failure)
+            return
+        assert process is not None
+        stderr_thread = threading.Thread(
+            target=_drain_ios_app_stderr,
+            args=(process,),
+            name="pmd-ios-install-stderr",
+            daemon=True,
+        )
+        stderr_thread.start()
+        timer = threading.Timer(IOS_APP_INSTALL_TIMEOUT_SECONDS, _kill_ios_app_process, args=(process,))
+        timer.daemon = True
+        timer.start()
+        assert process.stdout is not None
+        for line in process.stdout:
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                payload = json.loads(text)
+            except json.JSONDecodeError:
+                _debug("ios install unexpected output")
+                continue
+            if not isinstance(payload, dict):
+                continue
+            status = payload.get("status")
+            if status not in {"resolving", "downloading", "installing", "succeeded", "failed"}:
+                continue
+            progress = payload.get("progress")
+            if isinstance(progress, bool) or not isinstance(progress, int):
+                progress = None
+            app_name = payload.get("appName")
+            version = payload.get("version")
+            error = payload.get("error")
+            _emit_ios_app_event(
+                status,
+                progress,
+                app_name if isinstance(app_name, str) else None,
+                version if isinstance(version, str) else None,
+                error if isinstance(error, str) else None,
+            )
+            if status in {"succeeded", "failed"}:
+                terminal = True
+                with _IOS_APP_LOCK:
+                    cancelled = cancelled or _IOS_APP_CANCELLED
+                    failure = error if isinstance(error, str) else failure
+                if status == "failed" and failure is None:
+                    failure = "iOS 应用安装失败。"
+        try:
+            return_code = process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _kill_ios_app_process(process)
+            try:
+                return_code = process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                return_code = None
+        with _IOS_APP_LOCK:
+            cancelled = cancelled or _IOS_APP_CANCELLED
+            reason = _IOS_APP_CANCEL_REASON
+        if cancelled:
+            if not terminal:
+                _emit_ios_app_event("failed", error=reason or "安装已取消。")
+                terminal = True
+        elif failure is None and (return_code != 0 or not terminal):
+            if return_code != 0:
+                _emit_ios_app_event("failed", error="iOS 安装进程异常退出，请重试。")
+            else:
+                _emit_ios_app_event("failed", error="安装进程没有返回结果，请重试。")
+            terminal = True
+    except Exception as exc:  # noqa: BLE001
+        _debug("ios install worker failed: " + type(exc).__name__)
+        if not terminal:
+            _emit_ios_app_event("failed", error="启动 iOS 安装失败，请重试。")
+            terminal = True
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if process is not None:
+            _kill_ios_app_process(process)
+            try:
+                process.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=1)
+        _ios_app_workdir_remove(work_dir)
+        with _IOS_APP_LOCK:
+            _IOS_APP_ACTIVE = False
+            _IOS_APP_TARGET_KEY = None
+            _IOS_APP_TARGET_IDENTIFIER = ""
+            _IOS_APP_PROCESS = None
+            _IOS_APP_WORK_DIR = None
+            _IOS_APP_CANCELLED = False
+            _IOS_APP_CANCEL_REASON = ""
+
+
+def handle_ios_app_install(params: dict) -> dict:
+    """非阻塞安装 iPhone 应用：立即返回 started，状态通过 ios.app-event 推送。"""
+    global _IOS_APP_ACTIVE, _IOS_APP_CANCELLED, _IOS_APP_CANCEL_REASON
+    global _IOS_APP_TARGET_KEY, _IOS_APP_TARGET_IDENTIFIER, _IOS_APP_WORK_DIR
+    source_url = params.get("sourceUrl")
+    if not isinstance(source_url, str) or not source_url.strip():
+        raise RuntimeError("请粘贴 Volantis 下载页或 .ipa 链接。")
+    source_url = source_url.strip()
+    if len(source_url) > 4096:
+        raise RuntimeError("安装链接过长。")
+    device_key = params.get("deviceKey")
+    if not isinstance(device_key, str) or not device_key:
+        raise RuntimeError("设备参数不正确。")
+    snapshot = _devices_snapshot()
+    active_key = snapshot.get("activeKey")
+    if active_key != device_key:
+        raise RuntimeError("安装目标已经改变，请重新选择 iPhone 后重试。")
+    device = next(
+        (entry for entry in snapshot.get("devices", []) if isinstance(entry, dict) and entry.get("key") == device_key),
+        None,
+    )
+    if device is None or device.get("kind") != "iphone":
+        raise RuntimeError("只有 iPhone 支持安装 iOS 应用。")
+    identifier = str(device.get("identifier") or "").strip()
+    if not identifier:
+        raise RuntimeError("当前 iPhone 没有可用的设备标识。")
+    detail = str(device.get("detail") or "")
+    if "离线" in detail or "未授权" in detail:
+        raise RuntimeError("iPhone 当前不可用，请重新连接后重试。")
+    with _IOS_APP_LOCK:
+        if _IOS_APP_ACTIVE:
+            raise RuntimeError("已有 iOS 应用正在安装，请稍候。")
+        try:
+            work_dir = Path(tempfile.mkdtemp(prefix="pmd-ios-app-", dir=tempfile.gettempdir()))
+        except OSError as exc:
+            raise RuntimeError("无法创建安装临时目录。") from exc
+        _IOS_APP_ACTIVE = True
+        _IOS_APP_CANCELLED = False
+        _IOS_APP_CANCEL_REASON = ""
+        _IOS_APP_TARGET_KEY = device_key
+        _IOS_APP_TARGET_IDENTIFIER = identifier
+        _IOS_APP_WORK_DIR = work_dir
+        _emit_ios_app_event("resolving")
+        worker = threading.Thread(
+            target=_ios_app_install_worker,
+            args=(device_key, identifier, source_url, work_dir),
+            name="pmd-ios-install",
+            daemon=True,
+        )
+        worker.start()
+    return {"started": True}
+
+
+def handle_ios_app_cancel(params: dict) -> dict:
+    """取消正在进行的 iOS 应用安装；空闲时返回 cancelled=false。"""
+    global _IOS_APP_CANCELLED, _IOS_APP_CANCEL_REASON
+    with _IOS_APP_LOCK:
+        if not _IOS_APP_ACTIVE:
+            return {"cancelled": False}
+        _IOS_APP_CANCELLED = True
+        _IOS_APP_CANCEL_REASON = "安装已取消。"
+        process = _IOS_APP_PROCESS
+    _kill_ios_app_process(process)
+    return {"cancelled": True}
+
+
+def _stop_ios_app_for_shutdown() -> None:
+    """应用退出/收到终止信号时杀掉 iOS 安装子进程，避免留下孤儿下载器。"""
+    global _IOS_APP_CANCELLED, _IOS_APP_CANCEL_REASON
+    with _IOS_APP_LOCK:
+        if not _IOS_APP_ACTIVE:
+            return
+        _IOS_APP_CANCELLED = True
+        _IOS_APP_CANCEL_REASON = ""
+        process = _IOS_APP_PROCESS
+        work_dir = _IOS_APP_WORK_DIR
+    _kill_ios_app_process(process)
+    _ios_app_workdir_remove(work_dir)
 
 
 def _stop_apk_for_shutdown() -> None:
@@ -4006,6 +4321,7 @@ def handle_shutdown(params: dict) -> dict:
     _stop_mirror_for_shutdown()
     _stop_automation_for_shutdown()
     _stop_apk_for_shutdown()
+    _stop_ios_app_for_shutdown()
     provider = _PROVIDER
     if provider is not None:
         try:
@@ -4041,6 +4357,8 @@ HANDLERS = {
     "device.capture-screen": handle_device_capture_screen,
     "apk.install": handle_apk_install,
     "apk.cancel": handle_apk_cancel,
+    "ios.app.install": handle_ios_app_install,
+    "ios.app.cancel": handle_ios_app_cancel,
     "automation.run": handle_automation_run,
     "automation.stop": handle_automation_stop,
     "mirror.start": handle_mirror_start,
@@ -4181,6 +4499,7 @@ def _handle_termination_signal(signum, frame) -> None:  # noqa: ANN001
     _stop_mirror_for_shutdown()
     _stop_automation_for_shutdown()
     _stop_apk_for_shutdown()
+    _stop_ios_app_for_shutdown()
     _STOP.set()
     _shutdown_executors()
     os._exit(0)
@@ -4240,6 +4559,7 @@ def main() -> None:
     _stop_mirror_for_shutdown()
     _stop_automation_for_shutdown()
     _stop_apk_for_shutdown()
+    _stop_ios_app_for_shutdown()
     _STOP.set()
     _shutdown_executors()
     os._exit(0)

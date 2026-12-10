@@ -68,6 +68,7 @@ import {
   type AutomationEvent,
   type ApkInstallEvent,
   type ApkOpenRequest,
+  type IosAppInstallEvent,
   type AutomationState,
   type AutomationStatus,
   type CopyResult,
@@ -777,6 +778,8 @@ let videoCopyInFlight = false;
 let screenCaptureInFlight = false;
 /** APK 安装是否处于进行中（由 sidecar 事件驱动，进程中断时兜底为失败）。 */
 let apkInstallActive = false;
+/** iOS 应用安装是否处于进行中；事件同样由 sidecar 驱动。 */
+let iosAppInstallActive = false;
 
 // ---------- 通用工具 ----------
 
@@ -1635,6 +1638,48 @@ function broadcastApkEvent(event: ApkInstallEvent): void {
 }
 
 /** sidecar apk.event -> 渲染层事件；事件只含状态与中文错误，不含路径/设备 ID。 */
+/** iOS 应用安装事件广播：只有主窗口有安装对话框；其它窗口收到也无副作用。 */
+function broadcastIosAppEvent(event: IosAppInstallEvent): void {
+  for (const window of [mainWindow, automationWindow, mirrorWindow]) {
+    if (window === null || window.isDestroyed() || window.webContents.isDestroyed()) continue;
+    try {
+      window.webContents.send(IPC.iosAppEvent, event);
+    } catch {
+      // 窗口销毁竞态下忽略推送失败。
+    }
+  }
+}
+
+/** sidecar ios.app-event -> 渲染层事件；只接受白名单字段与状态。 */
+function handleSidecarIosAppEvent(frame: SidecarEventFrame): void {
+  if (!isRecord(frame.data)) return;
+  const status = frame.data.status;
+  if (
+    status !== "resolving" &&
+    status !== "downloading" &&
+    status !== "installing" &&
+    status !== "succeeded" &&
+    status !== "failed"
+  )
+    return;
+  const rawProgress = frame.data.progress;
+  const progress =
+    typeof rawProgress === "number" && Number.isFinite(rawProgress)
+      ? Math.max(0, Math.min(100, Math.round(rawProgress)))
+      : null;
+  const appName =
+    typeof frame.data.appName === "string" && frame.data.appName.trim().length > 0
+      ? frame.data.appName.trim().slice(0, 120)
+      : null;
+  const version =
+    typeof frame.data.version === "string" && frame.data.version.trim().length > 0
+      ? frame.data.version.trim().slice(0, 80)
+      : null;
+  const rawError = typeof frame.data.error === "string" ? frame.data.error.trim() : "";
+  const error = rawError.length > 0 ? rawError.slice(0, 300) : null;
+  iosAppInstallActive = status !== "succeeded" && status !== "failed";
+  broadcastIosAppEvent({ status, progress, appName, version, error });
+}
 function handleSidecarApkEvent(frame: SidecarEventFrame): void {
   if (!isRecord(frame.data)) return;
   const status = frame.data.status;
@@ -1692,6 +1737,10 @@ function handleSidecarEvent(frame: SidecarEventFrame): void {
     handleSidecarApkEvent(frame);
     return;
   }
+  if (frame.event === SIDECAR_EVENTS.iosAppEvent) {
+    handleSidecarIosAppEvent(frame);
+    return;
+  }
   if (frame.event === SIDECAR_EVENTS.mirrorInputError) {
     handleSidecarMirrorInputError(frame);
     return;
@@ -1719,6 +1768,10 @@ function handleSidecarProcessGone(detail: string): void {
   if (apkInstallActive) {
     apkInstallActive = false;
     broadcastApkEvent({ status: "failed", error: "设备服务已中断，APK 安装已终止。" });
+  }
+  if (iosAppInstallActive) {
+    iosAppInstallActive = false;
+    broadcastIosAppEvent({ status: "failed", progress: null, appName: null, version: null, error: "设备服务已中断，iOS 应用安装已终止。" });
   }
 }
 
@@ -4355,6 +4408,37 @@ async function handleCancelApkInstall(): Promise<{ cancelled: boolean }> {
         apkInstallActive = false;
     return { cancelled };
 }
+/** 把 Volantis 页面或 .ipa 链接安装到当前 iPhone；立即返回，结果由 ios.app-event 推送。 */
+async function handleInstallIosApp(requestValue: unknown): Promise<{ started: boolean }> {
+  const record = expectRecord(requestValue, "iOS 应用安装参数不正确。");
+  const deviceKey = expectNonEmptyString(record.deviceKey, "iOS 应用安装参数不正确。", MAX_ID_LENGTH);
+  const sourceUrl = expectNonEmptyString(record.sourceUrl, "请粘贴 Volantis 下载页或 .ipa 链接。", 4096).trim();
+  if (!/^https?:\/\//iu.test(sourceUrl) && !sourceUrl.startsWith("itms-services://"))
+    throw new Error("请粘贴 Volantis 下载页或 .ipa 链接。");
+  const device = await ensureActiveDeviceForKey(deviceKey, "安装时选择的 iPhone 已经断开。");
+  if (device === null || device.kind !== "iphone")
+    throw new Error("只有 iPhone 支持安装 iOS 应用。");
+  iosAppInstallActive = true;
+  try {
+    const raw = await requireSidecar().request(SIDECAR_METHODS.iosAppInstall, {
+      deviceKey,
+      sourceUrl,
+    });
+    if (!isRecord(raw) || raw.started !== true)
+      throw new Error("启动 iOS 应用安装失败。");
+    return { started: true };
+  } catch (error) {
+    iosAppInstallActive = false;
+    throw error;
+  }
+}
+
+async function handleCancelIosAppInstall(): Promise<{ cancelled: boolean }> {
+  const raw = await requireSidecar().request(SIDECAR_METHODS.iosAppCancel);
+  const cancelled = isRecord(raw) && raw.cancelled === true;
+  if (!cancelled) iosAppInstallActive = false;
+  return { cancelled };
+}
 function markRendererReady() {
     rendererReady = true;
     const resolver = rendererReadyResolver;
@@ -4442,6 +4526,8 @@ function registerIpcHandlers() {
     handleIpc(IPC.copyMirrorFrame, (_event, request) => invokeWithChineseError("复制投屏截图失败，请稍后重试。", () => handleCopyMirrorFrame(request)));
     handleIpc(IPC.installApk, (_event, request) => invokeWithChineseError("安装 APK 失败，请稍后重试。", () => handleInstallApk(request)));
     handleIpc(IPC.cancelApkInstall, () => invokeWithChineseError("取消 APK 安装失败。", handleCancelApkInstall));
+    handleIpc(IPC.installIosApp, (_event, request) => invokeWithChineseError("安装 iOS 应用失败，请稍后重试。", () => handleInstallIosApp(request)));
+    handleIpc(IPC.cancelIosAppInstall, () => invokeWithChineseError("取消 iOS 应用安装失败。", handleCancelIosAppInstall));
     handleIpc(IPC.mirrorOpenWindow, (_event, request) => invokeWithChineseError("打开投屏窗口失败。", () => openMirrorWindow(resolveMirrorHideHome(request))));
     handleIpc(IPC.mirrorStart, (event, request) => invokeWithChineseError("启动投屏失败，请稍后重试。", async () => {
         assertMirrorWindowSender(event);

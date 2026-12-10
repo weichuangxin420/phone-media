@@ -29,6 +29,7 @@ import {
 import { TerminalGlyph } from "./automation/components/AutomationGlyphs";
 import { ApkDropLayer } from "./apk/ApkDropLayer";
 import { useApkDelivery } from "./apk/useApkDelivery";
+import { IosInstallDialog } from "./ios/IosInstallDialog";
 import { SettingsPage } from "./settings/SettingsPage";
 import { resolveMediaPollInterval } from "./mediaPolling";
 import { formatMediaRefresh } from "../shared/media-refresh";
@@ -61,6 +62,14 @@ function MirrorGlyph() {
       <rect x="1.5" y="2.5" width="13" height="9" rx="0.5" fill="none" stroke="currentColor" strokeWidth="1.2" />
       <path d="M5 14h6M8 11.5V14" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="square" />
       <path d="M4 8.2l2.3-2.4 1.8 1.8 2.6-2.6" fill="none" stroke="currentColor" strokeWidth="1.1" />
+    </svg>
+  );
+}
+
+function InstallGlyph() {
+  return (
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
+      <path d="M8 1.8v8.2M4.8 7.2 8 10.4l3.2-3.2M2.5 12.6v1.2h11v-1.2" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="square" strokeLinejoin="miter" />
     </svg>
   );
 }
@@ -1260,6 +1269,7 @@ export function App() {
   const [clock, setClock] = useState(() => Date.now());
   const [preferences, setPreferences] = useState<AppPreferences>(() => loadPreferences());
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [iosInstallTarget, setIosInstallTarget] = useState<DeviceInfo | null>(null);
   /* 设备已枚举但 activeKey 为空超过阈值时，骨架屏切换为可重试提示。 */
   const [devicePendingTimedOut, setDevicePendingTimedOut] = useState(false);
 
@@ -2156,6 +2166,9 @@ export function App() {
 
   const activeDevice = devices.find((device) => device.key === activeKey) ?? null;
   activeDeviceRef.current = activeDevice;
+  useEffect(() => {
+    if (activeDevice?.kind !== "iphone") setIosInstallTarget(null);
+  }, [activeDevice?.kind]);
   const text = useDeviceText(activeDevice, pushToast, preferences.textApiOrigin);
   const apk = useApkDelivery(activeDevice, pushToast, !devicesLoading);
   const previewIndex = preview ? items.findIndex((item) => item.id === preview.itemId) : -1;
@@ -2245,6 +2258,17 @@ export function App() {
           >
             <TerminalGlyph />
             自动化脚本
+          </button>
+        ) : null}
+        {activeDevice?.kind === "iphone" && environment?.platform === "darwin" ? (
+          <button
+            type="button"
+            className="topbar-action"
+            onClick={() => setIosInstallTarget(activeDevice ?? null)}
+            title="从 Volantis 链接安装应用到当前 iPhone（仅 macOS）"
+          >
+            <InstallGlyph />
+            安装 iOS 应用
           </button>
         ) : null}
         <button type="button" className="topbar-action" onClick={openSettings} title="打开设置">
@@ -2492,6 +2516,14 @@ export function App() {
           onChange={updatePreferences}
           onReset={resetPreferences}
           onClose={closeSettings}
+        />
+      ) : null}
+
+      {iosInstallTarget ? (
+        <IosInstallDialog
+          device={iosInstallTarget}
+          onClose={() => setIosInstallTarget(null)}
+          pushToast={pushToast}
         />
       ) : null}
     </div>

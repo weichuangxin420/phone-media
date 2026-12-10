@@ -31,6 +31,10 @@ import {
   type DevicesSnapshot,
   type EnvironmentInfo,
   type IphoneChannel,
+  type IosAppCancelResult,
+  type IosAppInstallEvent,
+  type IosAppInstallRequest,
+  type IosAppInstallStartResult,
   type MediaSnapshot,
   type MirrorInputErrorEvent,
   type MirrorChromeState,
@@ -156,6 +160,19 @@ const bridge: DesktopBridge = {
     ipcRenderer.on(IPC.apkOpenRequest, handler);
     return () => {
       ipcRenderer.removeListener(IPC.apkOpenRequest, handler);
+    };
+  },
+  installIosApp: (request: IosAppInstallRequest): Promise<IosAppInstallStartResult> =>
+    ipcRenderer.invoke(IPC.installIosApp, request) as Promise<IosAppInstallStartResult>,
+  cancelIosAppInstall: (): Promise<IosAppCancelResult> =>
+    ipcRenderer.invoke(IPC.cancelIosAppInstall) as Promise<IosAppCancelResult>,
+  onIosAppEvent: (listener: (event: IosAppInstallEvent) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: IosAppInstallEvent): void => {
+      listener(payload);
+    };
+    ipcRenderer.on(IPC.iosAppEvent, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC.iosAppEvent, handler);
     };
   },
   // 整个 request 原样转发（hideHome 缺省时主进程按 true 兼容旧调用）。

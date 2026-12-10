@@ -71,6 +71,12 @@ export const IPC = {
   cancelApkInstall: "pmd:cancel-apk-install",
   /** 主进程 -> 渲染层的 APK 安装事件（ipcRenderer.on，不是 invoke）。 */
   apkEvent: "pmd:apk-event",
+  /** 把 Volantis 页面或 .ipa 链接安装到当前选中的 iPhone（非阻塞，结果通过 iosAppEvent 推送）。 */
+  installIosApp: "pmd:install-ios-app",
+  /** 取消正在进行的 iOS 应用安装。 */
+  cancelIosAppInstall: "pmd:cancel-ios-app-install",
+  /** 主进程 -> 渲染层的 iOS 应用安装事件（ipcRenderer.on，不是 invoke）。 */
+  iosAppEvent: "pmd:ios-app-event",
   /** 主进程 -> 渲染层：用户通过系统“打开方式”交给应用的 APK；路径已由主进程校验。 */
   apkOpenRequest: "pmd:apk-open-request",
   /** 投屏：打开/聚焦独立的投屏窗口；请求可带 hideHome。 */
@@ -136,6 +142,10 @@ export const SIDECAR_METHODS = {
   apkInstall: "apk.install",
   /** 取消正在进行的 APK 安装；空闲时返回 cancelled=false。 */
   apkCancel: "apk.cancel",
+  /** 非阻塞 iOS 应用安装：立即返回 started，结果通过 ios.app-event 推送。 */
+  iosAppInstall: "ios.app.install",
+  /** 取消正在进行的 iOS 应用安装；空闲时返回 cancelled=false。 */
+  iosAppCancel: "ios.app.cancel",
   automationRun: "automation.run",
   automationStop: "automation.stop",
   /** 投屏：只启动画面采集与本地 MJPEG 服务，不注入控制。 */
@@ -170,6 +180,8 @@ export const SIDECAR_EVENTS = {
   automationError: "automation.error",
   /** APK 安装状态：installing / succeeded / failed；事件不含设备 ID 与 APK 路径。 */
   apkEvent: "apk.event",
+  /** iOS 应用安装状态；事件不含设备 ID、IPA 路径或源链接。 */
+  iosAppEvent: "ios.app-event",
   /** 投屏输入入队成功但设备侧执行失败；带 deviceKey/sessionId/seq 供窗口过滤。 */
   mirrorInputError: "mirror.input-error",
   /** USB 恢复警告不依赖当前会话/窗口；仅含固定 code 与随机 warningId，由主进程展示。 */
@@ -361,6 +373,37 @@ export interface ApkInstallEvent {
 /** 主进程 -> 渲染层：系统“打开方式”请求；error 非空时 path 为空，安装目标仍取当前选中 Android。 */
 export interface ApkOpenRequest {
   path: string;
+  error: string | null;
+}
+
+/** 安装 iOS 应用请求：sourceUrl 是 Volantis 下载页、itms-services 清单或 .ipa 链接。 */
+export interface IosAppInstallRequest {
+  deviceKey: string;
+  sourceUrl: string;
+}
+
+export interface IosAppInstallStartResult {
+  started: boolean;
+}
+
+export interface IosAppCancelResult {
+  cancelled: boolean;
+}
+
+export type IosAppInstallStatus =
+  | "resolving"
+  | "downloading"
+  | "installing"
+  | "succeeded"
+  | "failed";
+
+/** 主进程 -> 渲染层的 iOS 应用安装事件；仅含应用名/版本/进度/中文错误。 */
+export interface IosAppInstallEvent {
+  status: IosAppInstallStatus;
+  /** 0–100；无法计算时为 null，界面显示不确定进度。 */
+  progress: number | null;
+  appName: string | null;
+  version: string | null;
   error: string | null;
 }
 
@@ -799,6 +842,12 @@ export interface DesktopBridge {
   onApkEvent(listener: (event: ApkInstallEvent) => void): () => void;
   /** 订阅系统“打开方式”交给应用的 APK；返回退订函数。 */
   onApkOpenRequest(listener: (request: ApkOpenRequest) => void): () => void;
+  /** 把 Volantis 页面或 .ipa 链接安装到指定 iPhone；立即返回，结果通过 onIosAppEvent 推送。 */
+  installIosApp(request: IosAppInstallRequest): Promise<IosAppInstallStartResult>;
+  /** 取消正在进行的 iOS 应用安装；空闲时返回 cancelled=false。 */
+  cancelIosAppInstall(): Promise<IosAppCancelResult>;
+  /** 订阅 iOS 应用安装事件；返回退订函数。 */
+  onIosAppEvent(listener: (event: IosAppInstallEvent) => void): () => void;
   /** 打开（或聚焦）独立投屏窗口；request 省略时按隐藏首页兼容旧调用。 */
   openMirrorWindow(request?: MirrorOpenWindowRequest): Promise<void>;
   /** 开始对当前选中设备投屏；失败时 reject 中文错误。 */

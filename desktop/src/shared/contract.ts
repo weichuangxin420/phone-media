@@ -384,6 +384,8 @@ export interface IosAppInstallRequest {
 
 export interface IosAppInstallStartResult {
   started: boolean;
+  /** 不透明的本次安装标识；事件按它归属，避免把上一次安装的进度显示到新的对话框。 */
+  installId: string | null;
 }
 
 export interface IosAppCancelResult {
@@ -397,8 +399,10 @@ export type IosAppInstallStatus =
   | "succeeded"
   | "failed";
 
-/** 主进程 -> 渲染层的 iOS 应用安装事件；仅含应用名/版本/进度/中文错误。 */
+/** 主进程 -> 渲染层的 iOS 应用安装事件；仅含安装标识、应用名/版本/进度/中文错误。 */
 export interface IosAppInstallEvent {
+  /** 发起安装时主进程生成的不透明标识；渲染层只处理本次安装的事件。 */
+  installId: string;
   status: IosAppInstallStatus;
   /** 0–100；无法计算时为 null，界面显示不确定进度。 */
   progress: number | null;

@@ -2481,19 +2481,50 @@ def _ios_app_workdir_remove(path: Path | None) -> None:
         pass
 
 
-def _kill_ios_app_process(proc: subprocess.Popen | None) -> None:
+def _signal_ios_app_process(proc: subprocess.Popen, force: bool) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "posix":
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except (OSError, ProcessLookupError):
+            pass
+    if os.name == "nt" and force:
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    try:
+        proc.kill() if force else proc.terminate()
+    except OSError:
+        pass
+
+
+def _kill_ios_app_process(proc: subprocess.Popen | None, wait_seconds: float = 0.0) -> None:
     if proc is None or proc.poll() is not None:
         return
+    _signal_ios_app_process(proc, False)
+    if wait_seconds <= 0:
+        return
     try:
-        if os.name == "posix":
-            os.killpg(proc.pid, signal.SIGTERM)
-        else:
-            proc.terminate()
-    except (OSError, ProcessLookupError):
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+        proc.wait(timeout=wait_seconds)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    _signal_ios_app_process(proc, True)
+    try:
+        proc.wait(timeout=2)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
 
 
 def _drain_ios_app_stderr(proc: subprocess.Popen) -> None:
@@ -2533,33 +2564,45 @@ def _ios_app_install_worker(
                 if not script.is_file():
                     failure = "iOS 安装组件缺失，请重新安装 Phone Media。"
                 else:
-                    command = [
-                        sys.executable,
-                        "-u",
-                        str(script),
-                        "--device",
-                        identifier,
-                        "--source",
-                        source_url,
-                        "--work-dir",
-                        str(work_dir),
-                    ]
-                    process = subprocess.Popen(
-                        command,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        bufsize=1,
-                        start_new_session=True,
-                        env=dict(
-                            os.environ,
-                            PYTHONDONTWRITEBYTECODE="1",
-                            PYTHONIOENCODING="utf-8",
-                        ),
-                    )
-                    _IOS_APP_PROCESS = process
+                    source_path = work_dir / "source.txt"
+                    try:
+                        source_path.write_text(source_url, encoding="utf-8")
+                        source_path.chmod(0o600)
+                    except OSError:
+                        failure = "无法创建安装临时文件。"
+                    if failure is None:
+                        command = [
+                            sys.executable,
+                            "-u",
+                            str(script),
+                            "--source-file",
+                            str(source_path),
+                            "--device",
+                            identifier,
+                            "--work-dir",
+                            str(work_dir),
+                        ]
+                        process = subprocess.Popen(
+                            command,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            bufsize=1,
+                            start_new_session=True,
+                            env=dict(
+                                os.environ,
+                                PYTHONDONTWRITEBYTECODE="1",
+                                PYTHONIOENCODING="utf-8",
+                            ),
+                        )
+                        _IOS_APP_PROCESS = process
         if failure is not None:
             _emit_ios_app_event("failed", error=failure)
+            return
+        if cancelled and process is None:
+            _emit_ios_app_event("failed", error="安装已取消。")
             return
         assert process is not None
         stderr_thread = threading.Thread(
@@ -2569,7 +2612,13 @@ def _ios_app_install_worker(
             daemon=True,
         )
         stderr_thread.start()
-        timer = threading.Timer(IOS_APP_INSTALL_TIMEOUT_SECONDS, _kill_ios_app_process, args=(process,))
+        timed_out = threading.Event()
+
+        def on_install_timeout() -> None:
+            timed_out.set()
+            _kill_ios_app_process(process)
+
+        timer = threading.Timer(IOS_APP_INSTALL_TIMEOUT_SECONDS, on_install_timeout)
         timer.daemon = True
         timer.start()
         assert process.stdout is not None
@@ -2610,7 +2659,7 @@ def _ios_app_install_worker(
         try:
             return_code = process.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            _kill_ios_app_process(process)
+            _kill_ios_app_process(process, wait_seconds=3)
             try:
                 return_code = process.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -2618,6 +2667,9 @@ def _ios_app_install_worker(
         with _IOS_APP_LOCK:
             cancelled = cancelled or _IOS_APP_CANCELLED
             reason = _IOS_APP_CANCEL_REASON
+        if timed_out.is_set() and not terminal and not cancelled:
+            _emit_ios_app_event("failed", error="iOS 安装超时，请重启手机后重试。")
+            terminal = True
         if cancelled:
             if not terminal:
                 _emit_ios_app_event("failed", error=reason or "安装已取消。")
@@ -2637,7 +2689,7 @@ def _ios_app_install_worker(
         if timer is not None:
             timer.cancel()
         if process is not None:
-            _kill_ios_app_process(process)
+            _kill_ios_app_process(process, wait_seconds=3)
             try:
                 process.wait(timeout=5)
             except (subprocess.TimeoutExpired, OSError):
@@ -2658,7 +2710,7 @@ def _ios_app_install_worker(
 def handle_ios_app_install(params: dict) -> dict:
     """非阻塞安装 iPhone 应用：立即返回 started，状态通过 ios.app-event 推送。"""
     global _IOS_APP_ACTIVE, _IOS_APP_CANCELLED, _IOS_APP_CANCEL_REASON
-    global _IOS_APP_TARGET_KEY, _IOS_APP_TARGET_IDENTIFIER, _IOS_APP_WORK_DIR
+    global _IOS_APP_TARGET_KEY, _IOS_APP_TARGET_IDENTIFIER, _IOS_APP_WORK_DIR, _IOS_APP_PROCESS
     source_url = params.get("sourceUrl")
     if not isinstance(source_url, str) or not source_url.strip():
         raise RuntimeError("请粘贴 Volantis 下载页或 .ipa 链接。")
@@ -2704,7 +2756,19 @@ def handle_ios_app_install(params: dict) -> dict:
             name="pmd-ios-install",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except Exception as exc:  # noqa: BLE001
+            _IOS_APP_ACTIVE = False
+            _IOS_APP_CANCELLED = False
+            _IOS_APP_CANCEL_REASON = ""
+            _IOS_APP_TARGET_KEY = None
+            _IOS_APP_TARGET_IDENTIFIER = ""
+            _IOS_APP_PROCESS = None
+            _IOS_APP_WORK_DIR = None
+            _ios_app_workdir_remove(work_dir)
+            _emit_ios_app_event("failed", error="启动 iOS 安装失败，请重试。")
+            raise RuntimeError("启动 iOS 安装失败，请重试。") from exc
     return {"started": True}
 
 
@@ -2717,7 +2781,7 @@ def handle_ios_app_cancel(params: dict) -> dict:
         _IOS_APP_CANCELLED = True
         _IOS_APP_CANCEL_REASON = "安装已取消。"
         process = _IOS_APP_PROCESS
-    _kill_ios_app_process(process)
+    _kill_ios_app_process(process, wait_seconds=3)
     return {"cancelled": True}
 
 
@@ -2731,7 +2795,7 @@ def _stop_ios_app_for_shutdown() -> None:
         _IOS_APP_CANCEL_REASON = ""
         process = _IOS_APP_PROCESS
         work_dir = _IOS_APP_WORK_DIR
-    _kill_ios_app_process(process)
+    _kill_ios_app_process(process, wait_seconds=3)
     _ios_app_workdir_remove(work_dir)
 
 

@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DeviceInfo, IosAppInstallEvent, IosAppInstallStatus } from "../../shared/contract";
+import { gateIosInstallEvent } from "./install-event";
 
 export type IosInstallToast = (text: string, tone?: "info" | "success" | "error") => void;
 
@@ -40,6 +41,13 @@ function sanitizeError(error: unknown): string {
   return cleaned.length > 0 ? cleaned : "安装 iOS 应用失败，请重试。";
 }
 
+function focusableElements(root: HTMLElement): HTMLElement[] {
+  const nodes = root.querySelectorAll<HTMLElement>(
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  );
+  return Array.from(nodes).filter((node) => node.getClientRects().length > 0);
+}
+
 function statusLabel(status: IosAppInstallStatus | null, view: ViewState): string {
   switch (status) {
     case "resolving":
@@ -64,18 +72,21 @@ export function IosInstallDialog({ device, onClose, pushToast }: IosInstallDialo
   const [cancelling, setCancelling] = useState(false);
   const [completed, setCompleted] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const installIdRef = useRef<string | null>(null);
   const busyRef = useRef(false);
   busyRef.current = busy;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const isSucceeded = view.status === "succeeded" || completed;
   const canClose = !busy;
 
   useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
     const unsubscribe = window.desktop.onIosAppEvent((event: IosAppInstallEvent) => {
+      const gate = gateIosInstallEvent(installIdRef.current, event.installId, busyRef.current);
+      if (!gate.accept) return;
+      installIdRef.current = gate.installId;
       setView({
         status: event.status,
         progress: event.progress,
@@ -90,6 +101,7 @@ export function IosInstallDialog({ device, onClose, pushToast }: IosInstallDialo
         pushToast("已安装 " + (event.appName ?? "iOS 应用") + " 到 " + device.name + "。", "success");
       } else if (event.status === "failed") {
         setBusy(false);
+        setCompleted(false);
         setCancelling(false);
       }
     });
@@ -98,25 +110,58 @@ export function IosInstallDialog({ device, onClose, pushToast }: IosInstallDialo
 
   const requestClose = useCallback(() => {
     if (busyRef.current) return;
-    onClose();
-  }, [onClose]);
+    onCloseRef.current();
+  }, []);
 
   useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    inputRef.current?.focus({ preventScroll: true });
     const handler = (event: KeyboardEvent): void => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      requestClose();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        requestClose();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const dialog = dialogRef.current;
+      if (dialog === null) return;
+      const focusables = focusableElements(dialog);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      const inside = focusables.some((node) => node === active);
+      if (event.shiftKey) {
+        if (active === first || !inside) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !inside) {
+        event.preventDefault();
+        first.focus();
+      }
     };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
+    document.addEventListener("keydown", handler, true);
+    return () => {
+      document.removeEventListener("keydown", handler, true);
+      if (previous !== null && previous.isConnected) previous.focus({ preventScroll: true });
+    };
   }, [requestClose]);
 
   const start = useCallback(async () => {
+    if (busyRef.current) return;
     const value = sourceUrl.trim();
     if (value.length === 0) {
       setView({ ...EMPTY_VIEW, error: "请粘贴 Volantis 下载页或 .ipa 链接。" });
       return;
     }
+    busyRef.current = true;
+    installIdRef.current = null;
     setView({ ...EMPTY_VIEW, status: "resolving" });
     setBusy(true);
     setCompleted(false);
@@ -125,6 +170,8 @@ export function IosInstallDialog({ device, onClose, pushToast }: IosInstallDialo
       if (!result.started) {
         setBusy(false);
         setView({ ...EMPTY_VIEW, status: "failed", error: "启动 iOS 应用安装失败。" });
+      } else if (installIdRef.current === null) {
+        installIdRef.current = result.installId;
       }
     } catch (error: unknown) {
       setBusy(false);
@@ -156,9 +203,11 @@ export function IosInstallDialog({ device, onClose, pushToast }: IosInstallDialo
       }}
     >
       <section
+        ref={dialogRef}
         className="ios-install-panel"
         role="dialog"
         aria-modal="true"
+        tabIndex={-1}
         aria-labelledby="ios-install-title"
         aria-describedby="ios-install-desc"
       >

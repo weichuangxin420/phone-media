@@ -2943,6 +2943,8 @@ body[data-platform="darwin"] .preview-top {
   position: fixed;
   inset: 0;
   z-index: 110;
+  /* 与预览层一致：覆盖窗口顶部拖动区时仍能接收点击。 */
+  -webkit-app-region: no-drag;
   display: grid;
   place-items: center;
   padding: 24px;

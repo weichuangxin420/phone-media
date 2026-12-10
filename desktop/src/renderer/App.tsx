@@ -2166,9 +2166,6 @@ export function App() {
 
   const activeDevice = devices.find((device) => device.key === activeKey) ?? null;
   activeDeviceRef.current = activeDevice;
-  useEffect(() => {
-    if (activeDevice?.kind !== "iphone") setIosInstallTarget(null);
-  }, [activeDevice?.kind]);
   const text = useDeviceText(activeDevice, pushToast, preferences.textApiOrigin);
   const apk = useApkDelivery(activeDevice, pushToast, !devicesLoading);
   const previewIndex = preview ? items.findIndex((item) => item.id === preview.itemId) : -1;

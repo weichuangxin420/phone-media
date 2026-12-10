@@ -22,6 +22,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -36,6 +37,7 @@ MAX_METADATA_BYTES = 2 * 1024 * 1024
 MAX_MANIFEST_BYTES = 512 * 1024
 MAX_IPA_BYTES = 1024 * 1024 * 1024
 MAX_INFO_PLIST_BYTES = 4 * 1024 * 1024
+MAX_ZIP_ENTRIES = 20_000
 DOWNLOAD_TIMEOUT_SECONDS = 180
 INSTALL_TIMEOUT_SECONDS = 600
 CHUNK_BYTES = 256 * 1024
@@ -109,13 +111,26 @@ def _validate_http_url(value: str, *, https_only: bool = True) -> str:
         raise IosAppInstallError("安装链接过长或为空。")
     parsed = urllib.parse.urlparse(text)
     if parsed.scheme not in ({"https"} if https_only else {"http", "https"}):
-        raise IosAppInstallError("只支持 http/https 链接。")
+        raise IosAppInstallError("只支持 https 链接。" if https_only else "只支持 http/https 链接。")
     if not parsed.hostname:
         raise IosAppInstallError("安装链接缺少主机名。")
     return text
 
 
+def _final_url(response: object, original: str) -> str:
+    """校验重定向后的最终地址，防止 https 被降级到 http。"""
+    final = getattr(response, "geturl", lambda: original)()
+    # 测试/本地链路可能以 http 起步；生产入口已限制为 https。只要 https 起步，
+    # 最终地址也必须是 https，防止重定向降级。
+    if original.startswith("https://") and (not isinstance(final, str) or not final.startswith("https://")):
+        raise IosAppInstallError("下载地址被重定向到不安全的连接。")
+    if not isinstance(final, str):
+        raise IosAppInstallError("下载地址无效。")
+    return final
+
+
 def _fetch_bytes(url: str, limit: int, timeout: float = 25.0) -> bytes:
+    deadline = time.monotonic() + timeout
     try:
         request = urllib.request.Request(
             url,
@@ -128,6 +143,7 @@ def _fetch_bytes(url: str, limit: int, timeout: float = 25.0) -> bytes:
             status = getattr(response, "status", 200)
             if status != 200:
                 raise IosAppInstallError("服务器返回 HTTP " + str(status) + "。")
+            _final_url(response, url)
             length = response.headers.get("Content-Length")
             if length is not None:
                 try:
@@ -139,6 +155,8 @@ def _fetch_bytes(url: str, limit: int, timeout: float = 25.0) -> bytes:
             chunks: list[bytes] = []
             total = 0
             while True:
+                if time.monotonic() >= deadline:
+                    raise IosAppInstallError("获取应用信息超时，请检查网络后重试。")
                 chunk = response.read(min(CHUNK_BYTES, limit + 1 - total))
                 if not chunk:
                     break
@@ -180,7 +198,7 @@ def _resolve_manifest(manifest_url: str) -> PackageInfo:
     raw = _fetch_bytes(manifest_url, MAX_MANIFEST_BYTES)
     try:
         manifest = plistlib.loads(raw)
-    except (plistlib.InvalidFileException, ValueError, TypeError) as exc:
+    except Exception as exc:  # plistlib 对畸形 XML 抛 ExpatError
         raise IosAppInstallError("下载页返回的清单不是合法 plist。") from exc
     items = manifest.get("items") if isinstance(manifest, dict) else None
     if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
@@ -270,6 +288,8 @@ def _ipa_info_from_path(path: Path) -> IpaInfo:
         raise IosAppInstallError("下载的安装包不是有效的 IPA/ZIP 文件。") from exc
     with archive:
         names = archive.namelist()
+        if len(names) > MAX_ZIP_ENTRIES:
+            raise IosAppInstallError("安装包文件条目过多，已拒绝处理。")
         info_paths = [
             name for name in names
             if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", name)
@@ -281,18 +301,19 @@ def _ipa_info_from_path(path: Path) -> IpaInfo:
             raise IosAppInstallError("安装包的 Info.plist 大小不正确。")
         try:
             plist = plistlib.loads(archive.read(info))
-        except (plistlib.InvalidFileException, ValueError, KeyError, OSError) as exc:
+        except Exception as exc:  # plistlib 对畸形 XML 抛 ExpatError，不是 ValueError
             raise IosAppInstallError("无法读取安装包的 Info.plist。") from exc
     if not isinstance(plist, dict):
         raise IosAppInstallError("安装包的 Info.plist 格式不正确。")
-    bundle_id = plist.get("CFBundleIdentifier")
-    if not isinstance(bundle_id, str) or not bundle_id.strip():
+    raw_bundle_id = plist.get("CFBundleIdentifier")
+    bundle_id = _clean_text(raw_bundle_id, 240) if isinstance(raw_bundle_id, str) else ""
+    if not bundle_id:
         raise IosAppInstallError("安装包缺少 CFBundleIdentifier。")
     version = plist.get("CFBundleShortVersionString")
     build = plist.get("CFBundleVersion")
     name = plist.get("CFBundleDisplayName") or plist.get("CFBundleName")
     return IpaInfo(
-        bundle_id=bundle_id.strip(),
+        bundle_id=bundle_id,
         version=_clean_text(version, 80) or None,
         build=_clean_text(build, 80) or None,
         app_name=_clean_text(name, 120) or None,
@@ -307,14 +328,16 @@ def verify_ipa(path: Path, expected: PackageInfo) -> IpaInfo:
     info = _ipa_info_from_path(path)
     if expected.bundle_id is not None and info.bundle_id != expected.bundle_id:
         raise IosAppInstallError("安装包的应用标识与下载页不一致。")
-    if expected.version is not None and info.version is not None and info.version != expected.version:
+    # itms 清单的 bundle-version 在不同服务端可能填 CFBundleVersion（构建号）
+    # 或 CFBundleShortVersionString（展示版本），两者任一匹配即可。
+    if expected.version is not None and expected.version not in {info.version, info.build}:
         raise IosAppInstallError("安装包的版本与下载页不一致。")
     return info
 
 
 def download_ipa(package: PackageInfo, destination: Path, progress: Progress | None = None) -> tuple[Path, IpaInfo]:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    part = destination.with_suffix(".part")
+    part = destination.with_name(destination.name + ".part")
     part.unlink(missing_ok=True)
     last_emitted: int | None | object = object()
 
@@ -337,10 +360,12 @@ def download_ipa(package: PackageInfo, destination: Path, progress: Progress | N
                 "Accept": "application/octet-stream",
             },
         )
+        deadline = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
         with _no_proxy_opener().open(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
             status = getattr(response, "status", 200)
             if status != 200:
                 raise IosAppInstallError("安装包下载返回 HTTP " + str(status) + "。")
+            _final_url(response, package.ipa_url)
             length_text = response.headers.get("Content-Length")
             if length_text is not None:
                 try:
@@ -354,6 +379,8 @@ def download_ipa(package: PackageInfo, destination: Path, progress: Progress | N
             last_emit = 0.0
             with part.open("wb") as output:
                 while True:
+                    if time.monotonic() >= deadline:
+                        raise IosAppInstallError("下载安装包超时，请检查网络后重试。")
                     chunk = response.read(CHUNK_BYTES)
                     if not chunk:
                         break
@@ -376,6 +403,9 @@ def download_ipa(package: PackageInfo, destination: Path, progress: Progress | N
         part.unlink(missing_ok=True)
         _debug("download failed: " + type(exc).__name__)
         raise IosAppInstallError("下载安装包失败，请检查网络后重试。") from exc
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
     if total <= 0:
         part.unlink(missing_ok=True)
         raise IosAppInstallError("下载到的安装包为空。")
@@ -411,6 +441,8 @@ def _app_already_installed(tool: str, device: str, bundle_id: str) -> bool:
             [tool, "-u", device, "list", "-b", bundle_id],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=20,
             check=False,
             env=dict(os.environ, LC_ALL="C"),
@@ -454,10 +486,12 @@ def install_package(
         emit(0, None)
     try:
         process = subprocess.Popen(
-            [tool, "-u", device, command, str(ipa_path)],
+            [tool, "-u", device, "-w", command, str(ipa_path)],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             env=dict(os.environ, LC_ALL="C"),
         )
@@ -467,6 +501,18 @@ def install_package(
     lines: list[str] = []
     last_percent: int | None = None
     started = time.monotonic()
+    timed_out = threading.Event()
+
+    def on_timeout() -> None:
+        timed_out.set()
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, on_timeout)
+    timer.daemon = True
+    timer.start()
     try:
         for raw_line in process.stdout:
             line = _clean_text(raw_line, 300)
@@ -490,14 +536,17 @@ def install_package(
             if percent is not None and percent != last_percent and emit is not None:
                 last_percent = percent
                 emit(percent, None)
-            if time.monotonic() - started > timeout:
+            if timed_out.is_set() or time.monotonic() - started > timeout:
                 process.kill()
                 raise IosAppInstallError("iOS 安装超时，请重启手机后重试。")
         return_code = process.wait(timeout=10)
+        if timed_out.is_set():
+            raise IosAppInstallError("iOS 安装超时，请重启手机后重试。")
     except subprocess.TimeoutExpired as exc:
         process.kill()
         raise IosAppInstallError("iOS 安装超时，请重启手机后重试。") from exc
     finally:
+        timer.cancel()
         if process.poll() is None:
             process.kill()
     if return_code != 0:
@@ -526,7 +575,8 @@ def _progress_event(status: str, percent: int | None, package: PackageInfo | Non
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Download and install an iOS IPA from a Volantis link")
-    parser.add_argument("source", help="Volantis download page, itms-services manifest, or direct .ipa URL")
+    parser.add_argument("source", nargs="?", help="Volantis download page, itms-services manifest, or direct .ipa URL")
+    parser.add_argument("--source-file", default="", help="Read the source URL from a 0600 file instead of argv")
     parser.add_argument("--device", default="", help="iPhone UDID")
     parser.add_argument("--verify-only", action="store_true", help="download and validate only; never install")
     parser.add_argument("--work-dir", default="", help="directory for the temporary IPA")
@@ -537,8 +587,22 @@ def main(argv: list[str] | None = None) -> int:
     package: PackageInfo | None = None
     info: IpaInfo | None = None
     try:
+        if args.source_file:
+            try:
+                source = Path(args.source_file).read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise IosAppInstallError("无法读取安装链接。") from exc
+        else:
+            source = (args.source or "").strip()
+        if not source:
+            raise IosAppInstallError("请粘贴 Volantis 下载页或 .ipa 下载链接。")
+        if not args.verify_only:
+            if not args.device:
+                raise IosAppInstallError("没有指定目标 iPhone。")
+            if _find_ideviceinstaller() is None:
+                raise IosAppInstallError("未找到 ideviceinstaller，无法安装 iOS 应用。")
         _emit_json(_progress_event("resolving", None, None))
-        package = resolve_source(args.source)
+        package = resolve_source(source)
         if package.app_name is None and package.bundle_id is not None:
             package.app_name = package.bundle_id
 
@@ -550,8 +614,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.verify_only:
             _emit_json(_progress_event("verified", 100, package, info))
             return 0
-        if not args.device:
-            raise IosAppInstallError("没有指定目标 iPhone。")
 
         def on_install(percent: int | None, _current: PackageInfo | None) -> None:
             _emit_json(_progress_event("installing", percent, package, info))

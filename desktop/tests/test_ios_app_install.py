@@ -16,14 +16,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 import ios_app_install as mod
 
 
-def make_ipa(bundle_id: str = "com.example.demo", version: str = "1.2.3") -> bytes:
+def make_ipa(bundle_id: str = "com.example.demo", version: str | None = "1.2.3") -> bytes:
     output = io.BytesIO()
-    info = plistlib.dumps({
+    plist: dict[str, str] = {
         "CFBundleIdentifier": bundle_id,
-        "CFBundleShortVersionString": version,
         "CFBundleVersion": "42",
         "CFBundleDisplayName": "演示应用",
-    })
+    }
+    if version is not None:
+        plist["CFBundleShortVersionString"] = version
+    info = plistlib.dumps(plist)
     with zipfile.ZipFile(output, "w") as archive:
         archive.writestr("Payload/Demo.app/Info.plist", info)
         archive.writestr("Payload/Demo.app/Demo", b"binary")
@@ -123,6 +125,14 @@ class IpaTests(unittest.TestCase):
                 mod.verify_ipa(path, mod.PackageInfo("https://example.com/app.ipa", bundle_id="com.other.app"))
             with self.assertRaises(mod.IosAppInstallError):
                 mod.verify_ipa(path, mod.PackageInfo("https://example.com/app.ipa", version="9.9.9"))
+            # itms 清单可能填构建号而不是展示版本。
+            self.assertEqual(
+                mod.verify_ipa(path, mod.PackageInfo("https://example.com/app.ipa", version="42")).build,
+                "42",
+            )
+            path.write_bytes(make_ipa(version=None))
+            with self.assertRaises(mod.IosAppInstallError):
+                mod.verify_ipa(path, mod.PackageInfo("https://example.com/app.ipa", version="1.2.3"))
 
     def test_invalid_or_missing_payload_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -194,7 +204,54 @@ class DownloadTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as directory:
                     with self.assertRaises(mod.IosAppInstallError):
                         mod.download_ipa(package, Path(directory) / "app.ipa")
-                        self.assertFalse((Path(directory) / "app.ipa.part").exists())
+                    self.assertFalse((Path(directory) / "app.ipa.part").exists())
+
+
+class InstallCommandTests(unittest.TestCase):
+    def test_install_waits_for_notification(self):
+        class FakeProcess:
+            stdout = iter([])
+            stderr = io.StringIO("")
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+            def terminate(self):
+                pass
+
+        with (
+            patch.object(mod, "_find_ideviceinstaller", return_value="/opt/homebrew/bin/ideviceinstaller"),
+            patch.object(mod, "_app_already_installed", return_value=False),
+            patch.object(mod.subprocess, "Popen", return_value=FakeProcess()) as popen,
+        ):
+            mod.install_package(
+                "00008150-test",
+                Path("/tmp/app.ipa"),
+                mod.IpaInfo("com.example.demo", "1.2.3", "42", "演示应用"),
+            )
+        command = popen.call_args.args[0]
+        self.assertEqual(command[:5], ["/opt/homebrew/bin/ideviceinstaller", "-u", "00008150-test", "-w", "install"])
+        self.assertEqual(command[-1], "/tmp/app.ipa")
+
+    def test_https_redirect_to_http_is_rejected(self):
+        class FakeResponse:
+            def geturl(self):
+                return "http://example.com/app.ipa"
+
+        with self.assertRaisesRegex(mod.IosAppInstallError, "不安全"):
+            mod._final_url(FakeResponse(), "https://example.com/app.ipa")
+
+    def test_source_file_is_read_without_argv(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source_file = Path(directory) / "source.txt"
+            source_file.write_text("not-a-url", encoding="utf-8")
+            self.assertEqual(mod.main(["--source-file", str(source_file), "--verify-only"]), 1)
 
 
 class ErrorMappingTests(unittest.TestCase):

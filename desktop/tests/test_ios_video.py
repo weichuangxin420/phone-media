@@ -137,12 +137,64 @@ class IOSVideoTests(unittest.TestCase):
         self.assertEqual(session._gop_bytes, 0)
         self.assertFalse(session._video_clients)
 
+    def test_default_audio_off_skips_listener_and_audio_args(self):
+        session = self.session()
+        process = self.process(b"")
+        listener = Mock()
+        with patch("ios_video.sys.platform", "darwin"), \
+                patch("ios_video.ios_capture_helper_path", return_value="helper"), \
+                patch("ios_video.subprocess.Popen", return_value=process), \
+                patch("ios_video.iphone_video_command", return_value=["helper"]) as command, \
+                patch.object(session, "_start_http_server"), \
+                patch.object(session, "_read_video", side_effect=lambda _p: (setattr(session, "_frames", 1), session._first_frame.set())), \
+                patch.object(session, "_start_audio_listener", listener):
+            session.start()
+        listener.assert_not_called()
+        self.assertIsNone(command.call_args.kwargs["audio_port"])
+        self.assertIsNone(command.call_args.kwargs["audio_token"])
+
+    def test_audio_enabled_starts_listener_and_passes_audio_args(self):
+        session = IOSVideoSession(
+            device_key="iphone:test", device_kind="iphone", device_name="测试手机", identifier="test",
+            audio=True,
+        )
+        process = self.process(b"")
+
+        def fake_listener():
+            session._audio_listener = Mock()
+            session._audio_port = 45678
+            session._audio_token = "a" * 32
+
+        with patch("ios_video.sys.platform", "darwin"), \
+                patch("ios_video.ios_capture_helper_path", return_value="helper"), \
+                patch("ios_video.subprocess.Popen", return_value=process), \
+                patch("ios_video.iphone_video_command", return_value=["helper"]) as command, \
+                patch.object(session, "_start_http_server"), \
+                patch.object(session, "_read_video", side_effect=lambda _p: (setattr(session, "_frames", 1), session._first_frame.set())), \
+                patch.object(session, "_start_audio_listener", side_effect=fake_listener), \
+                patch.object(session, "_accept_audio"):
+            session.start()
+        self.assertEqual(command.call_args.kwargs["audio_port"], 45678)
+        self.assertEqual(command.call_args.kwargs["audio_token"], "a" * 32)
+
     def test_manager_switches_only_explicit_mac_iphone_sessions(self):
         with patch("mirror.sys.platform", "darwin"), patch.object(IOSVideoSession, "start", return_value={"transport": "h264"}), patch.object(IOSVideoSession, "stop"):
             manager = MirrorManager()
             result = manager.start(device_key="iphone:test", device_kind="iphone", device_name="测试手机", identifier="test", prefer_ios_h264=True)
             self.assertIsInstance(manager._session, IOSVideoSession)
             self.assertEqual(result["transport"], "h264")
+            manager.stop()
+
+    def test_manager_passes_audio_preference_to_session(self):
+        with patch("mirror.sys.platform", "darwin"), \
+                patch.object(IOSVideoSession, "start", return_value={"transport": "h264"}), \
+                patch.object(IOSVideoSession, "stop"):
+            manager = MirrorManager()
+            manager.start(
+                device_key="iphone:test", device_kind="iphone", device_name="测试手机",
+                identifier="test", prefer_ios_h264=True, audio=True,
+            )
+            self.assertTrue(manager._session._audio_enabled)
             manager.stop()
 
     def test_manager_starts_control_preconnect_only_after_video_start(self):

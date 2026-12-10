@@ -23,6 +23,7 @@ test("默认偏好：自动刷新、3 秒后备、标准密度、不静音、关
     iphoneChannel: "wpd",
     mirrorQuality: "native",
     mirrorHideHome: true,
+    mirrorAudio: false,
     trackpadScroll: true,
     iphoneMirrorControl: true,
     textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
@@ -47,6 +48,7 @@ test("合法字段全部保留", () => {
       iphoneChannel: "afc",
       mirrorQuality: "720p",
       mirrorHideHome: false,
+      mirrorAudio: true,
       trackpadScroll: false,
       iphoneMirrorControl: true,
       textApiOrigin: "https://api.example.com:8443",
@@ -60,6 +62,7 @@ test("合法字段全部保留", () => {
       iphoneChannel: "afc",
       mirrorQuality: "720p",
       mirrorHideHome: false,
+      mirrorAudio: true,
       trackpadScroll: false,
       iphoneMirrorControl: true,
       textApiOrigin: "https://api.example.com:8443",
@@ -93,6 +96,7 @@ test("逐字段校验：非法值只回退该字段", () => {
       iphoneChannel: "wpd",
       mirrorQuality: "native",
       mirrorHideHome: true,
+      mirrorAudio: false,
       trackpadScroll: true,
       iphoneMirrorControl: true,
       textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
@@ -118,6 +122,16 @@ test("投屏隐藏首页：缺省为开，只接受布尔值", () => {
   }
   // 存储里显式关闭后，重新解析仍保持关闭。
   assert.equal(parsePreferences(JSON.stringify({ mirrorHideHome: false })).mirrorHideHome, false);
+});
+
+test("投屏采集声音：缺省为关，只接受布尔值", () => {
+  assert.equal(normalizePreferences({}).mirrorAudio, false);
+  assert.equal(normalizePreferences({ mirrorAudio: true }).mirrorAudio, true);
+  assert.equal(normalizePreferences({ mirrorAudio: false }).mirrorAudio, false);
+  for (const value of ["true", 0, 1, null, [], {}]) {
+    assert.equal(normalizePreferences({ mirrorAudio: value }).mirrorAudio, false);
+  }
+  assert.equal(parsePreferences(JSON.stringify({ mirrorAudio: true })).mirrorAudio, true);
 });
 
 test("iPhone 投屏控制：缺省为开，只接受布尔值", () => {
@@ -202,6 +216,7 @@ test("JSON 往返：合法偏好不丢失", () => {
     iphoneChannel: "afc",
     mirrorQuality: "1080p",
     mirrorHideHome: false,
+    mirrorAudio: true,
     trackpadScroll: false,
     iphoneMirrorControl: true,
     textApiOrigin: "http://127.0.0.1:8080",
@@ -215,6 +230,7 @@ test("JSON 往返：合法偏好不丢失", () => {
     iphoneChannel: "afc",
     mirrorQuality: "1080p",
     mirrorHideHome: false,
+    mirrorAudio: true,
     trackpadScroll: false,
     iphoneMirrorControl: true,
     textApiOrigin: "http://127.0.0.1:8080",

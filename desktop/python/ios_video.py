@@ -112,13 +112,16 @@ class IOSVideoSession(H264StreamSession):
         helper = ios_capture_helper_path()
         if helper is None:
             raise MirrorError("缺少 iPhone 高清采集组件，请重新构建或安装应用。")
-        try:
-            self._start_audio_listener()
-        except OSError as exc:
-            # 音频只是附加能力：监听失败时继续纯画面投屏。
-            self._log("capture audio-listen failed class=%s error=%s" % (
-                type(exc).__name__, self._sanitize(str(exc)) or "-",
-            ))
+        if self._audio_enabled:
+            try:
+                self._start_audio_listener()
+            except OSError as exc:
+                # 音频只是附加能力：监听失败时继续纯画面投屏。
+                self._log("capture audio-listen failed class=%s error=%s" % (
+                    type(exc).__name__, self._sanitize(str(exc)) or "-",
+                ))
+        # 不传 --audio-port/--audio-token 时原生 helper 不会创建音频输出，
+        # 因而不会调用 AVCaptureDevice.requestAccess(for: .audio)。
         command = iphone_video_command(
             helper, self.device_name, self.quality,
             audio_port=self._audio_port if self._audio_listener is not None else None,
@@ -156,8 +159,9 @@ class IOSVideoSession(H264StreamSession):
             raise MirrorError("无法启动 iPhone 高清采集组件，请重新安装应用。") from exc
         result = self._session_payload(f"http://127.0.0.1:{self._port}/stream/{self.token}")
         result.update(transport="h264", fps=60)
-        self._log("started kind=iphone transport=h264 quality=%s size=%sx%s firstFrameMs=%.1f" % (
-            self.quality, self._width, self._height, (time.perf_counter() - self._started_at) * 1000,
+        self._log("started kind=iphone transport=h264 quality=%s audio=%d size=%sx%s firstFrameMs=%.1f" % (
+            self.quality, 1 if self._audio_enabled else 0,
+            self._width, self._height, (time.perf_counter() - self._started_at) * 1000,
         ))
         return result
 

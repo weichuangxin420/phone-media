@@ -850,6 +850,7 @@ class MirrorSession:
         adb_path: str | None = None,
         ffmpeg_path: str | None = None,
         quality: str | None = "native",
+        audio: bool = False,
         log: Callable[[str], None] = _log,
     ) -> None:
         self.device_key = device_key
@@ -860,6 +861,8 @@ class MirrorSession:
         self._adb_path = adb_path
         self._ffmpeg_path = ffmpeg_path
         self.quality = normalize_quality(quality)
+        # 默认不采集声音：iOS 不创建音频输出就不会请求麦克风权限。
+        self._audio_enabled = bool(audio)
         self._profile = quality_profile(self.quality)
         self.token = secrets.token_urlsafe(18)
         self._log = log
@@ -1920,6 +1923,7 @@ class MirrorManager:
         adb_path: str | None = None,
         ffmpeg_path: str | None = None,
         quality: str | None = "native",
+        audio: bool = False,
         prefer_h264: bool = False,
         prefer_ios_h264: bool = False,
         prepare_image: bool = False,
@@ -1995,6 +1999,7 @@ class MirrorManager:
                 adb_path=adb_path,
                 ffmpeg_path=ffmpeg_path,
                 quality=resolved_quality,
+                audio=bool(audio),
                 log=self._log,
                 **extra_options,
             )
@@ -2040,6 +2045,7 @@ class MirrorManager:
                         adb_path=adb_path,
                         ffmpeg_path=ffmpeg_path,
                         quality=resolved_quality,
+                        audio=bool(audio),
                         log=self._log,
                         on_warning=self._on_warning,
                     )

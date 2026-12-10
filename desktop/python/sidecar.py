@@ -3257,6 +3257,10 @@ def handle_mirror_start(params: dict) -> dict:
     if not isinstance(prepare_image, bool):
         _log_mirror_start_attempt(kind_label, quality_label, "invalid")
         raise RuntimeError("镜像准备参数不正确。")
+    audio = params.get("audio", False)
+    if not isinstance(audio, bool):
+        _log_mirror_start_attempt(kind_label, quality_label, "invalid")
+        raise RuntimeError("声音采集参数不正确。")
     if prepare_image and (kind != "iphone" or sys.platform not in {"darwin", "win32"}):
         _log_mirror_start_attempt(kind_label, quality_label, "blocked")
         raise RuntimeError("只允许为当前 iPhone 显式准备开发者镜像。")
@@ -3283,6 +3287,8 @@ def handle_mirror_start(params: dict) -> dict:
     )
     if "adb_path" in parameters or has_var_kw:
         start_params["adb_path"] = _resolve_adb_path()
+    if "audio" in parameters or has_var_kw:
+        start_params["audio"] = audio
     if kind == "android" and "prefer_h264" in parameters:
         start_params["prefer_h264"] = True
     if kind == "iphone" and "prefer_ios_h264" in parameters:

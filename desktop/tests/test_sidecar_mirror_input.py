@@ -308,6 +308,18 @@ class MirrorInputTests(unittest.TestCase):
                 sidecar.handle_mirror_start({"deviceKey": "android:serial", "quality": "4k"})
         self.assertEqual(manager.start_kwargs["quality"], "native")
 
+    def test_start_passes_audio_flag_and_defaults_false(self):
+        manager = FakeMirrorManager()
+        with mock.patch.object(sidecar, "_MIRROR", manager), mock.patch.object(
+            sidecar, "_devices_snapshot", _snapshot
+        ), mock.patch.object(sidecar, "_resolve_adb_path", return_value=None):
+            sidecar.handle_mirror_start({"deviceKey": "android:serial"})
+            self.assertIs(manager.start_kwargs["audio"], False)
+            sidecar.handle_mirror_start({"deviceKey": "android:serial", "audio": True})
+            self.assertIs(manager.start_kwargs["audio"], True)
+            with self.assertRaisesRegex(RuntimeError, "声音采集参数不正确"):
+                sidecar.handle_mirror_start({"deviceKey": "android:serial", "audio": "yes"})
+
     def test_start_passes_provider_adb_path(self):
         provider = SimpleNamespace(active=SimpleNamespace(adb_path="/opt/android/adb"))
         manager = FakeMirrorManager()

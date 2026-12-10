@@ -600,6 +600,32 @@ export function SettingsPage({
 
             <div className="settings-row">
               <div className="settings-label">
+                <span className="settings-label-text">投屏时采集手机声音</span>
+                <span className="settings-help">
+                  默认关闭；开启后采集手机声音并在本机播放。iPhone 首次开启会在投屏时请求麦克风权限，
+                  关闭时不会请求、也不显示声音按钮。修改后下次打开投屏生效。
+                  {environment?.platform === "win32" ? " Windows 下 iPhone 投屏暂不支持声音。" : ""}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="settings-switch"
+                role="switch"
+                aria-checked={preferences.mirrorAudio}
+                aria-label="投屏时采集手机声音"
+                onClick={() => onChange({ mirrorAudio: !preferences.mirrorAudio })}
+              >
+                <span className="settings-switch-track" aria-hidden="true">
+                  <span className="settings-switch-thumb" />
+                </span>
+                <span className="settings-switch-state">
+                  {preferences.mirrorAudio ? "已开启" : "已关闭"}
+                </span>
+              </button>
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-label">
                 <span className="settings-label-text">投屏时隐藏首页</span>
                 <span className="settings-help">
                   默认开启；关闭后打开投屏时首页保持可见，投屏窗口单独显示。修改后下次打开投屏生效。

@@ -45,6 +45,11 @@ export interface AppPreferences {
    */
   mirrorHideHome: boolean;
   /**
+   * 投屏时是否采集手机声音：默认关闭。关闭时 iPhone 不会请求麦克风权限，
+   * 也不会显示声音按钮；开启后对下一次启动或重新连接的投屏生效。
+   */
+  mirrorAudio: boolean;
+  /**
    * 投屏滚动是否按触控板适配：把 wheel 增量累计成按比例、有上限的滚动步。
    * 目前只对 macOS 上的 Android 投屏生效；关闭后沿用逐次滚动的旧行为。
    */
@@ -67,6 +72,7 @@ export const DEFAULT_PREFERENCES: Readonly<AppPreferences> = Object.freeze({
   iphoneChannel: "wpd",
   mirrorQuality: "native",
   mirrorHideHome: true,
+  mirrorAudio: false,
   trackpadScroll: true,
   iphoneMirrorControl: true,
   textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
@@ -144,6 +150,10 @@ export function normalizePreferences(value: unknown): AppPreferences {
       typeof source.mirrorHideHome === "boolean"
         ? source.mirrorHideHome
         : DEFAULT_PREFERENCES.mirrorHideHome,
+    mirrorAudio:
+      typeof source.mirrorAudio === "boolean"
+        ? source.mirrorAudio
+        : DEFAULT_PREFERENCES.mirrorAudio,
     trackpadScroll:
       typeof source.trackpadScroll === "boolean"
         ? source.trackpadScroll

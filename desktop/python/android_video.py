@@ -122,6 +122,18 @@ class AndroidVideoSession(H264StreamSession):
             creationflags=_CREATION_FLAGS,
         )
 
+    def _server_arguments(self, scid: int, max_size: int) -> list[str]:
+        """Build the scrcpy server command for the current audio preference."""
+        audio_options = ["audio=true", "audio_codec=raw"] if self._audio_enabled else ["audio=false"]
+        return [
+            f"CLASSPATH={self._remote_jar}", "app_process", "/", "com.genymobile.scrcpy.Server", SERVER_VERSION,
+            f"scid={scid:08x}", "log_level=warn", "tunnel_forward=true",
+            *audio_options, "control=true",
+            "clipboard_autosync=false", "power_on=false", "cleanup=false", "send_device_meta=false",
+            "video_codec=h264", "max_fps=60", f"max_size={max_size}",
+            f"video_bit_rate={self.profile.bitrate}", "video_codec_options=i-frame-interval=1",
+        ]
+
     def start(self) -> dict:
         server = scrcpy_server_path()
         if server is None:
@@ -139,7 +151,9 @@ class AndroidVideoSession(H264StreamSession):
             raise MirrorError(error)
         result = self._session_payload(f"http://127.0.0.1:{self._port}/stream/{self.token}")
         result.update(transport="h264", fps=60)
-        self._log("started kind=android transport=h264 quality=%s size=%sx%s" % (self.quality, self._width, self._height))
+        self._log("started kind=android transport=h264 quality=%s audio=%d size=%sx%s" % (
+            self.quality, 1 if self._audio_enabled else 0, self._width, self._height,
+        ))
         return result
 
     def _recv(self, count: int) -> bytes:
@@ -353,14 +367,7 @@ class AndroidVideoSession(H264StreamSession):
             max_size = capture_max_size(self.quality, wm_size)
             if self._stop.is_set():
                 return
-            arguments = [
-                f"CLASSPATH={self._remote_jar}", "app_process", "/", "com.genymobile.scrcpy.Server", SERVER_VERSION,
-                f"scid={scid:08x}", "log_level=warn", "tunnel_forward=true",
-                "audio=true", "audio_codec=raw", "control=true",
-                "clipboard_autosync=false", "power_on=false", "cleanup=false", "send_device_meta=false",
-                "video_codec=h264", "max_fps=60", f"max_size={max_size}",
-                f"video_bit_rate={self.profile.bitrate}", "video_codec_options=i-frame-interval=1",
-            ]
+            arguments = self._server_arguments(scid, max_size)
             stage = "server-start"
             self._log("capture stage=server-start")
             process = subprocess.Popen(
@@ -396,16 +403,18 @@ class AndroidVideoSession(H264StreamSession):
                 self._stop.wait(0.05)
             # 音频 socket 必须接在 video 之后、control 之前：scrcpy server 按
             # video → audio → control 的顺序 accept，错位会让控制通道读到音频数据。
-            stage = "audio-connect"
-            self._log("capture stage=audio-connect")
-            # scrcpy server 固定按 video → audio → control 顺序 accept：
-            # 音频连接失败不能跳过，否则控制通道会错位并卡到启动超时，
-            # 因此 _start_audio 对 OSError 直接抛出明确错误；只有音频线程
-            # 无法启动（socket 已被 accept）时才降级为无声投屏。
-            if not self._start_audio():
-                if self._stop.is_set():
-                    return
-                self._log("capture audio-thread degraded=silent")
+            # 关闭音频时 scrcpy 只 accept video → control，不能再连音频 socket。
+            if self._audio_enabled:
+                stage = "audio-connect"
+                self._log("capture stage=audio-connect")
+                # scrcpy server 固定按 video → audio → control 顺序 accept：
+                # 音频连接失败不能跳过，否则控制通道会错位并卡到启动超时，
+                # 因此 _start_audio 对 OSError 直接抛出明确错误；只有音频线程
+                # 无法启动（socket 已被 accept）时才降级为无声投屏。
+                if not self._start_audio():
+                    if self._stop.is_set():
+                        return
+                    self._log("capture audio-thread degraded=silent")
             # scrcpy 依次 accept 视频、音频、控制 socket，接齐后才发送 codec header。
             # 同一 session 的第三条连接，不创建第二个手机进程或 adb shell。
             stage = "control-connect"

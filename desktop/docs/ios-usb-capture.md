@@ -7,7 +7,7 @@
 1. USB 连接 iPhone，解锁并保持屏幕点亮；手机询问时选择“信任此电脑”。
 2. 通过 Finder、Dock 或 `open` 启动安装版 `Phone Media.app`，选中 iPhone，打开“投屏”。
 3. 首次采集的“摄像头”授权在 **Mac** 上出现。允许 Phone Media；若之前拒绝，在 Mac“系统设置 → 隐私与安全性 → 摄像头”中打开它，并按系统要求退出/重新打开应用。
-4. 同一 muxed 设备还提供手机声音。首次投屏时，helper 写出视频首个关键帧后再异步请求 macOS“麦克风/音频采集”授权；画面启动不等待音频授权或 PCM。授权后在同一次投屏里接入声音；只有收到经校验的实际 PCM 才显示声音按钮。拒绝、超出首帧后的约 30 秒等待预算，或音频握手与视频首帧都完成后 8 秒仍未收到 PCM，都只释放音频资源，画面仍可用；稍后允许权限可重新打开投屏恢复声音。已有授权时仍与视频一起采集，静音偏好不变。
+4. 默认不采集手机声音，也不会请求麦克风权限。只有在设置页开启「投屏时采集手机声音」后，`ios_video.py` 才会创建音频监听并向 helper 传 `--audio-port`/`--audio-token`；此时 helper 写出视频首个关键帧后再异步请求 macOS“麦克风/音频采集”授权；画面启动不等待音频授权或 PCM。授权后在同一次投屏里接入声音；只有收到经校验的实际 PCM 才显示声音按钮。拒绝、超出首帧后的约 30 秒等待预算，或音频握手与视频首帧都完成后 8 秒仍未收到 PCM，都只释放音频资源，画面仍可用；稍后允许权限可重新打开投屏恢复声音。已有授权时仍与视频一起采集，静音偏好不变。
 
 这是 Mac 上 AVFoundation 的采集授权，不是要求 iPhone 弹摄像头授权，也不需要给整个终端或开发工具开放相机或麦克风。Apple 的 [requestAccess 文档](https://developer.apple.com/documentation/avfoundation/avcapturedevice/requestaccess(for:completionhandler:))说明该 API 请求运行它的应用取得媒体采集权限；系统保存用户选择，可在系统设置中修改。
 
@@ -26,7 +26,7 @@
   → 显式枚举 muxed 通道，通过主 RunLoop 接收连接事件
   → 名称唯一匹配，在该进程内取得并绑定 uniqueID
   → AVCaptureVideoDataOutput → VideoToolbox H.264（保留采集 PTS）
-  → AVCaptureAudioDataOutput → 48 kHz / 双声道 / s16le PCM（可选，首次授权在首个关键帧后异步请求）
+  → AVCaptureAudioDataOutput → 48 kHz / 双声道 / s16le PCM（可选；仅设置开启时接入，首次授权在首个关键帧后异步请求）
   → 有界 GOP / 带随机令牌的 loopback 视频流
   → Electron WebCodecs → canvas（仅保留一张待绘制帧）
 ```
@@ -35,7 +35,7 @@
 
 `--list` 保留给手动诊断；生产启动不再调用它后立即退出，再把结果交给另一个进程采集。CMIO 屏幕通道会随发现进程退出而释放/重建，连续两次探测实测出现“第一次 1 台，第二次 0 台”；拆成两个进程会重新引入启动竞争。当前由同一原生进程拥有发现结果、采集设备和会话。
 
-这与 Wormhole 恢复材料中 `WiredAirPlayer::Start` 请求权限、`VideoSource::setupDevice:` 设置 CMIO 属性并在原生会话中 `deviceWithUniqueID`/添加输出的职责分配一致；反编译伪代码不是原始可编译源码，也不证明当前系统版本上的兼容性。当前使用独立 helper 与自有 H.264 展示链路，不复用第三方闭源二进制，不采集麦克风；2026-11-30 起在同一个采集会话中增加 muxed 屏幕音频输出（48 kHz / 双声道 / 16-bit PCM），经独立回环 TCP 交给 Python 后走既有 `/audio/<token>` 通道，音频失败只无声、不影响画面。
+这与 Wormhole 恢复材料中 `WiredAirPlayer::Start` 请求权限、`VideoSource::setupDevice:` 设置 CMIO 属性并在原生会话中 `deviceWithUniqueID`/添加输出的职责分配一致；反编译伪代码不是原始可编译源码，也不证明当前系统版本上的兼容性。当前使用独立 helper 与自有 H.264 展示链路，不复用第三方闭源二进制，默认不采集音频；设置开启后才在同一个采集会话中增加 muxed 屏幕音频输出（48 kHz / 双声道 / 16-bit PCM），经独立回环 TCP 交给 Python 后走既有 `/audio/<token>` 通道，音频失败只无声、不影响画面。
 
 ### 画质与资源上限
 
@@ -58,7 +58,7 @@ iPhone 的 VideoToolbox 编码器输出 H.264 时没有在 SPS VUI 里声明 `ma
 
 验证：`desktop/tests/test_h264_sps.py` **11/11**（新增 refs=2、已有 VUI 无 restriction、3 字节起始码、重写异常回退、每会话一次日志）；当前无设备时全量 `desktop/tests` **629 OK (skipped=9)**，有设备基线需在设备恢复后复跑。安装版 0.1.30 在真实 iPhone（00008150-000648420EC0401C，iOS 27.2.1，1206×2622）上两次会话共 117 个 5 秒窗口 `decode_p50` 中位数 **1.8 ms**（1.5–4.0）、p95 中位数 **2.9 ms**（2.4–11.7），日志同时出现 `sps low-latency=1` 与 `mirror.decoder configured ... hw=prefer-hardware`；较修复前约 **155 倍**下降。0.1.31 包含上述 refs/B 帧前置保护与测试，未能再次真机复测（交付时 iPhone/Android 均离线），证据仍来自 0.1.30 的同一码流路径。证据：`desktop/artifacts/ios-latency-20261208/report.md`（含 WebCodecs 基准、独立复核 P0/P1/P2、真实复测、TCC 启动注意事项与限制）。
 
-限制：未用高速摄像机测端到端人眼延迟；只验证 macOS / Electron 45 / 本机 VideoToolbox 硬件解码器，Windows 与软件解码路径未跑真实 iPhone；helper 的前置保护未在 0.1.31 连接的 iPhone 上重新跑完整会话（设备离线），但 `AllowFrameReordering=false` 属性已在同机 VideoToolbox 上独立返回 0。`m50755` 要求的「默认不采集声音 / iPhone 不请求麦克风」尚未在本轮实现。
+限制：未用高速摄像机测端到端人眼延迟；只验证 macOS / Electron 45 / 本机 VideoToolbox 硬件解码器，Windows 与软件解码路径未跑真实 iPhone；helper 的前置保护未在 0.1.31 连接的 iPhone 上重新跑完整会话（设备离线），但 `AllowFrameReordering=false` 属性已在同机 VideoToolbox 上独立返回 0。`m50755` 要求的「默认不采集声音 / iPhone 不请求麦克风」已于 0.1.35 实现：偏好 `mirrorAudio` 默认 false，关闭时 `IOSVideoSession` 不创建音频监听、不传 `--audio-port`/`--audio-token`，helper 的 `audioWriter` 为 nil，因此不会调用 `AVCaptureDevice.requestAccess(for: .audio)`；本轮设备离线，未在真实 iPhone 上观察默认关闭时无麦克风弹窗，也未复测开启后的声音。
 
 ### Windows 研究边界（2026-11-11）
 

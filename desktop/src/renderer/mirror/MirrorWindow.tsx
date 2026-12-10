@@ -1197,6 +1197,7 @@ export function MirrorWindow() {
       cancelGesture();
       // 画质来自设置页偏好；每次启动/重连都重新读，改完设置无需重启应用。
       const nextQuality = targetQuality ?? loadPreferences().mirrorQuality;
+      const nextAudio = loadPreferences().mirrorAudio;
       setStartingLabel(
         prepareImage
           ? "正在准备开发者镜像并启动投屏（请保持手机解锁）…"
@@ -1238,6 +1239,7 @@ export function MirrorWindow() {
         const info = await window.desktop.startMirror({
           deviceKey: activeKey,
           quality: nextQuality,
+          audio: nextAudio,
           ...(prepareImage ? { prepareImage: true } : {}),
         });
         if (closingRef.current) {

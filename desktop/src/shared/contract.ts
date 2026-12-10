@@ -466,6 +466,11 @@ export interface MirrorStartRequest {
   quality?: MirrorQuality;
   /** 用户显式确认后挂载重启失效的临时开发者镜像（主进程必须弹出原生确认框）。 */
   prepareImage?: boolean;
+  /**
+   * 是否采集手机声音；默认 false，关闭时 iPhone 不会请求麦克风权限。
+   * 修改后对下一次启动或重新连接的投屏会话生效。
+   */
+  audio?: boolean;
 }
 
 /** 主进程返回给投屏窗口的本地视频会话信息。 */

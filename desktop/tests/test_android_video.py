@@ -78,6 +78,26 @@ class AndroidVideoTests(unittest.TestCase):
             with self.assertRaises(MirrorError):
                 scrcpy_server_path()
 
+    def test_default_audio_off_does_not_start_scrcpy_audio(self):
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test", identifier="test"
+        )
+        session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
+        arguments = session._server_arguments(1, 0)
+        self.assertIn("audio=false", arguments)
+        self.assertNotIn("audio=true", arguments)
+        self.assertNotIn("audio_codec=raw", arguments)
+
+        with_audio = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test", identifier="test",
+            audio=True,
+        )
+        with_audio._remote_jar = session._remote_jar
+        enabled = with_audio._server_arguments(1, 0)
+        self.assertIn("audio=true", enabled)
+        self.assertIn("audio_codec=raw", enabled)
+        self.assertNotIn("audio=false", enabled)
+
     def test_cancelled_push_does_not_create_a_new_forward_or_server(self):
         session = AndroidVideoSession(
             device_key="android:test", device_kind="android", device_name="test", identifier="test"

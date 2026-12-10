@@ -125,7 +125,7 @@ class AndroidAudioDegradeTests(unittest.TestCase):
         logs: list[str] = []
         session = AndroidVideoSession(
             device_key="android:test", device_kind="android", device_name="test",
-            identifier="test", log=logs.append,
+            identifier="test", log=logs.append, audio=True,
         )
         video_local, video_remote = socket.socketpair()
         control_local, control_remote = socket.socketpair()

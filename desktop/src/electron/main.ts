@@ -2499,6 +2499,10 @@ async function handleStartMirror(requestValue: unknown): Promise<MirrorSessionIn
     throw new Error("镜像准备参数不正确。");
   }
   const prepareImage = record.prepareImage === true;
+  if (record.audio !== undefined && typeof record.audio !== "boolean") {
+    throw new Error("声音采集参数不正确。");
+  }
+  const audio = record.audio === true;
   if (prepareImage) {
     await confirmIosDeveloperImagePreparation("start");
   }
@@ -2517,7 +2521,7 @@ async function handleStartMirror(requestValue: unknown): Promise<MirrorSessionIn
   try {
     const raw = await requireSidecar().request<unknown>(
       SIDECAR_METHODS.mirrorStart,
-      { deviceKey, quality, ...(prepareImage ? { prepareImage: true } : {}) },
+      { deviceKey, quality, audio, ...(prepareImage ? { prepareImage: true } : {}) },
       prepareImage ? 210_000 : undefined,
     );
     const session = normalizeMirrorSession(raw);
@@ -2530,6 +2534,7 @@ async function handleStartMirror(requestValue: unknown): Promise<MirrorSessionIn
         " kind=" + session.deviceKind +
         " quality=" + session.quality +
         " transport=" + session.transport +
+        " audio=" + (audio ? 1 : 0) +
         " prepare=" + (prepareImage ? 1 : 0) +
         " size=" + (session.width ?? "?") + "x" + (session.height ?? "?") +
         " fps=" + session.fps,
@@ -2538,7 +2543,7 @@ async function handleStartMirror(requestValue: unknown): Promise<MirrorSessionIn
   } catch (error) {
     mirrorStartedAt = null;
     mirrorTrace = null;
-    logPerformance("mirror-start", "ms=" + (Date.now() - startedAt) + " prepare=" + (prepareImage ? 1 : 0) + " failed=1");
+    logPerformance("mirror-start", "ms=" + (Date.now() - startedAt) + " audio=" + (audio ? 1 : 0) + " prepare=" + (prepareImage ? 1 : 0) + " failed=1");
     throw error;
   }
 }

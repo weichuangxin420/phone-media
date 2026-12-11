@@ -163,6 +163,32 @@ def quality_profile(quality: str | None = "native") -> MirrorQualityProfile:
     return MIRROR_QUALITY_PROFILES[normalize_quality(quality)]
 
 
+def display_dimensions(
+    width: int | None, height: int | None, quality: str | None = "native"
+) -> tuple[int, int]:
+    """Windows iPhone 的画质只在渲染端缩放，返回保持宽高比的显示尺寸。
+
+    短边对齐 1080/720；长边向下取偶数，和原生采集 helper 的几何计算保持一致。
+    源画面不大于目标档位时原样返回，避免无意义放大。非法尺寸返回 (0, 0)，
+    由调用方保留原始日志占位。
+    """
+    if not width or not height or width <= 0 or height <= 0:
+        return (0, 0)
+    profile = quality_profile(quality)
+    if profile.height is None:
+        return (int(width), int(height))
+    target = int(profile.height)
+    short = min(width, height)
+    if short <= target:
+        return (int(width), int(height))
+    def even_floor(value: float) -> int:
+        return max(2, int(value) // 2 * 2)
+
+    if width >= height:
+        return (even_floor(width * target / height), target)
+    return (target, even_floor(height * target / width))
+
+
 def _quality_output_args(profile: MirrorQualityProfile) -> list[str]:
     """按档位生成输出端缩放/限帧参数；native 返回空列表。"""
     args: list[str] = []
@@ -1930,11 +1956,8 @@ class MirrorManager:
         on_ios_capture_started: Callable[[str], None] | None = None,
     ) -> dict:
         # 非法档位在停掉现有会话之前就拒绝，避免一次错误请求中断正在看的流。
+        # Windows iPhone 的 1080p/720p 由渲染端解码后缩放，不改变 USB 采集带宽。
         resolved_quality = normalize_quality(quality)
-        if device_kind == "iphone" and sys.platform == "win32" and resolved_quality != "native":
-            from ios_quicktime_runtime import ERRORS
-
-            raise MirrorError(ERRORS[22])
         with self._lock:
             if self._starting:
                 raise MirrorError("投屏正在启动，请稍候再试。")

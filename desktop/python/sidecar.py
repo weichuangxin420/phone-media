@@ -2067,6 +2067,40 @@ _IOS_APP_TARGET_KEY: str | None = None
 _IOS_APP_TARGET_IDENTIFIER = ""
 _IOS_APP_PROCESS: subprocess.Popen | None = None
 _IOS_APP_WORK_DIR: Path | None = None
+_IOS_APP_BACKEND_LABELS = frozenset(
+    {"pymobiledevice3", "pymobiledevice3-library", "ideviceinstaller"}
+)
+
+
+def _ios_app_udid_tag(identifier: str) -> str:
+    """诊断日志只写 UDID 的 sha256 前 8 位，绝不写完整值。"""
+    if not identifier:
+        return "none"
+    return hashlib.sha256(identifier.encode("utf-8")).hexdigest()[:8]
+
+
+def _ios_app_creation_flags() -> int:
+    """Windows 上安装子进程不弹控制台窗口。"""
+    if sys.platform != "win32":
+        return 0
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
+def _sanitize_ios_install_text(
+    message: object, identifier: str, work_dir: Path | None = None
+) -> str:
+    """去掉 UDID、临时目录和 Windows/macOS 用户目录，只留一行短诊断。"""
+    text = " ".join(str(message or "").split())
+    if identifier:
+        text = text.replace(identifier, "<设备>")
+    if work_dir is not None:
+        text = text.replace(str(work_dir), "<路径>")
+    text = re.sub(
+        r"(?:[A-Za-z]:\\Users\\[^\s]+|/Users/[^\s/]+|/var/folders/[^\s]+)",
+        "<路径>",
+        text,
+    )
+    return text[:300]
 
 
 def _has_cjk(text: str) -> bool:
@@ -2482,7 +2516,10 @@ def _ios_app_workdir_remove(path: Path | None) -> None:
 
 
 def _signal_ios_app_process(proc: subprocess.Popen, force: bool) -> None:
-    if proc.poll() is not None:
+    # Windows 上先按包装进程 PID 杀掉整棵进程树：安装后端可能已 fork/exec，
+    # 只 terminate 包装进程会让 pymobiledevice3/ideviceinstaller 继续跑。
+    # 即使 force=False 也必须先 taskkill；失败才回退 terminate/kill。
+    if proc.poll() is not None and os.name != "nt":
         return
     if os.name == "posix":
         sig = signal.SIGKILL if force else signal.SIGTERM
@@ -2491,16 +2528,17 @@ def _signal_ios_app_process(proc: subprocess.Popen, force: bool) -> None:
             return
         except (OSError, ProcessLookupError):
             pass
-    if os.name == "nt" and force:
+    if os.name == "nt":
         try:
-            subprocess.run(
+            result = subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,
                 check=False,
             )
-            return
+            if result.returncode == 0:
+                return
         except (OSError, subprocess.TimeoutExpired):
             pass
     try:
@@ -2510,9 +2548,13 @@ def _signal_ios_app_process(proc: subprocess.Popen, force: bool) -> None:
 
 
 def _kill_ios_app_process(proc: subprocess.Popen | None, wait_seconds: float = 0.0) -> None:
-    if proc is None or proc.poll() is not None:
+    if proc is None:
         return
-    _signal_ios_app_process(proc, False)
+    # Windows 不信 poll()：包装进程可能已经退出，但 taskkill 仍能按父 PID
+    # 找到它的子进程；交给 _signal 先做整棵树清理。
+    if proc.poll() is not None and os.name != "nt":
+        return
+    _signal_ios_app_process(proc, proc.poll() is not None)
     if wait_seconds <= 0:
         return
     try:
@@ -2527,15 +2569,23 @@ def _kill_ios_app_process(proc: subprocess.Popen | None, wait_seconds: float = 0
         pass
 
 
-def _drain_ios_app_stderr(proc: subprocess.Popen) -> None:
+def _drain_ios_app_stderr(
+    proc: subprocess.Popen,
+    identifier: str = "",
+    work_dir: Path | None = None,
+    state: dict[str, str] | None = None,
+) -> None:
+    """只保留最后一行脱敏 stderr，不把整段 CLI 日志写进 sidecar.log。"""
     stream = proc.stderr
     if stream is None:
         return
+    if state is None:
+        state = {}
     try:
         for line in stream:
-            text = " ".join(str(line).split())[:400]
+            text = _sanitize_ios_install_text(line, identifier, work_dir)
             if text:
-                _debug("ios install stderr: " + text)
+                state["last"] = text
     except (OSError, ValueError):
         pass
 
@@ -2555,6 +2605,10 @@ def _ios_app_install_worker(
     process: subprocess.Popen | None = None
     timer: threading.Timer | None = None
     stderr_thread: threading.Thread | None = None
+    stderr_state = {"last": ""}
+    backend_label = "unknown"
+    logged_phases: set[str] = set()
+    udid_tag = _ios_app_udid_tag(identifier)
     try:
         with _IOS_APP_LOCK:
             if _IOS_APP_CANCELLED:
@@ -2590,7 +2644,8 @@ def _ios_app_install_worker(
                             encoding="utf-8",
                             errors="replace",
                             bufsize=1,
-                            start_new_session=True,
+                            start_new_session=os.name == "posix",
+                            creationflags=_ios_app_creation_flags(),
                             env=dict(
                                 os.environ,
                                 PYTHONDONTWRITEBYTECODE="1",
@@ -2607,7 +2662,7 @@ def _ios_app_install_worker(
         assert process is not None
         stderr_thread = threading.Thread(
             target=_drain_ios_app_stderr,
-            args=(process,),
+            args=(process, identifier, work_dir, stderr_state),
             name="pmd-ios-install-stderr",
             daemon=True,
         )
@@ -2636,12 +2691,24 @@ def _ios_app_install_worker(
             status = payload.get("status")
             if status not in {"resolving", "downloading", "installing", "succeeded", "failed"}:
                 continue
+            raw_backend = payload.get("backend")
+            if isinstance(raw_backend, str) and raw_backend in _IOS_APP_BACKEND_LABELS:
+                backend_label = raw_backend
+            if status not in logged_phases:
+                # sidecar.log 只记录后端和阶段；UDID 只写 sha256 前 8 位。
+                logged_phases.add(status)
+                _connection_log(
+                    "ios.app.install backend=%s phase=%s udid=%s"
+                    % (backend_label, status, udid_tag)
+                )
             progress = payload.get("progress")
             if isinstance(progress, bool) or not isinstance(progress, int):
                 progress = None
             app_name = payload.get("appName")
             version = payload.get("version")
             error = payload.get("error")
+            if isinstance(error, str):
+                error = _sanitize_ios_install_text(error, identifier, work_dir)
             _emit_ios_app_event(
                 status,
                 progress,
@@ -2667,6 +2734,16 @@ def _ios_app_install_worker(
         with _IOS_APP_LOCK:
             cancelled = cancelled or _IOS_APP_CANCELLED
             reason = _IOS_APP_CANCEL_REASON
+        if (
+            stderr_state["last"]
+            and not cancelled
+            and (return_code != 0 or failure is not None)
+        ):
+            # pymobiledevice3 的 stderr 可能很长：只记录脱敏后的最后一行。
+            _connection_log(
+                "ios.app.install backend=%s phase=failed stderr=%s"
+                % (backend_label, stderr_state["last"])
+            )
         if timed_out.is_set() and not terminal and not cancelled:
             _emit_ios_app_event("failed", error="iOS 安装超时，请重启手机后重试。")
             terminal = True
@@ -4217,7 +4294,7 @@ def _mcp_ios_session(session_id: str, key: str) -> IOSMcpSession | None:
     status = _MIRROR.status()
     if status.get("deviceKind") != "iphone":
         return None
-    if (sys.platform != "darwin" or not status.get("active") or status.get("transport") != "h264"
+    if (sys.platform not in {"darwin", "win32"} or not status.get("active") or status.get("transport") != "h264"
             or status.get("sessionId") != session_id or status.get("deviceKey") != key):
         raise AndroidMcpError("mirror_unavailable")
     width, height = status.get("width"), status.get("height")
@@ -4225,11 +4302,29 @@ def _mcp_ios_session(session_id: str, key: str) -> IOSMcpSession | None:
         raise AndroidMcpError("ios_portrait_required")
     with _MIRROR_INPUT_LOCK:
         generation = _MIRROR_INPUT_GENERATION
+    controller = None
     with _MIRROR_CONTROL_LOCK:
-        controller = _MIRROR_CONTROL
-        if (not isinstance(controller, IOSCoreDeviceController) or controller.closed
-                or _MIRROR_CONTROL_OWNER != (session_id, key, generation) or controller.status().get("ready") is not True):
-            raise AndroidMcpError("ios_control_required")
+        cached = _MIRROR_CONTROL
+        if (isinstance(cached, IOSCoreDeviceController) and not cached.closed
+                and _MIRROR_CONTROL_OWNER == (session_id, key, generation)
+                and cached.status().get("ready") is True):
+            controller = cached
+    if controller is None:
+        # Windows 的 CoreDevice 画面与控制共用同一个 helper，控制通道不会
+        # 写进 _MIRROR_CONTROL；MCP 必须复用该 unified 会话，不能另起一个
+        # helper 争用 USB。macOS 仍优先使用预连的独立控制器。
+        ios_finder = getattr(_MIRROR, "ios_coredevice_session", None)
+        unified = ios_finder(session_id, key) if callable(ios_finder) else None
+        if unified is not None:
+            try:
+                channel = unified.control_channel()
+            except Exception:  # noqa: BLE001 - 控制尚未就绪时按固定码拒绝
+                channel = None
+            if (channel is not None and not channel.closed
+                    and channel.status().get("ready") is True):
+                controller = channel
+    if controller is None:
+        raise AndroidMcpError("ios_control_required")
     return IOSMcpSession(controller, width, height, generation)
 
 
@@ -4269,7 +4364,7 @@ def handle_mcp_ios_policy(params: dict) -> dict:
             key, session_id = _validate_control_context(params)
         except RuntimeError:
             raise AndroidMcpError("device_changed") from None
-        if sys.platform != "darwin" or _MIRROR.status().get("deviceKind") != "iphone":
+        if sys.platform not in {"darwin", "win32"} or _MIRROR.status().get("deviceKind") != "iphone":
             raise AndroidMcpError("unsupported")
         _ANDROID_MCP.set_ios_policy(session_id, key, allowed, revision)
         return {"ok": True}

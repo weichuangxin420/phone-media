@@ -8,6 +8,7 @@ import { constants, promises as fs } from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
 import { MCP_CONSENT_SCOPE, type McpInteraction, type McpInteractionResult, type McpOcrMode, type McpOcrResult, type McpScreenshot, type McpState } from "../shared/mcp";
+import { isMcpPlatformSupported, isPrivateFileMode } from "./desktop-platform";
 
 export const MCP_PORT = 31987;
 const MAX_BODY_BYTES = 32 * 1024;
@@ -20,7 +21,7 @@ const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
 
 const ERRORS: Readonly<Record<string, string>> = {
   disabled: "MCP 已关闭，请在 Phone Media 设置中开启。",
-  unsupported: "手机投屏 MCP 仅支持 macOS。",
+  unsupported: "手机投屏 MCP 仅支持 macOS 与 Windows。",
   busy: "手机正在执行另一个 MCP 请求，请等待完成后重新截图。",
   cancelled: "操作已取消，请重新截图；不要自动重试点击。",
   stale_capture: "截图已过期、已使用或手机方向已变化，请重新截图。",
@@ -38,6 +39,7 @@ const ERRORS: Readonly<Record<string, string>> = {
   ocr_failed: "文字识别失败，请保持手机解锁并重新截图后再试。",
   ocr_timeout: "文字识别超时，请重新截图后再试。",
   ocr_too_large: "截图或文字识别结果超过 OCR 上限，已拒绝处理。",
+  ocr_language_missing: "Windows 系统 OCR 语言包不可用：请安装简体中文 OCR 语言包后重试。",
   timeout: "手机请求超时，已取消；请重新截图，不要自动重试点击。",
   disconnected: "手机连接已断开，请检查 USB 连接后重新截图。",
   input_failed: "手势发送失败，可能已部分执行；请重新截图，不要自动重试。",
@@ -71,7 +73,7 @@ interface McpOptions {
 const interactionSchema = z.object({
   captureId: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/u).describe("最近一次 phone_screenshot 返回的 captureId；只能使用一次，有效期 60 秒。"),
   action: z.enum(["tap", "long_press", "swipe", "drag"]).describe("点击、长按、滑动或拖拽。"),
-  x: z.number().int().min(0).max(16383).describe("截图像素坐标，左上角为 (0,0)，不是 Mac 窗口坐标。"),
+  x: z.number().int().min(0).max(16383).describe("截图像素坐标，左上角为 (0,0)，不是电脑窗口坐标。"),
   y: z.number().int().min(0).max(16383).describe("截图中的纵向像素坐标。"),
   endX: z.number().int().min(0).max(16383).optional().describe("swipe / drag 的终点横坐标。"),
   endY: z.number().int().min(0).max(16383).optional().describe("swipe / drag 的终点纵坐标。"),
@@ -145,7 +147,7 @@ export class PhoneMcpService {
   }
 
   state(): McpState {
-    return { supported: this.options.platform === "darwin", enabled: this.enabled, phase: this.phase,
+    return { supported: isMcpPlatformSupported(this.options.platform), enabled: this.enabled, phase: this.phase,
       busy: this.operation !== null, url: this.enabled ? `http://127.0.0.1:${this.port}/mcp` : null,
       error: this.error };
   }
@@ -163,10 +165,13 @@ export class PhoneMcpService {
   private async load(): Promise<void> {
     if (this.loaded) return;
     try {
-      const handle = await fs.open(this.options.settingsPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const flags = this.options.platform === "win32"
+        ? constants.O_RDONLY
+        : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+      const handle = await fs.open(this.options.settingsPath, flags);
       try {
         const stat = await handle.stat();
-        if (!stat.isFile() || stat.size > 4096 || (stat.mode & 0o077) !== 0) throw new Error("invalid settings");
+        if (!stat.isFile() || stat.size > 4096 || !isPrivateFileMode(stat.mode, this.options.platform)) throw new Error("invalid settings");
         const raw: unknown = JSON.parse(await handle.readFile("utf8"));
         if (typeof raw !== "object" || raw === null) throw new Error("invalid settings");
         const record = raw as Record<string, unknown>;
@@ -194,7 +199,7 @@ export class PhoneMcpService {
   }
 
   async restore(): Promise<McpState> {
-    if (this.options.platform !== "darwin") return this.state();
+    if (!isMcpPlatformSupported(this.options.platform)) return this.state();
     const epoch = this.epoch;
     await this.load();
     if (epoch === this.epoch && this.requestedEnabled) await this.setEnabled(true);
@@ -203,7 +208,7 @@ export class PhoneMcpService {
 
   async setEnabled(value: boolean): Promise<McpState> {
     if (typeof value !== "boolean") throw new McpUserError("invalid_request");
-    if (value && this.options.platform !== "darwin") throw new McpUserError("unsupported");
+    if (value && !isMcpPlatformSupported(this.options.platform)) throw new McpUserError("unsupported");
     if (this.changing) throw new McpUserError("busy");
     this.changing = true;
     const epoch = ++this.epoch;
@@ -311,7 +316,7 @@ export class PhoneMcpService {
     const server = new McpServer({ name: "phone-media-mcp-server", version: this.options.version });
     server.registerTool("phone_screenshot", {
       title: "截取当前投屏手机的屏幕",
-      description: "截取 Phone Media 当前选中且正在高清 USB 投屏的 Android 或 iPhone 屏幕。iPhone 需要已连接 CoreDevice USB 控制、保持正向竖屏。返回 PNG 与 captureId/像素宽高/方向/时间；不截取 Mac 桌面，不修改剪贴板。每次交互前必须截图。截图可能包含隐私，请勿交给未授权的模型。",
+      description: "截取 Phone Media 当前选中且正在高清 USB 投屏的 Android 或 iPhone 屏幕。iPhone 需要已连接 CoreDevice USB 控制、保持正向竖屏。返回 PNG 与 captureId/像素宽高/方向/时间；不截取电脑桌面，不修改剪贴板。每次交互前必须截图。截图可能包含隐私，请勿交给未授权的模型。",
       inputSchema: z.object({}).strict(), outputSchema: metadataSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     }, async (_input, ctx) => this.result(async () => {
@@ -322,7 +327,7 @@ export class PhoneMcpService {
     }));
     server.registerTool("phone_ocr", {
       title: "识别当前投屏手机屏幕上的文字",
-      description: "截取 Phone Media 当前选中且正在高清 USB 投屏的 Android 或 iPhone 屏幕，并用本机 Apple Vision 识别文字；不返回图片。一次返回截图 captureId/像素宽高/方向/时间和 items（文字、置信度、像素框 box、归一化框 normalized）及 elapsedMs。默认识别简体中文和英文，mode=accurate 为默认，mode=fast 适合低延迟但准确率较低。坐标原点在左上角；box 为截图像素，normalized 为 0..1。返回的 captureId 仍可在 60 秒内用于 phone_interact，OCR 不会消费它。文字只在本机处理，不写入日志或业务后端；截图可能包含隐私，请勿交给未授权的模型。",
+      description: "截取 Phone Media 当前选中且正在高清 USB 投屏的 Android 或 iPhone 屏幕，并用本机系统 OCR 识别文字（macOS 为 Apple Vision，Windows 为 Windows.Media.Ocr，后者依赖系统 OCR 语言包）；不返回图片。一次返回截图 captureId/像素宽高/方向/时间和 items（文字、置信度、像素框 box、归一化框 normalized）及 elapsedMs。macOS 默认识别简体中文和英文，Windows 需安装简体中文 OCR 语言包；mode=accurate 为默认，mode=fast 适合低延迟但准确率较低。坐标原点在左上角；box 为截图像素，normalized 为 0..1。返回的 captureId 仍可在 60 秒内用于 phone_interact，OCR 不会消费它。文字只在本机处理，不写入日志或业务后端；截图可能包含隐私，请勿交给未授权的模型。",
       inputSchema: z.object({ mode: z.enum(["accurate", "fast"]).optional().describe("accurate（默认）或 fast。") }).strict(),
       outputSchema: ocrResultSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },

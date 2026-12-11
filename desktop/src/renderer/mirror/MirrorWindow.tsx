@@ -68,7 +68,6 @@ import {
   apkDragBanner,
   apkDropDecision,
   canPrepareIosMirrorOnError,
-  canRetryWithNativeQuality,
   DEVICE_LOSS_CLOSE_ROUNDS,
   formatMirrorRecordingDuration,
   mirrorRecordingAutoStopMessage,
@@ -76,6 +75,7 @@ import {
   SESSION_LOSS_CLOSE_ROUNDS,
   deviceSessionLost,
   iosControlInputEnabled,
+  shouldReportIosMcpPolicy,
   mirrorAudioUrl,
   mirrorControlsHint,
   mirrorLossAction,
@@ -376,8 +376,8 @@ export function MirrorWindow() {
   const [toast, setToast] = useState<ToastState | null>(null);
 
   useEffect(() => {
-    if ((environment?.platform ?? document.body.dataset.platform) !== "darwin"
-        || session?.deviceKind !== "iphone" || session.transport !== "h264") return;
+    const platform = environment?.platform ?? document.body.dataset.platform;
+    if (!session || !shouldReportIosMcpPolicy(platform, session.deviceKind, session.transport)) return;
     void window.desktop.setMirrorIosMcpPolicy({
       sessionId: session.sessionId, deviceKey: session.deviceKey,
       allowed: phase === "streaming" && preferences.iphoneMirrorControl,
@@ -1807,7 +1807,7 @@ export function MirrorWindow() {
         lastDroppedRef.current = next.dropped;
         renderWindowRef.current?.noteDrop(Math.max(0, next.dropped - previousDropped));
       },
-    });
+    }, session.quality);
   }, [session, handleImageLoad, handleStreamFailure]);
 
   // iPhone 音轨晚到时单独连接，不改视频会话也不重建画布。
@@ -2985,19 +2985,6 @@ export function MirrorWindow() {
                 >
                   关闭
                 </button>
-                {canRetryWithNativeQuality(error, preferences.mirrorQuality) ? (
-                  <button
-                    type="button"
-                    className="mirror-button"
-                    disabled={busy}
-                    onClick={() => {
-                      updatePreferences({ mirrorQuality: "native" });
-                      void start(true, "native");
-                    }}
-                  >
-                    改用原生画质
-                  </button>
-                ) : null}
                 <button
                   type="button"
                   className={"mirror-button" + (showPrepareIos ? "" : " is-primary")}

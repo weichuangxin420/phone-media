@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""解析 Volantis/iPA 链接，下载并校验安装包，再通过 ideviceinstaller 安装到 iPhone。
+"""解析 Volantis/iPA 链接，下载并校验安装包，再安装到 iPhone。
+
+macOS 使用 ideviceinstaller；Windows 优先使用安装包内 coredevice-runtime 的
+pymobiledevice3。运行时 CLI 依赖齐全时走 `-m pymobiledevice3 apps install`；
+裁剪运行时缺少 CLI 依赖时改走 ios_install_runtime.py 的库 API 子进程；
+运行时缺失才回退 ideviceinstaller.exe（见 select_install_backend）。
 
 这个模块既被 sidecar 作为独立子进程调用，也可以单独运行做无安装校验：
 
     python3 desktop/python/ios_app_install.py --verify-only <链接>
 
-安装阶段只把校验通过的本地 IPA 交给 ideviceinstaller；本模块不访问 Tk，
-也不保存设备 ID、IPA 或安装日志。stdout 只输出供 sidecar 转发的 JSON 行，
-诊断信息写 stderr。
+安装阶段只把校验通过的本地 IPA 交给选定后端；本模块不访问 Tk，也不保存
+设备 ID、IPA 或安装日志。stdout 只输出供 sidecar 转发的 JSON 行，诊断信息
+写 stderr。
 """
 from __future__ import annotations
 
@@ -67,6 +72,22 @@ class IpaInfo:
     version: str | None
     build: str | None
     app_name: str | None
+
+
+@dataclass(frozen=True)
+class InstallBackend:
+    """一次安装使用的后端。
+
+    macOS 只有 ideviceinstaller；Windows 优先用安装包内 coredevice-runtime 的
+    pymobiledevice3（自带 Apple 安装服务实现）。CLI 依赖齐全时用 CLI，
+    否则用库 API 子进程；找不到运行时再回退 ideviceinstaller.exe。
+    后端与命令只用于本进程/sidecar 诊断，不写完整路径。
+    """
+
+    kind: str  # "pymobiledevice3" / "pymobiledevice3-library" / "ideviceinstaller"
+    executable: str
+    runtime: Path | None = None
+    streaming: bool = False
 
 
 def _debug(message: str) -> None:
@@ -422,17 +443,257 @@ def download_ipa(package: PackageInfo, destination: Path, progress: Progress | N
     return destination, info
 
 
-def _find_ideviceinstaller() -> str | None:
+CORE_DEVICE_RUNTIME_NAME = "coredevice-runtime"
+
+
+def _creation_flags(platform_name: str | None = None) -> int:
+    """Windows 安装子进程不弹控制台窗口；其它平台返回 0。"""
+    if (platform_name or sys.platform) != "win32":
+        return 0
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
+def _coredevice_runtime_candidates(platform_name: str) -> list[Path]:
+    """安装包内 coredevice-runtime 的候选目录；Windows 只接受 win32 包。"""
+    script_dir = Path(__file__).resolve().parent
+    desktop = script_dir.parent
+    candidates: list[Path] = []
+    override = os.environ.get("PMD_COREDEVICE_RUNTIME", "").strip()
+    if override:
+        candidates.append(Path(override))
+    candidates.append(desktop / "native" / CORE_DEVICE_RUNTIME_NAME)
+    if platform_name == "win32":
+        candidates.append(desktop / "artifacts" / "coredevice-runtime-win32")
+    return candidates
+
+
+def _runtime_is_usable(runtime: Path, platform_name: str = "win32") -> bool:
+    """静态核对运行时包含 pymobiledevice3 CLI，且 manifest 平台匹配。"""
+    if not runtime.is_dir():
+        return False
+    apps = runtime / "site-packages" / "pymobiledevice3" / "cli" / "apps.py"
+    if not apps.is_file():
+        return False
+    manifest = runtime / "manifest.json"
+    if manifest.is_file():
+        try:
+            raw = manifest.read_text(encoding="utf-8")
+            if len(raw) > 512 * 1024:
+                return False
+            payload = json.loads(raw)
+        except (OSError, ValueError, UnicodeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        declared = payload.get("platform")
+        if declared is not None and declared != platform_name:
+            return False
+    return True
+
+
+def _find_coredevice_runtime(platform_name: str | None = None) -> Path | None:
+    plat = platform_name or sys.platform
+    if plat != "win32":
+        return None
+    for candidate in _coredevice_runtime_candidates(plat):
+        if _runtime_is_usable(candidate, plat):
+            return candidate.resolve()
+    return None
+
+
+def _runtime_python(runtime: Path, platform_name: str | None = None) -> str:
+    """优先用运行时自带 python.exe；交叉构建的 site-packages 运行时用应用 Python。"""
+    for candidate in (
+        runtime / "python.exe",
+        runtime / "python" / "python.exe",
+        runtime / "bin" / "python.exe",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    plat = platform_name or sys.platform
+    if plat == "win32" and Path(sys.executable).is_file():
+        return sys.executable
+    return ""
+
+
+def _runtime_supports_streaming(runtime: Path) -> bool:
+    """静态检查 CLI 是否支持 --streaming；老运行时退回普通 install。"""
+    apps = runtime / "site-packages" / "pymobiledevice3" / "cli" / "apps.py"
+    try:
+        with apps.open("r", encoding="utf-8", errors="replace") as handle:
+            source = handle.read(512 * 1024 + 1)
+    except OSError:
+        return False
+    return "--streaming" in source
+
+
+# CLI 依赖：裁剪后的 coredevice-runtime 只有库依赖，没有 CLI 的 typer/ansilogs。
+_CLI_REQUIRED_PACKAGES = (
+    "ansilogs",
+    "typer",
+    "typer_injector",
+    "wsproto",
+    "click",
+    "h11",
+)
+
+
+def _runtime_cli_usable(runtime: Path) -> bool:
+    """运行时是否具备 pymobiledevice3 CLI 的导入依赖。"""
+    site_packages = runtime / "site-packages"
+    return all((site_packages / name).is_dir() for name in _CLI_REQUIRED_PACKAGES)
+
+
+def _library_install_script() -> Path:
+    """库 API 子进程脚本；与 ios_app_install.py 同目录，打包时一起复制。"""
+    return Path(__file__).resolve().parent / "ios_install_runtime.py"
+
+
+def _find_ideviceinstaller(platform_name: str | None = None) -> str | None:
+    plat = platform_name or sys.platform
+    executable = "ideviceinstaller.exe" if plat == "win32" else "ideviceinstaller"
+    script_dir = Path(__file__).resolve().parent
     candidates = [
         os.environ.get("PMD_IDEVICEINSTALLER", ""),
-        shutil.which("ideviceinstaller") or "",
-        "/opt/homebrew/bin/ideviceinstaller",
-        "/usr/local/bin/ideviceinstaller",
+        shutil.which(executable) or "",
+        str(script_dir.parents[1] / "bin" / executable),
+        str(script_dir.parents[0] / "bin" / executable),
     ]
+    if plat != "win32":
+        candidates += [
+            "/opt/homebrew/bin/ideviceinstaller",
+            "/usr/local/bin/ideviceinstaller",
+        ]
     for candidate in candidates:
-        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        if not candidate or not os.path.isfile(candidate):
+            continue
+        if plat == "win32" or os.access(candidate, os.X_OK):
             return candidate
     return None
+
+
+def select_install_backend(
+    device: str, *, platform_name: str | None = None
+) -> InstallBackend:
+    """选择安装后端；Windows 运行时缺失时才回退 ideviceinstaller.exe。"""
+    plat = platform_name or sys.platform
+    if plat == "win32":
+        runtime = _find_coredevice_runtime(plat)
+        if runtime is not None:
+            python = _runtime_python(runtime, plat)
+            if python:
+                if _runtime_cli_usable(runtime):
+                    return InstallBackend(
+                        "pymobiledevice3",
+                        python,
+                        runtime,
+                        _runtime_supports_streaming(runtime),
+                    )
+                # 裁剪运行时缺少 typer/ansilogs 等 CLI 依赖，但库 API 仍可用；
+                # 由子脚本优先流式安装，失败后回退普通 installation_proxy。
+                if _library_install_script().is_file():
+                    return InstallBackend(
+                        "pymobiledevice3-library",
+                        python,
+                        runtime,
+                        True,
+                    )
+        tool = _find_ideviceinstaller(plat)
+        if tool is not None:
+            return InstallBackend("ideviceinstaller", tool)
+        raise IosAppInstallError(
+            "未找到内置的 iOS 安装运行时或 ideviceinstaller.exe，无法安装 iOS 应用。"
+        )
+    tool = _find_ideviceinstaller(plat)
+    if tool is None:
+        raise IosAppInstallError("未找到 ideviceinstaller，无法安装 iOS 应用。")
+    return InstallBackend("ideviceinstaller", tool)
+
+
+def _ideviceinstaller_environment() -> dict[str, str]:
+    return dict(os.environ, LC_ALL="C")
+
+
+def _pymobiledevice3_environment(backend: InstallBackend) -> dict[str, str]:
+    assert backend.runtime is not None
+    env = dict(os.environ)
+    # 运行时只带 site-packages，没有独立解释器时需要让应用自带 Python 找到它。
+    # 不能用 -I/-E（会忽略 PYTHONPATH）；显式覆盖并去掉 PYTHONHOME，避免用户
+    # 环境把导入目录指到别处。
+    env["PYTHONPATH"] = str(backend.runtime / "site-packages")
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    env.pop("PYTHONHOME", None)
+    return env
+
+
+def _install_command(
+    backend: InstallBackend, device: str, ipa_path: Path, *, upgrade: bool
+) -> list[str]:
+    if backend.kind == "pymobiledevice3-library":
+        command = [
+            backend.executable,
+            "-B",
+            str(_library_install_script()),
+            "--udid",
+            device,
+            "--ipa",
+            str(ipa_path),
+        ]
+        if not backend.streaming:
+            command.append("--no-streaming")
+        return command
+    if backend.kind == "pymobiledevice3":
+        command = [
+            backend.executable,
+            "-B",
+            "-m",
+            "pymobiledevice3",
+            "apps",
+            "install",
+            "--udid",
+            device,
+        ]
+        if backend.streaming:
+            command.append("--streaming")
+        command.append(str(ipa_path))
+        return command
+    action = "upgrade" if upgrade else "install"
+    return [backend.executable, "-u", device, "-w", action, str(ipa_path)]
+
+
+def _sanitize_runtime_text(
+    value: object, device: str, extra_paths: tuple[str, ...] = ()
+) -> str:
+    """保留最后一行的可读信息，去掉 UDID、IPA/临时目录和用户目录。"""
+    text = _clean_text(value, 400)
+    if device:
+        text = text.replace(device, "<设备>")
+    for path in extra_paths:
+        if path:
+            text = text.replace(path, "<路径>")
+    text = re.sub(
+        r"(?:[A-Za-z]:\\Users\\[^\s]+|[A-Za-z]:\\Documents and Settings\\[^\s]+"
+        r"|/Users/[^\s/]+|/var/folders/[^\s]+)",
+        "<路径>",
+        text,
+    )
+    return text[:300]
+
+
+def _read_pymobiledevice3_stderr(
+    stream: object, device: str, state: dict[str, str]
+) -> None:
+    """只保留最后一行脱敏 stderr，避免把 CLI 的整段日志写进 sidecar.log。"""
+    try:
+        for raw_line in stream:  # type: ignore[union-attr]
+            text = _sanitize_runtime_text(raw_line, device)
+            if text:
+                state["last"] = text
+    except (OSError, ValueError):
+        pass
 
 
 def _app_already_installed(tool: str, device: str, bundle_id: str) -> bool:
@@ -445,7 +706,8 @@ def _app_already_installed(tool: str, device: str, bundle_id: str) -> bool:
             errors="replace",
             timeout=20,
             check=False,
-            env=dict(os.environ, LC_ALL="C"),
+            env=_ideviceinstaller_environment(),
+            creationflags=_creation_flags(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -455,6 +717,25 @@ def _app_already_installed(tool: str, device: str, bundle_id: str) -> bool:
 def _map_install_error(raw: str) -> str:
     text = _clean_text(raw, 600)
     lowered = text.lower()
+    if "no device connected" in lowered or "device not found" in lowered:
+        return "没有找到目标 iPhone，请解锁并重新连接后重试。"
+    if (
+        "usbmux" in lowered
+        or "could not connect" in lowered
+        or "connection refused" in lowered
+        or "failed to connect" in lowered
+    ):
+        return "无法连接 iPhone，请确认已安装 Apple Mobile Device 驱动、解锁并信任此电脑。"
+    if "developer mode" in lowered:
+        return "iPhone 需要开启开发者模式后才能安装。"
+    if "developerdiskimage" in lowered or "developer disk image" in lowered or "mount" in lowered:
+        return "iPhone 的开发者镜像尚未准备完成，请先在手机上确认后重试。"
+    if (
+        "invalid service" in lowered
+        or "service not found" in lowered
+        or "service is not available" in lowered
+    ):
+        return "iPhone 安装服务不可用，请重启手机后重试。"
     if "coordinator found" in lowered or "coordinated install exists" in lowered:
         return "iPhone 上有一个未完成的安装任务占用了这个应用，请重启 iPhone 后重试。"
     if "applicationverificationfailed" in lowered or "code signature" in lowered or "failed to verify code signature" in lowered:
@@ -476,25 +757,55 @@ def install_package(
     info: IpaInfo,
     emit: Progress | None = None,
     timeout: int = INSTALL_TIMEOUT_SECONDS,
+    backend: InstallBackend | None = None,
 ) -> None:
-    """把已校验的 IPA 交给 ideviceinstaller；只返回明确的成功或中文错误。"""
-    tool = _find_ideviceinstaller()
-    if tool is None:
-        raise IosAppInstallError("未找到 ideviceinstaller，无法安装 iOS 应用。")
-    command = "upgrade" if _app_already_installed(tool, device, info.bundle_id) else "install"
+    """把已校验的 IPA 交给选定后端；只返回明确的成功或中文错误。"""
+    if backend is None:
+        backend = select_install_backend(device)
+    upgrade = False
+    if backend.kind == "ideviceinstaller":
+        upgrade = _app_already_installed(
+            backend.executable, device, info.bundle_id
+        )
+    # pymobiledevice3 的 apps install 自身按安装/升级处理，不再先 list。
+    command = _install_command(backend, device, ipa_path, upgrade=upgrade)
     if emit is not None:
         emit(0, None)
+    stderr_state = {"last": ""}
+    stderr_thread: threading.Thread | None = None
     try:
-        process = subprocess.Popen(
-            [tool, "-u", device, "-w", command, str(ipa_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=dict(os.environ, LC_ALL="C"),
-        )
+        if backend.kind in {"pymobiledevice3", "pymobiledevice3-library"}:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=_pymobiledevice3_environment(backend),
+                creationflags=_creation_flags(),
+            )
+            if process.stderr is not None:
+                stderr_thread = threading.Thread(
+                    target=_read_pymobiledevice3_stderr,
+                    args=(process.stderr, device, stderr_state),
+                    name="pmd-ios-install-stderr",
+                    daemon=True,
+                )
+                stderr_thread.start()
+        else:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=_ideviceinstaller_environment(),
+                creationflags=_creation_flags(),
+            )
     except OSError as exc:
         raise IosAppInstallError("无法启动 iOS 安装程序。") from exc
     assert process.stdout is not None
@@ -549,10 +860,34 @@ def install_package(
         timer.cancel()
         if process.poll() is None:
             process.kill()
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=1)
+    if backend.kind in {"pymobiledevice3", "pymobiledevice3-library"} and stderr_state["last"]:
+        # 只把最后一行脱敏 stderr 交给 sidecar.log；不写完整 UDID/路径。
+        try:
+            print(
+                "pymobiledevice3: "
+                + _sanitize_runtime_text(
+                    stderr_state["last"],
+                    device,
+                    (str(ipa_path), str(ipa_path.parent)),
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+        except (OSError, UnicodeError):
+            pass
     if return_code != 0:
-        error_line = next((line for line in reversed(lines) if "error" in line.lower()), "")
-        raise IosAppInstallError(_map_install_error(error_line or " ".join(lines[-3:])))
-    if any("error" in line.lower() for line in lines):
+        if backend.kind in {"pymobiledevice3", "pymobiledevice3-library"}:
+            raw_error = stderr_state["last"] or " ".join(lines[-3:])
+        else:
+            raw_error = next(
+                (line for line in reversed(lines) if "error" in line.lower()), ""
+            ) or " ".join(lines[-3:])
+        raise IosAppInstallError(_map_install_error(raw_error))
+    if backend.kind == "ideviceinstaller" and any(
+        "error" in line.lower() for line in lines
+    ):
         error_line = next(line for line in reversed(lines) if "error" in line.lower())
         raise IosAppInstallError(_map_install_error(error_line))
     if emit is not None:
@@ -563,12 +898,21 @@ def _emit_json(event: dict) -> None:
     print(json.dumps(event, ensure_ascii=False), flush=True)
 
 
-def _progress_event(status: str, percent: int | None, package: PackageInfo | None, info: IpaInfo | None = None) -> dict:
+def _progress_event(
+    status: str,
+    percent: int | None,
+    package: PackageInfo | None,
+    info: IpaInfo | None = None,
+    *,
+    backend: str | None = None,
+) -> dict:
     return {
         "status": status,
         "progress": None if percent is None else max(0, min(100, int(percent))),
         "appName": (info.app_name if info is not None else package.app_name if package is not None else None),
         "version": (info.version if info is not None else package.version if package is not None else None),
+        # sidecar 只把这个字段写进诊断日志，不转发给渲染层；保持事件契约不变。
+        "backend": backend,
         "error": None,
     }
 
@@ -586,6 +930,7 @@ def main(argv: list[str] | None = None) -> int:
     work_dir = Path(args.work_dir) if args.work_dir else Path(tempfile.mkdtemp(prefix="pmd-ios-app-"))
     package: PackageInfo | None = None
     info: IpaInfo | None = None
+    backend: InstallBackend | None = None
     try:
         if args.source_file:
             try:
@@ -599,34 +944,36 @@ def main(argv: list[str] | None = None) -> int:
         if not args.verify_only:
             if not args.device:
                 raise IosAppInstallError("没有指定目标 iPhone。")
-            if _find_ideviceinstaller() is None:
-                raise IosAppInstallError("未找到 ideviceinstaller，无法安装 iOS 应用。")
-        _emit_json(_progress_event("resolving", None, None))
+            # 在下载前选定后端：缺运行时/ideviceinstaller 时立即报中文错误，
+            # 不让用户等完整个 IPA 下载才发现无法安装。
+            backend = select_install_backend(args.device)
+        backend_name = backend.kind if backend is not None else None
+        _emit_json(_progress_event("resolving", None, None, backend=backend_name))
         package = resolve_source(source)
         if package.app_name is None and package.bundle_id is not None:
             package.app_name = package.bundle_id
 
         def on_download(percent: int | None, current: PackageInfo | None) -> None:
-            _emit_json(_progress_event("downloading", percent, current))
+            _emit_json(_progress_event("downloading", percent, current, backend=backend_name))
 
         ipa_path, info = download_ipa(package, work_dir / "app.ipa", on_download)
-        _emit_json(_progress_event("installing", 0, package, info))
+        _emit_json(_progress_event("installing", 0, package, info, backend=backend_name))
         if args.verify_only:
-            _emit_json(_progress_event("verified", 100, package, info))
+            _emit_json(_progress_event("verified", 100, package, info, backend=backend_name))
             return 0
 
         def on_install(percent: int | None, _current: PackageInfo | None) -> None:
-            _emit_json(_progress_event("installing", percent, package, info))
+            _emit_json(_progress_event("installing", percent, package, info, backend=backend_name))
 
-        install_package(args.device, ipa_path, info, on_install)
-        _emit_json(_progress_event("succeeded", 100, package, info))
+        install_package(args.device, ipa_path, info, on_install, backend=backend)
+        _emit_json(_progress_event("succeeded", 100, package, info, backend=backend_name))
         return 0
     except IosAppInstallError as exc:
-        _emit_json({"status": "failed", "progress": None, "appName": package.app_name if package else None, "version": info.version if info else (package.version if package else None), "error": str(exc)})
+        _emit_json({"status": "failed", "progress": None, "appName": package.app_name if package else None, "version": info.version if info else (package.version if package else None), "backend": backend.kind if backend else None, "error": str(exc)})
         return 1
     except Exception as exc:  # noqa: BLE001
         _debug("unexpected: " + type(exc).__name__)
-        _emit_json({"status": "failed", "progress": None, "appName": package.app_name if package else None, "version": info.version if info else (package.version if package else None), "error": "安装失败，请重试。"})
+        _emit_json({"status": "failed", "progress": None, "appName": package.app_name if package else None, "version": info.version if info else (package.version if package else None), "backend": backend.kind if backend else None, "error": "安装失败，请重试。"})
         return 1
     finally:
         if owned_work_dir and not args.keep_work:

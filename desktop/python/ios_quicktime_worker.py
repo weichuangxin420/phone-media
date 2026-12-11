@@ -368,8 +368,7 @@ def main() -> int:
     try:
         if sys.platform != "win32":
             raise CaptureError(10)
-        if args.quality != "native":
-            raise CaptureError(22)
+        # 画质档位只影响渲染端显示尺寸，USB 仍输出原生画面；保留参数供日志/兼容。
         serial = usb_identifier(os.environ.get("PMD_QT_DEVICE_ID", ""))
         root = verify_runtime()
         if not args.check:

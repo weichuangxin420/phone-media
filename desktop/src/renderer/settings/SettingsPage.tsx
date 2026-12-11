@@ -48,6 +48,11 @@ function resolveIsMacPlatform(environment: EnvironmentInfo | null): boolean {
   return typeof document !== "undefined" && document.body.dataset.platform === "darwin";
 }
 
+function resolveIsWindowsPlatform(environment: EnvironmentInfo | null): boolean {
+  if (environment !== null) return environment.platform === "win32";
+  return typeof document !== "undefined" && document.body.dataset.platform === "win32";
+}
+
 function pollLabel(value: MediaPollIntervalMs): string {
   return value / 1000 + " 秒";
 }
@@ -89,6 +94,7 @@ export function SettingsPage({
   onClose,
 }: SettingsPageProps) {
   const isMacPlatform = resolveIsMacPlatform(environment);
+  const isWindowsPlatform = resolveIsWindowsPlatform(environment);
   const dialogRef = useRef<HTMLElement | null>(null);
   const [originDraft, setOriginDraft] = useState(preferences.textApiOrigin);
   const [originError, setOriginError] = useState<string | null>(null);
@@ -349,7 +355,11 @@ export function SettingsPage({
         </header>
 
         <div className="settings-body">
-          {isMacPlatform ? <McpSettings /> : null}
+          {isMacPlatform || isWindowsPlatform ? (
+            <McpSettings
+              note={isWindowsPlatform ? "Windows OCR 依赖系统 OCR 语言包，iPhone 还需 CoreDevice 控制可用。" : undefined}
+            />
+          ) : null}
           <section className="settings-group" aria-labelledby="settings-general-title">
             <h3 className="settings-group-title" id="settings-general-title">
               常用
@@ -573,9 +583,9 @@ export function SettingsPage({
               <div className="settings-label">
                 <span className="settings-label-text">投屏画质</span>
                 <span className="settings-help">
-                  仅影响投屏窗口：原生画质按手机分辨率采集，1080p / 720p 更省带宽。
+                  仅影响投屏窗口：原生画质按手机分辨率采集；Android 的 1080p / 720p 会降低编码分辨率与带宽。
                   {environment?.platform === "win32"
-                    ? " Windows 下 iPhone 仅支持原生画质，1080p / 720p 只对 Android 生效。"
+                    ? " Windows 下 iPhone 的 1080p / 720p 只在电脑端缩小显示尺寸，USB 采集仍为原生画质。"
                     : ""}
                   修改后重开投屏或重新连接生效。
                 </span>
@@ -604,7 +614,7 @@ export function SettingsPage({
                 <span className="settings-help">
                   默认关闭；开启后采集手机声音并在本机播放。iPhone 首次开启会在投屏时请求麦克风权限，
                   关闭时不会请求、也不显示声音按钮。修改后下次打开投屏生效。
-                  {environment?.platform === "win32" ? " Windows 下 iPhone 投屏暂不支持声音。" : ""}
+                  {isWindowsPlatform ? " Windows 端 iPhone 投屏暂不支持声音。" : ""}
                 </span>
               </div>
               <button
@@ -653,12 +663,15 @@ export function SettingsPage({
                 <div className="settings-label">
                   <span className="settings-label-text">iPhone 投屏控制</span>
                   <span className="settings-help">
-                    默认开启，只影响 iPhone 投屏窗口：开启后才能用鼠标、滚轮、键盘与纯文本剪贴板
-                    操作手机。USB 控制通道随投屏自动连接，断开后会自动重连；首次需要准备开发者镜像时，
-                    可在投屏窗口按提示一键准备。
-                    {environment?.platform === "win32"
-                      ? " Windows 端 iPhone 投屏暂不支持声音，并使用 HEVC 视频解码，需要系统安装 HEVC 视频扩展。"
-                      : ""}
+                    {isWindowsPlatform ? (
+                      "Windows 端仅在 CoreDevice 通道可用时支持控制；若回退到 QuickTime，则为只读 H.264 画面，不支持控制/声音。CoreDevice 使用 HEVC 解码，需要系统安装 HEVC 视频扩展。"
+                    ) : (
+                      <>
+                        默认开启，只影响 iPhone 投屏窗口：开启后才能用鼠标、滚轮、键盘与纯文本剪贴板
+                        操作手机。USB 控制通道随投屏自动连接，断开后会自动重连；首次需要准备开发者镜像时，
+                        可在投屏窗口按提示一键准备。
+                      </>
+                    )}
                   </span>
                 </div>
                 <button

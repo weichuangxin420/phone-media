@@ -10,8 +10,8 @@ import time
 
 from coredevice_control import IOSCoreDeviceController
 from h264_transport import H264StreamSession, MAX_PACKET_BYTES, STREAM_MAGIC_HEVC
-from ios_quicktime_runtime import CaptureError, ERRORS as QT_ERRORS, usb_identifier
-from mirror import MirrorError
+from ios_quicktime_runtime import CaptureError, usb_identifier
+from mirror import MirrorError, display_dimensions
 from mirror_control import MirrorControlError
 
 FIRST_FRAME_SECONDS = 28.0
@@ -46,6 +46,7 @@ class WindowsCoreDeviceVideoSession(H264StreamSession):
 
     _stream_magic = STREAM_MAGIC_HEVC
     _codec_label = "hevc"
+    _AUDIO_REASON = "coredevice_windows_no_aac_eld_decoder"
 
     def __init__(self, *, prepare_image: bool = False, on_warning=None, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -73,8 +74,6 @@ class WindowsCoreDeviceVideoSession(H264StreamSession):
     def start(self) -> dict:
         if sys.platform != "win32":
             raise MirrorError("当前平台不使用 Windows CoreDevice 视频会话。")
-        if self.quality != "native":
-            raise MirrorError(QT_ERRORS[22])
         try:
             serial = usb_identifier(self.identifier)
         except CaptureError as exc:
@@ -147,12 +146,21 @@ class WindowsCoreDeviceVideoSession(H264StreamSession):
             if self._width and self._height:
                 controller.set_geometry(self._width, self._height)
             elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+            display_w, display_h = display_dimensions(self._width, self._height, self.quality)
+            scale = (display_w / self._width) if self._width else 1.0
             self._log(
-                "started backend=coredevice-usb transport=h264 codec=hevc prepare=%d firstFrameMs=%.0f size=%sx%s"
-                % (int(self._prepare_image), elapsed_ms, self._width or "?", self._height or "?")
+                "started backend=coredevice-usb transport=h264 codec=hevc quality=%s "
+                "decoded=%sx%s display=%dx%d displayScale=%.4f audio=unsupported reason=%s "
+                "prepare=%d firstFrameMs=%.0f"
+                % (
+                    self.quality,
+                    self._width or "?", self._height or "?",
+                    display_w, display_h, scale, self._AUDIO_REASON,
+                    int(self._prepare_image), elapsed_ms,
+                )
             )
             result = self._session_payload(f"http://127.0.0.1:{self._port}/stream/{self.token}")
-            result.update(transport="h264", fps=60)
+            result.update(transport="h264", fps=60, **self._audio_fields())
             return result
         except Exception:
             self.stop()
@@ -218,6 +226,19 @@ class WindowsCoreDeviceVideoSession(H264StreamSession):
                 pass
             if self._video_conn is conn:
                 self._video_conn = None
+
+    def _audio_fields(self) -> dict:
+        """Windows 端没有可用的 AAC-ELD 解码链路；显式上报而不是静默失败。"""
+        return {"audioSupported": False, "audioReason": self._AUDIO_REASON}
+
+    def status(self) -> dict:
+        result = super().status()
+        result.update(self._audio_fields())
+        display_w, display_h = display_dimensions(self._width, self._height, self.quality)
+        result["displayWidth"] = display_w
+        result["displayHeight"] = display_h
+        result["displayScale"] = (display_w / self._width) if self._width else 1.0
+        return result
 
     def _fail(self, message: str) -> None:
         with self._lock:

@@ -30,6 +30,7 @@ import { TerminalGlyph } from "./automation/components/AutomationGlyphs";
 import { ApkDropLayer } from "./apk/ApkDropLayer";
 import { useApkDelivery } from "./apk/useApkDelivery";
 import { IosInstallDialog } from "./ios/IosInstallDialog";
+import { canInstallIosApp, iosInstallNeedsAfc } from "./ios/install-event";
 import { SettingsPage } from "./settings/SettingsPage";
 import { resolveMediaPollInterval } from "./mediaPolling";
 import { formatMediaRefresh } from "../shared/media-refresh";
@@ -2173,6 +2174,7 @@ export function App() {
   const photoCount = items.filter((item) => item.kind === "image").length;
   const videoCount = items.filter((item) => item.kind === "video").length;
   const activeDeviceOffline = activeDevice !== null && isOfflineDevice(activeDevice);
+  const iosInstallNeedsAfcChannel = iosInstallNeedsAfc(environment?.platform, activeDevice?.kind);
   const statusTone = devicesError
     ? "error"
     : activeDevice !== null && !activeDeviceOffline
@@ -2257,12 +2259,25 @@ export function App() {
             自动化脚本
           </button>
         ) : null}
-        {activeDevice?.kind === "iphone" && environment?.platform === "darwin" ? (
+        {canInstallIosApp(
+          environment?.platform,
+          activeDevice?.kind,
+          activeDevice?.name,
+          activeDevice?.detail,
+        ) ? (
           <button
             type="button"
             className="topbar-action"
-            onClick={() => setIosInstallTarget(activeDevice ?? null)}
-            title="从 Volantis 链接安装应用到当前 iPhone（仅 macOS）"
+            onClick={() => {
+              if (iosInstallNeedsAfcChannel) {
+                pushToast("Windows 安装 iOS 应用需要先切换到 AFC 通道：设置 → iPhone 连接通道 → AFC。", "error");
+                return;
+              }
+              setIosInstallTarget(activeDevice ?? null);
+            }}
+            title={iosInstallNeedsAfcChannel
+              ? "Windows 安装 iOS 应用需要先切换到 AFC 通道（设置 → iPhone 连接通道）"
+              : "从 Volantis 链接安装应用到当前 iPhone（" + (environment?.platform === "win32" ? "Windows" : "macOS") + "）"}
           >
             <InstallGlyph />
             安装 iOS 应用
@@ -2519,6 +2534,7 @@ export function App() {
       {iosInstallTarget ? (
         <IosInstallDialog
           device={iosInstallTarget}
+          platform={environment?.platform ?? null}
           onClose={() => setIosInstallTarget(null)}
           pushToast={pushToast}
         />

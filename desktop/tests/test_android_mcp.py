@@ -3,21 +3,24 @@ from __future__ import annotations
 
 import io
 import socket
+import subprocess
 import sys
 import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+import android_mcp  # noqa: E402
 from android_control import AndroidControlChannel, AndroidSocketController  # noqa: E402
 from android_mcp import (  # noqa: E402
     AndroidMcpBridge, AndroidMcpError, CAPTURE_TTL_SECONDS, IOSMcpSession,
-    display_rotation, png_dimensions, read_adb_bounded, strip_png_prefix,
+    display_rotation, png_dimensions, read_adb_bounded,
+    _read_pipe_bounded_windows, strip_png_prefix,
 )
 
 GRANT = "g" * 43
@@ -161,8 +164,12 @@ class AndroidMcpTests(unittest.TestCase):
     def test_default_closed_and_platform_gate(self):
         bridge = AndroidMcpBridge(self.session_for, lambda: KEY, platform="darwin")
         self.assert_code("disabled", lambda: bridge.capture(GRANT, "session", KEY, OPERATION))
+        # Windows 与 macOS 一样允许开启 MCP；Linux 仍未支持。
         windows = AndroidMcpBridge(self.session_for, lambda: KEY, platform="win32")
-        self.assert_code("unsupported", lambda: windows.configure(GRANT))
+        windows.configure(GRANT)
+        windows.configure(None)
+        linux = AndroidMcpBridge(self.session_for, lambda: KEY, platform="linux")
+        self.assert_code("unsupported", lambda: linux.configure(GRANT))
 
     def test_permission_token_is_exact_and_old_grant_revoked(self):
         self.assert_code("disabled", lambda: self.bridge.capture("x" * 43, "session", KEY, OPERATION))
@@ -383,6 +390,51 @@ class BoundedCaptureTests(unittest.TestCase):
         with self.assertRaises(AndroidMcpError) as cancellation:
             read_adb_bounded(command("print('no')"), cancelled, 99)
         self.assertEqual(cancellation.exception.code, "cancelled")
+
+    def test_windows_pipe_reader_is_bounded_without_selectors(self):
+        def command(script):
+            return [sys.executable, "-c", script]
+
+        def read(script, limit, *, timeout=2.0, cancel=None):
+            process = subprocess.Popen(
+                command(script), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            try:
+                return _read_pipe_bounded_windows(
+                    process, cancel or threading.Event(), limit, time.monotonic() + timeout,
+                )
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=1)
+                if process.stdout is not None:
+                    process.stdout.close()
+
+        # Windows selectors 不支持普通管道；这条路径不应访问 selectors。
+        with patch.object(android_mcp.sys, "platform", "win32"),                 patch.object(android_mcp.selectors, "DefaultSelector",
+                             side_effect=AssertionError("Windows reader must not use selectors")):
+            self.assertEqual(
+                read_adb_bounded(command("print('ok', end='')"), threading.Event(), 2), b"ok",
+            )
+            self.assertEqual(read("print('ok', end='')", 2), b"ok")
+            self.assertFalse(any(t.name == "pmd-adb-read" and t.is_alive()
+                                 for t in threading.enumerate()))
+            with self.assertRaises(AndroidMcpError) as overflow:
+                read("print('x' * 100)", 99)
+            self.assertEqual(overflow.exception.code, "too_large")
+            self.assertFalse(any(t.name == "pmd-adb-read" and t.is_alive()
+                                 for t in threading.enumerate()))
+            with self.assertRaises(AndroidMcpError) as timeout:
+                read("import time; time.sleep(2)", 99, timeout=.05)
+            self.assertEqual(timeout.exception.code, "timeout")
+            cancelled = threading.Event()
+            cancelled.set()
+            with self.assertRaises(AndroidMcpError) as cancellation:
+                read("import time; time.sleep(2)", 99, cancel=cancelled)
+            self.assertEqual(cancellation.exception.code, "cancelled")
+            self.assertFalse(any(t.name == "pmd-adb-read" and t.is_alive()
+                                 for t in threading.enumerate()))
 
 
 if __name__ == "__main__":

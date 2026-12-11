@@ -12,6 +12,8 @@ export type IosInstallToast = (text: string, tone?: "info" | "success" | "error"
 
 interface IosInstallDialogProps {
   device: DeviceInfo;
+  /** 当前桌面平台；Windows 需要提示 AFC 通道与 Apple Mobile Device 依赖。 */
+  platform?: string | null;
   onClose: () => void;
   pushToast: IosInstallToast;
 }
@@ -65,7 +67,7 @@ function statusLabel(status: IosAppInstallStatus | null, view: ViewState): strin
   }
 }
 
-export function IosInstallDialog({ device, onClose, pushToast }: IosInstallDialogProps) {
+export function IosInstallDialog({ device, platform, onClose, pushToast }: IosInstallDialogProps) {
   const [sourceUrl, setSourceUrl] = useState("");
   const [view, setView] = useState<ViewState>(EMPTY_VIEW);
   const [busy, setBusy] = useState(false);
@@ -250,6 +252,9 @@ export function IosInstallDialog({ device, onClose, pushToast }: IosInstallDialo
           />
           <p className="ios-install-help">
             支持 Volantis 下载页、itms-services 清单或直接 .ipa 链接。只会安装到当前选中的 iPhone，不会安装到本机。
+            {platform === "win32"
+              ? " Windows 端需要 Apple Mobile Device（usbmuxd）服务可用，并通过 AFC 通道连接 iPhone（设置 → iPhone 连接通道）。"
+              : null}
           </p>
 
           {view.status !== null || view.error !== null ? (

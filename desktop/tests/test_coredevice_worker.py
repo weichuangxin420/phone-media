@@ -2,6 +2,7 @@
 import asyncio
 import importlib.util
 import io
+import os
 from pathlib import Path
 import plistlib
 import ssl
@@ -13,6 +14,8 @@ from unittest import mock
 import uuid
 
 DESKTOP = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(DESKTOP / "python"))
+import coredevice_control  # noqa: E402
 VENDOR = DESKTOP / "artifacts/coredevice-runtime/site-packages"
 AVAILABLE = VENDOR.is_dir()
 if AVAILABLE:
@@ -29,6 +32,11 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                                 send_report=mock.AsyncMock())
         c.keyboard_id, c.touch_id = 101, 257
         return c
+
+    def test_mcp_ops_supported_in_windows_video_mode(self):
+        self.assertTrue(worker.mcp_ops_supported(True, "win32"))
+        self.assertFalse(worker.mcp_ops_supported(True, "darwin"))
+        self.assertTrue(worker.mcp_ops_supported(False, "darwin"))
 
     async def test_chords_stage_modifier_before_letter_and_release_all(self):
         c = self.controller()
@@ -687,6 +695,58 @@ class VideoWorkerTests(unittest.IsolatedAsyncioTestCase):
                 await prepare.resolve_usb_serial("00008130001a2b3c4d5e6f70")
         self.assertEqual(usb.await_count, 1)
         sleep.assert_not_awaited()
+
+
+class ScreenshotFileFlagTests(unittest.TestCase):
+    @staticmethod
+    def controller_with_png(png: bytes, *, mode: int = 0o600, reported_size: int | None = None):
+        controller = coredevice_control.IOSCoreDeviceController.__new__(
+            coredevice_control.IOSCoreDeviceController
+        )
+
+        def request(_op, *, timeout=4, **values):
+            target = Path(values["target"])
+            target.write_bytes(png)
+            os.chmod(target, mode)
+            return {"size": len(png) if reported_size is None else reported_size}
+
+        controller._request = mock.Mock(side_effect=request)
+        return controller
+
+    def test_coredevice_screenshot_reads_regular_file_and_size(self):
+        png = b"x" * 33
+        controller = self.controller_with_png(png)
+        self.assertEqual(controller.mcp_screenshot(), png)
+        with self.assertRaisesRegex(coredevice_control.CoreDeviceMcpError, "invalid_image"):
+            self.controller_with_png(png, reported_size=34).mcp_screenshot()
+
+    def test_coredevice_screenshot_rejects_posix_group_bits_but_not_windows(self):
+        png = b"x" * 33
+        with self.assertRaisesRegex(coredevice_control.CoreDeviceMcpError, "invalid_image"):
+            self.controller_with_png(png, mode=0o644).mcp_screenshot()
+        with mock.patch.object(coredevice_control.sys, "platform", "win32"):
+            self.assertEqual(self.controller_with_png(png, mode=0o644).mcp_screenshot(), png)
+
+    def test_coredevice_screenshot_flags_survive_missing_windows_flags(self):
+        fake_os = SimpleNamespace(O_RDONLY=os.O_RDONLY)
+        with mock.patch.object(coredevice_control, "os", fake_os):
+            self.assertEqual(coredevice_control._screenshot_open_flags(), os.O_RDONLY)
+        self.assertTrue(coredevice_control._screenshot_mode_ok(0o100644, platform="win32"))
+        self.assertFalse(coredevice_control._screenshot_mode_ok(0o100644, platform="darwin"))
+        self.assertTrue(coredevice_control._screenshot_mode_ok(0o100600, platform="darwin"))
+
+
+@unittest.skipUnless(AVAILABLE, "optional CoreDevice SDK runtime not staged")
+class WorkerScreenshotFileFlagTests(unittest.TestCase):
+    def test_worker_screenshot_flags_survive_missing_windows_o_nofollow(self):
+        fake_os = SimpleNamespace(
+            O_WRONLY=os.O_WRONLY, O_CREAT=os.O_CREAT, O_EXCL=os.O_EXCL,
+        )
+        with mock.patch.object(worker, "os", fake_os):
+            self.assertEqual(
+                worker._screenshot_open_flags(),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            )
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { McpBackend, PhoneMcpService } from "./mcp-server";
+import { isMcpPlatformSupported, isPrivateFileMode, ocrHelperCandidates, windowsOcrHelperArgs } from "./desktop-platform";
 import { MCP_CONSENT_SCOPE, type McpInteractionResult, type McpOcrItem, type McpOcrMode, type McpOcrResult, type McpScreenshot, type McpScreenshotMetadata, type McpState } from "../shared/mcp";
 import {
   AUTOMATION_MAX_LINE_CHARS,
@@ -1118,7 +1119,7 @@ function requireSidecar(): SidecarClient {
 // ---------- 用户显式开启的本机 MCP ----------
 
 function mcpOffState(): McpState {
-  return { supported: process.platform === "darwin", enabled: false, phase: "off", busy: false,
+  return { supported: isMcpPlatformSupported(process.platform), enabled: false, phase: "off", busy: false,
     url: null, error: null };
 }
 
@@ -1132,15 +1133,22 @@ function mcpError(code: string): Error { return new (mcpModule().McpUserError)(c
 async function requestMcpSidecar(method: string, params: Record<string, unknown>, timeout = 15_000): Promise<Record<string, unknown>> {
   let raw: unknown;
   try { raw = await requireSidecar().request(method, params, timeout); }
-  catch { throw mcpError("internal_error"); }
+  catch {
+    logPerformance("mcp.sidecar", "method=" + method + " error=internal_error");
+    throw mcpError("internal_error");
+  }
   if (!isRecord(raw)) throw mcpError("internal_error");
-  if (typeof raw.errorCode === "string") throw mcpError(raw.errorCode);
+  if (typeof raw.errorCode === "string") {
+    // 只记录固定错误码与 RPC 方法，不写设备 ID、画面或识别文字。
+    logPerformance("mcp.sidecar", "method=" + method + " error=" + raw.errorCode);
+    throw mcpError(raw.errorCode);
+  }
   return raw;
 }
 
 function mcpMirrorContext(): MirrorSessionInfo {
   const context = activeMirrorContext;
-  if (context === null || context.transport !== "h264" || process.platform !== "darwin"
+  if (context === null || context.transport !== "h264" || !isMcpPlatformSupported(process.platform)
       || mirrorWindow === null || mirrorWindow.isDestroyed()) throw mcpError("mirror_unavailable");
   if (lastDevicesSnapshot?.activeKey !== context.deviceKey) throw mcpError("device_changed");
   if (context.deviceKind === "iphone" && (iosMcpAllowed === null || iosMcpAllowed.sessionId !== context.sessionId
@@ -1151,7 +1159,7 @@ function mcpMirrorContext(): MirrorSessionInfo {
 async function handleMirrorIosMcpPolicy(value: unknown): Promise<void> {
   const record = expectRecord(value, "iPhone 投屏控制策略不正确。");
   const context = activeMirrorContext;
-  if (process.platform !== "darwin" || context?.deviceKind !== "iphone" || context.transport !== "h264"
+  if (!isMcpPlatformSupported(process.platform) || context?.deviceKind !== "iphone" || context.transport !== "h264"
       || record.deviceKey !== context.deviceKey || record.sessionId !== context.sessionId
       || typeof record.allowed !== "boolean") throw new Error("iPhone 投屏会话已变化。");
   const revision = ++iosMcpPolicyRevision;
@@ -1174,12 +1182,9 @@ const MAX_OCR_RESULT_BYTES = 512 * 1024;
 const MAX_OCR_STDOUT_BYTES = 768 * 1024;
 const OCR_HELPER_TIMEOUT_MS = 35_000;
 
-/** 安装包内 helper 位于 Resources/app/native；开发态位于 desktop/native。 */
+/** 安装包内 helper 位于 Resources/app/native；开发态位于 desktop/native（Windows 源文件在 native/windows）。 */
 function resolveOcrHelperPath(): string | null {
-  const packaged = path.join(DESKTOP_ROOT, "native", "pmd-ocr");
-  if (existsSync(packaged)) return packaged;
-  const development = path.join(DESKTOP_ROOT, "build", "native", "pmd-ocr");
-  return existsSync(development) ? development : null;
+  return ocrHelperCandidates(process.platform, DESKTOP_ROOT).find((candidate) => existsSync(candidate)) ?? null;
 }
 
 function ocrBox(value: unknown, width: number, height: number, normalized: boolean): McpOcrItem["box"] {
@@ -1220,15 +1225,14 @@ function parseOcrHelperOutput(stdout: string, width: number, height: number): { 
   return result;
 }
 
-function runOcrHelper(png: Buffer, mode: McpOcrMode, signal: AbortSignal): Promise<{ items: McpOcrItem[]; elapsedMs: number }> {
+/** 运行 helper 子进程并收集有界 stdout；macOS 传 stdin，Windows 传临时文件路径。 */
+function runOcrHelperProcess(command: string, args: string[], payload: Buffer | null, signal: AbortSignal): Promise<string> {
   if (signal.aborted) return Promise.reject(mcpError("cancelled"));
-  const helper = resolveOcrHelperPath();
-  if (helper === null) return Promise.reject(mcpError("ocr_unavailable"));
   return new Promise((resolve, reject) => {
     let settled = false;
     let stdout = Buffer.alloc(0);
     let timer: NodeJS.Timeout | null = null;
-    const child = spawn(helper, mode === "fast" ? ["--fast"] : [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     const finish = (action: () => void): void => {
       if (settled) return;
       settled = true;
@@ -1263,25 +1267,57 @@ function runOcrHelper(png: Buffer, mode: McpOcrMode, signal: AbortSignal): Promi
     child.on("close", (code) => {
       if (settled) return;
       if (code !== 0) {
-        finish(() => reject(mcpError("ocr_failed")));
+        // Windows helper 用 exit 4 表示 WinRT OCR 不可用或缺少简体中文语言包。
+        const failure = process.platform === "win32" && code === 4 ? "ocr_language_missing" : "ocr_failed";
+        finish(() => reject(mcpError(failure)));
         return;
       }
-      try {
-        finish(() => resolve(parseOcrHelperOutput(stdout.toString("utf8"), png.readUInt32BE(16), png.readUInt32BE(20))));
-      } catch (error) {
-        const code = (error as { code?: unknown }).code;
-        finish(() => reject(mcpError(code === "ocr_too_large" || code === "ocr_unavailable" ? code : "ocr_failed")));
-      }
+      finish(() => resolve(stdout.toString("utf8")));
     });
-    child.stdin?.end(png);
+    if (payload === null) child.stdin?.end();
+    else child.stdin?.end(payload);
   });
 }
 
+/** Windows：PNG 写入主进程临时文件，交给 PowerShell helper；finally 删除，避免残留截图。 */
+async function runWindowsOcrHelper(helper: string, png: Buffer, mode: McpOcrMode, signal: AbortSignal): Promise<string> {
+  const directory = await fsPromises.mkdtemp(path.join(os.tmpdir(), "pmd-ocr-"));
+  try {
+    const imagePath = path.join(directory, "capture.png");
+    await fsPromises.writeFile(imagePath, png, { mode: 0o600, flag: "wx" });
+    return await runOcrHelperProcess("powershell.exe", windowsOcrHelperArgs(helper, imagePath, mode), null, signal);
+  } finally {
+    // Windows 上 PowerShell 被强杀后可能短暂占用文件句柄，重试删除，避免残留截图。
+    let removed = false;
+    for (let attempt = 0; attempt < 5 && !removed; attempt += 1) {
+      try { await fsPromises.rm(directory, { recursive: true, force: true }); removed = true; }
+      catch { await new Promise((resolve) => setTimeout(resolve, 100)); }
+    }
+  }
+}
+
+async function runOcrHelper(png: Buffer, mode: McpOcrMode, signal: AbortSignal): Promise<{ items: McpOcrItem[]; elapsedMs: number }> {
+  if (signal.aborted) throw mcpError("cancelled");
+  const helper = resolveOcrHelperPath();
+  if (helper === null) throw mcpError("ocr_unavailable");
+  const stdout = process.platform === "win32"
+    ? await runWindowsOcrHelper(helper, png, mode, signal)
+    : await runOcrHelperProcess(helper, mode === "fast" ? ["--fast"] : [], png, signal);
+  return parseOcrHelperOutput(stdout, png.readUInt32BE(16), png.readUInt32BE(20));
+}
+
+/** Windows 不支持/无意义 O_NOFOLLOW/O_NONBLOCK；POSIX 保持两者，避免跟随符号链接并阻塞打开。 */
+function privateReadFlags(): number {
+  return process.platform === "win32"
+    ? fsConstants.O_RDONLY
+    : fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
+}
+
 async function readMcpPng(filePath: string, expectedSize: number): Promise<Buffer> {
-  const file = await fsPromises.open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  const file = await fsPromises.open(filePath, privateReadFlags());
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw mcpError("invalid_image");
+    if (!stat.isFile() || !isPrivateFileMode(stat.mode, process.platform)) throw mcpError("invalid_image");
     if (stat.size <= 0 || stat.size > MAX_SCREENSHOT_BYTES || stat.size !== expectedSize) throw mcpError("too_large");
     const png = Buffer.alloc(stat.size);
     let offset = 0;
@@ -1342,8 +1378,17 @@ const mcpBackend: McpBackend = {
   },
   ocr: async (grant, operationId, mode, signal): Promise<McpOcrResult> => {
     const { metadata, png } = await captureMirrorPng(grant, operationId, signal);
-    const result = await runOcrHelper(png, mode, signal);
-    return { ...metadata, ...result };
+    // 只记录平台、模式、字节数、耗时与固定错误码；不记录识别文字或图片。
+    logPerformance("mcp.ocr", "start platform=" + process.platform + " mode=" + mode + " bytes=" + png.length);
+    try {
+      const result = await runOcrHelper(png, mode, signal);
+      logPerformance("mcp.ocr", "done elapsedMs=" + result.elapsedMs + " items=" + result.items.length);
+      return { ...metadata, ...result };
+    } catch (error) {
+      const code = (error as { code?: unknown }).code;
+      logPerformance("mcp.ocr", "error code=" + (typeof code === "string" ? code : "ocr_failed"));
+      throw error;
+    }
   },
   interact: async (grant, operationId, event, signal): Promise<McpInteractionResult> => {
     const context = mcpMirrorContext();
@@ -1374,15 +1419,14 @@ function getMcpService(): PhoneMcpService {
 }
 
 async function restoreMcpService(): Promise<void> {
-  if (process.platform !== "darwin" || IS_SELF_CHECK) return;
+  if (!isMcpPlatformSupported(process.platform) || IS_SELF_CHECK) return;
   // 无配置/默认关闭的启动路径只读一个小文件，不加载 MCP 运行时。
   try {
-    const file = await fsPromises.open(path.join(APP_DATA_DIR, "mcp.json"),
-      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    const file = await fsPromises.open(path.join(APP_DATA_DIR, "mcp.json"), privateReadFlags());
     let raw: unknown;
     try {
       const stat = await file.stat();
-      if (!stat.isFile() || stat.size > 4096 || (stat.mode & 0o077) !== 0) return;
+      if (!stat.isFile() || stat.size > 4096 || !isPrivateFileMode(stat.mode, process.platform)) return;
       raw = JSON.parse(await file.readFile("utf8"));
     } finally { await file.close(); }
     if (isRecord(raw) && raw.scope === MCP_CONSENT_SCOPE && raw.enabled === true) await getMcpService().restore();

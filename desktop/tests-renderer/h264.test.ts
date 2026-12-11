@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   annexBToLengthPrefixed,
   avcCodec,
+  fitH264DisplaySize,
   hevcCodec,
   hevcDecoderConfigurationRecord,
   MAX_VIDEO_PACKET,
@@ -18,6 +19,16 @@ const TEST_HEVC_SPS = Uint8Array.from([
   0xa0, 0x02, 0x80, 0x80,
 ]);
 const TEST_HEVC_PPS = Uint8Array.from([0x44, 0x01, 0xc1, 0x73, 0xd1, 0x89]);
+
+test("Windows iPhone 画质只在渲染端按短边缩放并保持宽高比", () => {
+  assert.deepEqual(fitH264DisplaySize(1206, 2622, "720p"), { width: 720, height: 1564, scale: 720 / 1206 });
+  assert.deepEqual(fitH264DisplaySize(1206, 2622, "1080p"), { width: 1080, height: 2348, scale: 1080 / 1206 });
+  assert.deepEqual(fitH264DisplaySize(2622, 1206, "720p"), { width: 1564, height: 720, scale: 1564 / 2622 });
+  assert.deepEqual(fitH264DisplaySize(2622, 1206, "1080p"), { width: 2348, height: 1080, scale: 2348 / 2622 });
+  assert.deepEqual(fitH264DisplaySize(1206, 2622, "native"), { width: 1206, height: 2622, scale: 1 });
+  assert.deepEqual(fitH264DisplaySize(640, 1136, "1080p"), { width: 640, height: 1136, scale: 1 });
+  assert.deepEqual(fitH264DisplaySize(0, 2622, "720p"), { width: 0, height: 0, scale: 1 });
+});
 const TEST_HEVC_IDR = Uint8Array.from([0x26, 0x01, 0xaf, 0x12, 0x34]);
 
 function concatAnnexB(...nals: Uint8Array[]): Uint8Array {

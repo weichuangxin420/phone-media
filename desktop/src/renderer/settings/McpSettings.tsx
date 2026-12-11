@@ -33,8 +33,13 @@ function useMcpState() {
   return { state, pending, error, setEnabled };
 }
 
+interface McpSettingsProps {
+  /** Windows 专属说明：OCR 依赖系统语言包，iPhone 还需要 CoreDevice 控制。 */
+  note?: string;
+}
+
 /** 只在设置页挂载；权限状态来自主进程，不与普通偏好混存。 */
-export function McpSettings() {
+export function McpSettings({ note }: McpSettingsProps) {
   const { state, pending, error, setEnabled } = useMcpState();
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
@@ -65,6 +70,7 @@ export function McpSettings() {
           不会输入文字、操作剪贴板、执行命令或替你连接 USB 控制。
           截图会交给所接 AI；若使用云端模型，图片可能发送到该模型服务。
         </p>
+        {note ? <p className="settings-input-hint">{note}</p> : null}
         {state?.enabled && state.url ? (
           <>
             <div className="settings-mcp-connection">

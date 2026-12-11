@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+from ios_coredevice_video import WindowsCoreDeviceVideoSession
 from ios_video import IOSVideoSession, iphone_video_command, read_exact
 from h264_transport import CONFIG_FLAG, KEY_FLAG, MAX_PACKET_BYTES, _Client
 from mirror import MirrorError, MirrorManager
@@ -227,6 +228,21 @@ class IOSVideoTests(unittest.TestCase):
         for thread in session._threads:
             thread.join(timeout=1)
             self.assertFalse(thread.is_alive(), "测试不得遗留采集线程")
+
+
+class WindowsCoreDeviceQualityAudioTests(unittest.TestCase):
+    def test_quality_scales_only_display_and_audio_is_explicitly_unsupported(self):
+        session = WindowsCoreDeviceVideoSession(
+            device_key="iphone:test", device_kind="iphone", device_name="测试手机",
+            identifier="test", quality="720p",
+        )
+        session._width, session._height = 1206, 2622
+        status = session.status()
+        self.assertEqual((status["width"], status["height"]), (1206, 2622))
+        self.assertEqual((status["displayWidth"], status["displayHeight"]), (720, 1564))
+        self.assertAlmostEqual(status["displayScale"], 720 / 1206)
+        self.assertFalse(status["audioSupported"])
+        self.assertEqual(status["audioReason"], "coredevice_windows_no_aac_eld_decoder")
 
 
 @unittest.skipUnless(os.environ.get("PMD_IOS_CAPTURE_TEST"), "需要本次构建的 macOS 原生 helper")

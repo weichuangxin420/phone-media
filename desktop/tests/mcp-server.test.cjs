@@ -155,6 +155,7 @@ test("phone_ocr 固定错误码和超限结果返回中文安全提示", async (
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /OCR 组件不可用/);
   assert.doesNotMatch(JSON.stringify(result), /secret|\/private|token/);
+  assert.match(new McpUserError("ocr_language_missing").message, /语言包/);
 
   const tooMany = await fixture(t, { backend: { ocr: async () => ({
     ...OCR, items: Array.from({ length: 201 }, () => OCR.items[0]),
@@ -301,14 +302,61 @@ test("升级不会用旧 Android 授权恢复 iPhone MCP，手动开启后换令
   assert.equal(settings.scope, "android-and-iphone");
 });
 
-test("损坏配置回退关闭，非 macOS 拒绝启用", async (t) => {
+test("损坏配置回退关闭；Windows 可启用，Linux 拒绝", async (t) => {
   const { service, settingsPath, calls } = await fixture(t);
   await fs.writeFile(settingsPath, '{"scope":"android-and-iphone","enabled":true,"token":"bad"}', { mode: 0o600 });
   assert.equal((await service.restore()).enabled, false);
   assert.equal(calls.length, 0);
   const { service: windows } = await fixture(t, { platform: "win32" });
-  await assert.rejects(windows.setEnabled(true), /仅支持 macOS/);
-  assert.equal(windows.state().supported, false);
+  assert.equal(windows.state().supported, true);
+  assert.equal((await windows.setEnabled(true)).enabled, true);
+  const { service: linux } = await fixture(t, { platform: "linux" });
+  await assert.rejects(linux.setEnabled(true), /仅支持 macOS 与 Windows/);
+  assert.equal(linux.state().supported, false);
+});
+
+test("Windows OCR helper 候选路径与 PowerShell 参数", () => {
+  const { isMcpPlatformSupported, ocrHelperCandidates, windowsOcrHelperArgs } =
+    require("../dist-electron/electron/desktop-platform.js");
+  assert.equal(isMcpPlatformSupported("darwin"), true);
+  assert.equal(isMcpPlatformSupported("win32"), true);
+  assert.equal(isMcpPlatformSupported("linux"), false);
+  assert.deepEqual(ocrHelperCandidates("darwin", "/app"), [
+    path.join("/app", "native", "pmd-ocr"), path.join("/app", "build", "native", "pmd-ocr"),
+  ]);
+  const windowsRoot = "C:\\app";
+  assert.deepEqual(ocrHelperCandidates("win32", windowsRoot), [
+    path.join(windowsRoot, "native", "pmd_ocr.ps1"),
+    path.join(windowsRoot, "native", "windows", "pmd_ocr.ps1"),
+    path.join(windowsRoot, "build", "native", "pmd_ocr.ps1"),
+  ]);
+  const helper = path.join(windowsRoot, "native", "pmd_ocr.ps1");
+  const image = path.join("C:\\temp", "capture.png");
+  assert.deepEqual(windowsOcrHelperArgs(helper, image, "fast"), [
+    "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper,
+    "-ImagePath", image, "-Mode", "fast",
+  ]);
+});
+
+test("Windows OCR helper 静态包含中文引擎选择、WinRT OCR、边界框、JSON 与固定错误码", async () => {
+  const file = path.join(__dirname, "..", "native", "windows", "pmd_ocr.ps1");
+  const raw = await fs.readFile(file);
+  assert.deepEqual([...raw.subarray(0, 3)], [0xef, 0xbb, 0xbf]); // Windows PowerShell 5.1 需要 BOM
+  const source = raw.toString("utf8");
+  for (const marker of [
+    "[Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]",
+    "[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage",
+    "[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages",
+    "[Windows.Globalization.Language]::new($chineseTag)",
+    "zh-Hans", "zh-CN", "zh-SG", "RecognizerLanguage", "BoundingRect", '"items":[', "[Console]::Error.WriteLine",
+    "4 \"ocr_language_missing\"", "ocr_language_missing", "ocr_unavailable", "invalid_argument", "image_too_large",
+    "recognize_failed", "output_too_large",
+  ]) assert.ok(source.includes(marker), "缺少：" + marker);
+  const explicitEngine = source.indexOf("[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage");
+  const profileFallback = source.indexOf("[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages");
+  assert.ok(explicitEngine >= 0, "缺少显式 TryCreateFromLanguage");
+  assert.ok(profileFallback > explicitEngine, "必须先显式创建中文引擎，再考虑 profile 回退");
+  assert.ok(source.includes('$engineSource = "profile"'), "profile 回退应带来源标记");
 });
 
 test("拒绝恢复其他系统用户可读的配置", async (t) => {
@@ -346,4 +394,27 @@ test("端口冲突失败会撤销后端权限，不影响应用其他功能", as
   assert.equal(state.phase, "error");
   assert.match(state.error, /端口/);
   assert.equal(calls.at(-1)[1], null);
+});
+
+test("Windows 文件权限门禁放行 libuv 的 0o100666，POSIX 保持 0o077 检查", () => {
+  const { isPrivateFileMode } = require("../dist-electron/electron/desktop-platform.js");
+  assert.equal(isPrivateFileMode(0o100666, "win32"), true);
+  assert.equal(isPrivateFileMode(0o100666, "darwin"), false);
+  assert.equal(isPrivateFileMode(0o100666, "linux"), false);
+  assert.equal(isPrivateFileMode(0o100600, "darwin"), true);
+  assert.equal(isPrivateFileMode(0o100600, "linux"), true);
+  assert.equal(isPrivateFileMode(0o100600, "win32"), true);
+  assert.equal(isPrivateFileMode(0o100644, "darwin"), false);
+  assert.equal(isPrivateFileMode(0o100640, "linux"), false);
+});
+
+test("Windows 下 0o666 的 mcp.json 可以恢复启用状态与令牌", async (t) => {
+  const { service, settingsPath } = await fixture(t, { platform: "win32" });
+  const token = "t".repeat(43);
+  await fs.writeFile(settingsPath, JSON.stringify({ scope: "android-and-iphone", enabled: true, token }), { mode: 0o666 });
+  await fs.chmod(settingsPath, 0o666);
+  const state = await service.restore();
+  assert.equal(state.supported, true);
+  assert.equal(state.enabled, true);
+  assert.equal(service.connectionConfig().token, token);
 });

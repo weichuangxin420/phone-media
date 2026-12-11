@@ -693,6 +693,20 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(mirror.MirrorError):
             self.make_session(quality="4k")
 
+    def test_display_dimensions_keep_aspect_and_even_long_edge(self) -> None:
+        cases = (
+            ((1206, 2622), "720p", (720, 1564)),
+            ((1206, 2622), "1080p", (1080, 2348)),
+            ((2622, 1206), "720p", (1564, 720)),
+            ((2622, 1206), "1080p", (2348, 1080)),
+            ((1206, 2622), "native", (1206, 2622)),
+            ((640, 1136), "1080p", (640, 1136)),
+            ((None, 2622), "720p", (0, 0)),
+            ((1206, None), "720p", (0, 0)),
+        )
+        for (width, height), quality, expected in cases:
+            self.assertEqual(mirror.display_dimensions(width, height, quality), expected)
+
     def test_session_payload_reports_quality_and_effective_fps(self) -> None:
         cases = (
             ("android", "native", 60),

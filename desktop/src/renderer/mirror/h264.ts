@@ -3,6 +3,38 @@ export const MAX_VIDEO_PACKET = 8 * 1024 * 1024;
 export const STREAM_MAGIC_H264 = 0x68323634;
 export const STREAM_MAGIC_HEVC = 0x68657663;
 
+export type H264DisplayQuality = "native" | "1080p" | "720p";
+
+export interface H264DisplaySize {
+  width: number;
+  height: number;
+  /** 显示尺寸相对解码帧的线性比例；native 或已小于目标时为 1。 */
+  scale: number;
+}
+
+/**
+ * Windows iPhone 的画质只在渲染端缩放：短边对齐 1080/720，保持宽高比，
+ * 长边向下取偶数，与原生采集 helper 的几何规则一致。解码和 USB 采集仍为原生画面。
+ */
+export function fitH264DisplaySize(
+  width: number,
+  height: number,
+  quality: H264DisplayQuality = "native",
+): H264DisplaySize {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return { width: 0, height: 0, scale: 1 };
+  }
+  const target = quality === "1080p" ? 1080 : quality === "720p" ? 720 : null;
+  if (target === null || Math.min(width, height) <= target) {
+    return { width, height, scale: 1 };
+  }
+  const evenFloor = (value: number): number => Math.max(2, Math.floor(value / 2) * 2);
+  const scaled = width >= height
+    ? { width: evenFloor((width * target) / height), height: target }
+    : { width: target, height: evenFloor((height * target) / width) };
+  return { ...scaled, scale: scaled.width / width };
+}
+
 export interface VideoStats {
   decoded: number;
   displayed: number;
@@ -227,6 +259,7 @@ export function playH264(
   canvas: HTMLCanvasElement,
   url: string,
   callbacks: { ready: () => void; error: (message: string) => void; stats: (stats: VideoStats) => void },
+  quality: H264DisplayQuality = "native",
 ): () => void {
   const abort = new AbortController();
   let disposed = false;
@@ -242,10 +275,15 @@ export function playH264(
   let receivedBytes = 0;
   let queueMax = 0;
   let resets = 0;
+  let lastDisplaySignature = "";
   let previousDecoded = 0;
   let previousDisplayed = 0;
   let previousAt = performance.now();
   const context = canvas.getContext("2d", { alpha: false, desynchronized: true });
+  if (context) {
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = "high";
+  }
   const timer = window.setInterval(() => {
     const now = performance.now();
     const seconds = (now - previousAt) / 1000;
@@ -281,11 +319,31 @@ export function playH264(
     if (!frame) return;
     try {
       if (!disposed && context) {
-        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-          canvas.width = frame.displayWidth;
-          canvas.height = frame.displayHeight;
+        const display = fitH264DisplaySize(frame.displayWidth, frame.displayHeight, quality);
+        if (display.width <= 0 || display.height <= 0) return;
+        if (canvas.width !== display.width || canvas.height !== display.height) {
+          canvas.width = display.width;
+          canvas.height = display.height;
+          // 修改 canvas 尺寸会重置 2D context 状态，重新应用高质量缩放。
+          context.imageSmoothingEnabled = true;
+          context.imageSmoothingQuality = "high";
         }
-        context.drawImage(frame, 0, 0);
+        context.drawImage(frame, 0, 0, display.width, display.height);
+        const signature = `${quality}:${frame.displayWidth}x${frame.displayHeight}:${display.width}x${display.height}`;
+        if (signature !== lastDisplaySignature) {
+          lastDisplaySignature = signature;
+          canvas.dataset.sourceWidth = String(frame.displayWidth);
+          canvas.dataset.sourceHeight = String(frame.displayHeight);
+          canvas.dataset.displayWidth = String(display.width);
+          canvas.dataset.displayHeight = String(display.height);
+          canvas.dataset.displayScale = display.scale.toFixed(4);
+          console.info(
+            "mirror.display quality=" + quality
+            + " decoded=" + frame.displayWidth + "x" + frame.displayHeight
+            + " display=" + display.width + "x" + display.height
+            + " displayScale=" + display.scale.toFixed(4),
+          );
+        }
         displayed += 1;
         if (!ready) {
           ready = true;

@@ -28,6 +28,20 @@ export function mirrorAudioUrl(
   return session.audioUrl;
 }
 
+/**
+ * 是否上报 iPhone 投屏的 MCP 策略：macOS 与 Windows 都支持；Windows 没有
+ * CoreDevice 控制时由 sidecar 拒绝，这是预期行为，不应在渲染层按平台隐藏。
+ */
+export function shouldReportIosMcpPolicy(
+  platform: string | null | undefined,
+  deviceKind: string | null | undefined,
+  transport: string | null | undefined,
+): boolean {
+  return (platform === "darwin" || platform === "win32")
+    && deviceKind === "iphone"
+    && transport === "h264";
+}
+
 /** 画质菜单顺序：默认的原生画质排在最前面。 */
 export const MIRROR_QUALITY_CHOICES: readonly MirrorQuality[] = ["native", "1080p", "720p"];
 
@@ -479,14 +493,6 @@ export function mirrorControlsHint(input: MirrorControlsHintInput): string {
   }
   if (input.deviceKind === "android") return "画面连接后才能操作手机。";
   return "当前设备暂不支持投屏控制。";
-}
-
-/** 当前连接失败是否因为非原生画质被拒绝（如 Windows iPhone 仅支持原生画质）。 */
-export function canRetryWithNativeQuality(
-  error: string | null,
-  quality: MirrorQuality,
-): boolean {
-  return quality !== "native" && typeof error === "string" && error.includes("原生画质");
 }
 
 /**

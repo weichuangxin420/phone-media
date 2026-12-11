@@ -6,7 +6,6 @@ import {
   SESSION_LOSS_CLOSE_ROUNDS,
   apkDragBanner,
   canPrepareIosMirrorOnError,
-  canRetryWithNativeQuality,
   DEVICE_LOSS_CLOSE_ROUNDS,
   extractAppleUsbSerial,
   formatMirrorRecordingDuration,
@@ -21,6 +20,7 @@ import {
   iosControlInputEnabled,
   nextDeviceLossRounds,
   sameMirrorPhysicalDevice,
+  shouldReportIosMcpPolicy,
   shouldAutoConnectIosControl,
   shouldRetryIosAutoControl,
   iosAutoControlRetryDelayMs,
@@ -40,6 +40,15 @@ const BASE_CONNECTION = {
   fps: 30,
   quality: "native" as const,
 };
+
+test("Windows 和 macOS 的 iPhone H.264 会话都上报 MCP 策略", () => {
+  assert.equal(shouldReportIosMcpPolicy("darwin", "iphone", "h264"), true);
+  assert.equal(shouldReportIosMcpPolicy("win32", "iphone", "h264"), true);
+  assert.equal(shouldReportIosMcpPolicy("linux", "iphone", "h264"), false);
+  assert.equal(shouldReportIosMcpPolicy(null, "iphone", "h264"), false);
+  assert.equal(shouldReportIosMcpPolicy("win32", "android", "h264"), false);
+  assert.equal(shouldReportIosMcpPolicy("win32", "iphone", "mjpeg"), false);
+});
 
 test("iPhone 音轨晚到或断开时只更新本会话的音频地址", () => {
   const session = { sessionId: "s2", deviceKey: "iphone", audioUrl: "initial" };
@@ -440,15 +449,6 @@ test("mirrorControlsHint 区分 Windows CoreDevice 控制与不支持控制的�
     }),
     "iPhone 投屏控制已在设置中关闭，当前只能查看画面。",
   );
-  assert.equal(
-    canRetryWithNativeQuality(
-      "Windows iPhone 投屏原型目前只验证原生画质，请在设置中选择原生画质后重试。",
-      "1080p",
-    ),
-    true,
-  );
-  assert.equal(canRetryWithNativeQuality("Windows iPhone 投屏原型目前只验证原生画质", "native"), false);
-  assert.equal(canRetryWithNativeQuality("未找到设备", "720p"), false);
   assert.equal(
     canPrepareIosMirrorOnError(
       "未发现 iPhone 开发投屏与控制服务。请先在手机设置中开启开发者模式，再点击“准备 USB 投屏与控制”。",

@@ -487,8 +487,18 @@ class CaptureAndSessionTests(unittest.TestCase):
         transport.close.assert_called_once()
         self.assertEqual(stderr.getvalue(), "restore_failed\n")
 
+    def test_quality_scales_only_display_and_audio_is_explicitly_unsupported(self):
+        session = self.session(quality="720p")
+        session._width, session._height = 1206, 2622
+        result = session.status()
+        self.assertEqual((result["width"], result["height"]), (1206, 2622))
+        self.assertEqual((result["displayWidth"], result["displayHeight"]), (720, 1564))
+        self.assertAlmostEqual(result["displayScale"], 720 / 1206)
+        self.assertFalse(result["audioSupported"])
+        self.assertEqual(result["audioReason"], "quicktime_usb_video_only")
+
     def test_platform_quality_identity_dependency_gates_precede_processes(self):
-        cases = [("darwin", "native", None, 10), ("win32", "720p", None, 22), ("win32", "native", CaptureError(11), 11)]
+        cases = [("darwin", "native", None, 10), ("win32", "720p", CaptureError(11), 11), ("win32", "native", CaptureError(11), 11)]
         for platform, quality, failure, code in cases:
             s = self.session(quality=quality)
             with patch.object(sessions.sys, "platform", platform), patch.object(sessions, "verify_runtime", side_effect=failure), patch.object(sessions.subprocess, "Popen") as launch:
@@ -700,14 +710,27 @@ class CaptureAndSessionTests(unittest.TestCase):
         if not restore_failed:
             self.assertTrue(any("usb restore ok" in line for line in logs))
 
-    def test_unsupported_windows_quality_preserves_existing_session(self):
+    def test_windows_quality_reaches_quicktime_backend_and_replaces_session(self):
         manager = MirrorManager(log=lambda _line: None)
-        previous = Mock()
+        previous = Mock(quality="native")
         manager._session = previous
-        with patch("mirror.sys.platform", "win32"), self.assertRaises(MirrorError):
-            manager.start(device_key="iphone:private", device_kind="iphone", device_name="私人手机", identifier=SERIAL, quality="720p")
-        previous.stop.assert_not_called()
-        self.assertIs(manager._session, previous)
+        with (
+            patch("mirror.sys.platform", "win32"),
+            patch.dict(os.environ, {"PMD_WIN_IOS_BACKEND": "quicktime"}),
+            patch.object(
+                sessions.WindowsIOSVideoSession, "start",
+                return_value={"transport": "h264", "quality": "720p"},
+            ) as start,
+            patch.object(sessions.WindowsIOSVideoSession, "stop"),
+        ):
+            result = manager.start(
+                device_key="iphone:private", device_kind="iphone", device_name="私人手机",
+                identifier=SERIAL, quality="720p",
+            )
+        self.assertEqual(result["quality"], "720p")
+        self.assertEqual(manager._session.quality, "720p")
+        self.assertEqual(start.call_count, 1)
+        previous.stop.assert_called_once()
 
 
 class WpdRoutingTests(unittest.TestCase):

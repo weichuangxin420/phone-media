@@ -57,6 +57,11 @@ SAFE_LOG_RE = re.compile(r"^[A-Za-z0-9_.:=,/+ -]{1,240}$")
 _WRITE_STDOUT_LOCK = threading.Lock()
 
 
+def _screenshot_open_flags() -> int:
+    """Windows 没有 O_NOFOLLOW；缺失时按 0 处理，POSIX 仍禁止跟随符号链接。"""
+    return os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+
+
 @asynccontextmanager
 async def _mcp_remote_service(service, timeout):
     # RemoteService.__aexit__ 不会在 __aenter__ 超时时执行；连接开始前安排有界清理。
@@ -898,7 +903,7 @@ class Controller:
             raise ValueError("invalid_image")
         if len(png) > MCP_PNG_LIMIT:
             raise ValueError("too_large")
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        fd = os.open(target, _screenshot_open_flags(), 0o600)
         with os.fdopen(fd, "wb") as output:
             output.write(png)
         return {"size": len(png)}
@@ -1180,6 +1185,11 @@ def _start_stdin_reader(
     return thread
 
 
+def mcp_ops_supported(video_mode: bool, platform: str | None = None) -> bool:
+    """Windows 的 CoreDevice 画面与控制共用 helper，MCP 仍可走 ScreenCaptureService。"""
+    return (not video_mode) or (platform or sys.platform) == "win32"
+
+
 async def serve():
     stop = asyncio.Event()
     queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=8)
@@ -1190,6 +1200,7 @@ async def serve():
     prepare_image = "--confirm-apple-personalization" in sys.argv
     allow_ddi_download = "--allow-ddi-download" in sys.argv
     video_mode = "--video" in sys.argv
+    mcp_ops = mcp_ops_supported(video_mode)
     video_sink: VideoPacketSink | None = None
     if video_mode:
         port_text = os.environ.get("PMD_COREDEVICE_VIDEO_PORT", "0")
@@ -1248,9 +1259,9 @@ async def serve():
                     if op == "input":
                         await controller.input(request.get("event"), request.get("landscape", False))
                         result = {}
-                    elif op == "mcp_screenshot" and sys.platform == "darwin" and not video_mode:
+                    elif op == "mcp_screenshot" and mcp_ops:
                         result = await controller.mcp_screenshot(request.get("target"))
-                    elif op == "mcp_touch" and sys.platform == "darwin" and not video_mode:
+                    elif op == "mcp_touch" and mcp_ops:
                         await controller.mcp_touch(request.get("owner"), request.get("event"), request.get("deadline"))
                         result = {}
                     elif op == "clipboard_get" and isinstance(request.get("copy", False), bool):

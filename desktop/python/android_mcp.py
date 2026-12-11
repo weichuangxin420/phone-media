@@ -1,4 +1,4 @@
-"""macOS 手机投屏 MCP：有界截图和独立手势租约，无选设备或任意 shell 入口。
+"""桌面端手机投屏 MCP（macOS / Windows）：有界截图和独立手势租约，无选设备或任意 shell 入口。
 
 MCP/HTTP 鉴权由 Electron 执行；这里另持有每次开启生成的权限代次。截图只保存
 一份短期元数据（不缓存图片），一次截图最多操作一次。手动输入优先，关闭权限、
@@ -94,20 +94,93 @@ class IOSMcpSession:
         return IOSMcpTouchLease(self._controller)
 
 
+def _read_pipe_bounded_windows(process: subprocess.Popen, cancel: threading.Event,
+                                limit: int, deadline: float) -> bytes:
+    """Windows 没有可用的 selectors 管道路径；用后台线程读取、主线程有界等待。
+
+    读线程只保留最多 limit+1 字节，超限/取消/超时/异常时由主线程终止子进程、
+    关闭 stdout 并 join，避免无界缓冲或遗留读线程。调用方负责最后的清理。
+    """
+    assert process.stdout is not None
+    data = bytearray()
+    failure: list[str] = []
+    done = threading.Event()
+
+    def reader() -> None:
+        try:
+            while True:
+                chunk = process.stdout.read(65536)
+                if not chunk:
+                    break
+                remaining = limit + 1 - len(data)
+                if remaining > 0:
+                    data.extend(chunk[:remaining])
+                if len(data) > limit:
+                    failure.append("too_large")
+                    return
+        except Exception:
+            failure.append("disconnected")
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=reader, name="pmd-adb-read", daemon=True)
+    thread.start()
+    try:
+        while not done.wait(0.025):
+            if cancel.is_set():
+                raise AndroidMcpError("cancelled")
+            if time.monotonic() >= deadline:
+                raise AndroidMcpError("timeout")
+        if cancel.is_set():
+            raise AndroidMcpError("cancelled")
+        if failure:
+            raise AndroidMcpError(failure[0])
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AndroidMcpError("timeout")
+        try:
+            if process.wait(timeout=remaining) != 0:
+                raise AndroidMcpError("disconnected")
+        except subprocess.TimeoutExpired:
+            raise AndroidMcpError("timeout") from None
+        thread.join(timeout=0.1)
+        return bytes(data)
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                try:
+                    process.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+        try:
+            process.stdout.close()
+        except OSError:
+            pass
+        thread.join(timeout=1.0)
+        raise
+
+
 def read_adb_bounded(command: list[str], cancel: threading.Event, limit: int,
                      timeout: float = 8.0) -> bytes:
-    """只在 macOS 调用；非阻塞管道避免 communicate 无界缓冲或遗留读线程。"""
+    """POSIX 使用 selectors；Windows 使用有界后台线程读取 adb 管道。"""
     if cancel.is_set():
         raise AndroidMcpError("cancelled")
     process = None
-    selector = selectors.DefaultSelector()
+    selector = None
     try:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         assert process.stdout is not None
+        deadline = time.monotonic() + min(timeout, 3.0 if limit <= 512 * 1024 else 8.0)
+        if sys.platform == "win32":
+            return _read_pipe_bounded_windows(process, cancel, limit, deadline)
+        selector = selectors.DefaultSelector()
         os.set_blocking(process.stdout.fileno(), False)
         selector.register(process.stdout, selectors.EVENT_READ)
-        deadline = time.monotonic() + min(timeout, 3.0 if limit <= 512 * 1024 else 8.0)
         data = bytearray()
         while True:
             if cancel.is_set():
@@ -132,7 +205,8 @@ def read_adb_bounded(command: list[str], cancel: threading.Event, limit: int,
     except Exception:
         raise AndroidMcpError("disconnected") from None
     finally:
-        selector.close()
+        if selector is not None:
+            selector.close()
         if process is not None:
             if process.poll() is None:
                 process.terminate()
@@ -240,7 +314,8 @@ class AndroidMcpBridge:
     def configure(self, grant: object) -> None:
         if grant is not None and (not isinstance(grant, str) or not _TOKEN.fullmatch(grant)):
             raise AndroidMcpError("invalid_request")
-        if grant is not None and self._platform != "darwin":
+        # macOS 与 Windows 都允许开启；Linux 仍未支持。
+        if grant is not None and self._platform not in {"darwin", "win32"}:
             raise AndroidMcpError("unsupported")
         with self._lock:
             self._grant = grant

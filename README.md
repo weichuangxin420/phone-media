@@ -4,7 +4,7 @@
 
 通过 USB 读取真实 iPhone、Android、HarmonyOS 设备中的最近照片和视频，并可在本机对当前 Android 或 iPhone 进行投屏、控制与本地自动化。所有媒体处理都在电脑本地完成，不使用 mock 或演示数据，也不会上传媒体与文件名。
 
-> 当前版本：Electron 桌面端 **0.1.26**（契约协议 20），Python/Tk 桌面端 **0.7.0**。两套前端共用同一套真实设备 Provider，可安装在同一台机器上，但不要同时启动两个实例争抢同一台手机连接。
+> 当前版本：Electron 桌面端 **0.1.38**（契约协议 20），Python/Tk 桌面端 **0.7.0**。两套前端共用同一套真实设备 Provider，可安装在同一台机器上，但不要同时启动两个实例争抢同一台手机连接。
 
 ## 主要能力
 
@@ -19,10 +19,10 @@
 ### USB 投屏与控制
 
 - Android：通过 USB/ADB 使用 MediaCodec → H.264，目标上限 60 fps，支持原生分辨率、1080p、720p 三档；投屏窗口可点击、滑动、滚动、输入中文、使用手机按键与剪贴板。
-- iPhone：macOS 使用 AVFoundation/VideoToolbox 原生 USB 采集，普通 CoreDevice USB 控制并行启动；首次麦克风授权不阻塞画面。Windows 提供 CoreDevice USB 通道，并保留 QuickTime 后备。支持触控、滚轮、键盘、剪贴板与画面声音。
-- 投屏同时播放手机声音（Android 与 macOS iPhone），可在投屏窗口随时静音/恢复。
+- iPhone：macOS 使用 AVFoundation/VideoToolbox 原生 USB 采集，普通 CoreDevice USB 控制并行启动；首次麦克风授权不阻塞画面。Windows 提供 CoreDevice USB 通道（iOS 27+，WebCodecs HEVC 解码）并保留 QuickTime H.264 后备，支持触控、滚轮、键盘、剪贴板，**当前无声音**；两条 Windows 通道均未在 Windows 真机验证。
+- 投屏同时播放手机声音（Android 与 macOS iPhone；Windows iPhone 当前无声音），可在投屏窗口随时静音/恢复。
 - 窗口按画面比例自适应，支持全屏、置顶、截屏与 MP4 录屏。
-- 可选的本机 MCP 服务：显式开启后，本机 MCP 客户端可对正在投屏的设备截图、点击与滑动；默认关闭，不接入业务后端。
+- 可选的本机 MCP 服务：显式开启后，本机 MCP 客户端可对正在投屏的设备截图、点击、滑动与 OCR；默认关闭，不接入业务后端。macOS 已真机验证；Windows 仅完成代码/静态回归，未在 Windows 真机验证。
 
 ### 传输文字与自动化
 
@@ -39,7 +39,7 @@
 
 | 前端 | 技术栈 | 入口 | 说明 |
 | --- | --- | --- | --- |
-| Electron 桌面端 | Electron 45 + React 19 + TypeScript 5.9 + Vite 8 | `desktop/` | 功能完整的桌面端，包含投屏、控制、声音、标注、设置与更新；Python sidecar 复用仓库根目录的设备 Provider |
+| Electron 桌面端 | Electron 45 + React 19 + TypeScript 5.9 + Vite 8 | `desktop/` | 功能完整的桌面端，包含投屏、控制、声音（Android 与 macOS iPhone；Windows iPhone 仅画面）、标注、设置与更新；Python sidecar 复用仓库根目录的设备 Provider |
 | Python/Tk 桌面端 | Python 3 + Tkinter | `app.py` | 原始桌面界面，包含媒体、传输文字、APK 安装与自动化脚本；不包含投屏 |
 
 ## 安装与运行
@@ -49,7 +49,7 @@
 - macOS（已在 Apple Silicon 上验证）；或 Windows 10 22H2 及以上 x64。
 - 设备连接：
   - Android：安装 Android Platform Tools，开启 USB 调试并在手机上授权；
-  - iPhone：macOS 安装 `libimobiledevice`（`brew install libimobiledevice`）；Windows 使用 WPD 通道，需要 Apple Devices 或 iTunes 提供的设备服务；
+  - iPhone：macOS 安装 `libimobiledevice`（`brew install libimobiledevice`）；Windows 使用 WPD 通道，需要 Apple Devices 或 iTunes 提供的设备服务；AFC 通道（安装 iOS 应用等）还需要 Apple Mobile Device/usbmuxd 可用；
   - HarmonyOS：安装 DevEco Studio 或 HarmonyOS SDK，确保 `hdc` 可用。
 - 媒体与投屏还需要 `ffmpeg`；Python/Tk 版需要 Python 3 与 `requirements.txt` 中的依赖。
 
@@ -149,8 +149,9 @@ phone-media/
 
 ## 已知限制
 
-- 主要验证环境是 macOS + 真实 iPhone/Android；Windows 安装器已在 Windows 11 Arm64 虚拟机完成静默安装、启动与卸载，但尚未在 Windows 连接真实手机做完整功能回归。
+- 主要验证环境是 macOS + 真实 iPhone/Android；Windows 安装器已在 Windows 11 Arm64 虚拟机完成静默安装、启动与卸载，但尚未在 Windows 连接真实手机做完整功能回归；Windows 侧 MCP、OCR、iOS 应用安装、iPhone CoreDevice/QuickTime 投屏与控制均只有代码与离线测试，不能写成 Windows 真机通过。
 - HarmonyOS 仅支持媒体读取，不支持投屏或控制；iPhone 高级控制依赖 iOS 27+、开发者模式与开发者镜像，Windows 的 iPhone 真机链路仍未完成端到端验证。
+- Windows iPhone 限制：当前无声音；CoreDevice 通道需系统安装 HEVC 视频扩展，QuickTime 后备需现成可信的 libusb0 过滤驱动（安装包不提供）；默认 WPD 通道安装 iOS 应用前需切到 AFC。
 - 中文输入在部分 Android 输入法/浏览器中仍存在兼容性问题；不同机型、系统版本与 USB 驱动的行为可能不同。
 - macOS 应用为 ad-hoc 签名，Windows 安装器未签名，更新清单也未签名；当前仅适合本机或受控环境使用。
 - Tk 桌面端与 Electron 桌面端的部分功能并不对等，详见 [desktop/README.md](desktop/README.md)。

@@ -1,13 +1,13 @@
 # Windows iPhone USB QuickTime 投屏后备原型
 
-> **2026-11-26 更新**：Windows 端已新增基于 `usbmux` + `UserspaceRsdTunnel` 的纯 USB CoreDevice 一体化视频（HEVC）与高级控制主通道（无需 `libusb0` 内核过滤驱动，支持触控、滚轮、按键、中文输入与剪贴板，详见 [ios-coredevice-control.md](ios-coredevice-control.md)）。当打包产物包含 `native/coredevice-runtime` 时默认优先走 CoreDevice 通道；本文档描述的 QuickTime 通道保留为未内置 CoreDevice 运行时或显式设置 `PMD_WIN_IOS_BACKEND=quicktime` 时的只读画面后备原型。
+> **2026-11-26 更新**：Windows 端已新增基于 `usbmux` + `UserspaceRsdTunnel` 的纯 USB CoreDevice 一体化视频（HEVC）与高级控制主通道（无需 `libusb0` 内核过滤驱动，支持触控、滚轮、按键、中文输入与剪贴板，详见 [ios-coredevice-control.md](ios-coredevice-control.md)）。当打包产物包含 `native/coredevice-runtime` 时默认优先走 CoreDevice 通道；本文档描述的 QuickTime 通道保留为未内置 CoreDevice 运行时或显式设置 `PMD_WIN_IOS_BACKEND=quicktime` 时的只读画面后备原型。CoreDevice 主通道与本文 QuickTime 后备均只完成代码与离线测试，尚未在 Windows 真机验证。
 
 2026-11-16：已接入 TypeScript 桌面端的 QuickTime USB / H.264 **采集原型**，尚未通过 Windows + iPhone 真机验收。不是“安装新版就一定能投屏”的发布功能；Tk 主应用、普通媒体读取、macOS 原生采集和已有控制通道不变。
 
 ## 本版范围
 
-- 只读画面、原生尺寸；不经 JPEG，不二次编码，不重复静态帧。来源决定实际分辨率与帧率，没有固定 60/120 fps 承诺。
-- 当前只接受设置页的“原生画质”；选择 1080p/720p 时明确拒绝，不静默忽略偏好或降档。
+- 只读画面；USB 采集保持原生尺寸，显示端可按设置缩放；不经 JPEG，不二次编码，不重复静态帧。来源决定实际分辨率与帧率，没有固定 60/120 fps 承诺。
+- 设置页的 1080p/720p 对 Windows iPhone 可用，但只由 Electron 渲染层在解码后按短边缩放显示与截图，USB 采集仍是原生分辨率，不省 USB 带宽；QuickTime 回退同样只缩放显示。
 - 复用现有投屏窗口、H.264 WebCodecs/canvas、随机 token 的 loopback 地址及有界 GOP/慢客户端背压。
 - 不要求安装手机 App、开发者模式或开发者镜像；没有音频请求（不发送 HPA1），不注入触控、中文或剪贴板。
 - 使用 `Valeria=true` 采集模式，手机视频中的状态栏可能呈现 Apple 演示时间/电量；真实设备上的表现待核实。

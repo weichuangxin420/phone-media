@@ -1,9 +1,11 @@
 # Phone Media 桌面端更新服务 —— 发布与运维 Runbook
 
-版本：1.4（2026-11-17）
+版本：1.5（2026-12-11）
 接口契约：同目录 update-api.md
 服务实现：desktop/update-service/
 当前部署：http://hanshousang-hss.test.net/update/desktop/latest
+
+> 说明：历史发布记录中的旧构建机挂载路径仅作历史证据；当前构建机路径为 `/Applications/dev/iphone-media-desktop`，执行命令时不要照抄旧路径。
 
 ## 1. 架构与边界
 
@@ -23,12 +25,12 @@
 
 ## 2. 部署服务
 
-本机（构建机）路径：/Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop/desktop/update-service
+本机（构建机）路径：/Applications/dev/iphone-media-desktop/desktop/update-service
 
 1）上传代码（不要用 --delete）：
 
     rsync -az --exclude node_modules \
-      /Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop/desktop/update-service/ \
+      /Applications/dev/iphone-media-desktop/desktop/update-service/ \
       anduyin@proxy.test.net:/Users/anduyin/charles_goods_data/app/frontend/update-service/
 
 SSH 端口 32128，当前用默认 key；命令：
@@ -72,10 +74,12 @@ SSH 端口 32128，当前用默认 key；命令：
 
 ## 3. 发布前构建
 
+> 2026-12-11 状态：源码/本机安装版为 0.1.38；线上 Windows/x64 仍为 0.1.26、macOS/arm64 为 0.1.33。Windows 的 MCP/OCR/iOS 应用安装/CoreDevice/QuickTime/画质代码已完成，0.1.38 Windows 安装器已本地构建（224,090,391 B，sha256 0444cc5b…），但未在 Windows 真机/VM 安装运行，也未发布；发布前必须完成 Windows 真机验证并发布新版。
+
 版本号只改 desktop/package.json 和 package-lock.json；客户端源码不动：
 
-    cd /Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop/desktop
-    npm version 0.1.17 --no-git-tag-version
+    cd /Applications/dev/iphone-media-desktop/desktop
+    npm version 0.1.38 --no-git-tag-version   # 当前源码版本；发布时由 Lead 统一改为最终版本
     npm run build
 
 ### macOS
@@ -101,7 +105,7 @@ WPD 后备通道需要真实的 Windows helper，不能在 macOS 伪造。已有
 构建：
 
     bash scripts/package_windows_app.sh --no-build \
-      --wpd-helper-dir /Volumes/ExtSSD/dev/CodeHome/iphone-media-desktop/desktop/artifacts/windows-desktop-20261103/wpd-helper/bin/wpd
+      --wpd-helper-dir /Applications/dev/iphone-media-desktop/desktop/artifacts/windows-desktop-20261103/wpd-helper/bin/wpd
 
 产物：
 

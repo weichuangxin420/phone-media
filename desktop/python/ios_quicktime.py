@@ -13,13 +13,15 @@ from pathlib import Path
 from h264_transport import H264StreamSession, MAX_PACKET_BYTES
 from ios_quicktime_runtime import CaptureError, ERRORS, usb_identifier, verify_runtime
 from ios_video import read_exact
-from mirror import MirrorError, _CREATION_FLAGS
+from mirror import MirrorError, _CREATION_FLAGS, display_dimensions
 
 FIRST_FRAME_SECONDS = 25
 GRACEFUL_STOP_SECONDS = 4.0
 
 
 class WindowsIOSVideoSession(H264StreamSession):
+    _AUDIO_REASON = "quicktime_usb_video_only"
+
     def __init__(self, *, on_warning=None, **kwargs):
         super().__init__(**kwargs)
         self._closing = threading.Event()
@@ -44,8 +46,6 @@ class WindowsIOSVideoSession(H264StreamSession):
     def start(self) -> dict:
         if sys.platform != "win32":
             raise MirrorError(ERRORS[10])
-        if self.quality != "native":
-            raise MirrorError(ERRORS[22])
         try:
             serial = usb_identifier(self.identifier)
             verify_runtime()
@@ -79,10 +79,18 @@ class WindowsIOSVideoSession(H264StreamSession):
             raise MirrorError("无法启动 Windows iPhone 采集进程，请重新安装应用。") from exc
         result = self._session_payload(f"http://127.0.0.1:{self._port}/stream/{self.token}")
         # None means the source chooses its cadence, not a fabricated 60fps claim.
-        result.update(transport="h264", fps=None)
-        self._log("started kind=iphone backend=quicktime-usb transport=h264 quality=native size=%sx%s firstFrameMs=%.1f" % (
-            self._width, self._height, (time.perf_counter() - self._started_at) * 1000,
-        ))
+        result.update(transport="h264", fps=None, **self._audio_fields())
+        display_w, display_h = display_dimensions(self._width, self._height, self.quality)
+        scale = (display_w / self._width) if self._width else 1.0
+        self._log(
+            "started kind=iphone backend=quicktime-usb transport=h264 quality=%s "
+            "decoded=%sx%s display=%dx%d displayScale=%.4f audio=unsupported reason=%s firstFrameMs=%.1f"
+            % (
+                self.quality, self._width or "?", self._height or "?",
+                display_w, display_h, scale, self._AUDIO_REASON,
+                (time.perf_counter() - self._started_at) * 1000,
+            )
+        )
         return result
 
     def _drain_worker_stderr(self, process):
@@ -184,9 +192,18 @@ class WindowsIOSVideoSession(H264StreamSession):
                         except (OSError, ValueError):
                             pass
 
+    def _audio_fields(self) -> dict:
+        """QuickTime USB 通道只有视频帧；音频能力显式标记为不可用。"""
+        return {"audioSupported": False, "audioReason": self._AUDIO_REASON}
+
     def status(self):
         result = super().status()
         result["fps"] = None
+        result.update(self._audio_fields())
+        display_w, display_h = display_dimensions(self._width, self._height, self.quality)
+        result["displayWidth"] = display_w
+        result["displayHeight"] = display_h
+        result["displayScale"] = (display_w / self._width) if self._width else 1.0
         if self._restore_failed:
             result["error"] = ERRORS[40]
         return result

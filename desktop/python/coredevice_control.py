@@ -24,6 +24,20 @@ _MCP_ERROR_CODES = frozenset({"orientation_unavailable", "ios_capture_unavailabl
 _CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 _SAFE_LOG_RE = re.compile(r"^[A-Za-z0-9_.:=,/+ -]{1,240}$")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:+-]{1,64}$")
+
+
+def _screenshot_open_flags() -> int:
+    """Windows 没有 O_NOFOLLOW/O_NONBLOCK；缺失时按 0 处理，POSIX 保持原标志。"""
+    return (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+
+def _screenshot_mode_ok(mode: int, *, platform: str | None = None) -> bool:
+    """POSIX 拒绝组/其他用户可读写；Windows 的 st_mode 权限位无意义，交给 ACL。"""
+    if (platform or sys.platform) == "win32":
+        return True
+    return not (mode & 0o077)
+
+
 ERRORS = {
     "services_unavailable": "未发现 iPhone 开发控制服务。请先开启开发者模式，再点击“准备 USB 控制”。",
     "developer_mode_required": "请先在 iPhone 设置中开启开发者模式，再重新连接。应用不会代为开启或重启手机。",
@@ -421,10 +435,12 @@ class IOSCoreDeviceController:
             if type(size) is not int or not 33 <= size <= MCP_PNG_LIMIT:
                 raise CoreDeviceMcpError("invalid_image")
             try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = os.open(path, _screenshot_open_flags())
                 with os.fdopen(fd, "rb") as source:
                     info = os.fstat(source.fileno())
-                    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size != size:
+                    if (not stat.S_ISREG(info.st_mode)
+                            or not _screenshot_mode_ok(info.st_mode)
+                            or info.st_size != size):
                         raise CoreDeviceMcpError("invalid_image")
                     data = source.read(size + 1)
             except OSError:

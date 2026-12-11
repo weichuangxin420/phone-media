@@ -1940,6 +1940,103 @@ class SidecarWpdFallbackTests(unittest.TestCase):
         self.assertTrue(any("devices auto-select" in line for line in lines))
 
 
+class McpPlatformGateTests(unittest.TestCase):
+    """MCP 的 iPhone 会话/策略不能只在 macOS 生效（Windows 要进入既有能力校验）。"""
+
+    status = {
+        "deviceKind": "iphone",
+        "active": True,
+        "transport": "h264",
+        "sessionId": "session-1",
+        "deviceKey": "iphone:1",
+        "width": 1170,
+        "height": 2532,
+    }
+
+    def test_windows_ios_policy_reaches_bridge(self):
+        bridge = mock.Mock()
+        with (
+            mock.patch.object(sidecar.sys, "platform", "win32"),
+            mock.patch.object(sidecar, "_ANDROID_MCP", bridge),
+            mock.patch.object(
+                sidecar, "_validate_control_context", return_value=("iphone:1", "session-1")
+            ),
+            mock.patch.object(sidecar._MIRROR, "status", return_value={"deviceKind": "iphone"}),
+        ):
+            result = sidecar.handle_mcp_ios_policy(
+                {
+                    "allowed": True,
+                    "revision": 2,
+                    "deviceKey": "iphone:1",
+                    "sessionId": "session-1",
+                }
+            )
+        self.assertEqual(result, {"ok": True})
+        bridge.set_ios_policy.assert_called_once_with("session-1", "iphone:1", True, 2)
+
+    def test_linux_ios_policy_still_unsupported(self):
+        bridge = mock.Mock()
+        with (
+            mock.patch.object(sidecar.sys, "platform", "linux"),
+            mock.patch.object(sidecar, "_ANDROID_MCP", bridge),
+            mock.patch.object(
+                sidecar, "_validate_control_context", return_value=("iphone:1", "session-1")
+            ),
+            mock.patch.object(sidecar._MIRROR, "status", return_value={"deviceKind": "iphone"}),
+        ):
+            result = sidecar.handle_mcp_ios_policy(
+                {
+                    "allowed": True,
+                    "revision": 2,
+                    "deviceKey": "iphone:1",
+                    "sessionId": "session-1",
+                }
+            )
+        self.assertEqual(result, {"errorCode": "unsupported"})
+        bridge.set_ios_policy.assert_not_called()
+
+    def test_windows_mcp_ios_session_reuses_unified_control(self):
+        unified = mock.Mock()
+        controller = mock.Mock()
+        controller.closed = False
+        controller.status.return_value = {"ready": True}
+        unified.control_channel.return_value = controller
+        with (
+            mock.patch.object(sidecar.sys, "platform", "win32"),
+            mock.patch.object(sidecar._MIRROR, "status", return_value=dict(self.status)),
+            mock.patch.object(sidecar, "_MIRROR_CONTROL", None),
+            mock.patch.object(sidecar._MIRROR, "ios_coredevice_session", return_value=unified, create=True),
+        ):
+            session = sidecar._mcp_ios_session("session-1", "iphone:1")
+        self.assertIs(session._controller, controller)
+        unified.control_channel.assert_called_once_with()
+
+    def test_windows_mcp_ios_session_requires_ready_control(self):
+        unified = mock.Mock()
+        controller = mock.Mock()
+        controller.closed = False
+        controller.status.return_value = {"ready": False}
+        unified.control_channel.return_value = controller
+        with (
+            mock.patch.object(sidecar.sys, "platform", "win32"),
+            mock.patch.object(sidecar._MIRROR, "status", return_value=dict(self.status)),
+            mock.patch.object(sidecar, "_MIRROR_CONTROL", None),
+            mock.patch.object(sidecar._MIRROR, "ios_coredevice_session", return_value=unified, create=True),
+        ):
+            with self.assertRaises(sidecar.AndroidMcpError) as raised:
+                sidecar._mcp_ios_session("session-1", "iphone:1")
+        self.assertEqual(raised.exception.code, "ios_control_required")
+
+    def test_linux_mcp_ios_session_is_mirror_unavailable(self):
+        with (
+            mock.patch.object(sidecar.sys, "platform", "linux"),
+            mock.patch.object(sidecar._MIRROR, "status", return_value=dict(self.status)),
+        ):
+            with self.assertRaises(sidecar.AndroidMcpError) as raised:
+                sidecar._mcp_ios_session("session-1", "iphone:1")
+        self.assertEqual(raised.exception.code, "mirror_unavailable")
+
+
 if __name__ == "__main__":
     unittest.main()
 

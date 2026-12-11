@@ -2,16 +2,16 @@
 
 - **macOS**：画面继续使用原生 CoreMediaIO / AVFoundation / VideoToolbox（H.264，原生分辨率，目标上限 60 fps）；控制是独立的 CoreDevice 子进程。
 - **Windows**：在内置 `coredevice-runtime` 时，连接前先通过纯有线 `usbmux` `lockdown`（<50 ms，区分大小写无关精确序列号匹配，禁用 Bonjour Wi-Fi 回退）校验手机版本：
-  - **iOS 27+**：默认通过用户态 `UserspaceRsdTunnel`（无需 `libusb0` 内核过滤驱动、无需管理员 UAC 提权、与 WPD / AFC 导图通道无冲突共存）在同一个隔离 `coredevice_helper --video` 子进程内同时完成 **HEVC 硬件视频流采集（WebCodecs `hev1` / `hvcC` 解码）** 与 **60 Hz 连续触控、滚轮滚动、物理按键、中文/Unicode 键盘输入及纯文本剪贴板同步**；
+  - **iOS 27+**：默认通过用户态 `UserspaceRsdTunnel`（无需 `libusb0` 内核过滤驱动、无需管理员 UAC 提权、与 WPD / AFC 导图通道无冲突共存）在同一个隔离 `coredevice_helper --video` 子进程内同时完成 **HEVC 硬件视频流采集（WebCodecs `hev1` / `hvcC` 解码；需系统安装 HEVC 视频扩展）** 与 **60 Hz 连续触控、滚轮滚动、物理按键、中文/Unicode 键盘输入及纯文本剪贴板同步**；
   - **iOS < 27（如 iOS 16 / 17 / 18 / 26）**：前置拦截（绝不触发 DDI 下载或挂载提示），并**自动无缝回退至 `WindowsIOSVideoSession`（QuickTime USB H.264 通道）**；若未内置 CoreDevice 运行时或显式设置 `PMD_WIN_IOS_BACKEND=quicktime` 同样走 QuickTime 通道。
 - 蓝牙 HID 通道代码仍保留，但 2026-11-26 起界面不再暴露「蓝牙后备」入口。
 
 ## 使用
 
-1. 当前实现要求 macOS 或 Windows x64、iOS 27 或更新、受信任的 USB 有线连接（Windows 需安装 Apple Mobile Device / Apple Devices 自带的 `usbmux` 服务）及手机开发者模式。
+1. CoreDevice 主通道要求 macOS 或 Windows x64、iOS 27 或更新、受信任的 USB 有线连接（Windows 需安装 Apple Mobile Device / Apple Devices 自带的 `usbmux` 服务）及手机开发者模式；Windows 的 iOS 26 及以下会回退 QuickTime 只读画面。
 2. 打开实验功能与投屏：
    - **macOS**：原生采集先启动；视频首帧成功后才预连独立 CoreDevice 控制 helper（2026-12-09 起，避免控制辅助媒体会话被视频流顶掉），控制就绪和画面可用后才接受输入，失败时自动重试最多 6 次并可在投屏窗口手动重试。设置页关闭「iPhone 投屏控制」后只查看画面。
-   - **Windows**：点击投屏后直接拉起一体化的 CoreDevice USB 视频+控制会话（原生画质，WebCodecs HEVC 解码）；画面出来后鼠标点击/拖动、鼠标滚轮连续滚动、主页/音量/电源键、中文键盘输入、`Ctrl+C`/`Ctrl+V` 剪贴板及 `F3` 截屏均与 Android `scrcpy` 体验对齐。
+   - **Windows**：点击投屏后直接拉起一体化的 CoreDevice USB 视频+控制会话（USB 采集保持原生画面，渲染端可选 1080p/720p 缩放，WebCodecs HEVC 解码）；画面出来后鼠标点击/拖动、鼠标滚轮连续滚动、主页/音量/电源键、中文键盘输入、`Ctrl+C`/`Ctrl+V` 剪贴板及 `F3` 截屏在代码目标上与 Android `scrcpy` 对齐，仍待 Windows 真机验收。
    - 普通启动、设备发现和日常导图绝不会自动挂载镜像或启动 CoreDevice 通道。
 3. 提示缺少开发服务时：
    - **macOS**：点击右侧 Dock 的「准备 USB 控制（开发者镜像）」，使用本机 Xcode 的 `/Library/Developer/DeveloperDiskImages/iOS_DDI/Restore`。
@@ -26,7 +26,7 @@
 所有关键阶段均落盘到有界滚动日志（`mirror.log` 1 MiB、`sidecar.log` 512 KiB），支持通过「设置 → 上传诊断日志」一并采集：
 
 - **主进程（`main`）**：记录开发者镜像确认弹窗结果（`mirror.prepare dialog=confirmed|cancelled`）、会话启停耗时（`mirror-start` / `mirror-first-frame` / `mirror-stop` / `mirror-summary`）。
-- **渲染层（`renderer`）**：记录 WebCodecs 流类型与硬件解码协商结果（`mirror.decoder stream=hevc|h264`、`mirror.decoder configured codec=hev1... mode=hvcc|annexb hw=prefer-hardware`、`mirror.decoder unsupported|decode_error`）以及每 5 秒帧率/解码延迟窗口。
+- **渲染层（`renderer`）**：记录 WebCodecs 流类型与硬件解码协商结果（`mirror.decoder stream=hevc|h264`、`mirror.decoder configured codec=hev1... mode=hvcc|annexb hw=prefer-hardware`、`mirror.decoder unsupported|decode_error`）以及每 5 秒帧率/解码延迟窗口；画质缩放首次生效或尺寸变化时记录 `mirror.display quality=... decoded=...x... display=...x... displayScale=...`。
 - **Python 桥与隔离 Worker（`sidecar` / `[mirror]`）**：worker 仅允许通过严格 ASCII 正则白名单（`^[A-Za-z0-9_.:=,/+-]{1,240}$`）上报阶段耗时与计数器（如 `prepare stage=... ms=...`、`connect tunnel_ready ios=... ms=...`、`video first_keyframe codec=...`、每 5 秒 `video rtp pkts=... aus=... keys=... gaps=... droppedAus=... plis=...`、`close inputs=... clipGets=... clipSets=...`）。
 - **严格隐私红线**：任何设备 UDID/序列号、ECID、芯片参数、nonce、TSS 票据、手机名称、输入坐标、按键内容及剪贴板正文均**绝不写入日志**。
 
@@ -65,6 +65,12 @@ bash scripts/package_windows_app.sh
 ```
 
 `package_windows_app.sh` 检测到 `artifacts/coredevice-runtime-win32/manifest.json`（或环境变量 `PMD_WIN_COREDEVICE_BUNDLE`）时自动打入 `resources/app/native/coredevice-runtime` 并校验完整性。
+
+## Windows 画质与音频能力（2026-12-11）
+
+- **画质**：Windows iPhone 的 `1080p` / `720p` 不再在启动前报错。CoreDevice 与 QuickTime 两条后端都继续以原生分辨率采集/解码，渲染层在 WebCodecs 出帧后按**短边** 1080/720 缩放（长边向下取偶数、保持宽高比、不放大）。`canvas.width/height`、`F3`/截屏复制出的 PNG 尺寸和指针归一化坐标使用同一显示尺寸，滚轮/触控坐标仍相对画面比例计算；因此切换到 720p 只改变显示和截图清晰度，不降低 USB 带宽或控制精度。后端启动日志记录 `quality=`、`decoded=WxH`、`display=WxH`、`displayScale=`，渲染层记录 `mirror.display`。
+- **声音**：Windows iPhone 当前**明确不支持**声音，不伪造音频。CoreDevice 的 DisplayService 协议包含 AAC-ELD RTP，但 Windows helper 只启动视频流；pymobiledevice3 的 AAC-ELD 解码器仅支持 macOS AudioToolbox，Windows Media Foundation 没有对应 ELD 路径，FFmpeg 原生解码接入又需要新的音频 RTP/解码链路，超出本轮范围。QuickTime USB 自定义协议只有视频帧。后端和状态因此返回 `audioSupported=false` 与 `audioReason=coredevice_windows_no_aac_eld_decoder|quicktime_usb_video_only`，启动日志写 `audio=unsupported reason=...`；没有 `audioUrl` 时 Dock 不显示声音按钮，设置页继续提示 Windows iPhone 无声音。
+- 以上为离线单元回归与静态协议核对结果；**尚未在 Windows 真机 + iPhone 上验收渲染缩放、截图尺寸和音频能力日志**。
 
 ## 当前验证边界
 

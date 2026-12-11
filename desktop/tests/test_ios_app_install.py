@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 import plistlib
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 import ios_app_install as mod
+import ios_install_runtime as runtime_mod
 
 
 def make_ipa(bundle_id: str = "com.example.demo", version: str | None = "1.2.3") -> bytes:
@@ -260,6 +262,298 @@ class ErrorMappingTests(unittest.TestCase):
         self.assertIn("签名", mod._map_install_error("ApplicationVerificationFailed"))
         self.assertIn("存储空间", mod._map_install_error("NoSpace"))
         self.assertEqual(mod._map_install_error(""), "iPhone 安装失败，请重试。")
+
+
+class _FakeInstallProcess:
+    """替代 Popen：只提供安装进度/等待/终止所需的最小接口。"""
+
+    def __init__(self, stdout_lines=None, stderr_text="", return_code=0):
+        self.stdout = iter(stdout_lines or [])
+        self.stderr = io.StringIO(stderr_text)
+        self.returncode = return_code
+        self.killed = False
+        self.terminated = False
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+
+    def terminate(self):
+        self.terminated = True
+
+
+def make_runtime(
+    root: Path,
+    *,
+    streaming: bool = True,
+    python: bool = True,
+    platform: str = "win32",
+    cli_deps: bool = True,
+) -> Path:
+    runtime = root / "coredevice-runtime"
+    apps = runtime / "site-packages" / "pymobiledevice3" / "cli" / "apps.py"
+    apps.parent.mkdir(parents=True, exist_ok=True)
+    apps.write_text(
+        "def install(streaming):\n    return --streaming\n" if streaming else "def install():\n    return 0\n",
+        encoding="utf-8",
+    )
+    (runtime / "manifest.json").write_text(
+        json.dumps({"platform": platform, "pymobiledevice3": "11.52.1"}),
+        encoding="utf-8",
+    )
+    if python:
+        (runtime / "python.exe").write_bytes(b"fake-python")
+    if cli_deps:
+        for name in mod._CLI_REQUIRED_PACKAGES:
+            package = runtime / "site-packages" / name
+            package.mkdir(parents=True, exist_ok=True)
+            (package / "__init__.py").write_text("", encoding="utf-8")
+    return runtime
+
+
+class WindowsBackendTests(unittest.TestCase):
+    """Windows 后端选择、命令构造与失败清理；不执行真实安装。"""
+
+    def test_prefers_runtime_python_and_streaming(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = make_runtime(Path(directory)).resolve()
+            with patch.dict(os.environ, {"PMD_COREDEVICE_RUNTIME": str(runtime)}):
+                backend = mod.select_install_backend("UDID-1", platform_name="win32")
+            self.assertEqual(backend.kind, "pymobiledevice3")
+            self.assertEqual(backend.executable, str(runtime / "python.exe"))
+            self.assertTrue(backend.streaming)
+
+            process = _FakeInstallProcess()
+            with (
+                patch.object(mod.subprocess, "Popen", return_value=process) as popen,
+                patch.object(mod.sys, "platform", "win32"),
+            ):
+                mod.install_package(
+                    "UDID-1",
+                    Path("/tmp/app.ipa"),
+                    mod.IpaInfo("com.example.demo", "1.0", "1", "演示"),
+                    backend=backend,
+                )
+            command = popen.call_args.args[0]
+            self.assertEqual(
+                command[:7],
+                [str(runtime / "python.exe"), "-B", "-m", "pymobiledevice3", "apps", "install", "--udid"],
+            )
+            self.assertEqual(command[7], "UDID-1")
+            self.assertEqual(command[8], "--streaming")
+            self.assertEqual(command[9], "/tmp/app.ipa")
+            env = popen.call_args.kwargs["env"]
+            self.assertEqual(env["PYTHONPATH"], str(runtime / "site-packages"))
+            self.assertNotIn("PYTHONHOME", env)
+            self.assertTrue(popen.call_args.kwargs["creationflags"] & 0x08000000)
+
+    def test_old_runtime_falls_back_to_plain_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = make_runtime(Path(directory), streaming=False).resolve()
+            with patch.dict(os.environ, {"PMD_COREDEVICE_RUNTIME": str(runtime)}):
+                backend = mod.select_install_backend("UDID-1", platform_name="win32")
+            self.assertFalse(backend.streaming)
+            process = _FakeInstallProcess()
+            with patch.object(mod.subprocess, "Popen", return_value=process) as popen:
+                mod.install_package(
+                    "UDID-1",
+                    Path("/tmp/app.ipa"),
+                    mod.IpaInfo("com.example.demo", "1.0", "1", "演示"),
+                    backend=backend,
+                )
+            self.assertNotIn("--streaming", popen.call_args.args[0])
+
+    def test_missing_runtime_falls_back_to_ideviceinstaller_exe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / "ideviceinstaller.exe"
+            tool.write_bytes(b"fake")
+            tool.chmod(0o755)
+            with (
+                patch.dict(os.environ, {"PATH": directory, "PMD_IDEVICEINSTALLER": ""}),
+                patch.object(mod, "_find_coredevice_runtime", return_value=None),
+            ):
+                backend = mod.select_install_backend("UDID-1", platform_name="win32")
+            self.assertEqual(backend.kind, "ideviceinstaller")
+            self.assertEqual(backend.executable, str(tool))
+
+    def test_invalid_runtime_without_cli_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory) / "coredevice-runtime"
+            (runtime / "site-packages").mkdir(parents=True)
+            (runtime / "manifest.json").write_text(
+                json.dumps({"platform": "win32"}), encoding="utf-8"
+            )
+            with (
+                patch.object(
+                    mod, "_coredevice_runtime_candidates", return_value=[runtime]
+                ),
+                patch.object(mod, "_find_ideviceinstaller", return_value=None),
+            ):
+                with self.assertRaises(mod.IosAppInstallError):
+                    mod.select_install_backend("UDID-1", platform_name="win32")
+
+    def test_missing_runtime_and_installer_reports_chinese_error(self):
+        with (
+            patch.object(mod, "_find_coredevice_runtime", return_value=None),
+            patch.object(mod, "_find_ideviceinstaller", return_value=None),
+        ):
+            with self.assertRaises(mod.IosAppInstallError) as raised:
+                mod.select_install_backend("UDID-1", platform_name="win32")
+        self.assertIn("ideviceinstaller.exe", str(raised.exception))
+        self.assertIn("内置", str(raised.exception))
+
+    def test_cli_dependencies_present_still_use_cli_backend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = make_runtime(Path(directory), cli_deps=True).resolve()
+            with patch.dict(os.environ, {"PMD_COREDEVICE_RUNTIME": str(runtime)}):
+                backend = mod.select_install_backend("UDID-1", platform_name="win32")
+        self.assertEqual(backend.kind, "pymobiledevice3")
+
+    def test_missing_cli_dependencies_use_library_backend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = make_runtime(Path(directory), cli_deps=False).resolve()
+            with patch.dict(os.environ, {"PMD_COREDEVICE_RUNTIME": str(runtime)}):
+                backend = mod.select_install_backend("UDID-1", platform_name="win32")
+        self.assertEqual(backend.kind, "pymobiledevice3-library")
+        self.assertEqual(backend.executable, str(runtime / "python.exe"))
+        self.assertEqual(backend.runtime, runtime)
+        self.assertTrue(backend.streaming)
+
+    def test_library_backend_command_uses_runtime_script(self):
+        runtime = Path("/tmp/coredevice-runtime")
+        backend = mod.InstallBackend(
+            "pymobiledevice3-library", str(runtime / "python.exe"), runtime, True
+        )
+        command = mod._install_command(
+            backend, "UDID-1", Path("/tmp/app.ipa"), upgrade=False
+        )
+        self.assertEqual(command[:3], [str(runtime / "python.exe"), "-B", str(mod._library_install_script())])
+        self.assertEqual(command[3:], ["--udid", "UDID-1", "--ipa", "/tmp/app.ipa"])
+        self.assertNotIn("-m", command)
+        backend_no_stream = mod.InstallBackend(
+            "pymobiledevice3-library", str(runtime / "python.exe"), runtime, False
+        )
+        self.assertIn(
+            "--no-streaming",
+            mod._install_command(backend_no_stream, "UDID-1", Path("/tmp/app.ipa"), upgrade=False),
+        )
+
+    def test_library_script_static_uses_api_and_redacts(self):
+        source = mod._library_install_script().read_text(encoding="utf-8")
+        for marker in (
+            "argparse",
+            "create_using_usbmux",
+            "StreamingZipConduitService",
+            "InstallationProxyService",
+            "--no-streaming",
+            "<设备>",
+            "<路径>",
+            "_ensure_pygnuutils_importable",
+        ):
+            self.assertIn(marker, source)
+        self.assertNotIn("print(udid", source)
+        self.assertNotIn("print(args.udid", source)
+
+    def test_library_error_redacts_device_and_paths(self):
+        text = runtime_mod._redact(
+            ValueError("UDID-1 failed at C:\\Users\\bob\\AppData\\Local\\Temp\\app.ipa"),
+            "UDID-1",
+            Path("/tmp/app.ipa"),
+        )
+        self.assertIn("<设备>", text)
+        self.assertIn("<路径>", text)
+        self.assertNotIn("UDID-1", text)
+        self.assertNotIn("bob", text)
+
+    def test_library_backend_failure_redacts_last_stderr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = make_runtime(Path(directory), cli_deps=False)
+            with patch.dict(os.environ, {"PMD_COREDEVICE_RUNTIME": str(runtime)}):
+                backend = mod.select_install_backend("UDID-1", platform_name="win32")
+        process = _FakeInstallProcess(
+            stderr_text=(
+                "debug line should be dropped\n"
+                "usbmuxd: connection refused for UDID-1 at C:\\Users\\bob\\AppData\\Local\\Temp\\x.ipa\n"
+            ),
+            return_code=1,
+        )
+        output = io.StringIO()
+        with (
+            patch.object(mod.subprocess, "Popen", return_value=process),
+            patch.object(mod.sys, "stderr", output),
+        ):
+            with self.assertRaises(mod.IosAppInstallError) as raised:
+                mod.install_package(
+                    "UDID-1",
+                    Path("/tmp/app.ipa"),
+                    mod.IpaInfo("com.example.demo", "1.0", "1", "演示"),
+                    backend=backend,
+                )
+        self.assertIn("Apple Mobile Device", str(raised.exception))
+        text = output.getvalue()
+        self.assertEqual(len(text.strip().splitlines()), 1)
+        self.assertNotIn("UDID-1", text)
+        self.assertNotIn("bob", text)
+        self.assertNotIn("debug line", text)
+
+    def test_pymobiledevice3_failure_prints_only_last_redacted_stderr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = make_runtime(Path(directory))
+            with patch.dict(os.environ, {"PMD_COREDEVICE_RUNTIME": str(runtime)}):
+                backend = mod.select_install_backend("UDID-1", platform_name="win32")
+        process = _FakeInstallProcess(
+            stderr_text=(
+                "debug line should be dropped\n"
+                "usbmuxd: connection refused for UDID-1 at C:\\Users\\bob\\AppData\\Local\\Temp\\x.ipa\n"
+            ),
+            return_code=1,
+        )
+        output = io.StringIO()
+        with (
+            patch.object(mod.subprocess, "Popen", return_value=process),
+            patch.object(mod.sys, "stderr", output),
+        ):
+            with self.assertRaises(mod.IosAppInstallError) as raised:
+                mod.install_package(
+                    "UDID-1",
+                    Path("/tmp/app.ipa"),
+                    mod.IpaInfo("com.example.demo", "1.0", "1", "演示"),
+                    backend=backend,
+                )
+        self.assertIn("Apple Mobile Device", str(raised.exception))
+        text = output.getvalue()
+        self.assertEqual(len(text.strip().splitlines()), 1)
+        self.assertIn("usbmuxd", text)
+        self.assertNotIn("UDID-1", text)
+        self.assertNotIn("bob", text)
+        self.assertNotIn("debug line", text)
+
+    def test_main_removes_work_dir_when_install_fails(self):
+        with tempfile.TemporaryDirectory() as parent:
+            work_dir = Path(parent) / "work"
+            work_dir.mkdir()
+
+            def fake_download(_package, destination, _progress):
+                destination.write_bytes(b"ipa")
+                return destination, mod.IpaInfo("com.example.demo", "1.0", "1", "演示")
+
+            backend = mod.InstallBackend("pymobiledevice3", "python.exe")
+            with (
+                patch.object(mod.tempfile, "mkdtemp", return_value=str(work_dir)),
+                patch.object(mod, "select_install_backend", return_value=backend),
+                patch.object(mod, "resolve_source", return_value=mod.PackageInfo("https://example.com/app.ipa")),
+                patch.object(mod, "download_ipa", side_effect=fake_download),
+                patch.object(mod, "install_package", side_effect=mod.IosAppInstallError("安装失败")),
+                patch.object(mod, "_emit_json"),
+            ):
+                code = mod.main(["--device", "UDID-1", "https://example.com/app.ipa"])
+        self.assertEqual(code, 1)
+        self.assertFalse(work_dir.exists())
 
 
 if __name__ == "__main__":

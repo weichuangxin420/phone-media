@@ -1,8 +1,10 @@
 # iPhone USB 投屏：原生采集与权限
 
-当前支持 macOS 上的真实 iPhone USB 投屏，不要求安装手机 App、开启开发者模式或挂载开发者镜像。画面默认由 VideoToolbox 编码 H.264，在 Electron 客户端解码，不再逐帧转 JPEG。Windows 的 AFC/WPD 媒体读取与有线画面采集是不同通道；2026-11-16 新增独立的 [QuickTime USB 原生 H.264 采集原型](ios-windows-quicktime.md)，需现成的可信采集过滤驱动、只支持原生画质，尚待 Windows 真机验证，不自动安装驱动或挂载镜像。
+当前支持 macOS 与 Windows 上的真实 iPhone USB 投屏，不要求安装手机 App。macOS 与 Windows QuickTime 后备不要求开发者模式或挂载开发者镜像；Windows CoreDevice 主通道要求 iOS 27+ 与开发者模式（需要时再准备开发者镜像）。macOS 画面默认由 VideoToolbox 编码 H.264，在 Electron 客户端解码，不再逐帧转 JPEG。Windows 的 AFC/WPD 媒体读取与有线画面采集是不同通道；Windows iPhone 优先走 CoreDevice USB 主通道（iOS 27+，HEVC，需系统安装 HEVC 视频扩展），旧系统或未内置运行时时回退 [QuickTime USB 原生 H.264 采集原型](ios-windows-quicktime.md)（需现成可信的 libusb0 设备级过滤驱动，安装包不提供）；两条通道的 USB 采集都保持原生画面，Windows 渲染端可选 1080p/720p 缩放，均尚待 Windows 真机验证，不自动安装驱动或挂载镜像。
 
 ## 正常使用
+
+以下以 macOS 为主；Windows 的 CoreDevice/QuickTime 流程与限制见 [控制文档](ios-coredevice-control.md) 和 [QuickTime 文档](ios-windows-quicktime.md)。
 
 1. USB 连接 iPhone，解锁并保持屏幕点亮；手机询问时选择“信任此电脑”。
 2. 通过 Finder、Dock 或 `open` 启动安装版 `Phone Media.app`，选中 iPhone，打开“投屏”。
@@ -40,6 +42,7 @@
 ### 画质与资源上限
 
 - 设置页选择原生画质、1080p、720p；重开投屏或重新连接后生效。两档缩放限制**短边**为 1080 / 720，长边按比例计算，不放大原始画面。
+- macOS 由采集 helper 直接编码目标尺寸；Windows iPhone（CoreDevice 与 QuickTime）的 USB 采集仍为原生画面，由 Electron 渲染层在解码后按同一短边规则缩放，只影响显示与截图尺寸，不改变 USB 带宽。细节与声音边界见 [iPhone USB 高级控制](ios-coredevice-control.md) 的「Windows 画质与音频能力」一节。
 - 采集目标上限 60 fps，实际帧率由手机 USB 通道和当前画面决定；不重复静态帧伪造 60 fps。
 - H.264 用真实采集 PTS 限制帧率，不再因 USB 回调集中到达而按 Mac 回调时刻额外丢帧。原生档仅在采集报告可用的原生 NV12 格式时直送编码，否则保留既有 BGRA 路径；编码器支持时限制前瞻缓存。码率、分辨率档位与关键帧策略不变。
 - 原生 helper 在启动后的前 12 个 5 秒窗口记录 `samples`（收到的样本）、`avDrops`（AVFoundation 丢帧回调）、`pacingDrops`（限帧及无效 PTS）、`pressureDrops`（缩放或编码回压）和 `submitted`（提交编码）。这些计数用于区分 `sourceFps`（后端实际编码包速率）和渲染窗口实际绘制帧率，不记录画面内容或设备标识。
@@ -60,11 +63,11 @@ iPhone 的 VideoToolbox 编码器输出 H.264 时没有在 SPS VUI 里声明 `ma
 
 限制：未用高速摄像机测端到端人眼延迟；只验证 macOS / Electron 45 / 本机 VideoToolbox 硬件解码器，Windows 与软件解码路径未跑真实 iPhone；helper 的前置保护未在 0.1.31 连接的 iPhone 上重新跑完整会话（设备离线），但 `AllowFrameReordering=false` 属性已在同机 VideoToolbox 上独立返回 0。`m50755` 要求的「默认不采集声音 / iPhone 不请求麦克风」已于 0.1.35 实现：偏好 `mirrorAudio` 默认 false，关闭时 `IOSVideoSession` 不创建音频监听、不传 `--audio-port`/`--audio-token`，helper 的 `audioWriter` 为 nil，因此不会调用 `AVCaptureDevice.requestAccess(for: .audio)`；本轮设备离线，未在真实 iPhone 上观察默认关闭时无麦克风弹窗，也未复测开启后的声音。
 
-### Windows 研究边界（2026-11-11）
+### Windows 研究边界（2026-11-11，历史）
 
 已用隔离虚拟环境只读探测当前 iOS 27.2 真机：USB / RSD 可连接、开发者模式已开，但未公布 `com.apple.coredevice.displayservice`。未挂载开发者镜像、未改 USB 驱动、未主动重启手机。
 
-本次检索的 [pymobiledevice3 v11.52.1 DisplayService](https://github.com/doronz88/pymobiledevice3/blob/v11.52.1/pymobiledevice3/remote/core_device/display_service.py) 明确将视频最低版本设为 iOS 27.0；[userspace RSD tunnel](https://github.com/doronz88/pymobiledevice3/blob/v11.52.1/pymobiledevice3/remote/rsd_tunnel.py) 可用于 Windows，但这不等于已有可用画面。该库为 GPL-3.0-or-later，Windows 本轮未打包它；后续 macOS 的可选隔离运行时见控制文档。用户选择先完成 macOS、Windows 暂不挂载镜像；不得把此研究写成 Windows 投屏已完成或已通过真机验证。
+本次检索的 [pymobiledevice3 v11.52.1 DisplayService](https://github.com/doronz88/pymobiledevice3/blob/v11.52.1/pymobiledevice3/remote/core_device/display_service.py) 明确将视频最低版本设为 iOS 27.0；[userspace RSD tunnel](https://github.com/doronz88/pymobiledevice3/blob/v11.52.1/pymobiledevice3/remote/rsd_tunnel.py) 可用于 Windows，但这不等于已有可用画面。该库为 GPL-3.0-or-later，Windows 本轮未打包它；后续 macOS 的可选隔离运行时见控制文档。用户选择先完成 macOS、Windows 暂不挂载镜像；不得把此研究写成 Windows 投屏已完成或已通过真机验证。该结论之后已被 2026-11-26 的 CoreDevice 主通道与 2026-12-11 的 Windows 画质/音频/安装能力实现超越；当前状态是代码与离线测试完成、Windows 真机仍未验证。
 
 ## 2026-11-04 定位与修复
 

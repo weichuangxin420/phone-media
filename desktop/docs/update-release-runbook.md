@@ -74,7 +74,7 @@ SSH 端口 32128，当前用默认 key；命令：
 
 ## 3. 发布前构建
 
-> 2026-12-11 状态：源码/本机安装版为 0.1.38；线上 Windows/x64 仍为 0.1.26、macOS/arm64 为 0.1.33。Windows 的 MCP/OCR/iOS 应用安装/CoreDevice/QuickTime/画质代码已完成，0.1.38 Windows 安装器已本地构建（224,090,391 B，sha256 0444cc5b…），但未在 Windows 真机/VM 安装运行，也未发布；发布前必须完成 Windows 真机验证并发布新版。
+> 2026-12-11 状态：源码/本机安装版为 0.1.38；线上 Windows/x64 与 macOS/arm64 均已发布 0.1.38（publishedAt 2026-12-11T14:02:16Z）。Windows 的 MCP/OCR/iOS 应用安装/CoreDevice/QuickTime/画质代码已完成，Windows 安装器已上线，但未在 Windows 真机/VM 安装运行；发布说明已按实际能力描述，不能写成 Windows 真机通过。
 
 版本号只改 desktop/package.json 和 package-lock.json；客户端源码不动：
 
@@ -422,3 +422,12 @@ WPD 后备通道需要真实的 Windows helper，不能在 macOS 伪造。已有
 - 线上验收：`publish list` / `verify` OK（macOS 0.1.33、Windows 0.1.26）；接口 `currentVersion=0.1.31` 返回 200、latestVersion 0.1.33、size/sha256 与产物一致；`currentVersion=0.1.33` 返回 200 且 `asset=null`；asset HEAD 200 且 Content-Length 157,162,869；完整下载 sha256/大小一致且 `hdiutil verify` VALID；`Cache-Control: no-store`。
 - 证据：`desktop/artifacts/manual-test/publish-0133-20261209/`（`report.md`、`results/api-latest.json`、`results/api-headers.txt`、`results/publish-list-verify.txt`、`results/asset-head.txt`、`results/download-verify.txt`、`results/local-artifact.txt`、`logs/server-tmp-cleanup.txt`）。
 - 限制：Windows 因本机缺 Electron Windows zip、Windows runtime 与 WPD helper 资产未构建，windows/x64 仍为 0.1.26；本轮未做客户端「检查更新/下载并安装」E2E；真实 iPhone 控制连接 E2E 因设备当时离线、之后用户明确「不用回测」而未完成，不能宣称真机通过。更新通道仍为明文 HTTP、清单未独立签名；macOS 仅 ad-hoc 签名、Windows 安装器未签名。
+
+## 23. 2026-12-11 0.1.38 发布记录（已执行）
+
+- 内容：Windows 与 macOS 功能对齐。Windows 新增 MCP 与系统 OCR、iOS 应用安装（CoreDevice/库 API/ideviceinstaller 回退）、iPhone 投屏画质设置、WPD 安装入口收紧；修复独立复核 P1：Windows iPhone CoreDevice 画面/控制共用 helper，`_mcp_ios_session` 复用 unified control channel，Windows `video_mode` 允许 MCP 截图/触点。macOS 同步包含上述修复。协议仍 20。
+- 产物：macOS `desktop/build/Phone-Media-0.1.38-arm64.dmg`，**157,226,990 B**，sha256 `a1cd3a7af076ad87f597e6bc0d359630911c20a57b964ef053740d5ffae7dff5`（`hdiutil verify` VALID、dmg 内版本 0.1.38、`codesign --verify --deep --strict` 通过、`.pyc` 0）；Windows `desktop/artifacts/windows-build-20261211/installer/Phone Media Setup 0.1.38.exe`，**224,090,391 B**，sha256 `0444cc5be8d800ddd7a07fe001fef68c25efe3f292e05582bfb3687e433ac0dd`（NSIS 0.1.38.0，构建 286 秒，staging 779 MB，`.pyc` 0；preflight 51 PASS / 0 FAIL）。
+- 上传与发布：`scp -P 32128` 到 `/Users/anduyin/charles_goods_data/tmp/pmd-0138/`，服务器复算大小与 SHA-256 与本地一致；Windows 优先、macOS 其次，`--operator hanshousang`，`--root /Users/anduyin/charles_goods_data/app/update-service-data`；`publishedAt` 均为 **2026-12-11T14:02:16Z**；`publish verify` 两条 OK。
+- 线上验收：两平台 `currentVersion=0.1.37` 均返回 200、latestVersion 0.1.38 且 size/sha256 与产物一致，`Cache-Control: no-store`；`currentVersion=0.1.38` 返回 200 且 `asset=null`；`platform=linux` 400、`platform=macos&arch=x64` 404、POST 405（Allow: GET）；两个 asset HEAD 200 且 Content-Length 正确；两个 asset 完整下载后 size/sha256 与清单一致。
+- 限制：未在 Windows 真机/VM 安装或运行 0.1.38，Windows OCR/MCP/iOS 安装/画质均无 Windows 真机证据；Windows iPhone 投屏仍无声音，1080p/720p 仅显示缩放；未做客户端「检查更新/下载并安装」E2E。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
+- 证据：`desktop/artifacts/manual-test/publish-0138-20261211/`（`report.md`、`results/api-windows.json`、`results/api-macos.json`、`results/asset-downloads.txt`）。

@@ -11,10 +11,11 @@ Two pieces live here so they can be unit-tested without an iPhone:
   bounded stderr tail. It never raises into the caller's video pump:
   failures are reported through ``failed``/``reason``.
 
-The device advertises ``f8 e6 40 00`` but sends 480-sample frames (see
-pymobiledevice3 upstream ``LibavAACELDDecoder``); our default ASC therefore
-flips frameLengthFlag to get ``f8 e6 50 00``. It can be overridden with
-``PMD_AAC_ELD_ASC`` for a future real-device confirmation.
+The device advertises ``f8 e6 40 00`` (512 samples) but has been observed
+sending 480-sample frames. The worker now infers the real frame length from
+consecutive RTP timestamp deltas and sends it before the first AU; this module
+maps 480/512 to ``f8 e6 50 00`` / ``f8 e6 40 00``. The default stays 480 for
+compatibility, and ``PMD_AAC_ELD_ASC`` still overrides both.
 """
 from __future__ import annotations
 
@@ -31,7 +32,9 @@ from collections import deque
 from pathlib import Path
 from typing import Callable
 
-DEFAULT_AAC_ELD_ASC = bytes.fromhex("f8e65000")
+AAC_ELD_ASC_480 = bytes.fromhex("f8e65000")
+AAC_ELD_ASC_512 = bytes.fromhex("f8e64000")
+DEFAULT_AAC_ELD_ASC = AAC_ELD_ASC_480
 AUDIO_SAMPLE_RATE = 48000
 AUDIO_CHANNELS = 2
 AUDIO_FRAME_BYTES = AUDIO_CHANNELS * 2
@@ -53,6 +56,15 @@ def frame_samples_from_asc(asc: bytes) -> int:
     if len(asc) < 3:
         raise ValueError("invalid_asc")
     return 480 if (asc[2] & 0x10) else 512
+
+
+def asc_for_frame_samples(samples: int) -> bytes:
+    """Return the AAC-ELD ASC for a 480- or 512-sample RTP frame."""
+    if samples == 480:
+        return AAC_ELD_ASC_480
+    if samples == 512:
+        return AAC_ELD_ASC_512
+    raise ValueError("invalid_frame_samples")
 
 
 def default_duration_ns(asc: bytes, sample_rate: int = AUDIO_SAMPLE_RATE) -> int:

@@ -787,6 +787,56 @@ class WorkerAudioTransportTests(unittest.TestCase):
         self.assertEqual(sink.audio_packets, 1)
         self.assertEqual(sink.audio_bytes, 2)
 
+    def test_infer_audio_samples_from_rtp_deltas(self):
+        self.assertEqual(worker.infer_audio_samples([480]), 480)
+        self.assertEqual(worker.infer_audio_samples([512]), 512)
+        self.assertEqual(worker.infer_audio_samples([960]), 480)
+        self.assertEqual(worker.infer_audio_samples([1024]), 512)
+        self.assertIsNone(worker.infer_audio_samples([7680]))
+        self.assertIsNone(worker.infer_audio_samples([0]))
+
+    def test_audio_config_packet_uses_dedicated_flag(self):
+        sink = worker.VideoPacketSink(1234, "a" * 32)
+        self.assertTrue(sink.send_audio_config(512))
+        packet = sink._audio_queue.get_nowait()
+        flags, size = struct.unpack(">QI", packet[:12])
+        self.assertEqual(flags, worker.AUDIO_CONFIG_FLAG)
+        self.assertEqual((size, packet[12:]), (11, b"samples=512"))
+        self.assertEqual(sink.audio_config_sent, 1)
+        self.assertEqual(sink.audio_packets, 0)
+        self.assertFalse(sink.send_audio_config(441))
+
+    def test_forward_audio_waits_for_frame_length_then_flushes(self):
+        class FakeSink:
+            def __init__(self):
+                self.configs = []
+                self.aus = []
+
+            def send_audio_config(self, samples):
+                self.configs.append(samples)
+                return True
+
+            def send_audio(self, pts, au):
+                self.aus.append((pts, au))
+                return True
+
+        for delta, expected in ((10000, 480), (10666, 512)):
+            with self.subTest(delta=delta):
+                aux = worker.AuxiliaryMedia.__new__(worker.AuxiliaryMedia)
+                aux.video_sink = FakeSink()
+                aux.audio_samples_per_frame = None
+                aux.audio_pending = []
+                aux.audio_au_count = 0
+                aux.audio_window_aus = 0
+                aux.log = lambda *args: None
+                aux._forward_audio(0, b"A")
+                self.assertEqual(aux.video_sink.aus, [])
+                aux._forward_audio(delta, b"B")
+                self.assertEqual(aux.video_sink.configs, [expected])
+                self.assertEqual(
+                    [au for _pts, au in aux.video_sink.aus], [b"A", b"B"]
+                )
+
     def test_audio_error_packet_uses_dedicated_flag(self):
         self.assertFalse(worker.AUDIO_ERROR_FLAG & (worker.CONFIG_FLAG | worker.KEY_FLAG | worker.AUDIO_FLAG))
         sink = worker.VideoPacketSink(1234, "a" * 32)

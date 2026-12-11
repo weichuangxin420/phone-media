@@ -179,6 +179,24 @@ class SessionAudioTests(unittest.TestCase):
         self.assertEqual(FakeDecoder.instances, [])
         self.assertFalse(session._audio_fields()["audioSupported"])
 
+    @mock.patch.object(coredevice_video, "audio_asc_from_env", return_value=aac_eld_mkv.DEFAULT_AAC_ELD_ASC)
+    @mock.patch.object(coredevice_video, "resolve_ffmpeg_path", return_value="/fake/ffmpeg")
+    @mock.patch.object(coredevice_video, "AacEldFfmpegDecoder", FakeDecoder)
+    def test_audio_config_packet_selects_512_asc(self, *_mocks):
+        session = self.session()
+        session._dispatch_transport_packet(coredevice_video.AUDIO_CONFIG_FLAG, b"samples=512")
+        session._on_audio_packet(0, b"AU")
+        self.assertEqual(FakeDecoder.instances[0].asc, aac_eld_mkv.AAC_ELD_ASC_512)
+
+    @mock.patch.object(coredevice_video, "resolve_ffmpeg_path", return_value="/fake/ffmpeg")
+    @mock.patch.object(coredevice_video, "AacEldFfmpegDecoder", FakeDecoder)
+    def test_audio_config_does_not_override_explicit_env(self, *_mocks):
+        session = self.session()
+        with mock.patch.dict(os.environ, {"PMD_AAC_ELD_ASC": "f8e65000"}):
+            session._dispatch_transport_packet(coredevice_video.AUDIO_CONFIG_FLAG, b"samples=512")
+            session._on_audio_packet(0, b"AU")
+        self.assertEqual(FakeDecoder.instances[0].asc, bytes.fromhex("f8e65000"))
+
     def test_asc_env_override(self):
         with mock.patch.dict(os.environ, {"PMD_AAC_ELD_ASC": "f8e64000"}):
             self.assertEqual(coredevice_video.audio_asc_from_env(), bytes.fromhex("f8e64000"))

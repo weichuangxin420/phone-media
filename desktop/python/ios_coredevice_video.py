@@ -1,6 +1,7 @@
 """Windows pure-USB iPhone HEVC video + HID control session via CoreDevice."""
 from __future__ import annotations
 
+import os
 import secrets
 import socket
 import struct
@@ -12,6 +13,7 @@ from aac_eld_mkv import (
     AUDIO_CHANNELS,
     AUDIO_SAMPLE_RATE,
     AacEldFfmpegDecoder,
+    asc_for_frame_samples,
     audio_asc_from_env,
     frame_samples_from_asc,
     resolve_ffmpeg_path,
@@ -30,7 +32,8 @@ PREPARE_FIRST_FRAME_SECONDS = 190.0
 # 且不能占用 CONFIG_FLAG(1<<63) / KEY_FLAG(1<<62)；低 61 位继续放 PTS 微秒。
 AUDIO_FLAG = 1 << 61
 AUDIO_ERROR_FLAG = 1 << 60
-AUDIO_PTS_MASK = AUDIO_ERROR_FLAG - 1
+AUDIO_CONFIG_FLAG = 1 << 59
+AUDIO_PTS_MASK = AUDIO_CONFIG_FLAG - 1
 AUDIO_REASON_STARTING = "coredevice_windows_aac_eld_starting"
 AUDIO_REASON_DECODE_FAILED = "coredevice_windows_aac_eld_decode_failed"
 AUDIO_REASON_FFMPEG_MISSING = "coredevice_windows_ffmpeg_missing"
@@ -82,6 +85,8 @@ class WindowsCoreDeviceVideoSession(H264StreamSession):
         self._audio_broadcaster = PcmAudioBroadcaster(log=self._log)
         self._audio_reason = self._AUDIO_REASON if self._audio_enabled else "audio_disabled"
         self._audio_failed = False
+        self._audio_asc_override: bytes | None = None
+        self._audio_config_samples: int | None = None
 
     def _geometry_changed(self) -> None:
         controller = self._controller
@@ -260,10 +265,32 @@ class WindowsCoreDeviceVideoSession(H264StreamSession):
         """
         if flags & AUDIO_ERROR_FLAG:
             self._on_audio_error(payload)
+        elif flags & AUDIO_CONFIG_FLAG:
+            self._on_audio_config(payload)
         elif flags & AUDIO_FLAG:
             self._on_audio_packet(flags & AUDIO_PTS_MASK, payload)
         else:
             self._publish_packet(flags, payload)
+
+    def _on_audio_config(self, payload: bytes) -> None:
+        """Worker identified the RTP frame length; use it before the first AU."""
+        if not self._audio_enabled:
+            return
+        try:
+            text = payload.decode("ascii", "replace").strip()
+            if not text.startswith("samples="):
+                return
+            samples = int(text.split("=", 1)[1])
+            asc = asc_for_frame_samples(samples)
+        except (ValueError, TypeError):
+            self._log("audio config ignored")
+            return
+        if os.environ.get("PMD_AAC_ELD_ASC", "").strip():
+            self._log("audio config ignored env_override samples=%d" % samples)
+            return
+        self._audio_config_samples = samples
+        self._audio_asc_override = asc
+        self._log("audio config samples=%d" % samples)
 
     def _on_audio_error(self, payload: bytes) -> None:
         """Worker reported audio failure; keep video and expose a real reason."""
@@ -308,7 +335,7 @@ class WindowsCoreDeviceVideoSession(H264StreamSession):
                 self._audio_reason = AUDIO_REASON_FFMPEG_MISSING
                 self._log("audio unavailable reason=%s" % AUDIO_REASON_FFMPEG_MISSING)
                 return
-            asc = audio_asc_from_env(self._log)
+            asc = self._audio_asc_override or audio_asc_from_env(self._log)
             try:
                 pipeline = AacEldFfmpegDecoder(
                     ffmpeg,

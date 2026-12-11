@@ -191,6 +191,16 @@ class FfmpegDecoderTests(unittest.TestCase):
         finally:
             decoder.stop()
 
+    def test_asc_for_frame_samples(self):
+        self.assertEqual(
+            aac_eld_mkv.asc_for_frame_samples(480), aac_eld_mkv.AAC_ELD_ASC_480
+        )
+        self.assertEqual(
+            aac_eld_mkv.asc_for_frame_samples(512), aac_eld_mkv.AAC_ELD_ASC_512
+        )
+        with self.assertRaises(ValueError):
+            aac_eld_mkv.asc_for_frame_samples(441)
+
     def test_resolve_ffmpeg_env_override_and_asc_env(self):
         self.require_tools()
         with mock.patch.dict(os.environ, {"PMD_FFMPEG": self.ffmpeg}):

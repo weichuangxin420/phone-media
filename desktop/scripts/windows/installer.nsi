@@ -257,10 +257,20 @@ Section "安装" SecInstall
   install_ownership_done:
     StrCmp $R0 "1" install_dir_ok
     ; 目录不存在、为空或已确认归属时继续；否则必须是空目录。
+    ; FindFirst 可能返回 "." / ".."，必须跳过，否则卸载后留下的空目录
+    ; 会被误判为“有现有文件”，导致再次安装直接中止。
     StrCpy $0 ""
     StrCpy $1 ""
     FindFirst $0 $1 "$INSTDIR\*.*"
+  install_scan_entry:
     StrCmp $1 "" install_dir_empty
+    StrCmp $1 "." install_scan_next
+    StrCmp $1 ".." install_scan_next
+    Goto install_dir_not_empty
+  install_scan_next:
+    FindNext $0 $1
+    Goto install_scan_entry
+  install_dir_not_empty:
     FindClose $0
     MessageBox MB_ICONSTOP|MB_OK "安装目录：$\r$\n$INSTDIR$\r$\n$\r$\n该目录不是 Phone Media 的安装目录：既没有归属标记，也没有可确认的旧版安装。为保护目录中的现有文件，安装已中止。$\r$\n$\r$\n请先手动清理该目录后重试。" /SD IDOK
     Abort
@@ -459,6 +469,9 @@ Section "Uninstall"
   uninstall_resources_gone:
     RMDir /r "$INSTDIR\locales"
     RMDir "$INSTDIR"
+    ; 卸载器自身仍在 $INSTDIR 中运行，非递归 RMDir 可能删不掉；
+    ; 登记重启后删除，避免留下空目录让下一次安装误判。
+    RMDir /REBOOTOK "$INSTDIR"
 
   uninstall_done:
 SectionEnd

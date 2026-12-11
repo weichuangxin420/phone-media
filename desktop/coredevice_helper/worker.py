@@ -55,8 +55,9 @@ KEY_FLAG = 1 << 62
 # 低 61 位仍放 PTS 微秒，不能与 CONFIG/KEY 冲突。
 AUDIO_FLAG = 1 << 61
 AUDIO_ERROR_FLAG = 1 << 60
-# PTS 只用低 60 位；AUDIO_ERROR_FLAG 不能落进音频 PTS。
-AUDIO_PTS_MASK = AUDIO_ERROR_FLAG - 1
+AUDIO_CONFIG_FLAG = 1 << 59
+# PTS 只用低 59 位；错误/配置标记不能落进音频 PTS。
+AUDIO_PTS_MASK = AUDIO_CONFIG_FLAG - 1
 PTS_MASK = KEY_FLAG - 1
 AUDIO_RTP_PAYLOAD_TYPE = 101
 AUDIO_RTCP_INTERVAL_SECONDS = 1.0
@@ -143,6 +144,26 @@ def parse_audio_rtp(data: bytes) -> tuple[bytes, int, int] | None:
     return payload, seq, timestamp
 
 
+def infer_audio_samples(deltas: list[int]) -> int | None:
+    """Infer AAC-ELD frame length from consecutive RTP timestamp deltas.
+
+    The device advertises 512 in its ASC but has been observed sending 480
+    sample frames.  A delta that is a clean multiple of only one candidate
+    identifies it; a 7680-sample delta (a multiple of both) stays ambiguous.
+    """
+    hits: set[int] = set()
+    for delta in deltas:
+        if delta <= 0:
+            continue
+        if delta % 512 == 0 and delta % 480 != 0:
+            hits.add(512)
+        elif delta % 480 == 0 and delta % 512 != 0:
+            hits.add(480)
+    if len(hits) == 1:
+        return hits.pop()
+    return None
+
+
 class VideoPacketSink:
     """Loopback binary writer feeding Annex-B HEVC packets to the parent MirrorSession."""
 
@@ -162,6 +183,7 @@ class VideoPacketSink:
         self.audio_drops = 0
         self.audio_packets = 0
         self.audio_bytes = 0
+        self.audio_config_sent = 0
         self.closed = False
 
     async def open(self) -> None:
@@ -260,6 +282,23 @@ class VideoPacketSink:
             self._audio_queue.put_nowait(packet)
             self.audio_packets += 1
             self.audio_bytes += len(au)
+            self._wake.set()
+            return True
+        return False
+
+    def send_audio_config(self, samples: int) -> bool:
+        """Tell the parent which AAC-ELD frame length the RTP timestamps use."""
+        if self.closed or samples not in (480, 512):
+            return False
+        payload = ("samples=%d" % samples).encode("ascii")
+        packet = struct.pack(">QI", AUDIO_CONFIG_FLAG, len(payload)) + payload
+        if self._audio_queue.full():
+            with suppress(asyncio.QueueEmpty):
+                self._audio_queue.get_nowait()
+                self.audio_drops += 1
+        with suppress(asyncio.QueueFull):
+            self._audio_queue.put_nowait(packet)
+            self.audio_config_sent += 1
             self._wake.set()
             return True
         return False
@@ -393,6 +432,8 @@ class AuxiliaryMedia:
         self.audio_highest_seq = 0
         self.audio_ts_prev = None
         self.audio_pts_us = 0
+        self.audio_samples_per_frame = None
+        self.audio_pending: list[tuple[int, bytes]] = []
         self.audio_window_started = 0.0
         self.audio_window_pkts = 0
         self.audio_window_aus = 0
@@ -764,7 +805,7 @@ class AuxiliaryMedia:
             self.audio_receiver = None
 
     async def _audio_drain(self) -> None:
-        """Receive PT=101 RTP, normalize PTS and forward one AU per packet."""
+        """Receive PT=101 RTP, infer frame length, normalize PTS and forward AUs."""
         receiver = self.audio_receiver
         if receiver is None:
             return
@@ -798,12 +839,7 @@ class AuxiliaryMedia:
                     self.audio_ts_prev = timestamp
                     self.audio_pts_us += (delta * 1_000_000) // 48000
                     pts_us = self.audio_pts_us
-                if self.video_sink is not None:
-                    self.video_sink.send_audio(pts_us, payload)
-                self.audio_au_count += 1
-                self.audio_window_aus += 1
-                if self.audio_au_count == 1:
-                    self.log("audio first au bytes=%d" % len(payload))
+                self._forward_audio(pts_us, payload)
                 now = time.monotonic()
                 if now - self.audio_window_started >= 5.0:
                     self.log(
@@ -825,6 +861,44 @@ class AuxiliaryMedia:
             self.log("audio stopped reason=%s" % _safe_token(self.audio_error))
             if self.video_sink is not None:
                 self.video_sink.send_audio_error(self.audio_error)
+
+    def _note_audio_au(self, payload: bytes) -> None:
+        self.audio_au_count += 1
+        self.audio_window_aus += 1
+        if self.audio_au_count == 1:
+            self.log("audio first au bytes=%d" % len(payload))
+
+    def _forward_audio(self, pts_us: int, payload: bytes) -> None:
+        """Buffer the first AUs until the RTP timestamp delta identifies 480/512."""
+        sink = self.video_sink
+        if sink is None:
+            return
+        if self.audio_samples_per_frame is not None:
+            sink.send_audio(pts_us, payload)
+            self._note_audio_au(payload)
+            return
+        self.audio_pending.append((pts_us, payload))
+        if len(self.audio_pending) < 2:
+            return
+        deltas = [
+            int(round((self.audio_pending[i + 1][0] - self.audio_pending[i][0]) * 48000 / 1_000_000))
+            for i in range(len(self.audio_pending) - 1)
+        ]
+        samples = infer_audio_samples(deltas)
+        if samples is None and len(self.audio_pending) >= 4:
+            # Ambiguous (e.g. 7680-sample multiple) or damaged timestamps:
+            # the historical default is 480 and remains the safer fallback.
+            samples = 480
+        if samples is None:
+            return
+        self.audio_samples_per_frame = samples
+        sink.send_audio_config(samples)
+        self.log("audio frame samples=%d" % samples)
+        pending = self.audio_pending
+        self.audio_pending = []
+        for pending_pts, pending_au in pending:
+            sink.send_audio(pending_pts, pending_au)
+            self._note_audio_au(pending_au)
 
     def _build_audio_rr(self) -> bytes:
         own = int(self.audio_cfg["RemoteSSRC"]) & 0xFFFFFFFF

@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -72,6 +73,40 @@ class IosAppSidecarTests(unittest.TestCase):
             sidecar._IOS_APP_CANCELLED = False
             sidecar._IOS_APP_CANCEL_REASON = ""
         sidecar._ios_app_workdir_remove(work_dir)
+
+    def test_workdir_cleanup_retries_and_logs_redacted_failure(self):
+        logs = []
+        with (
+            patch.object(sidecar.shutil, "rmtree", side_effect=OSError("busy")) as rmtree,
+            patch.object(sidecar, "_log", logs.append),
+            patch.object(sidecar.time, "sleep"),
+        ):
+            sidecar._ios_app_workdir_remove(Path("/tmp/pmd-ios-secret-path"))
+        self.assertEqual(rmtree.call_count, 3)
+        self.assertEqual(logs, ["ios.app cleanup failed class=OSError"])
+        self.assertNotIn("pmd-ios-secret-path", logs[0])
+
+    def test_stale_workdir_sweep_removes_old_and_keeps_new(self):
+        root = Path(tempfile.mkdtemp(prefix="pmd-ios-sweep-"))
+        old = root / "pmd-ios-app-old"
+        new = root / "pmd-ios-app-new"
+        old.mkdir()
+        new.mkdir()
+        (old / "source.txt").write_text("https://example.invalid/secret", encoding="utf-8")
+        now = time.time()
+        os.utime(old, (now - 7 * 60 * 60, now - 7 * 60 * 60))
+        logs = []
+        try:
+            with (
+                patch.object(sidecar.tempfile, "gettempdir", return_value=str(root)),
+                patch.object(sidecar, "_log", logs.append),
+            ):
+                sidecar._sweep_stale_ios_app_workdirs()
+            self.assertFalse(old.exists())
+            self.assertTrue(new.exists())
+            self.assertEqual(logs, ["ios.app stale cleanup removed=1"])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
     def test_worker_passes_source_via_private_file(self):
         class FakeProcess:

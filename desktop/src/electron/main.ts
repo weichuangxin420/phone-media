@@ -1181,6 +1181,8 @@ const MAX_OCR_TEXT_CHARS = 2000;
 const MAX_OCR_RESULT_BYTES = 512 * 1024;
 const MAX_OCR_STDOUT_BYTES = 768 * 1024;
 const OCR_HELPER_TIMEOUT_MS = 35_000;
+const OCR_TEMP_PREFIX = "pmd-ocr-";
+const OCR_TEMP_MAX_AGE_MS = 60 * 60 * 1000;
 
 /** 安装包内 helper 位于 Resources/app/native；开发态位于 desktop/native（Windows 源文件在 native/windows）。 */
 function resolveOcrHelperPath(): string | null {
@@ -1279,9 +1281,34 @@ function runOcrHelperProcess(command: string, args: string[], payload: Buffer | 
   });
 }
 
+/** 清理崩溃/强杀遗留的 OCR 临时目录；只处理 1 小时前的 pmd-ocr-*，不碰正在使用的目录。 */
+async function sweepOcrTempDirectories(): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await fsPromises.readdir(os.tmpdir());
+  } catch {
+    return;
+  }
+  let removed = 0;
+  for (const name of entries) {
+    if (!name.startsWith(OCR_TEMP_PREFIX)) continue;
+    const directory = path.join(os.tmpdir(), name);
+    try {
+      const stat = await fsPromises.lstat(directory);
+      if (!stat.isDirectory() || Date.now() - stat.mtimeMs < OCR_TEMP_MAX_AGE_MS) continue;
+      await fsPromises.rm(directory, { recursive: true, force: true });
+      removed += 1;
+    } catch {
+      // 其他进程可能正在使用；下次 OCR 再清。
+    }
+  }
+  if (removed > 0) logPerformance("mcp.ocr", "temp sweep removed=" + removed);
+}
+
 /** Windows：PNG 写入主进程临时文件，交给 PowerShell helper；finally 删除，避免残留截图。 */
 async function runWindowsOcrHelper(helper: string, png: Buffer, mode: McpOcrMode, signal: AbortSignal): Promise<string> {
-  const directory = await fsPromises.mkdtemp(path.join(os.tmpdir(), "pmd-ocr-"));
+  await sweepOcrTempDirectories();
+  const directory = await fsPromises.mkdtemp(path.join(os.tmpdir(), OCR_TEMP_PREFIX));
   try {
     const imagePath = path.join(directory, "capture.png");
     await fsPromises.writeFile(imagePath, png, { mode: 0o600, flag: "wx" });
@@ -1293,6 +1320,7 @@ async function runWindowsOcrHelper(helper: string, png: Buffer, mode: McpOcrMode
       try { await fsPromises.rm(directory, { recursive: true, force: true }); removed = true; }
       catch { await new Promise((resolve) => setTimeout(resolve, 100)); }
     }
+    if (!removed) logPerformance("mcp.ocr", "temp cleanup failed");
   }
 }
 
@@ -5432,6 +5460,7 @@ async function startApplication(): Promise<void> {
         return;
     appStarted = true;
     logPerformance("app-ready");
+    if (process.platform === "win32") void sweepOcrTempDirectories();
     try {
         installMenus();
         installSessionHardening();

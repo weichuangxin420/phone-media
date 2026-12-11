@@ -4,15 +4,17 @@
 Windows 的 coredevice-runtime 为 CoreDevice 视频/控制裁剪，缺少
 `python -m pymobiledevice3` 所需的 ansilogs/typer 等 CLI 依赖。本脚本由
 ios_app_install.py 以子进程方式启动，只通过库 API 安装：优先
-StreamingZipConduitService，失败或 --no-streaming 时回退
-InstallationProxyService。stdout 只输出进度，stderr 只输出脱敏短句；
-不打印 UDID、完整 IPA 路径或用户目录。
+StreamingZipConduitService，失败或 --no-streaming 时回退分块 AFC 上传 +
+InstallationProxyService（不把整个 IPA 读进内存，并按 bundle id 选择
+Install/Upgrade）。stdout 只输出进度，stderr 只输出脱敏短句；不打印
+UDID、完整 IPA 路径或用户目录。
 """
 from __future__ import annotations
 
 import argparse
 import sys
 import types
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -99,11 +101,54 @@ def _load_install_services() -> tuple[type, type]:
     return InstallationProxyService, StreamingZipConduitService
 
 
-async def _install(udid: str, ipa: Path, streaming: bool) -> None:
-    """连接 USB 设备，优先流式安装，失败后回退普通 installation_proxy。"""
+def _install_command_name(installed: dict, bundle_id: str) -> str:
+    """已安装同一 bundle 时用 Upgrade；否则用 Install。"""
+    return "Upgrade" if bundle_id and bundle_id in installed else "Install"
+
+
+async def _install_via_afc(
+    lockdown: Any, ipa: Path, bundle_id: str, handler: Any
+) -> None:
+    """分块 AFC 上传后安装，避免 installation_proxy 把整个 IPA 读进内存。"""
+    from pymobiledevice3.services.afc import AfcService
+    from pymobiledevice3.services.installation_proxy import (
+        TEMP_REMOTE_BASEDIR,
+        InstallationProxyService,
+    )
+
+    remote_path = f"{TEMP_REMOTE_BASEDIR}/{uuid.uuid4()}.ipa"
+    async with AfcService(lockdown) as afc:
+        await afc.makedirs(TEMP_REMOTE_BASEDIR)
+        try:
+            # push() 对大于 4 MiB 的文件分块读取；progress_bar=False 避免向
+            # stdout 写进度条，安装进度仍由 installation_proxy 回调提供。
+            await afc.push(str(ipa), remote_path, progress_bar=False)
+            async with InstallationProxyService(lockdown) as service:
+                installed: dict = {}
+                if bundle_id:
+                    try:
+                        installed = await service.get_apps(
+                            application_type="Any",
+                            bundle_identifiers=[bundle_id],
+                        )
+                    except Exception:
+                        installed = {}
+                command = _install_command_name(installed, bundle_id)
+                await service.send_package(command, {}, handler, remote_path)
+        finally:
+            try:
+                await afc.rm_single(remote_path, force=True)
+            except Exception:
+                pass
+
+
+async def _install(
+    udid: str, ipa: Path, streaming: bool, bundle_id: str = ""
+) -> None:
+    """连接 USB 设备，优先流式安装，失败后回退分块 AFC 上传。"""
     from pymobiledevice3.lockdown import create_using_usbmux
 
-    InstallationProxyService, StreamingZipConduitService = _load_install_services()
+    _, StreamingZipConduitService = _load_install_services()
     lockdown = None
     try:
         lockdown = await create_using_usbmux(
@@ -117,10 +162,9 @@ async def _install(udid: str, ipa: Path, streaming: bool) -> None:
                     await service.install(ipa, handler=_emit_progress)
                 return
             except Exception:
-                # 流式通道失败时只重试一次普通安装；最终错误由 main 统一脱敏。
-                print("流式安装失败，改用普通安装重试。", file=sys.stderr, flush=True)
-        async with InstallationProxyService(lockdown) as service:
-            await service.install_from_local(ipa, handler=_emit_progress)
+                # 流式通道失败时只重试一次；最终错误由 main 统一脱敏。
+                print("流式安装失败，改用分块上传重试。", file=sys.stderr, flush=True)
+        await _install_via_afc(lockdown, ipa, bundle_id, _emit_progress)
     finally:
         if lockdown is not None:
             try:
@@ -133,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Install an IPA through the pymobiledevice3 library")
     parser.add_argument("--udid", required=True, help="Target iPhone UDID")
     parser.add_argument("--ipa", required=True, type=Path, help="Local .ipa file")
+    parser.add_argument("--bundle-id", default="", help="Bundle id for Install/Upgrade selection")
     parser.add_argument("--no-streaming", action="store_true", help="Use installation_proxy directly")
     args = parser.parse_args(argv)
     udid = str(args.udid or "").strip()
@@ -145,7 +190,9 @@ def main(argv: list[str] | None = None) -> int:
 
         loop = get_asyncio_loop()
         try:
-            loop.run_until_complete(_install(udid, ipa, not args.no_streaming))
+            loop.run_until_complete(
+                _install(udid, ipa, not args.no_streaming, str(args.bundle_id or "").strip())
+            )
         finally:
             loop.close()
     except Exception as exc:

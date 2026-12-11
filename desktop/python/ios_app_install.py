@@ -630,7 +630,12 @@ def _pymobiledevice3_environment(backend: InstallBackend) -> dict[str, str]:
 
 
 def _install_command(
-    backend: InstallBackend, device: str, ipa_path: Path, *, upgrade: bool
+    backend: InstallBackend,
+    device: str,
+    ipa_path: Path,
+    *,
+    upgrade: bool,
+    bundle_id: str | None = None,
 ) -> list[str]:
     if backend.kind == "pymobiledevice3-library":
         command = [
@@ -642,6 +647,8 @@ def _install_command(
             "--ipa",
             str(ipa_path),
         ]
+        if bundle_id:
+            command += ["--bundle-id", bundle_id]
         if not backend.streaming:
             command.append("--no-streaming")
         return command
@@ -767,8 +774,11 @@ def install_package(
         upgrade = _app_already_installed(
             backend.executable, device, info.bundle_id
         )
-    # pymobiledevice3 的 apps install 自身按安装/升级处理，不再先 list。
-    command = _install_command(backend, device, ipa_path, upgrade=upgrade)
+    # 库 API 后端会用 bundle id 查询已安装应用并选择 Install/Upgrade；
+    # CLI 后端仍由 pymobiledevice3 的 apps install 处理。
+    command = _install_command(
+        backend, device, ipa_path, upgrade=upgrade, bundle_id=info.bundle_id
+    )
     if emit is not None:
         emit(0, None)
     stderr_state = {"last": ""}

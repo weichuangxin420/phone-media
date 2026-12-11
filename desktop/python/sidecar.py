@@ -2507,12 +2507,48 @@ def _emit_ios_app_event(
 
 
 def _ios_app_workdir_remove(path: Path | None) -> None:
+    """删除安装临时目录；Windows 上文件句柄可能延迟释放，失败时重试并留日志。"""
     if path is None:
         return
+    for attempt in range(3):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if attempt == 2:
+                # 只记录异常类型，不把临时路径或用户目录写进 sidecar.log。
+                _log("ios.app cleanup failed class=" + type(exc).__name__)
+                return
+            time.sleep(0.1)
+
+
+IOS_APP_STALE_WORKDIR_SECONDS = 6 * 60 * 60
+
+
+def _sweep_stale_ios_app_workdirs() -> None:
+    """清理上次崩溃/强杀遗留的安装临时目录；只处理 6 小时前的 pmd-ios-app-*。"""
+    root = Path(tempfile.gettempdir())
     try:
-        shutil.rmtree(path, ignore_errors=True)
+        entries = list(root.iterdir())
     except OSError:
-        pass
+        return
+    now = time.time()
+    removed = 0
+    for entry in entries:
+        if not entry.name.startswith("pmd-ios-app-"):
+            continue
+        try:
+            if not entry.is_dir() or now - entry.stat().st_mtime < IOS_APP_STALE_WORKDIR_SECONDS:
+                continue
+        except OSError:
+            continue
+        _ios_app_workdir_remove(entry)
+        if not entry.exists():
+            removed += 1
+    if removed:
+        _log("ios.app stale cleanup removed=" + str(removed))
 
 
 def _signal_ios_app_process(proc: subprocess.Popen, force: bool) -> None:
@@ -4682,6 +4718,11 @@ def main() -> None:
         "sidecar ready ms=%.0f" % ((time.monotonic() - _CONNECTION_STARTED_AT) * 1000)
     )
     _log("ready protocol=" + str(SIDECAR_PROTOCOL))
+    threading.Thread(
+        target=_sweep_stale_ios_app_workdirs,
+        name="pmd-ios-app-sweep",
+        daemon=True,
+    ).start()
     _install_signal_handlers()
     if os.environ.get("PHONE_MEDIA_SIDECAR_DEBUG") == "1":
         threading.Thread(target=_watch_fd0, name="pmd-fd0-watch", daemon=True).start()

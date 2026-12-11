@@ -74,12 +74,12 @@ SSH 端口 32128，当前用默认 key；命令：
 
 ## 3. 发布前构建
 
-> 2026-12-11 状态：源码/本机安装版为 0.1.38；线上 Windows/x64 与 macOS/arm64 均已发布 0.1.38（publishedAt 2026-12-11T14:02:16Z）。Windows 的 MCP/OCR/iOS 应用安装/CoreDevice/QuickTime/画质代码已完成，Windows 安装器已上线，但未在 Windows 真机/VM 安装运行；发布说明已按实际能力描述，不能写成 Windows 真机通过。
+> 2026-12-11 状态：源码/本机安装版为 0.1.39；线上 Windows/x64 与 macOS/arm64 均已发布 0.1.39（publishedAt 2026-12-11T14:53:58Z / 14:53:59Z）。0.1.39 在 0.1.38 基础上收尾复核 P2：iOS 安装分块 AFC 回退与 Install/Upgrade、iOS 安装临时目录重试与 6 小时清扫、Windows OCR 临时目录清扫。Windows 安装器已上线，但未在 Windows 真机/VM 安装运行；发布说明已按实际能力描述，不能写成 Windows 真机通过。
 
 版本号只改 desktop/package.json 和 package-lock.json；客户端源码不动：
 
     cd /Applications/dev/iphone-media-desktop/desktop
-    npm version 0.1.38 --no-git-tag-version   # 当前源码版本；发布时由 Lead 统一改为最终版本
+    npm version 0.1.39 --no-git-tag-version   # 当前源码版本；发布时由 Lead 统一改为最终版本
     npm run build
 
 ### macOS
@@ -431,3 +431,13 @@ WPD 后备通道需要真实的 Windows helper，不能在 macOS 伪造。已有
 - 线上验收：两平台 `currentVersion=0.1.37` 均返回 200、latestVersion 0.1.38 且 size/sha256 与产物一致，`Cache-Control: no-store`；`currentVersion=0.1.38` 返回 200 且 `asset=null`；`platform=linux` 400、`platform=macos&arch=x64` 404、POST 405（Allow: GET）；两个 asset HEAD 200 且 Content-Length 正确；两个 asset 完整下载后 size/sha256 与清单一致。
 - 限制：未在 Windows 真机/VM 安装或运行 0.1.38，Windows OCR/MCP/iOS 安装/画质均无 Windows 真机证据；Windows iPhone 投屏仍无声音，1080p/720p 仅显示缩放；未做客户端「检查更新/下载并安装」E2E。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
 - 证据：`desktop/artifacts/manual-test/publish-0138-20261211/`（`report.md`、`results/api-windows.json`、`results/api-macos.json`、`results/asset-downloads.txt`）。
+
+## 24. 2026-12-11 0.1.39 发布记录（已执行）
+
+- 内容：0.1.38 独立复核 P2 收尾。iOS 安装库 API 流式失败/`--no-streaming` 时改为分块 AFC 上传 `/PublicStaging/pymobiledevice3` 再 `send_package()`，不再整包读内存，并按 bundle id 选择 `Install`/`Upgrade`；iOS 安装临时目录删除失败重试并记录类型，启动后清扫 6 小时前的 `pmd-ios-app-*`；Windows OCR 临时目录按 1 小时年龄清扫，启动与每次 OCR 前执行，失败只记事件不含文字。协议仍 20。
+- 验证：`npm run typecheck` rc=0；`test:renderer` 307/307；`test:mcp` 24/24；`desktop/tests` 724 OK (skipped=9，macOS 宿主)；根 `tests` 211 OK (skipped=17)；`npm run build` 通过。安装版 0.1.39 `codesign --verify --deep --strict` 通过、`.pyc` 0、包内文件与仓库逐字节一致。`--self-check` 未通过：当时仅连接一台 HDC Offline 的鸿蒙设备，没有 Android/iPhone 在线，自动选中后读不到媒体（30,480 ms 超时）；0.1.38 在 Android 在线时曾 10/10 PASS，不视为 0.1.39 代码回归。
+- 产物：macOS `desktop/build/Phone-Media-0.1.39-arm64.dmg`，**157,224,528 B**，sha256 `c3700bcf99cfee170b9487620e4ea848fea0c7cf1d9172be63b58ce3ce860be1`（`hdiutil verify` VALID、dmg 内版本 0.1.39）；Windows `desktop/artifacts/windows-build-20261211/installer-0.1.39/Phone Media Setup 0.1.39.exe`，**224,029,335 B**，sha256 `4a5eeb43edd63b6afce5cf728c6100bed7187a809a88be40608c463fae1855b2`（NSIS 0.1.39.0，构建 197 秒，staging 779 MB，`.pyc` 0）。
+- 上传与发布：`scp -P 32128` 到 `/Users/anduyin/charles_goods_data/tmp/pmd-0139/`，服务器复算大小与 SHA-256 与本地一致；Windows 优先、macOS 其次，`--operator hanshousang`，`--root /Users/anduyin/charles_goods_data/app/update-service-data`；`publishedAt` windows/x64 **2026-12-11T14:53:58Z**、macos/arm64 **2026-12-11T14:53:59Z**；`publish verify` 两条 OK、`publish list --json` assetExists=true。
+- 线上验收：两平台 `currentVersion=0.1.38` 均返回 200、latestVersion 0.1.39 且 size/sha256 与产物一致；`currentVersion=0.1.39` 返回 200 且 `asset=null`；`platform=linux` 400、`platform=macos&arch=x64` 404、POST 405（Allow: GET）；两个 asset HEAD 200，Content-Length 224,029,335 / 157,224,528，Cache-Control immutable；完整下载后 size/sha256 与清单一致。
+- 限制：未在 Windows 真机/VM 安装或运行 0.1.39；Windows OCR/MCP/iOS 安装/画质仍无 Windows 真机证据；Windows iPhone 投屏仍无声音，1080p/720p 仅显示缩放；本机没有 Android/iPhone 在线，安装版自检未通过；未做客户端「检查更新/下载并安装」E2E。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
+- 证据：`desktop/artifacts/manual-test/publish-0139-20261211/`（`report.md`、`results/api-windows.json`、`results/api-macos.json`、`results/asset-downloads.txt`、`logs/server-verify.log`）。

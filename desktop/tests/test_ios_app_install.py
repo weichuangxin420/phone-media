@@ -1,4 +1,5 @@
 """Volantis/iPA 解析、下载与校验的离线测试；不连接真实手机。"""
+import asyncio
 import hashlib
 import io
 import json
@@ -7,6 +8,7 @@ import plistlib
 import sys
 import tempfile
 import threading
+import types
 import unittest
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -442,6 +444,89 @@ class WindowsBackendTests(unittest.TestCase):
             "--no-streaming",
             mod._install_command(backend_no_stream, "UDID-1", Path("/tmp/app.ipa"), upgrade=False),
         )
+        command_with_bundle = mod._install_command(
+            backend, "UDID-1", Path("/tmp/app.ipa"), upgrade=False, bundle_id="com.example.app"
+        )
+        self.assertEqual(
+            command_with_bundle[3:],
+            ["--udid", "UDID-1", "--ipa", "/tmp/app.ipa", "--bundle-id", "com.example.app"],
+        )
+
+    def test_runtime_selects_install_or_upgrade_by_bundle(self):
+        self.assertEqual(runtime_mod._install_command_name({}, "com.example.demo"), "Install")
+        self.assertEqual(
+            runtime_mod._install_command_name({"com.example.demo": {}}, "com.example.demo"),
+            "Upgrade",
+        )
+        self.assertEqual(runtime_mod._install_command_name({"com.example.demo": {}}, ""), "Install")
+
+    def test_runtime_chunked_fallback_uses_upgrade_and_cleans_remote(self):
+        pushed: dict = {}
+        sent: dict = {}
+
+        class FakeAfc:
+            def __init__(self, lockdown):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def makedirs(self, path):
+                pushed["dir"] = path
+
+            async def push(self, local, remote, progress_bar=True):
+                pushed.update(local=local, remote=remote, progress_bar=progress_bar)
+
+            async def rm_single(self, path, force=False):
+                pushed["removed"] = (path, force)
+
+        class FakeInstallation:
+            def __init__(self, lockdown):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get_apps(self, **kwargs):
+                return {"com.example.demo": {}}
+
+            async def send_package(self, cmd, options, handler, remote):
+                sent.update(cmd=cmd, options=options, remote=remote)
+
+        afc_module = types.ModuleType("pymobiledevice3.services.afc")
+        afc_module.AfcService = FakeAfc
+        proxy_module = types.ModuleType("pymobiledevice3.services.installation_proxy")
+        proxy_module.TEMP_REMOTE_BASEDIR = "/PublicStaging/pymobiledevice3"
+        proxy_module.InstallationProxyService = FakeInstallation
+        package = types.ModuleType("pymobiledevice3")
+        package.__path__ = []
+        services = types.ModuleType("pymobiledevice3.services")
+        services.__path__ = []
+        with patch.dict(
+            sys.modules,
+            {
+                "pymobiledevice3": package,
+                "pymobiledevice3.services": services,
+                "pymobiledevice3.services.afc": afc_module,
+                "pymobiledevice3.services.installation_proxy": proxy_module,
+            },
+        ):
+            asyncio.run(
+                runtime_mod._install_via_afc(
+                    object(), Path("/tmp/app.ipa"), "com.example.demo", None
+                )
+            )
+        self.assertEqual(sent["cmd"], "Upgrade")
+        self.assertFalse(pushed["progress_bar"])
+        self.assertTrue(pushed["remote"].startswith("/PublicStaging/pymobiledevice3/"))
+        self.assertTrue(pushed["remote"].endswith(".ipa"))
+        self.assertEqual(pushed["removed"], (pushed["remote"], True))
 
     def test_library_script_static_uses_api_and_redacts(self):
         source = mod._library_install_script().read_text(encoding="utf-8")
@@ -450,6 +535,10 @@ class WindowsBackendTests(unittest.TestCase):
             "create_using_usbmux",
             "StreamingZipConduitService",
             "InstallationProxyService",
+            "AfcService",
+            "send_package",
+            "get_apps",
+            "--bundle-id",
             "--no-streaming",
             "<设备>",
             "<路径>",

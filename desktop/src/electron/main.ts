@@ -50,7 +50,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { McpBackend, PhoneMcpService } from "./mcp-server";
-import { MCP_CONSENT_SCOPE, type McpInteractionResult, type McpScreenshot, type McpState } from "../shared/mcp";
+import { MCP_CONSENT_SCOPE, type McpInteractionResult, type McpOcrItem, type McpOcrMode, type McpOcrResult, type McpScreenshot, type McpScreenshotMetadata, type McpState } from "../shared/mcp";
 import {
   AUTOMATION_MAX_LINE_CHARS,
   DESKTOP_PROTOCOL_VERSION,
@@ -1168,6 +1168,115 @@ async function handleMirrorIosMcpPolicy(value: unknown): Promise<void> {
   }
 }
 
+const MAX_OCR_ITEMS = 200;
+const MAX_OCR_TEXT_CHARS = 2000;
+const MAX_OCR_RESULT_BYTES = 512 * 1024;
+const MAX_OCR_STDOUT_BYTES = 768 * 1024;
+const OCR_HELPER_TIMEOUT_MS = 35_000;
+
+/** 安装包内 helper 位于 Resources/app/native；开发态位于 desktop/native。 */
+function resolveOcrHelperPath(): string | null {
+  const packaged = path.join(DESKTOP_ROOT, "native", "pmd-ocr");
+  if (existsSync(packaged)) return packaged;
+  const development = path.join(DESKTOP_ROOT, "build", "native", "pmd-ocr");
+  return existsSync(development) ? development : null;
+}
+
+function ocrBox(value: unknown, width: number, height: number, normalized: boolean): McpOcrItem["box"] {
+  if (!isRecord(value)) throw mcpError("ocr_failed");
+  const { x, y, w, h } = value;
+  if ([x, y, w, h].some((part) => typeof part !== "number" || !Number.isFinite(part))) throw mcpError("ocr_failed");
+  const box = { x: x as number, y: y as number, w: w as number, h: h as number };
+  if (box.x < 0 || box.y < 0 || box.w < 0 || box.h < 0) throw mcpError("ocr_failed");
+  if (normalized) {
+    if (box.x + box.w > 1.000001 || box.y + box.h > 1.000001 || box.x > 1 || box.y > 1) throw mcpError("ocr_failed");
+  } else if (!Number.isInteger(box.x) || !Number.isInteger(box.y) || !Number.isInteger(box.w) || !Number.isInteger(box.h)
+      || box.x + box.w > width || box.y + box.h > height) {
+    throw mcpError("ocr_failed");
+  }
+  return box;
+}
+
+function parseOcrHelperOutput(stdout: string, width: number, height: number): { items: McpOcrItem[]; elapsedMs: number } {
+  let raw: unknown;
+  try { raw = JSON.parse(stdout); } catch { throw mcpError("ocr_failed"); }
+  if (!isRecord(raw) || raw.width !== width || raw.height !== height
+      || typeof raw.elapsedMs !== "number" || !Number.isInteger(raw.elapsedMs) || raw.elapsedMs < 0
+      || !Array.isArray(raw.items)) throw mcpError("ocr_failed");
+  if (raw.items.length > MAX_OCR_ITEMS) throw mcpError("ocr_too_large");
+  const items: McpOcrItem[] = raw.items.map((value: unknown) => {
+    if (!isRecord(value) || typeof value.text !== "string" || value.text.length === 0 || value.text.length > MAX_OCR_TEXT_CHARS
+        || typeof value.confidence !== "number" || !Number.isFinite(value.confidence)
+        || value.confidence < 0 || value.confidence > 1) throw mcpError("ocr_failed");
+    return {
+      text: value.text,
+      confidence: value.confidence,
+      box: ocrBox(value.box, width, height, false),
+      normalized: ocrBox(value.normalized, width, height, true),
+    };
+  });
+  const result = { items, elapsedMs: raw.elapsedMs };
+  if (Buffer.byteLength(JSON.stringify(result)) > MAX_OCR_RESULT_BYTES) throw mcpError("ocr_too_large");
+  return result;
+}
+
+function runOcrHelper(png: Buffer, mode: McpOcrMode, signal: AbortSignal): Promise<{ items: McpOcrItem[]; elapsedMs: number }> {
+  if (signal.aborted) return Promise.reject(mcpError("cancelled"));
+  const helper = resolveOcrHelperPath();
+  if (helper === null) return Promise.reject(mcpError("ocr_unavailable"));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let stdout = Buffer.alloc(0);
+    let timer: NodeJS.Timeout | null = null;
+    const child = spawn(helper, mode === "fast" ? ["--fast"] : [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const finish = (action: () => void): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      action();
+    };
+    const onAbort = (): void => {
+      child.kill("SIGKILL");
+      finish(() => reject(mcpError("cancelled")));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(() => reject(mcpError("ocr_timeout")));
+    }, OCR_HELPER_TIMEOUT_MS);
+    timer.unref();
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      finish(() => reject(mcpError(error.code === "ENOENT" ? "ocr_unavailable" : "ocr_failed")));
+    });
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdout.length + chunk.length > MAX_OCR_STDOUT_BYTES) {
+        child.kill("SIGKILL");
+        finish(() => reject(mcpError("ocr_too_large")));
+        return;
+      }
+      stdout = Buffer.concat([stdout, chunk]);
+    });
+    // helper 的 stderr 只用于诊断；不读取、不记录，避免把识别内容带进日志。
+    child.stderr?.resume();
+    child.stdin?.on("error", () => undefined);
+    child.on("close", (code) => {
+      if (settled) return;
+      if (code !== 0) {
+        finish(() => reject(mcpError("ocr_failed")));
+        return;
+      }
+      try {
+        finish(() => resolve(parseOcrHelperOutput(stdout.toString("utf8"), png.readUInt32BE(16), png.readUInt32BE(20))));
+      } catch (error) {
+        const code = (error as { code?: unknown }).code;
+        finish(() => reject(mcpError(code === "ocr_too_large" || code === "ocr_unavailable" ? code : "ocr_failed")));
+      }
+    });
+    child.stdin?.end(png);
+  });
+}
+
 async function readMcpPng(filePath: string, expectedSize: number): Promise<Buffer> {
   const file = await fsPromises.open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   try {
@@ -1186,6 +1295,38 @@ async function readMcpPng(filePath: string, expectedSize: number): Promise<Buffe
   } finally { await file.close(); }
 }
 
+interface CapturedMirrorPng {
+  metadata: McpScreenshotMetadata;
+  png: Buffer;
+}
+
+/** 截图并读回 PNG；释放临时预览令牌，但保留 sidecar 中供 phone_interact 使用的 captureId。 */
+async function captureMirrorPng(grant: string, operationId: string, signal: AbortSignal): Promise<CapturedMirrorPng> {
+  const context = mcpMirrorContext();
+  const raw = await requestMcpSidecar(SIDECAR_METHODS.mcpCapture,
+    { grant, operationId, sessionId: context.sessionId, deviceKey: context.deviceKey }, 25_000);
+  try {
+    if (signal.aborted) throw mcpError("cancelled");
+    const capture = normalizeScreenCaptureResult(raw);
+    if (!isPreviewToken(raw.captureId) || typeof raw.rotation !== "number" || ![0, 90, 180, 270].includes(raw.rotation)
+        || typeof raw.capturedAt !== "string" || !Number.isFinite(Date.parse(raw.capturedAt)) || raw.expiresInMs !== 60_000) {
+      throw mcpError("invalid_image");
+    }
+    const png = await readMcpPng(capture.path, capture.size);
+    if (png.length < 33 || png.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a"
+        || png.readUInt32BE(16) !== capture.width || png.readUInt32BE(20) !== capture.height) throw mcpError("invalid_image");
+    const current = mcpMirrorContext();
+    if (signal.aborted || current.sessionId !== context.sessionId || current.deviceKey !== context.deviceKey) throw mcpError("cancelled");
+    return {
+      metadata: { captureId: raw.captureId, width: capture.width, height: capture.height,
+        capturedAt: raw.capturedAt, rotation: raw.rotation, expiresInMs: 60_000 },
+      png,
+    };
+  } finally {
+    if (isPreviewToken(raw.token)) await releaseSidecarPreviewToken(raw.token);
+  }
+}
+
 const mcpBackend: McpBackend = {
   configure: async (grant) => {
     if (grant === null && (sidecar === null || !sidecar.isRunning)) return;
@@ -1196,26 +1337,13 @@ const mcpBackend: McpBackend = {
     await requestMcpSidecar(SIDECAR_METHODS.mcpCancel, { grant, operationId }, 3_000);
   },
   screenshot: async (grant, operationId, signal): Promise<McpScreenshot> => {
-    const context = mcpMirrorContext();
-    const raw = await requestMcpSidecar(SIDECAR_METHODS.mcpCapture,
-      { grant, operationId, sessionId: context.sessionId, deviceKey: context.deviceKey }, 25_000);
-    try {
-      if (signal.aborted) throw mcpError("cancelled");
-      const capture = normalizeScreenCaptureResult(raw);
-      if (!isPreviewToken(raw.captureId) || typeof raw.rotation !== "number" || ![0, 90, 180, 270].includes(raw.rotation)
-          || typeof raw.capturedAt !== "string" || !Number.isFinite(Date.parse(raw.capturedAt)) || raw.expiresInMs !== 60_000) {
-        throw mcpError("invalid_image");
-      }
-      const png = await readMcpPng(capture.path, capture.size);
-      if (png.length < 33 || png.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a"
-          || png.readUInt32BE(16) !== capture.width || png.readUInt32BE(20) !== capture.height) throw mcpError("invalid_image");
-      const current = mcpMirrorContext();
-      if (signal.aborted || current.sessionId !== context.sessionId || current.deviceKey !== context.deviceKey) throw mcpError("cancelled");
-      return { captureId: raw.captureId, width: capture.width, height: capture.height,
-        capturedAt: raw.capturedAt, rotation: raw.rotation, expiresInMs: 60_000, data: png.toString("base64") };
-    } finally {
-      if (isPreviewToken(raw.token)) await releaseSidecarPreviewToken(raw.token);
-    }
+    const { metadata, png } = await captureMirrorPng(grant, operationId, signal);
+    return { ...metadata, data: png.toString("base64") };
+  },
+  ocr: async (grant, operationId, mode, signal): Promise<McpOcrResult> => {
+    const { metadata, png } = await captureMirrorPng(grant, operationId, signal);
+    const result = await runOcrHelper(png, mode, signal);
+    return { ...metadata, ...result };
   },
   interact: async (grant, operationId, event, signal): Promise<McpInteractionResult> => {
     const context = mcpMirrorContext();

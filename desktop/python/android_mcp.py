@@ -175,6 +175,17 @@ def display_rotation(data: bytes) -> int:
     return values.pop()
 
 
+def strip_png_prefix(data: bytes) -> bytes:
+    """去掉 screencap 在多显示器设备上写进 stdout 的警告前缀。"""
+    marker = b"\x89PNG\r\n\x1a\n"
+    if data.startswith(marker):
+        return data
+    index = data.find(marker)
+    if 0 < index <= 4096:
+        return data[index:]
+    return data
+
+
 def png_dimensions(data: bytes) -> tuple[int, int]:
     if len(data) < 33 or len(data) > MAX_SCREENSHOT_BYTES or data[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
         raise AndroidMcpError("invalid_image")
@@ -348,7 +359,7 @@ class AndroidMcpBridge:
             else:
                 screenshot_command, display_command = session.mcp_capture_commands()
                 rotation = display_rotation(self._reader(display_command, cancel, 512 * 1024)) * 90
-                png = self._reader(screenshot_command, cancel, MAX_SCREENSHOT_BYTES)
+                png = strip_png_prefix(self._reader(screenshot_command, cancel, MAX_SCREENSHOT_BYTES))
                 if display_rotation(self._reader(display_command, cancel, 512 * 1024)) * 90 != rotation:
                     raise AndroidMcpError("stale_capture")
             width, height = png_dimensions(png)

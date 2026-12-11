@@ -44,6 +44,18 @@ class DesktopWindowsLayoutTests(unittest.TestCase):
             ):
                 self.assertEqual(afc_backend.AfcClient.find_library(), str(library.resolve()))
 
+    def test_afc_darwin_prefers_stable_opt_paths(self) -> None:
+        root = Path("/tmp/pmd-afc-root")
+        prefix = Path("/opt/homebrew/Cellar/libimobiledevice/1.4.0")
+        directories = afc_backend._darwin_library_directories(
+            root, [Path("/opt/homebrew/bin")], prefix
+        )
+        self.assertLess(
+            directories.index(Path("/opt/homebrew/opt/libimobiledevice/lib")),
+            directories.index(prefix / "lib"),
+        )
+        self.assertEqual(directories[-1], prefix / "lib")
+
     def test_wpd_helper_in_resources_bin_wpd(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

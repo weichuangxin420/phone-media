@@ -46,10 +46,12 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 | `PHONE_DEVICE_NAME` | 设备显示名 |
 | `PHONE_DEVICE_UDID` / `UDID` | 仅 iPhone，值与 `PHONE_DEVICE_ID` 相同 |
 | `PHONE_DEVICE_SERIAL` / `ANDROID_SERIAL` | 仅 Android，值与 `PHONE_DEVICE_ID` 相同 |
+| `PHONE_MEDIA_OCR` | 仅 macOS 且 `pmd-ocr` 可用时注入，值为 helper 绝对路径 |
 | `PYTHONUNBUFFERED` | 固定 `1` |
 | `PYTHONIOENCODING` | 固定 `utf-8` |
 
 - 工作目录固定为**脚本所在目录**；脚本用相对路径读写自己的资源时以该目录为基准。
+- `PHONE_MEDIA_OCR` 指向安装包内 `Contents/Resources/app/native/pmd-ocr` 或开发态 `desktop/native/pmd-ocr`。脚本可把截图 PNG 从 stdin 送入该命令，或传 `--image <png>`；成功时 stdout 是单行 JSON（`width/height/elapsedMs/items`，条目含 `text/confidence/box/normalized`），错误写 stderr 并以非 0 退出。默认 accurate，可加 `--fast`；语言固定 zh-Hans/en-US。helper 在非 macOS 或未编译时不会注入该变量，脚本应检查它是否存在，不要伪造。
 - 除上述变量外继承启动 sidecar 的进程环境；脚本可以自行调用 `adb` / `idevice` 等本机工具（安装版在 `runtime.json` 里补全 `PATH` 目录）。
 - 设备 ID 只通过环境变量交给脚本：不写入主进程状态、界面错误、自动化事件或测试产物。
 

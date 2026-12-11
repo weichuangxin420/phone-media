@@ -117,6 +117,8 @@ echo "==> 编译 iPhone USB 投屏采集 helper"
 bash "$DESKTOP_DIR/scripts/build_ios_capture.sh" "$BUILD_DIR/native"
 bash "$DESKTOP_DIR/scripts/build_ios_hid.sh" "$BUILD_DIR/native"
 bash "$DESKTOP_DIR/scripts/build_macos_trackpad.sh" "$BUILD_DIR/native"
+echo "==> 编译屏幕文字识别 helper"
+bash "$DESKTOP_DIR/scripts/build_ocr_helper.sh" "$BUILD_DIR/native"
 
 ditto "$ELECTRON_APP" "$APP_BUNDLE"
 
@@ -131,6 +133,7 @@ ditto "$DESKTOP_DIR/dist" "$APP_DIR/dist"
 ditto "$DESKTOP_DIR/dist-electron" "$APP_DIR/dist-electron"
 ditto "$DESKTOP_DIR/python" "$APP_DIR/python"
 ditto "$BUILD_DIR/native" "$APP_DIR/native"
+[ -x "$APP_DIR/native/pmd-ocr" ] || fail "应用包缺少 OCR helper：$APP_DIR/native/pmd-ocr"
 ditto "$DESKTOP_DIR/coredevice_helper" "$APP_DIR/coredevice_helper"
 mkdir -p "$APP_DIR/coredevice_helper/source-tools"
 cp "$DESKTOP_DIR/scripts/prepare_coredevice_runtime.py" "$APP_DIR/coredevice_helper/source-tools/prepare_coredevice_runtime.py"
@@ -225,7 +228,9 @@ directories = []
 for command in ("adb", "idevice_id", "hdc", "ffmpeg", "ffplay"):
     found = shutil.which(command)
     if found:
-        directory = os.path.dirname(os.path.realpath(found))
+        # 保留 PATH 中稳定的入口目录，不要 realpath 到 Homebrew Cellar 的
+        # 具体版本；brew 升级会删掉旧版本及其依赖，导致应用加载失败。
+        directory = os.path.dirname(os.path.abspath(found))
         if directory not in directories:
             directories.append(directory)
 for fallback in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"):

@@ -10,6 +10,13 @@ const { PhoneMcpService, McpUserError } = require("../dist-electron/electron/mcp
 
 const CAPTURE = { captureId: "a".repeat(24), width: 120, height: 267, rotation: 0,
   capturedAt: "2026-11-18T00:00:00.000Z", expiresInMs: 60000, data: "dGVzdC1vbmx5" };
+const OCR = {
+  captureId: CAPTURE.captureId, width: CAPTURE.width, height: CAPTURE.height, rotation: CAPTURE.rotation,
+  capturedAt: CAPTURE.capturedAt, expiresInMs: CAPTURE.expiresInMs,
+  items: [{ text: "设置", confidence: 0.98, box: { x: 10, y: 20, w: 30, h: 12 },
+    normalized: { x: 10 / 120, y: 20 / 267, w: 30 / 120, h: 12 / 267 } }],
+  elapsedMs: 42,
+};
 
 async function fixture(t, options = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pmd-mcp-test-"));
@@ -18,6 +25,10 @@ async function fixture(t, options = {}) {
   const backend = {
     configure: async (grant) => { calls.push(["configure", grant]); },
     screenshot: async () => ({ ...CAPTURE }),
+    ocr: async (_grant, _id, mode) => {
+      calls.push(["ocr", mode]);
+      return { ...OCR, items: OCR.items.map((item) => ({ ...item })) };
+    },
     interact: async (_grant, _id, event) => {
       calls.push(["interact", event]);
       return { completed: true, captureId: event.captureId, action: event.action, verification: "请重新截图确认。" };
@@ -57,7 +68,7 @@ test("官方 2.4 SDK 客户端可以连接、列工具、截图与发送手势",
   const transport = new StreamableHTTPClientTransport(new URL(state.url), { requestInit: { headers: { Authorization: "Bearer " + state.token } } });
   t.after(() => client.close());
   await client.connect(transport);
-  assert.equal((await client.listTools()).tools.length, 2);
+  assert.equal((await client.listTools()).tools.length, 3);
   const screenshot = await client.callTool({ name: "phone_screenshot", arguments: {} });
   assert.equal(screenshot.content[0].type, "image");
   const result = await client.callTool({ name: "phone_interact", arguments: { captureId: CAPTURE.captureId, action: "tap", x: 2, y: 3 } });
@@ -76,7 +87,7 @@ test("默认关闭，不监听、不发放 token、不调用手机；显式开�
   assert.match(service.connectionConfig().token, /^[A-Za-z0-9_-]{43}$/);
 });
 
-test("标准初始化与 tools/list：仅截图和交互两个工具", async (t) => {
+test("标准初始化与 tools/list：截图、OCR 和交互三个工具", async (t) => {
   const { service } = await fixture(t);
   await service.setEnabled(true);
   const init = await (await rpc(service, "initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "pmd-test", version: "1" } })).json();
@@ -84,8 +95,9 @@ test("标准初始化与 tools/list：仅截图和交互两个工具", async (t)
   const response = await rpc(service, "tools/list");
   assert.equal(response.status, 200);
   const { result } = await response.json();
-  assert.deepEqual(result.tools.map((tool) => tool.name).sort(), ["phone_interact", "phone_screenshot"]);
+  assert.deepEqual(result.tools.map((tool) => tool.name).sort(), ["phone_interact", "phone_ocr", "phone_screenshot"]);
   assert.equal(result.tools.find((tool) => tool.name === "phone_interact").annotations.destructiveHint, true);
+  assert.equal(result.tools.find((tool) => tool.name === "phone_ocr").annotations.readOnlyHint, true);
 });
 
 test("截图用原生 image 内容块，structuredContent 不重复图片或暴露路径", async (t) => {
@@ -99,6 +111,58 @@ test("截图用原生 image 内容块，structuredContent 不重复图片或暴�
   assert.equal(result.structuredContent.width, 120);
   assert.equal(result.structuredContent.data, undefined);
   assert.equal(result.structuredContent.path, undefined);
+});
+
+test("phone_ocr 返回文字与截图元数据，不返回图片，也不消费 captureId", async (t) => {
+  const { service, calls } = await fixture(t);
+  await service.setEnabled(true);
+  const { result } = await (await rpc(service, "tools/call", { name: "phone_ocr", arguments: {} })).json();
+  assert.equal(result.isError, undefined);
+  assert.equal(result.content.length, 1);
+  assert.equal(result.content[0].type, "text");
+  assert.doesNotMatch(JSON.stringify(result), /dGVzdC1vbmx5|"type":"image"|"data":/);
+  assert.equal(result.structuredContent.captureId, CAPTURE.captureId);
+  assert.equal(result.structuredContent.width, 120);
+  assert.equal(result.structuredContent.items[0].text, "设置");
+  assert.equal(result.structuredContent.items[0].box.w, 30);
+  assert.equal(result.structuredContent.items[0].normalized.w, 0.25);
+  assert.equal(result.structuredContent.elapsedMs, 42);
+  assert.deepEqual(calls.filter((call) => call[0] === "ocr"), [["ocr", "accurate"]]);
+  assert.equal(calls.some((call) => call[0] === "interact"), false);
+  const interaction = await (await rpc(service, "tools/call", {
+    name: "phone_interact", arguments: { captureId: CAPTURE.captureId, action: "tap", x: 2, y: 3 },
+  })).json();
+  assert.equal(interaction.result.structuredContent.completed, true);
+  assert.equal(calls.filter((call) => call[0] === "interact").length, 1);
+});
+
+test("phone_ocr fast 模式透传；非法 mode 不调用后端", async (t) => {
+  const { service, calls } = await fixture(t);
+  await service.setEnabled(true);
+  const { result } = await (await rpc(service, "tools/call", { name: "phone_ocr", arguments: { mode: "fast" } })).json();
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(calls.filter((call) => call[0] === "ocr"), [["ocr", "fast"]]);
+  const before = calls.filter((call) => call[0] === "ocr").length;
+  const invalid = await (await rpc(service, "tools/call", { name: "phone_ocr", arguments: { mode: "balanced" } })).json();
+  assert.ok(invalid.error || invalid.result?.isError, JSON.stringify(invalid));
+  assert.equal(calls.filter((call) => call[0] === "ocr").length, before);
+});
+
+test("phone_ocr 固定错误码和超限结果返回中文安全提示", async (t) => {
+  const unavailable = await fixture(t, { backend: { ocr: async () => { throw new McpUserError("ocr_unavailable"); } } });
+  await unavailable.service.setEnabled(true);
+  const { result } = await (await rpc(unavailable.service, "tools/call", { name: "phone_ocr", arguments: {} })).json();
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /OCR 组件不可用/);
+  assert.doesNotMatch(JSON.stringify(result), /secret|\/private|token/);
+
+  const tooMany = await fixture(t, { backend: { ocr: async () => ({
+    ...OCR, items: Array.from({ length: 201 }, () => OCR.items[0]),
+  }) } });
+  await tooMany.service.setEnabled(true);
+  const limited = await (await rpc(tooMany.service, "tools/call", { name: "phone_ocr", arguments: {} })).json();
+  assert.equal(limited.result.isError, true);
+  assert.match(limited.result.content[0].text, /OCR 上限/);
 });
 
 test("交互回执和严格 schema：未知字段、越界值、滑动缺终点不发给后端", async (t) => {

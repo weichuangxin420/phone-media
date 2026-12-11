@@ -133,6 +133,17 @@ def _diagnose(message: str) -> None:
         pass
 
 
+def _strip_screencap_warning_prefix(data: bytes) -> bytes:
+    """去掉 screencap 在多显示器设备上写进 stdout 的警告前缀。"""
+    marker = b"\x89PNG\r\n\x1a\n"
+    if data.startswith(marker):
+        return data
+    index = data.find(marker)
+    if 0 < index <= 4096:
+        return data[index:]
+    return data
+
+
 def find_media_tool(name: str) -> str | None:
     executable = f"{name}.exe" if platform.system() == "Windows" else name
     application_directory = Path(__file__).resolve().parent
@@ -2204,11 +2215,12 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("获取 Android 当前屏幕超时。") from exc
-        if result.returncode != 0 or not result.stdout.startswith(b"\x89PNG"):
+        png = _strip_screencap_warning_prefix(result.stdout)
+        if result.returncode != 0 or not png.startswith(b"\x89PNG"):
             error = result.stderr.decode("utf-8", "replace").strip()
             raise RuntimeError(error or "无法获取 Android 当前屏幕。")
         try:
-            with Image.open(io.BytesIO(result.stdout)) as source:
+            with Image.open(io.BytesIO(png)) as source:
                 source.load()
                 return source.convert("RGB").copy()
         except Exception as exc:

@@ -35,6 +35,7 @@ __all__ = [
     "supported_script_suffixes",
     "validate_script_path",
     "build_script_command",
+    "ocr_helper_path",
 ]
 
 # 单行输出在进入待取缓冲区前的最大字符数，超出后截断并补省略号。
@@ -52,6 +53,7 @@ _OUTPUT_ENCODING = "utf-8"
 # 读取脚本输出时每次最多请求的字符数，避免 readline() 无界读取。
 _OUTPUT_READ_CHUNK_CHARS = 4096
 _INVALID_SCRIPT_MESSAGE = "请选择有效的自动化脚本文件。"
+_OCR_HELPER_NAME = "pmd-ocr"
 
 
 @dataclass(frozen=True)
@@ -144,6 +146,33 @@ def validate_script_path(
     return resolved
 
 
+def ocr_helper_path() -> Path | None:
+    """返回可用的 macOS OCR helper 路径；其它系统或未安装时返回 None。
+
+    安装包的 automation_backend.py 位于 Resources 根目录，helper 在
+    Resources/app/native；开发态 automation_backend.py 位于仓库根目录，
+    helper 在 desktop/native。只做本地路径探测，不启动 helper。
+    """
+    if sys.platform != "darwin":
+        return None
+    override = os.environ.get("PHONE_MEDIA_OCR", "").strip()
+    if override:
+        candidate = Path(override).expanduser()
+        return candidate.resolve() if candidate.is_file() and os.access(candidate, os.X_OK) else None
+    root = Path(__file__).resolve().parent
+    for candidate in (
+        root / "desktop" / "native" / _OCR_HELPER_NAME,
+        root / "app" / "native" / _OCR_HELPER_NAME,
+        root / "native" / _OCR_HELPER_NAME,
+    ):
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate.resolve()
+        except OSError:
+            continue
+    return None
+
+
 def build_script_command(
     script_path: Path,
     device: AutomationDevice,
@@ -193,6 +222,9 @@ def build_script_command(
         env["PHONE_DEVICE_UDID"] = device.identifier
         env["UDID"] = device.identifier
 
+    helper = ocr_helper_path()
+    if helper is not None and not env.get("PHONE_MEDIA_OCR"):
+        env["PHONE_MEDIA_OCR"] = str(helper)
     return ScriptCommand(argv=argv, cwd=script.parent, env=env)
 
 

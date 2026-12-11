@@ -7,11 +7,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { constants, promises as fs } from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
-import { MCP_CONSENT_SCOPE, type McpInteraction, type McpInteractionResult, type McpScreenshot, type McpState } from "../shared/mcp";
+import { MCP_CONSENT_SCOPE, type McpInteraction, type McpInteractionResult, type McpOcrMode, type McpOcrResult, type McpScreenshot, type McpState } from "../shared/mcp";
 
 export const MCP_PORT = 31987;
 const MAX_BODY_BYTES = 32 * 1024;
 const MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024;
+const MAX_OCR_ITEMS = 200;
+const MAX_OCR_TEXT_CHARS = 2000;
+const MAX_OCR_RESULT_BYTES = 512 * 1024;
+const OCR_TOOL_TIMEOUT_MS = 45_000;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
 
 const ERRORS: Readonly<Record<string, string>> = {
@@ -30,6 +34,10 @@ const ERRORS: Readonly<Record<string, string>> = {
   invalid_request: "操作参数不正确；坐标须在截图范围内，滑动须提供终点。",
   invalid_image: "未取得有效手机截图，请检查 USB 连接后重试。",
   too_large: "截图超过大小或像素上限，已拒绝处理。",
+  ocr_unavailable: "本机 OCR 组件不可用，请确认 Phone Media 安装完整后重试。",
+  ocr_failed: "文字识别失败，请保持手机解锁并重新截图后再试。",
+  ocr_timeout: "文字识别超时，请重新截图后再试。",
+  ocr_too_large: "截图或文字识别结果超过 OCR 上限，已拒绝处理。",
   timeout: "手机请求超时，已取消；请重新截图，不要自动重试点击。",
   disconnected: "手机连接已断开，请检查 USB 连接后重新截图。",
   input_failed: "手势发送失败，可能已部分执行；请重新截图，不要自动重试。",
@@ -45,6 +53,7 @@ export class McpUserError extends Error {
 export interface McpBackend {
   configure(grant: string | null): Promise<void>;
   screenshot(grant: string, operationId: string, signal: AbortSignal): Promise<McpScreenshot>;
+  ocr(grant: string, operationId: string, mode: McpOcrMode, signal: AbortSignal): Promise<McpOcrResult>;
   interact(grant: string, operationId: string, event: McpInteraction, signal: AbortSignal): Promise<McpInteractionResult>;
   cancel(grant: string, operationId: string): Promise<void>;
 }
@@ -88,6 +97,20 @@ const interactionSchema = z.object({
 const metadataSchema = z.object({
   captureId: z.string(), width: z.number().int(), height: z.number().int(),
   rotation: z.number().int(), capturedAt: z.string(), expiresInMs: z.number().int(),
+}).strict();
+
+const ocrBoxSchema = z.object({
+  x: z.number().finite(), y: z.number().finite(), w: z.number().finite(), h: z.number().finite(),
+}).strict();
+const ocrItemSchema = z.object({
+  text: z.string().min(1).max(MAX_OCR_TEXT_CHARS),
+  confidence: z.number().finite().min(0).max(1),
+  box: ocrBoxSchema,
+  normalized: ocrBoxSchema,
+}).strict();
+const ocrResultSchema = metadataSchema.extend({
+  items: z.array(ocrItemSchema).max(MAX_OCR_ITEMS),
+  elapsedMs: z.number().int().min(0),
 }).strict();
 
 function reject(res: ServerResponse, status: number): void {
@@ -243,7 +266,7 @@ export class PhoneMcpService {
     this.emit();
   }
 
-  private async runTool<T>(signal: AbortSignal, run: (grant: string, operationId: string, signal: AbortSignal) => Promise<T>): Promise<T> {
+  private async runTool<T>(signal: AbortSignal, run: (grant: string, operationId: string, signal: AbortSignal) => Promise<T>, timeoutMs = 20_000): Promise<T> {
     if (!this.enabled || this.grant === null) throw new McpUserError("disabled");
     if (this.operation !== null) throw new McpUserError("busy");
     const controller = new AbortController();
@@ -256,7 +279,7 @@ export class PhoneMcpService {
     let cancellation: Promise<void> | null = null;
     const cancel = (): void => { cancellation ??= this.options.backend.cancel(grant, operationId).catch(() => undefined); };
     combined.addEventListener("abort", cancel, { once: true });
-    const timeout = setTimeout(() => controller.abort(), 20_000);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     timeout.unref();
     try {
       if (combined.aborted) throw new McpUserError("cancelled");
@@ -296,6 +319,19 @@ export class PhoneMcpService {
       const { data, ...metadata } = screenshot;
       if (typeof data !== "string" || data.length > Math.ceil(MAX_SCREENSHOT_BYTES / 3) * 4) throw new McpUserError("too_large");
       return { content: [{ type: "image", data, mimeType: "image/png" }, { type: "text", text: JSON.stringify(metadata) }], structuredContent: metadata };
+    }));
+    server.registerTool("phone_ocr", {
+      title: "识别当前投屏手机屏幕上的文字",
+      description: "截取 Phone Media 当前选中且正在高清 USB 投屏的 Android 或 iPhone 屏幕，并用本机 Apple Vision 识别文字；不返回图片。一次返回截图 captureId/像素宽高/方向/时间和 items（文字、置信度、像素框 box、归一化框 normalized）及 elapsedMs。默认识别简体中文和英文，mode=accurate 为默认，mode=fast 适合低延迟但准确率较低。坐标原点在左上角；box 为截图像素，normalized 为 0..1。返回的 captureId 仍可在 60 秒内用于 phone_interact，OCR 不会消费它。文字只在本机处理，不写入日志或业务后端；截图可能包含隐私，请勿交给未授权的模型。",
+      inputSchema: z.object({ mode: z.enum(["accurate", "fast"]).optional().describe("accurate（默认）或 fast。") }).strict(),
+      outputSchema: ocrResultSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    }, async (input, ctx) => this.result(async () => {
+      const result = await this.runTool(ctx.mcpReq.signal, (grant, id, signal) => this.options.backend.ocr(grant, id, input.mode ?? "accurate", signal), OCR_TOOL_TIMEOUT_MS);
+      if (!Array.isArray(result.items) || result.items.length > MAX_OCR_ITEMS) throw new McpUserError("ocr_too_large");
+      const serialized = JSON.stringify(result);
+      if (Buffer.byteLength(serialized) > MAX_OCR_RESULT_BYTES) throw new McpUserError("ocr_too_large");
+      return { content: [{ type: "text", text: serialized }], structuredContent: result };
     }));
     server.registerTool("phone_interact", {
       title: "操作当前投屏手机",
@@ -346,7 +382,7 @@ export class PhoneMcpService {
     server.headersTimeout = 5000;
     server.requestTimeout = 5000;
     server.keepAliveTimeout = 3000;
-    server.setTimeout(25_000, (socket) => socket.destroy());
+    server.setTimeout(60_000, (socket) => socket.destroy());
     server.on("clientError", (_error, socket) => socket.destroy());
     this.server = server;
     await new Promise<void>((resolve, rejectListen) => {

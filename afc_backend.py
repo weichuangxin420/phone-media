@@ -70,6 +70,21 @@ def _diagnose(message: str) -> None:
         pass
 
 
+def _darwin_library_directories(
+    project_root: Path,
+    interpreter_bins: list[Path],
+    executable_prefix: Path | None,
+) -> list[Path | None]:
+    """按稳定性排列 macOS 的 libimobiledevice 搜索目录。"""
+    return [
+        project_root / "bin",
+        *interpreter_bins,
+        Path("/opt/homebrew/opt/libimobiledevice/lib"),
+        Path("/usr/local/opt/libimobiledevice/lib"),
+        executable_prefix / "lib" if executable_prefix else None,
+    ]
+
+
 class AfcClient:
     """Small read-only wrapper around libimobiledevice's AFC service."""
 
@@ -147,13 +162,12 @@ class AfcClient:
 
         if system == "Darwin":
             names = ("libimobiledevice-1.0.dylib", "libimobiledevice-1.0.6.dylib")
-            directories = [
-                project_root / "bin",
-                *interpreter_bins,
-                executable_prefix / "lib" if executable_prefix else None,
-                Path("/opt/homebrew/opt/libimobiledevice/lib"),
-                Path("/usr/local/opt/libimobiledevice/lib"),
-            ]
+            # 优先使用 Homebrew 的稳定 opt 路径，再回退到 PATH 中工具所在
+            # 前缀。旧安装包的 runtime.json 可能把 PATH 指向 Cellar 的某个
+            # 版本；brew 升级后该版本依赖的 libplist 会消失，直接加载会失败。
+            directories = _darwin_library_directories(
+                project_root, interpreter_bins, executable_prefix
+            )
         elif system == "Windows":
             names = ("libimobiledevice-1.0.dll", "libimobiledevice.dll")
             directories = [

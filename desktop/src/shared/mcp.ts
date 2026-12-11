@@ -24,6 +24,29 @@ export interface McpScreenshot extends McpScreenshotMetadata {
   data: string;
 }
 
+/** phone_ocr 的模式：accurate 为默认，fast 适合低延迟但准确率较低。 */
+export type McpOcrMode = "accurate" | "fast";
+
+/** 像素框使用截图左上角原点；normalized 为 0..1 的同方向框。 */
+export interface McpOcrBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface McpOcrItem {
+  text: string;
+  confidence: number;
+  box: McpOcrBox;
+  normalized: McpOcrBox;
+}
+
+export interface McpOcrResult extends McpScreenshotMetadata {
+  items: McpOcrItem[];
+  elapsedMs: number;
+}
+
 export interface McpInteraction {
   captureId: string;
   action: "tap" | "long_press" | "swipe" | "drag";

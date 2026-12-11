@@ -5,3 +5,7 @@ artifacts/
 build/
 .npm-cache/
 *.log
+
+# 本地编译的 macOS helper；由 scripts/build_*.sh 重新生成。
+native/pmd-ocr
+native/pmd-ios-capture

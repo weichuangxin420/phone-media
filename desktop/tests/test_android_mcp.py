@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from android_control import AndroidControlChannel, AndroidSocketController  # noqa: E402
 from android_mcp import (  # noqa: E402
     AndroidMcpBridge, AndroidMcpError, CAPTURE_TTL_SECONDS, IOSMcpSession,
-    display_rotation, png_dimensions, read_adb_bounded,
+    display_rotation, png_dimensions, read_adb_bounded, strip_png_prefix,
 )
 
 GRANT = "g" * 43
@@ -178,6 +178,13 @@ class AndroidMcpTests(unittest.TestCase):
         self.assertNotIn("path", meta)
         self.assertNotIn("data", self.bridge._capture)
         self.assertEqual(len(self.calls), 3)
+
+    def test_capture_strips_screencap_multi_display_warning_prefix(self):
+        warning = b"[Warning] Multiple displays were found, but no display id was specified!\n"
+        self.png = warning + png_bytes()
+        data, meta = self.bridge.capture(GRANT, "session", KEY, OPERATION)
+        self.assertEqual(data, png_bytes())
+        self.assertEqual((meta["width"], meta["height"]), (120, 267))
 
     def test_tap_real_packet_coordinates_and_completed_receipt(self):
         frame = self.capture()

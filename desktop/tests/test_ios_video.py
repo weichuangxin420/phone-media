@@ -231,7 +231,7 @@ class IOSVideoTests(unittest.TestCase):
 
 
 class WindowsCoreDeviceQualityAudioTests(unittest.TestCase):
-    def test_quality_scales_only_display_and_audio_is_explicitly_unsupported(self):
+    def test_quality_scales_only_display_and_audio_defaults_to_disabled(self):
         session = WindowsCoreDeviceVideoSession(
             device_key="iphone:test", device_kind="iphone", device_name="测试手机",
             identifier="test", quality="720p",
@@ -242,7 +242,7 @@ class WindowsCoreDeviceQualityAudioTests(unittest.TestCase):
         self.assertEqual((status["displayWidth"], status["displayHeight"]), (720, 1564))
         self.assertAlmostEqual(status["displayScale"], 720 / 1206)
         self.assertFalse(status["audioSupported"])
-        self.assertEqual(status["audioReason"], "coredevice_windows_no_aac_eld_decoder")
+        self.assertEqual(status["audioReason"], "audio_disabled")
 
 
 @unittest.skipUnless(os.environ.get("PMD_IOS_CAPTURE_TEST"), "需要本次构建的 macOS 原生 helper")

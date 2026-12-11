@@ -614,7 +614,7 @@ export function SettingsPage({
                 <span className="settings-help">
                   默认关闭；开启后采集手机声音并在本机播放。iPhone 首次开启会在投屏时请求麦克风权限，
                   关闭时不会请求、也不显示声音按钮。修改后下次打开投屏生效。
-                  {isWindowsPlatform ? " Windows 端 iPhone 投屏暂不支持声音。" : ""}
+                  {isWindowsPlatform ? " Windows 端 iPhone 投屏声音仅在 CoreDevice 通道可用时生效，使用包内 FFmpeg 解码 AAC-ELD；回退 QuickTime 时仍无声音，且尚未在 Windows 真机验证。" : ""}
                 </span>
               </div>
               <button

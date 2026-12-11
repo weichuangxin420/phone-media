@@ -749,5 +749,65 @@ class WorkerScreenshotFileFlagTests(unittest.TestCase):
             )
 
 
+@unittest.skipUnless(AVAILABLE, "optional CoreDevice SDK runtime not staged")
+class WorkerAudioTransportTests(unittest.TestCase):
+    @staticmethod
+    def rtp(payload=b"AU", *, seq=7, ts=480, pt=101, cc=0, extension=None):
+        first = 0x80 | cc
+        if extension is not None:
+            first |= 0x10
+        header = struct.pack("!BBHII", first, pt, seq, ts, 0x01020304)
+        if cc:
+            header += b"\x00" * (4 * cc)
+        if extension is not None:
+            words = len(extension) // 4
+            header += struct.pack("!HH", 0xBEDE, words) + extension
+        return header + payload
+
+    def test_parse_audio_rtp_strips_csrc_and_extension(self):
+        payload, seq, ts = worker.parse_audio_rtp(self.rtp(b"AU", cc=2, extension=b"\x01\x02\x03\x04"))
+        self.assertEqual(payload, b"AU")
+        self.assertEqual((seq, ts), (7, 480))
+
+    def test_parse_audio_rtp_ignores_rtcp_and_other_payload_types(self):
+        self.assertIsNone(worker.parse_audio_rtp(self.rtp(pt=200)))
+        self.assertIsNone(worker.parse_audio_rtp(self.rtp(pt=96)))
+        self.assertIsNone(worker.parse_audio_rtp(b"short"))
+        self.assertIsNone(worker.parse_audio_rtp(self.rtp(b"")))
+
+    def test_audio_flag_and_packet_layout(self):
+        self.assertFalse(worker.AUDIO_FLAG & (worker.CONFIG_FLAG | worker.KEY_FLAG))
+        sink = worker.VideoPacketSink(1234, "a" * 32)
+        self.assertTrue(sink.send_audio(1234, b"AU"))
+        packet = sink._audio_queue.get_nowait()
+        flags, size = struct.unpack(">QI", packet[:12])
+        self.assertTrue(flags & worker.AUDIO_FLAG)
+        self.assertEqual(flags & worker.AUDIO_PTS_MASK, 1234)
+        self.assertEqual((size, packet[12:]), (2, b"AU"))
+        self.assertEqual(sink.audio_packets, 1)
+        self.assertEqual(sink.audio_bytes, 2)
+
+    def test_audio_error_packet_uses_dedicated_flag(self):
+        self.assertFalse(worker.AUDIO_ERROR_FLAG & (worker.CONFIG_FLAG | worker.KEY_FLAG | worker.AUDIO_FLAG))
+        sink = worker.VideoPacketSink(1234, "a" * 32)
+        sink.send_audio_error("usb_disconnected")
+        packet = sink._audio_queue.get_nowait()
+        flags, size = struct.unpack(">QI", packet[:12])
+        self.assertEqual(flags, worker.AUDIO_ERROR_FLAG)
+        self.assertEqual(packet[12:], b"usb_disconnected")
+        self.assertEqual(size, len(b"usb_disconnected"))
+
+    def test_audio_rtcp_rr_uses_audio_ssrcs_and_highest_seq(self):
+        aux = worker.AuxiliaryMedia.__new__(worker.AuxiliaryMedia)
+        aux.audio_cfg = {"RemoteSSRC": 0x11111111, "LocalSSRC": 0x22222222}
+        aux.audio_highest_seq = 0x1234
+        packet = aux._build_audio_rr()
+        self.assertEqual((packet[0], packet[1]), (0x81, 201))
+        self.assertEqual(struct.unpack("!I", packet[4:8])[0], 0x11111111)
+        self.assertEqual(struct.unpack("!I", packet[8:12])[0], 0x22222222)
+        self.assertEqual(struct.unpack("!I", packet[16:20])[0], 0x1234)
+        self.assertEqual((packet[32], packet[33]), (0x81, 202))
+
+
 if __name__ == "__main__":
     unittest.main()

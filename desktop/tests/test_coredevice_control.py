@@ -77,6 +77,20 @@ class BridgeTests(unittest.TestCase):
         c._process.poll.return_value = None
         return c
 
+    def test_audio_preference_is_forwarded_to_worker(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled), \
+                 mock.patch.object(bridge, "control_paths", return_value=(Path("/h"), Path("/r"))), \
+                 mock.patch.object(bridge.IOSCoreDeviceController, "_read", return_value=None), \
+                 mock.patch.object(bridge.subprocess, "Popen") as popen:
+                bridge.IOSCoreDeviceController(
+                    "00008130001a2b3c4d5e6f70", video_port=4567, video_token="a" * 32,
+                    audio=enabled, wait_for_initial_state=False,
+                )
+                args = popen.call_args.args[0]
+                self.assertEqual("--audio" in args, enabled)
+                self.assertIn("--video", args)
+
     def test_child_codes_are_mapped_not_echoed(self):
         c = self.controller()
         c._consume({"event": "state", "phase": "error", "code": "private-device-id-secret"})
@@ -293,11 +307,12 @@ class WindowsCoreDeviceVideoTests(unittest.TestCase):
         class FakeWorkerController:
             created = 0
 
-            def __init__(self, identifier, *, prepare_image=False, allow_ddi_download=False, video_port=None, video_token=None, log=None):
+            def __init__(self, identifier, *, prepare_image=False, allow_ddi_download=False, video_port=None, video_token=None, audio=False, log=None):
                 FakeWorkerController.created += 1
                 self.identifier = identifier
                 self.prepare_image = prepare_image
                 self.allow_ddi_download = allow_ddi_download
+                self.audio = audio
                 self.closed = False
                 self.geometry = None
                 self.events: list[dict] = []

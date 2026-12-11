@@ -171,6 +171,7 @@ class IOSCoreDeviceController:
         allow_ddi_download: bool = False,
         video_port: int | None = None,
         video_token: str | None = None,
+        audio: bool = False,
         log: Callable[[str], None] | None = None,
         wait_for_initial_state: bool = True,
     ) -> None:
@@ -203,9 +204,11 @@ class IOSCoreDeviceController:
             args.append("--video")
             env["PMD_COREDEVICE_VIDEO_PORT"] = str(int(video_port))
             env["PMD_COREDEVICE_VIDEO_TOKEN"] = str(video_token)
+        if audio and video_port is not None and video_token is not None:
+            args.append("--audio")
         self._emit_log(
-            "coredevice spawn platform=%s prepare=%d video=%d"
-            % (sys.platform, int(bool(prepare_image)), int(video_port is not None))
+            "coredevice spawn platform=%s prepare=%d video=%d audio=%d"
+            % (sys.platform, int(bool(prepare_image)), int(video_port is not None), int(bool(audio)))
         )
         try:
             self._process = subprocess.Popen(

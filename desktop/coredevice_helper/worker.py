@@ -51,7 +51,15 @@ MCP_PNG_LIMIT = 20 * 1024 * 1024
 MCP_DISPLAY_CHECK_INTERVAL = 0.2
 CONFIG_FLAG = 1 << 63
 KEY_FLAG = 1 << 62
+# 音频标记必须与 desktop/python/ios_coredevice_video.py 的 AUDIO_FLAG 一致；
+# 低 61 位仍放 PTS 微秒，不能与 CONFIG/KEY 冲突。
+AUDIO_FLAG = 1 << 61
+AUDIO_ERROR_FLAG = 1 << 60
+# PTS 只用低 60 位；AUDIO_ERROR_FLAG 不能落进音频 PTS。
+AUDIO_PTS_MASK = AUDIO_ERROR_FLAG - 1
 PTS_MASK = KEY_FLAG - 1
+AUDIO_RTP_PAYLOAD_TYPE = 101
+AUDIO_RTCP_INTERVAL_SECONDS = 1.0
 MAX_AU_BYTES = 8 * 1024 * 1024
 SAFE_LOG_RE = re.compile(r"^[A-Za-z0-9_.:=,/+ -]{1,240}$")
 _WRITE_STDOUT_LOCK = threading.Lock()
@@ -105,6 +113,36 @@ def _safe_token(value: object, fallback: str = "unknown") -> str:
     return raw if re.fullmatch(r"[A-Za-z0-9_.:+-]{1,48}", raw) else fallback
 
 
+def parse_audio_rtp(data: bytes) -> tuple[bytes, int, int] | None:
+    """Strip one RTP v2 header and return (AAC-ELD AU, seq, timestamp).
+
+    The iPhone CoreDevice audio stream uses PT=101 (AAC-ELD). RTCP packets
+    (PT 64-95) are ignored; CSRC list and header extension are skipped. The
+    remaining payload is one AAC-ELD access unit (pymobiledevice3 does the
+    same in screen_stream._audio_udp_recv). Returns None for anything that
+    is not a complete audio packet.
+    """
+    if len(data) < 12 or (data[0] >> 6) != 2:
+        return None
+    pt = data[1] & 0x7F
+    if 64 <= pt <= 95 or pt != AUDIO_RTP_PAYLOAD_TYPE:
+        return None
+    header_len = 12 + (data[0] & 0x0F) * 4
+    if data[0] & 0x10:
+        if header_len + 4 > len(data):
+            return None
+        extension_words = int.from_bytes(data[header_len + 2 : header_len + 4], "big")
+        header_len += 4 + extension_words * 4
+    if header_len >= len(data):
+        return None
+    payload = data[header_len:]
+    if not payload:
+        return None
+    seq = int.from_bytes(data[2:4], "big")
+    timestamp = int.from_bytes(data[4:8], "big")
+    return payload, seq, timestamp
+
+
 class VideoPacketSink:
     """Loopback binary writer feeding Annex-B HEVC packets to the parent MirrorSession."""
 
@@ -114,9 +152,16 @@ class VideoPacketSink:
         self._log = log_cb
         self._writer: asyncio.StreamWriter | None = None
         self._queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=24)
+        # Audio has its own bounded queue: dropping a video frame must not
+        # silently drop the whole 10 ms audio cadence (or vice versa).
+        self._audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
+        self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self.needs_key = True
         self.queue_drops = 0
+        self.audio_drops = 0
+        self.audio_packets = 0
+        self.audio_bytes = 0
         self.closed = False
 
     async def open(self) -> None:
@@ -136,11 +181,34 @@ class VideoPacketSink:
         assert self._writer is not None
         try:
             while True:
-                packet = await self._queue.get()
-                if packet is None:
-                    return
-                self._writer.write(packet)
-                await self._writer.drain()
+                wrote = False
+                # Audio first: 10 ms cadence, tiny packets. Video bursts can
+                # wait one loop turn without hurting latency.
+                while True:
+                    try:
+                        packet = self._audio_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if packet is None:
+                        return
+                    self._writer.write(packet)
+                    wrote = True
+                while True:
+                    try:
+                        packet = self._queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if packet is None:
+                        return
+                    self._writer.write(packet)
+                    wrote = True
+                if wrote:
+                    await self._writer.drain()
+                    continue
+                self._wake.clear()
+                if not self._queue.empty() or not self._audio_queue.empty():
+                    continue
+                await self._wake.wait()
         except (OSError, asyncio.CancelledError):
             self.closed = True
 
@@ -154,6 +222,7 @@ class VideoPacketSink:
         packet = struct.pack(">QI", CONFIG_FLAG, len(config_annexb)) + config_annexb
         with suppress(asyncio.QueueFull):
             self._queue.put_nowait(packet)
+        self._wake.set()
 
     def send_frame(self, pts_us: int, au_annexb: bytes, is_key: bool) -> bool:
         """Enqueue one Annex-B AU. Returns False on backpressure drop so caller requests IDR."""
@@ -174,13 +243,49 @@ class VideoPacketSink:
         packet = struct.pack(">QI", flags, len(au_annexb)) + au_annexb
         with suppress(asyncio.QueueFull):
             self._queue.put_nowait(packet)
+        self._wake.set()
         return True
+
+    def send_audio(self, pts_us: int, au: bytes) -> bool:
+        """Enqueue one AAC-ELD AU with AUDIO_FLAG; drop oldest audio on pressure."""
+        if self.closed or not au or len(au) > MAX_AU_BYTES:
+            return False
+        flags = AUDIO_FLAG | (int(pts_us) & AUDIO_PTS_MASK)
+        packet = struct.pack(">QI", flags, len(au)) + bytes(au)
+        if self._audio_queue.full():
+            with suppress(asyncio.QueueEmpty):
+                self._audio_queue.get_nowait()
+                self.audio_drops += 1
+        with suppress(asyncio.QueueFull):
+            self._audio_queue.put_nowait(packet)
+            self.audio_packets += 1
+            self.audio_bytes += len(au)
+            self._wake.set()
+            return True
+        return False
+
+    def send_audio_error(self, reason: str) -> None:
+        """Tell the parent session why audio stopped without touching video."""
+        if self.closed:
+            return
+        text = _safe_token(reason, "unknown")
+        payload = text.encode("ascii", "replace")[:96]
+        packet = struct.pack(">QI", AUDIO_ERROR_FLAG, len(payload)) + payload
+        if self._audio_queue.full():
+            with suppress(asyncio.QueueEmpty):
+                self._audio_queue.get_nowait()
+        with suppress(asyncio.QueueFull):
+            self._audio_queue.put_nowait(packet)
+            self._wake.set()
 
     async def close(self) -> None:
         self.closed = True
         if self._task is not None:
             with suppress(asyncio.QueueFull):
                 self._queue.put_nowait(None)
+            with suppress(asyncio.QueueFull):
+                self._audio_queue.put_nowait(None)
+            self._wake.set()
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
@@ -244,9 +349,11 @@ class AuxiliaryMedia:
     the device reclaims this session at its negotiated RTCP timeout. Never
     guess a token from SSRC/UDP ports or touch someone else's video session.
     """
-    def __init__(self, rsd, display_id, *, video_sink: VideoPacketSink | None = None, log_cb=emit_log):
+    def __init__(self, rsd, display_id, *, video_sink: VideoPacketSink | None = None,
+                 audio_enabled: bool = False, log_cb=emit_log):
         self.rsd, self.display_id = rsd, display_id
         self.video_sink = video_sink
+        self.audio_enabled = bool(audio_enabled)
         self.log = log_cb
         self.session_id = uuid.uuid4()
         self.svc = DisplayService(rsd)
@@ -270,6 +377,25 @@ class AuxiliaryMedia:
         self.total_plis = 0
         self.total_aus = 0
         self.total_keys = 0
+        self.audio_svc = None
+        self.audio_receiver = None
+        self.audio_task = None
+        self.audio_drain_task = None
+        self.audio_feedback_task = None
+        self.audio_cfg = {}
+        self.audio_rtcp_dest = None
+        self.audio_error = ""
+        self.audio_rtcp_sent = 0
+        self.audio_au_count = 0
+        self.audio_rtp_packets = 0
+        self.audio_last_seq = None
+        self.audio_seq_cycles = 0
+        self.audio_highest_seq = 0
+        self.audio_ts_prev = None
+        self.audio_pts_us = 0
+        self.audio_window_started = 0.0
+        self.audio_window_pkts = 0
+        self.audio_window_aus = 0
 
     async def open(self):
         self.started_at = time.monotonic()
@@ -305,6 +431,12 @@ class AuxiliaryMedia:
         self.tasks.append(asyncio.create_task(self.feedback()))
         if self.video_sink is not None:
             self.tasks.append(asyncio.create_task(self.rctl_feedback()))
+            # Audio is optional and negotiated in the background so a slow or
+            # failing audio session can never delay the first video frame.
+            # The user preference is carried in --audio; without it the worker
+            # must not start an audio stream on the device at all.
+            if self.audio_enabled:
+                self.audio_task = asyncio.create_task(self._open_audio())
         await asyncio.wait_for(self.first_packet.wait(), 6 if self.video_sink is not None else 5)
         pkt_ms = int(round((time.monotonic() - self.started_at) * 1000))
         self.log(
@@ -540,6 +672,205 @@ class AuxiliaryMedia:
             with suppress(OSError):
                 await self.receiver.sendto(self._build_rctl_packet(), self.rsd.service.address[0], int(self.cfg["SourcePort"]))
 
+    async def _open_audio(self) -> None:
+        """Start DisplayService audio in the background; failure only loses sound."""
+        svc = None
+        receiver = None
+        try:
+            from pymobiledevice3.remote import userspace_tunnel
+
+            svc = DisplayService(self.rsd)
+            await svc.connect()
+            if userspace_tunnel.USERSPACE_ACTIVE:
+                receiver = userspace_tunnel.UserspaceUdp()
+                receiver_ip = receiver.local_ip
+                tunnel_kind = "userspace"
+            else:
+                receiver = KernelReceiver()
+                # Match upstream open_media_receiver: advertise the audio
+                # service connection's local address, not the video one.
+                receiver_ip = svc.service.local_address[0]
+                tunnel_kind = "native"
+            answer = await asyncio.wait_for(
+                svc.start_audio_stream(
+                    receiver_ip=receiver_ip,
+                    receiver_port=receiver.port,
+                    sender_ip=self.rsd.service.address[0],
+                    client_session_id=self.session_id,
+                ),
+                timeout=25,
+            )
+            connection = answer.get("connection", {})
+            cfg = connection.get("streamConfig", {}) if isinstance(connection, dict) else {}
+            echoed = (
+                connection.get("options", {})
+                .get("avcMediaStreamOptionClientSessionID", {})
+                .get("uuid")
+                if isinstance(connection, dict)
+                else None
+            )
+            if echoed is not None and str(echoed).lower() != str(self.session_id).lower():
+                raise ValueError("audio_session_unconfirmed")
+            if not all(
+                isinstance(cfg.get(key), int) and cfg.get(key) > 0
+                for key in ("SourcePort", "RemoteSSRC", "LocalSSRC")
+            ):
+                raise ValueError("audio_config_unconfirmed")
+            self.audio_svc = svc
+            self.audio_receiver = receiver
+            self.audio_cfg = cfg
+            self.audio_rtcp_dest = (self.rsd.service.address[0], int(cfg["SourcePort"]))
+            self.audio_drain_task = asyncio.create_task(self._audio_drain())
+            self.audio_feedback_task = asyncio.create_task(self._audio_feedback())
+            self.audio_window_started = time.monotonic()
+            self.log(
+                "audio stream started tunnel=%s pt=%s mode=%s"
+                % (
+                    tunnel_kind,
+                    int(cfg.get("RxPayloadType", 0) or 0),
+                    int(cfg.get("AudioStreamMode", 0) or 0),
+                )
+            )
+            # Both streams share client_session_id; refresh the token list so a
+            # later stop_media_stream can stop the audio stream too.
+            with suppress(Exception):
+                # Merge rather than replace: a status envelope that only lists
+                # the new audio stream must not forget the video token.
+                tokens = set(self.tokens)
+                tokens.update(
+                    owned_stream_tokens(
+                        await svc.get_media_stream_server_status(), self.session_id
+                    )
+                )
+                self.tokens = sorted(tokens)
+        except asyncio.CancelledError:
+            if receiver is not None:
+                receiver.close()
+            if svc is not None:
+                with suppress(Exception):
+                    await asyncio.wait_for(svc.close(), 0.5)
+            raise
+        except Exception as exc:
+            if receiver is not None:
+                receiver.close()
+            self.audio_error = error_code(exc)
+            self.log("audio unavailable reason=%s" % _safe_token(self.audio_error))
+            if self.video_sink is not None:
+                self.video_sink.send_audio_error(self.audio_error)
+            if svc is not None:
+                with suppress(Exception):
+                    await asyncio.wait_for(svc.close(), 0.5)
+            self.audio_svc = None
+            self.audio_receiver = None
+
+    async def _audio_drain(self) -> None:
+        """Receive PT=101 RTP, normalize PTS and forward one AU per packet."""
+        receiver = self.audio_receiver
+        if receiver is None:
+            return
+        try:
+            while True:
+                data = await receiver.recv()
+                parsed = parse_audio_rtp(data)
+                if parsed is None:
+                    continue
+                payload, seq, timestamp = parsed
+                self.audio_rtp_packets += 1
+                self.audio_window_pkts += 1
+                if (
+                    self.audio_last_seq is not None
+                    and seq < self.audio_last_seq
+                    and self.audio_last_seq - seq > 32768
+                ):
+                    self.audio_seq_cycles += 65536
+                if self.audio_last_seq is None or (seq - self.audio_last_seq) % 65536 < 32768:
+                    self.audio_last_seq = seq
+                    self.audio_highest_seq = self.audio_seq_cycles + seq
+                if self.audio_ts_prev is None:
+                    self.audio_ts_prev = timestamp
+                    pts_us = 0
+                else:
+                    delta = (
+                        (timestamp - self.audio_ts_prev + 0x80000000) & 0xFFFFFFFF
+                    ) - 0x80000000
+                    if delta <= 0:
+                        continue
+                    self.audio_ts_prev = timestamp
+                    self.audio_pts_us += (delta * 1_000_000) // 48000
+                    pts_us = self.audio_pts_us
+                if self.video_sink is not None:
+                    self.video_sink.send_audio(pts_us, payload)
+                self.audio_au_count += 1
+                self.audio_window_aus += 1
+                if self.audio_au_count == 1:
+                    self.log("audio first au bytes=%d" % len(payload))
+                now = time.monotonic()
+                if now - self.audio_window_started >= 5.0:
+                    self.log(
+                        "audio rtp windowMs=%d pkts=%d aus=%d rr=%d"
+                        % (
+                            int(round((now - self.audio_window_started) * 1000)),
+                            self.audio_window_pkts,
+                            self.audio_window_aus,
+                            self.audio_rtcp_sent,
+                        )
+                    )
+                    self.audio_window_started = now
+                    self.audio_window_pkts = 0
+                    self.audio_window_aus = 0
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.audio_error = error_code(exc)
+            self.log("audio stopped reason=%s" % _safe_token(self.audio_error))
+            if self.video_sink is not None:
+                self.video_sink.send_audio_error(self.audio_error)
+
+    def _build_audio_rr(self) -> bytes:
+        own = int(self.audio_cfg["RemoteSSRC"]) & 0xFFFFFFFF
+        peer = int(self.audio_cfg["LocalSSRC"]) & 0xFFFFFFFF
+        rr = struct.pack(
+            "!BBHII4B4I",
+            0x81,
+            201,
+            7,
+            own,
+            peer,
+            0,
+            0,
+            0,
+            0,
+            self.audio_highest_seq & 0xFFFFFFFF,
+            0,
+            0,
+            0,
+        )
+        return rr + struct.pack("!BBHI4B", 0x81, 202, 2, own, 1, 0, 0, 0)
+
+    async def _audio_feedback(self) -> None:
+        """Keepalive RR every second; without it the device reaps audio in ~20 s."""
+        try:
+            while True:
+                await asyncio.sleep(AUDIO_RTCP_INTERVAL_SECONDS)
+                dest = self.audio_rtcp_dest
+                receiver = self.audio_receiver
+                if dest is None or receiver is None:
+                    continue
+                try:
+                    await receiver.sendto(self._build_audio_rr(), *dest)
+                except OSError:
+                    continue
+                self.audio_rtcp_sent += 1
+                if self.audio_rtcp_sent == 1 or self.audio_rtcp_sent % 5 == 0:
+                    self.log(
+                        "audio rtcp sent=%d highestSeq=%d"
+                        % (self.audio_rtcp_sent, self.audio_highest_seq & 0xFFFFFFFF)
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.log("audio rtcp stopped reason=%s" % _safe_token(error_code(exc)))
+
     async def check_alive(self):
         if any(task.done() for task in self.tasks):
             raise ValueError("stream_stalled")
@@ -556,6 +887,19 @@ class AuxiliaryMedia:
             self.last_probe = time.monotonic()
 
     async def close(self):
+        audio_tasks = [
+            task
+            for task in (self.audio_task, self.audio_drain_task, self.audio_feedback_task)
+            if task is not None
+        ]
+        for task in audio_tasks:
+            task.cancel()
+        if audio_tasks:
+            await asyncio.gather(*audio_tasks, return_exceptions=True)
+        self.audio_task = self.audio_drain_task = self.audio_feedback_task = None
+        if self.audio_receiver is not None:
+            self.audio_receiver.close()
+            self.audio_receiver = None
         # Only explicitly owned numeric tokens are eligible for targeted stop.
         if self.tokens:
             with suppress(Exception):
@@ -565,6 +909,10 @@ class AuxiliaryMedia:
         await asyncio.gather(*self.tasks, return_exceptions=True)
         if self.receiver:
             self.receiver.close()
+        if self.audio_svc is not None:
+            with suppress(Exception):
+                await asyncio.wait_for(self.audio_svc.close(), 1)
+            self.audio_svc = None
         with suppress(Exception):
             await asyncio.wait_for(self.svc.close(), 1)
 
@@ -616,6 +964,7 @@ class Controller:
         *,
         allow_ddi_download: bool = False,
         video_sink: VideoPacketSink | None = None,
+        audio_enabled: bool = False,
     ):
         if not self.identifier:
             raise ValueError("invalid_input")
@@ -665,7 +1014,8 @@ class Controller:
         if video_sink is not None:
             await video_sink.open()
             self.stack.push_async_callback(video_sink.close)
-        self.aux = AuxiliaryMedia(rsd, display["displayId"], video_sink=video_sink, log_cb=self.log)
+        self.aux = AuxiliaryMedia(rsd, display["displayId"], video_sink=video_sink,
+                                  audio_enabled=audio_enabled, log_cb=self.log)
         # Register cleanup BEFORE open so a partial start cannot leak its receiver.
         self.stack.push_async_callback(self.aux.close)
         await self.aux.open()
@@ -1200,6 +1550,7 @@ async def serve():
     prepare_image = "--confirm-apple-personalization" in sys.argv
     allow_ddi_download = "--allow-ddi-download" in sys.argv
     video_mode = "--video" in sys.argv
+    audio_mode = "--audio" in sys.argv
     mcp_ops = mcp_ops_supported(video_mode)
     video_sink: VideoPacketSink | None = None
     if video_mode:
@@ -1215,6 +1566,7 @@ async def serve():
                 prepare_image,
                 allow_ddi_download=allow_ddi_download,
                 video_sink=video_sink,
+                audio_enabled=audio_mode,
             ),
             connect_timeout,
         )

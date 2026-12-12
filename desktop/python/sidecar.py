@@ -661,6 +661,9 @@ _LAST_DEVICES_LOG_AT = 0.0
 _LAST_DEVICES_STATES: dict[str, tuple[str, str]] | None = None
 _LAST_ACTIVE_TAG: str | None = None
 _LAST_MEDIA_ITEMS: int | None = None
+_LAST_ADB_CONFLICT: bool | None = None
+_LAST_ADB_TOOL_SIGNATURE: tuple[str | None, str | None] | None = None
+_LAST_ADB_ERROR = ""
 _DEVICE_ID_PATTERN = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16,}|[0-9A-Fa-f]{40,}")
 # adb / hdc 的错误原文形如「device 'a1b2c3d4' not found」「device 68Q0000000000000
 # USB Offline」，其中的设备序列号既不是 UDID，也不是 40+ 位十六进制，单靠上面的
@@ -981,6 +984,119 @@ def _log_active_transition(active_key: object) -> None:
     _LAST_ACTIVE_TAG = active_tag
 
 
+def _adb_diagnostics(provider: object) -> dict | None:
+    """读取 Provider 的 ADB 诊断；旧 Provider/测试替身没有该方法时返回 None。"""
+    getter = getattr(provider, "adb_diagnostics", None)
+    if not callable(getter):
+        return None
+    try:
+        diagnostics = getter()
+    except Exception:  # noqa: BLE001 - 诊断失败不影响设备发现
+        return None
+    return diagnostics if isinstance(diagnostics, dict) else None
+
+
+def _adb_probe_summary(diagnostics: dict | None) -> str:
+    """拼一行不含 stderr 明文的结构化摘要，附在 devices 慢轮询日志后。"""
+    if not diagnostics:
+        return ""
+    probe_ms = diagnostics.get("adbLastProbeMs")
+    returncode = diagnostics.get("adbLastReturncode")
+    client = diagnostics.get("adbClientVersion") or "-"
+    build = diagnostics.get("adbBuildVersion") or "-"
+    server = diagnostics.get("adbServerVersion") or "-"
+    conflict = "yes" if diagnostics.get("adbConflict") else "no"
+    parts = [
+        "adb=probeMs=%s" % ("-" if probe_ms is None else "%.0f" % float(probe_ms)),
+        "rc=%s" % ("-" if returncode is None else returncode),
+        "client=%s" % client,
+        "build=%s" % build,
+        "server=%s" % server,
+        "conflict=%s" % conflict,
+    ]
+    error = diagnostics.get("adbLastError")
+    if isinstance(error, str) and error.strip():
+        parts.append("error=" + _sanitize_connection_text(error)[:240])
+    return " ".join(parts)
+
+
+def _public_adb_diagnostics(diagnostics: dict | None) -> dict | None:
+    """只把可展示字段交给渲染层；原始 stderr/路径留在连接日志侧。"""
+    if not diagnostics:
+        return None
+    client = diagnostics.get("adbClientVersion")
+    server = diagnostics.get("adbServerVersion")
+    last_error = diagnostics.get("adbLastError")
+    message = diagnostics.get("adbConflictMessage")
+    probe_ms = diagnostics.get("adbLastProbeMs")
+    return {
+        "adbConflict": bool(diagnostics.get("adbConflict")),
+        "adbConflictMessage": (
+            message[:400] if isinstance(message, str) and message else None
+        ),
+        "adbClientVersion": client if isinstance(client, str) and client else None,
+        "adbServerVersion": server if isinstance(server, str) and server else None,
+        "lastProbeMs": (
+            float(probe_ms)
+            if isinstance(probe_ms, (int, float)) and probe_ms > 0
+            else None
+        ),
+        "lastError": (
+            _sanitize_connection_text(last_error)[:400]
+            if isinstance(last_error, str) and last_error
+            else None
+        ),
+    }
+
+
+def _log_adb_tool_and_conflict(diagnostics: dict | None) -> None:
+    """ADB 版本/冲突变化各写一行；正常轮询不重复刷屏。"""
+    global _LAST_ADB_CONFLICT, _LAST_ADB_TOOL_SIGNATURE, _LAST_ADB_ERROR
+    if not diagnostics:
+        return
+    client = diagnostics.get("adbClientVersion")
+    build = diagnostics.get("adbBuildVersion")
+    signature = (
+        client if isinstance(client, str) and client else None,
+        build if isinstance(build, str) and build else None,
+    )
+    if signature != (None, None) and signature != _LAST_ADB_TOOL_SIGNATURE:
+        _connection_log(
+            "adb tool client=%s build=%s probe=devices"
+            % (signature[0] or "-", signature[1] or "-")
+        )
+        _LAST_ADB_TOOL_SIGNATURE = signature
+    conflict = bool(diagnostics.get("adbConflict"))
+    if conflict and _LAST_ADB_CONFLICT is not True:
+        stderr = diagnostics.get("adbLastStderr")
+        detail = (
+            _sanitize_connection_text(stderr)[-400:]
+            if isinstance(stderr, str) and stderr.strip()
+            else "-"
+        )
+        _connection_log(
+            "adb conflict client=%s server=%s action=hint stderr=%s"
+            % (
+                diagnostics.get("adbClientVersion") or "-",
+                diagnostics.get("adbServerVersion") or "-",
+                detail,
+            )
+        )
+    elif not conflict and _LAST_ADB_CONFLICT is True:
+        _connection_log("adb conflict cleared")
+    _LAST_ADB_CONFLICT = conflict
+
+    error = diagnostics.get("adbLastError")
+    error_text = (
+        _sanitize_connection_text(error)[:300]
+        if isinstance(error, str) and error.strip()
+        else ""
+    )
+    if error_text and error_text != _LAST_ADB_ERROR:
+        _connection_log("adb probe error=" + error_text)
+    _LAST_ADB_ERROR = error_text
+
+
 def _log_devices_snapshot(
     snapshot: dict,
     elapsed_ms: float,
@@ -989,6 +1105,7 @@ def _log_devices_snapshot(
     *,
     probe_ms: float | None = None,
     snapshot_ms: float | None = None,
+    adb_summary: str | None = None,
 ) -> None:
     """设备变化/60 秒心跳/慢轮询/出错时写一行；其余轮询不写。"""
     global _LAST_DEVICES_SIGNATURE, _LAST_DEVICES_LOG_AT
@@ -1002,6 +1119,8 @@ def _log_devices_snapshot(
     _LAST_DEVICES_SIGNATURE = signature
     _LAST_DEVICES_LOG_AT = current
     suffix = "" if not error else " error=" + _sanitize_connection_text(error)
+    if adb_summary:
+        suffix = (suffix + " " + adb_summary).strip()
     state = "changed" if changed else ("slow" if slow else "steady")
     timing = ""
     if probe_ms is not None and snapshot_ms is not None:
@@ -1242,10 +1361,16 @@ def _devices_snapshot() -> dict:
     payload = [_device_payload(device) for device in devices]
     # 把真实标识登记给连接日志脱敏用（设备掉线后错误原文里仍可能出现它）。
     _register_device_identifiers(payload)
-    return {
+    diagnostics = _adb_diagnostics(provider)
+    _log_adb_tool_and_conflict(diagnostics)
+    snapshot = {
         "devices": payload,
         "activeKey": active_key,
     }
+    public_diagnostics = _public_adb_diagnostics(diagnostics)
+    if public_diagnostics is not None:
+        snapshot["diagnostics"] = public_diagnostics
+    return snapshot
 
 
 def handle_devices_refresh(params: dict) -> dict:
@@ -1279,12 +1404,14 @@ def handle_devices_refresh(params: dict) -> dict:
     metrics_line = _DEVICES_REFRESH_METRICS.record(elapsed_ms)
     if metrics_line:
         _connection_log(metrics_line)
+    diagnostics = _adb_diagnostics(provider)
     _log_devices_snapshot(
         snapshot,
         elapsed_ms,
         error=error,
         probe_ms=probe_ms,
         snapshot_ms=snapshot_ms,
+        adb_summary=_adb_probe_summary(diagnostics),
     )
     devices = snapshot.get("devices")
     if error is None and isinstance(devices, list) and devices:

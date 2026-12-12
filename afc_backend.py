@@ -70,6 +70,37 @@ def _diagnose(message: str) -> None:
         pass
 
 
+def _apple_mobile_device_service_status() -> str:
+    """Windows 上读一次 Apple Mobile Device 服务状态；其他平台返回空串。
+
+    只在 idevice_id 空结果实际写日志时调用（约每 60 秒一次），避免每次设备
+    轮询都启动 sc.exe。状态用于区分「没插 iPhone」与「服务没起来」。
+    """
+    if platform.system() != "Windows":
+        return ""
+    try:
+        result = subprocess.run(
+            ["sc", "query", "Apple Mobile Device Service"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+            check=False,
+            creationflags=_SUBPROCESS_CREATION_FLAGS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "appleService=unknown"
+    if result.returncode != 0:
+        return "appleService=missing"
+    output = (result.stdout or "").upper()
+    if "RUNNING" in output:
+        return "appleService=running"
+    if "STOPPED" in output:
+        return "appleService=stopped"
+    return "appleService=unknown"
+
+
 def _darwin_library_directories(
     project_root: Path,
     interpreter_bins: list[Path],
@@ -450,6 +481,7 @@ def connected_device_ids() -> list[str]:
     now = started + elapsed_ms / 1000.0
     message: str | None = None
     slow_message: str | None = None
+    empty_logged = False
     with _IDEVICE_STATE_LOCK:
         if result.returncode != 0 or not device_ids:
             _IDEVICE_EMPTY_REPEATS += 1
@@ -474,6 +506,7 @@ def connected_device_ids() -> list[str]:
                     )
                 _IDEVICE_EMPTY_LOG_AT = now
                 _IDEVICE_EMPTY_REPEATS = 0
+                empty_logged = True
             _IDEVICE_EMPTY = True
         else:
             if _IDEVICE_EMPTY:
@@ -492,6 +525,10 @@ def connected_device_ids() -> list[str]:
     # 回调在锁外执行：日志写入磁盘可能慢，不能阻塞其它线程的设备探测。
     if message is not None:
         _diagnose(message)
+        if empty_logged:
+            service_status = _apple_mobile_device_service_status()
+            if service_status:
+                _diagnose(service_status)
     if slow_message is not None:
         _diagnose(slow_message)
     return device_ids

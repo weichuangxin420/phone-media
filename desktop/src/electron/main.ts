@@ -65,6 +65,7 @@ import {
   SIDECAR_EVENTS,
   SIDECAR_METHODS,
   clampThumbnailSize,
+  type AdbDiagnostics,
   type AutomationDevice,
   type AutomationEvent,
   type ApkInstallEvent,
@@ -1535,6 +1536,26 @@ function normalizeDevice(raw: unknown): DeviceInfo {
   };
 }
 
+function optionalNullableString(value: unknown, maxLength: number): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, maxLength) : null;
+}
+
+function normalizeAdbDiagnostics(raw: unknown): AdbDiagnostics | undefined {
+  // 旧版 sidecar 没有该字段；字段存在但 adbConflict 不是布尔时整块丢弃，
+  // 不用默认值伪造“无冲突”。
+  if (!isRecord(raw) || typeof raw.adbConflict !== "boolean") return undefined;
+  return {
+    adbConflict: raw.adbConflict,
+    adbConflictMessage: optionalNullableString(raw.adbConflictMessage, 400),
+    adbClientVersion: optionalNullableString(raw.adbClientVersion, 64),
+    adbServerVersion: optionalNullableString(raw.adbServerVersion, 64),
+    lastProbeMs: toOptionalPositiveNumber(raw.lastProbeMs),
+    lastError: optionalNullableString(raw.lastError, 400),
+  };
+}
+
 function normalizeDevicesSnapshot(raw: unknown): DevicesSnapshot {
   const record = expectRecord(raw, "设备列表返回格式不正确。");
   if (!Array.isArray(record.devices)) throw new Error("设备列表返回格式不正确。");
@@ -1543,7 +1564,8 @@ function normalizeDevicesSnapshot(raw: unknown): DevicesSnapshot {
     typeof record.activeKey === "string" && record.activeKey.length > 0 && record.activeKey.length <= MAX_ID_LENGTH
       ? record.activeKey
       : null;
-  return { devices, activeKey };
+  const diagnostics = normalizeAdbDiagnostics(record.diagnostics);
+  return diagnostics ? { devices, activeKey, diagnostics } : { devices, activeKey };
 }
 
 function normalizeMediaItem(raw: unknown): MediaItemInfo {

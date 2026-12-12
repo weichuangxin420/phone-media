@@ -199,9 +199,21 @@ export interface DeviceInfo {
   detail: string;
 }
 
+/** 仅严格校验过的 ADB 排障字段；stderr 原文留在连接日志，不进入渲染层。 */
+export interface AdbDiagnostics {
+  adbConflict: boolean;
+  adbConflictMessage: string | null;
+  adbClientVersion: string | null;
+  adbServerVersion: string | null;
+  lastProbeMs: number | null;
+  lastError: string | null;
+}
+
 export interface DevicesSnapshot {
   devices: DeviceInfo[];
   activeKey: string | null;
+  /** 旧版 sidecar 不返回该字段。 */
+  diagnostics?: AdbDiagnostics;
 }
 
 export type MediaKind = "image" | "video" | "other";

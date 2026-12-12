@@ -12,6 +12,7 @@ import type {
   PointerEvent as ReactPointerEvent,
 } from "react";
 import type {
+  AdbDiagnostics,
   DeviceInfo,
   DeviceKind,
   DevicesSnapshot,
@@ -46,6 +47,7 @@ import {
   type AppPreferences,
 } from "./settings/preferences";
 import { TextTransferPanel } from "./text/TextTransferPanel";
+import { adbConflictText } from "./devices/adb-diagnostics";
 import { useDeviceText } from "./text/useDeviceText";
 import brandIcon from "./assets/brand-icon.png";
 import {
@@ -112,7 +114,7 @@ const TOAST_DURATION_MS = 3200;
 /** 放大态拖动超过该像素才捕获指针，短按/双击仍按普通点击处理。 */
 const DRAG_THRESHOLD_PX = 4;
 
-type ToastTone = "info" | "success" | "error";
+type ToastTone = "info" | "success" | "warning" | "error";
 
 interface ToastState {
   id: number;
@@ -1258,6 +1260,8 @@ export function App() {
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [devicesLoading, setDevicesLoading] = useState(true);
   const [devicesError, setDevicesError] = useState<string | null>(null);
+  /* ADB 版本冲突/探测失败：只用于本机排障，不写入任何日志内容。 */
+  const [adbDiagnostics, setAdbDiagnostics] = useState<AdbDiagnostics | null>(null);
   const [media, setMedia] = useState<MediaSnapshot | null>(null);
   const [mediaLoading, setMediaLoading] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -1294,6 +1298,8 @@ export function App() {
   const previewActionsRef = useRef<PreviewActions | null>(null);
   const previewOpenSeqRef = useRef(0);
   const toastTimerRef = useRef<number | undefined>(undefined);
+  /* ADB 冲突只提示一次；冲突解除后再出现才重新提示。 */
+  const adbConflictNotifiedRef = useRef(false);
   const readyReportedRef = useRef(false);
   /* 「传输文字」输入框：↑ 从首张媒体回来时把焦点和光标放到文本末尾。 */
   const messageInputRef = useRef<HTMLInputElement | null>(null);
@@ -1536,8 +1542,18 @@ export function App() {
       setDevices(snapshot.devices);
       setDevicesLoading(false);
       setDevicesError(null);
+      setAdbDiagnostics(snapshot.diagnostics ?? null);
+      const conflictText = adbConflictText(snapshot.diagnostics);
+      if (conflictText) {
+        if (!adbConflictNotifiedRef.current) {
+          adbConflictNotifiedRef.current = true;
+          pushToast(conflictText, "warning");
+        }
+      } else {
+        adbConflictNotifiedRef.current = false;
+      }
     },
-    [closePreview],
+    [closePreview, pushToast],
   );
 
   const selectDevice = useCallback(
@@ -2166,6 +2182,7 @@ export function App() {
   );
 
   const activeDevice = devices.find((device) => device.key === activeKey) ?? null;
+  const adbConflict = adbConflictText(adbDiagnostics);
   activeDeviceRef.current = activeDevice;
   const text = useDeviceText(activeDevice, pushToast, preferences.textApiOrigin);
   const apk = useApkDelivery(activeDevice, pushToast, !devicesLoading);
@@ -2367,6 +2384,11 @@ export function App() {
         </aside>
 
         <main className="main">
+          {adbConflict ? (
+            <div className="banner" data-tone="warning" role="status">
+              <span className="banner-text">{adbConflict}</span>
+            </div>
+          ) : null}
           <TextTransferPanel
             value={text.value}
             onChange={text.changeValue}

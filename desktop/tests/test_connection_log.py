@@ -477,6 +477,22 @@ class AfcDiagnosticHookTests(unittest.TestCase):
         self.assertIn("idevice_id rc=1", lines[0])
         self.assertIn("idevice_id recovered count=1 ms=50", lines[1])
 
+    def test_windows_apple_service_status_is_bounded(self) -> None:
+        with mock.patch.object(afc_backend.platform, "system", return_value="Windows"), mock.patch.object(
+            afc_backend.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=0, stdout="STATE : 4  RUNNING", stderr=""),
+        ):
+            self.assertEqual(afc_backend._apple_mobile_device_service_status(), "appleService=running")
+        with mock.patch.object(afc_backend.platform, "system", return_value="Windows"), mock.patch.object(
+            afc_backend.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=1060, stdout="", stderr=""),
+        ):
+            self.assertEqual(afc_backend._apple_mobile_device_service_status(), "appleService=missing")
+        with mock.patch.object(afc_backend.platform, "system", return_value="Darwin"):
+            self.assertEqual(afc_backend._apple_mobile_device_service_status(), "")
+
 
 class RefreshMetricsTests(unittest.TestCase):
     def test_window_summary_includes_p95_and_slow_count(self) -> None:

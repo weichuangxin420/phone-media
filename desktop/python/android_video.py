@@ -329,6 +329,50 @@ class AndroidVideoSession(H264StreamSession):
         message = str(exc) if isinstance(exc, MirrorError) else "Android 视频通道已断开，请重新连接。"
         self._fail(message, phase="android-" + stage, error_class=type(exc).__name__)
 
+    def _restart_adb_server(self) -> None:
+        """ADB 文件推送被 Windows 拒绝时，重启共享 adb server 后重试一次。
+
+        现场日志出现 WinError 590（DebugActiveProcess 意外失败），常见原因是
+        另一个 adb/手机助手留下的旧 server。只在本会话的 push 失败时执行，
+        不改变设备轮询使用的 adb 进程。
+        """
+        for command in ("kill-server", "start-server"):
+            try:
+                result = self._run_adb(command, timeout=10.0)
+                self._log(
+                    "capture adb recover command=%s rc=%s"
+                    % (command, result.returncode)
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                self._log(
+                    "capture adb recover command=%s class=%s error=%s"
+                    % (
+                        command,
+                        type(exc).__name__,
+                        self._sanitize(str(exc)) or "-",
+                    )
+                )
+
+    def _adb_push_server(self, server: Path) -> subprocess.CompletedProcess[bytes]:
+        """推送 scrcpy server；首次 OSError 时重启 adb server 再试一次。"""
+        try:
+            return self._run_adb(
+                "push", str(server), self._remote_jar, timeout=10.0
+            )
+        except OSError as exc:
+            self._log(
+                "capture adb push failed class=%s winerror=%s error=%s"
+                % (
+                    type(exc).__name__,
+                    getattr(exc, "winerror", None) or "-",
+                    self._sanitize(str(exc)) or "-",
+                )
+            )
+            self._restart_adb_server()
+            return self._run_adb(
+                "push", str(server), self._remote_jar, timeout=10.0
+            )
+
     def _capture_video(self, server: Path) -> None:
         stage = "prepare"
         process: subprocess.Popen | None = None
@@ -338,7 +382,19 @@ class AndroidVideoSession(H264StreamSession):
             self._remote_jar = f"/data/local/tmp/pmd-video-{scid:08x}.jar"
             stage = "push"
             self._log("capture stage=push")
-            pushed = self._run_adb("push", str(server), self._remote_jar)
+            try:
+                pushed = self._adb_push_server(server)
+            except OSError as exc:
+                winerror = getattr(exc, "winerror", None)
+                raise MirrorError(
+                    (
+                        "Windows 无法启动 ADB 文件推送（WinError %s）。"
+                        "已尝试重启 ADB 服务；请关闭其他 adb/手机助手或安全软件后重试。"
+                        % (winerror or "未知",)
+                    )
+                    if os.name == "nt"
+                    else "无法启动 ADB 文件推送，请重新连接手机后重试。"
+                ) from exc
             if pushed.returncode:
                 self._log_adb_failure(stage, pushed)
                 raise MirrorError("无法准备 Android 投屏组件，请重新确认 USB 调试授权。")

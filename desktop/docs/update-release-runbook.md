@@ -1,6 +1,6 @@
 # Phone Media 桌面端更新服务 —— 发布与运维 Runbook
 
-版本：1.7（2026-12-12）
+版本：1.8（2026-12-12）
 接口契约：同目录 update-api.md
 服务实现：desktop/update-service/
 当前部署：http://hanshousang-hss.test.net/update/desktop/latest
@@ -74,7 +74,7 @@ SSH 端口 32128，当前用默认 key；命令：
 
 ## 3. 发布前构建
 
-> 2026-12-12 状态：源码/本机安装版为 0.1.41；线上 Windows/x64 与 macOS/arm64 均已发布 0.1.41（publishedAt 2026-12-12T04:14:24Z / 04:14:31Z）。0.1.41 在 0.1.40 基础上新增 Android 投屏左右边缘滑动返回，Esc 改为返回（Android 返回键、iPhone 左边缘返回手势）；macOS 与 Windows 共用渲染层实现。Windows 安装器已构建但未在 Windows 真机运行；发布说明不得写成 Windows 真机通过。
+> 2026-12-12 状态：源码/本机安装版为 0.1.42；线上 Windows/x64 与 macOS/arm64 均已发布 0.1.42（publishedAt 2026-12-12T06:58:24Z / 06:58:32Z）。0.1.42 在 0.1.41 基础上新增 ADB 冲突诊断与快速轮询（设备行记录 adb 版本/耗时/返回码/冲突，冲突时界面黄色提示和首次 toast），Android 投屏 `adb push` 遇到 Windows WinError 590 时先重启 ADB 服务再重试一次，Windows 空 iPhone 探测记录 Apple Mobile Device 服务状态。承接 0.1.41 的 Android 投屏边缘返回 / Esc 返回。Windows 安装器已构建但未在 Windows 真机运行；发布说明不得写成 Windows 真机通过。
 
 版本号只改 desktop/package.json 和 package-lock.json；客户端源码不动：
 
@@ -460,3 +460,14 @@ WPD 后备通道需要真实的 Windows helper，不能在 macOS 伪造。已有
 - 线上验收：两平台 `currentVersion=0.1.40` 均返回 200、latestVersion 0.1.41 且 size/sha256 与产物一致，`Cache-Control: no-store`；`currentVersion=0.1.41` 均返回 200 且 `asset=null`；`platform=linux` 400、`platform=macos&arch=x64` 404、POST 405（Allow: GET）；两个 asset HEAD 200，Content-Length 224,084,726 / 157,239,435，Cache-Control immutable；完整下载后 size/sha256 与清单一致；下载后的 dmg 再次 verify、版本、codesign、`.pyc` 检查通过。
 - 限制：未在 Windows 真机/VM 安装或运行 0.1.41，Windows 端边缘返回/Esc 无宿主验证；iPhone 的 Esc 返回手势未真机验证；未做客户端「检查更新/下载并安装」E2E。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
 - 证据：`desktop/artifacts/manual-test/publish-0141-20261212/`（`report.md`、`results/api-windows.json`、`results/api-macos.json`、`results/headers-*.txt`、`results/publish-verify.txt`、`results/asset-downloads.txt`、`results/local-artifacts.txt`、`logs/release-notes.txt`）。
+
+## 27. 2026-12-12 0.1.42 发布记录（已执行）
+
+- 内容：ADB 冲突诊断与快速轮询。`app.py` 记录 adb 客户端/构建/server 版本、每次探测耗时/返回码/stderr 尾部、server-client 版本冲突；设备轮询先 `adb devices`，只对新设备补 `adb devices -l` 并缓存型号。sidecar 写 `adb tool`、`adb conflict`、`adb conflict cleared`、`adb probe error` 与设备行 `adb=probeMs=… rc=… client=… server=… conflict=…`，渲染层用脱敏诊断显示黄色 banner 和首次冲突 toast。`android_video.py` 在 `adb push` 失败时记录 class/winerror，执行 `adb kill-server`/`start-server` 后重试一次，仍失败给中文提示；`afc_backend.py` 在 Windows 空 iPhone 探测写日志时记录 `appleService=running|stopped|missing|unknown`。协议仍 20。
+- 背景：用户 2026-12-12T06:31:52Z 的 Windows 0.1.41 日志显示，14:31 多次投屏都在 `capture stage=push` 后报 `OSError [WinError 590] {DebugActiveProcess 中的意外失败}`，`phase=android-push`、frames=0；同一手机媒体列表可读。iPhone 整段 `afc idevice_id empty rc=0 count=0`，无 Apple 的 WPD 设备，电脑端未枚举 iPhone。本次修复是日志分析 + 代码/单测 + 构建；未在用户 Windows 上复现故障，不能宣称真机修复确认。
+- 验证：`npm run typecheck` rc=0；`npm run test:renderer` **318/318**；`desktop/tests` **761 OK (skipped=9)**；根 `tests` **215 OK (skipped=17)**；`git diff --check` 通过。macOS 0.1.42 已覆盖安装 `/Applications/Phone Media.app`，`codesign --verify --deep --strict` 通过、`.pyc` 0；包内 renderer `index-IZ2PxTDH.js`（sha256 `293bb0b7…`，426,080 B）/ `index-fENJQX6q.css`（`1da6e27f…`，76,546 B）、`main.js` `e646fb99…`；本机验证时无 Android/iPhone 在线，未跑真实投屏或冲突提示运行态。
+- 产物：macOS `desktop/build/Phone-Media-0.1.42-arm64.dmg`，**157,149,162 B**，sha256 `5c8a99218b8fb2b23070a1f9863f691e20333dfb1c11a9d734d9d58791cfb604`（`hdiutil verify` VALID、dmg 内版本 0.1.42、codesign 通过、`.pyc` 0）；Windows `desktop/artifacts/windows-build-20261211/installer-0.1.42/Phone Media Setup 0.1.42.exe`，**224,115,946 B**，sha256 `b777989438d50930697855b1bf400dfa436d09ed345912b9fb813f637886348d`（NSIS 0.1.42.0，构建 247 秒，staging 779 MB、`.pyc` 0；staging Python/renderer 与仓库逐字节一致）。
+- 上传与发布：`scp -P 32128` 到 `/Users/anduyin/charles_goods_data/tmp/pmd-0142/`，服务器复算大小与 SHA-256 与本地一致；Windows 优先、macOS 其次，`--operator hanshousang`，`--root /Users/anduyin/charles_goods_data/app/update-service-data`；release notes 为 `logs/release-notes.txt`（268 B，无尾随换行）；`publishedAt` windows/x64 **2026-12-12T06:58:24Z**、macos/arm64 **2026-12-12T06:58:32Z**；`publish verify` 两条 OK、`publish list` 两条 asset=ok。发布后删除服务器 tmp 副本。
+- 线上验收：两平台 `currentVersion=0.1.41` 均返回 200、latestVersion 0.1.42 且 size/sha256 与产物一致，`Cache-Control: no-store`；`currentVersion=0.1.42` 均返回 200 且 `asset=null`；`platform=linux` 400、`platform=macos&arch=x64` 404、POST 405（Allow: GET）；两个 asset HEAD 200，Content-Length 224,115,946 / 157,149,162，Cache-Control immutable；完整下载的 exe/dmg 与本地构建逐字节一致，下载 dmg 再次 `hdiutil verify`（VALID）、版本 0.1.42、codesign、`.pyc` 通过。
+- 限制：WinError 590 与 ADB 版本冲突未在本机复现，Windows 安装器未在 Windows 真机安装/运行；真实 Android push 重启重试、冲突 banner/toast 未运行态验证；iPhone 未枚举原因（线/口/信任/驱动/Apple 服务/WPD）未确定；未做客户端「检查更新/下载并安装」E2E。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
+- 证据：`desktop/artifacts/manual-test/publish-0142-20261212/`（`report.md`、`results/api-*.json`、`results/api-errors.txt`、`results/api-validation.txt`、`results/asset-heads.txt`、`results/asset-downloads.txt`、`results/download-verify.txt`、`results/local-artifacts.txt`、`results/server-verify.txt`、`results/publish-verify.txt`、`logs/release-notes.txt`、`logs/server-audit.txt`）。

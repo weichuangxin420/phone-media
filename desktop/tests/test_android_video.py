@@ -102,7 +102,7 @@ class AndroidVideoTests(unittest.TestCase):
         session = AndroidVideoSession(
             device_key="android:test", device_kind="android", device_name="test", identifier="test"
         )
-        def cancel_push(*_args):
+        def cancel_push(*_args, **_kwargs):
             session._stop.set()
             return subprocess.CompletedProcess([], 0, b"", b"")
         with patch.object(session, "_run_adb", side_effect=cancel_push) as adb, patch.object(session, "_cleanup_capture") as cleanup:
@@ -132,6 +132,29 @@ class AndroidVideoTests(unittest.TestCase):
             "serverRc=1 server=encoder initialization failed",
             logs,
         )
+
+    def test_push_oserror_restarts_adb_server_and_retries_once(self):
+        logs = []
+        calls = []
+
+        def fake_run(*args, **kwargs):
+            calls.append(args[0])
+            if args[0] == "push" and calls.count("push") == 1:
+                error = OSError("DebugActiveProcess failed")
+                error.winerror = 590
+                raise error
+            return subprocess.CompletedProcess([], 0, b"", b"")
+
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        with patch.object(session, "_run_adb", side_effect=fake_run):
+            result = session._adb_push_server(Path("server.jar"))
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(calls, ["push", "kill-server", "start-server", "push"])
+        self.assertTrue(any("capture adb push failed" in line and "winerror=590" in line for line in logs))
+        self.assertFalse(any("device-secret" in line for line in logs))
 
     def test_push_failure_logs_sanitized_adb_output_and_stage(self):
         logs = []

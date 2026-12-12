@@ -1646,6 +1646,10 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
     THUMBNAIL_CACHE_MAX_BYTES = 128 * 1024 * 1024
     PREVIEW_CACHE_MAX_BYTES = 1024 * 1024 * 1024
     CACHE_MAX_FILES = 240
+    ADB_PROBE_TIMEOUT_SECONDS = 8
+    ADB_CONFLICT_PATTERN = re.compile(
+        r"adb server version \((\d+)\) doesn't match this client \((\d+)\)"
+    )
     name = "Android 手机"
     detail = "请连接手机并允许 USB 调试"
 
@@ -1689,6 +1693,21 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
             max_files=160,
         )
         self.adb_lock = threading.RLock()
+        # ADB 版本/冲突诊断：设备轮询与连接日志共用，只保留最近一次探测结果。
+        self.adb_diagnostics_lock = threading.Lock()
+        self.adb_client_version: str | None = None
+        self.adb_build_version: str | None = None
+        self.adb_server_version: str | None = None
+        self.adb_conflict = False
+        self.adb_version_checked = False
+        self.adb_probe_count = 0
+        self.adb_probe_failures = 0
+        self.adb_last_probe_ms: float | None = None
+        self.adb_last_returncode: int | None = None
+        self.adb_last_command = ""
+        self.adb_last_error = ""
+        self.adb_last_stderr = ""
+        self._device_models: dict[str, str] = {}
         self.records: dict[str, AndroidMediaRecord] = {}
         self.thumbnail_attempted_ids: set[str] = set()
         # MediaStore 的 _size 偶尔落后于文件实际大小（例如 vivo 截图会在
@@ -1811,14 +1830,128 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("ADB 操作超时，请重新连接 Android 手机。") from exc
 
-    def _devices(self) -> list[AndroidDevice]:
-        if self.adb_path is None:
-            return []
-        result = self._run_adb(["devices", "-l"], timeout=8)
+    def _remember_adb_version(self) -> None:
+        """只读一次 adb client 版本，供冲突诊断与日志使用。"""
+        if self.adb_version_checked or self.adb_path is None:
+            return
+        self.adb_version_checked = True
+        try:
+            result = self._run_adb(["version"], timeout=5)
+        except Exception as exc:  # noqa: BLE001 - 诊断失败不能阻断设备发现
+            with self.adb_diagnostics_lock:
+                self.adb_last_error = "adb version 读取失败：" + type(exc).__name__
+            return
+        text = "\n".join(part for part in (result.stdout, result.stderr) if part)
+        client = re.search(r"Android Debug Bridge version ([0-9][0-9.]*)", text)
+        build = re.search(r"^Version ([^\s]+)", text, re.MULTILINE)
+        with self.adb_diagnostics_lock:
+            if client is not None:
+                self.adb_client_version = client.group(1)
+            if build is not None:
+                self.adb_build_version = build.group(1)
+            if client is None and result.returncode != 0:
+                self.adb_last_error = "adb version 返回码 %d" % result.returncode
+
+    def _record_adb_probe(
+        self,
+        command: str,
+        result: subprocess.CompletedProcess[str],
+        elapsed_ms: float,
+    ) -> None:
+        """记录一次 adb 探测，并识别 server/client 版本冲突。"""
+        stderr = (result.stderr or "").strip()
+        conflict = self.ADB_CONFLICT_PATTERN.search(stderr)
+        with self.adb_diagnostics_lock:
+            self.adb_probe_count += 1
+            self.adb_last_command = command
+            self.adb_last_probe_ms = round(elapsed_ms, 1)
+            self.adb_last_returncode = result.returncode
+            self.adb_last_stderr = stderr[-1024:]
+            if conflict is not None:
+                self.adb_server_version = conflict.group(1)
+                if self.adb_client_version is None:
+                    self.adb_client_version = "1.0." + conflict.group(2)
+                self.adb_conflict = True
+                self.adb_last_error = "adb server/client 版本不一致"
+                self.adb_probe_failures += 1
+            elif "failed to check server version" in stderr:
+                self.adb_conflict = False
+                self.adb_last_error = "adb server 版本检查失败"
+                self.adb_probe_failures += 1
+            elif result.returncode != 0:
+                first = next(
+                    (line.strip() for line in stderr.splitlines() if line.strip()),
+                    "",
+                )
+                self.adb_conflict = False
+                self.adb_last_error = first[:240] or (
+                    "adb 返回码 %d" % result.returncode
+                )
+                self.adb_probe_failures += 1
+            else:
+                # 一次成功探测说明 server 已恢复（例如用户关掉了冲突工具）。
+                self.adb_conflict = False
+                self.adb_last_error = ""
+
+    def _record_adb_exception(
+        self, command: str, exc: BaseException, elapsed_ms: float
+    ) -> None:
+        """探测异常（超时/无法启动 adb）单独记录，不把冲突状态误清掉。"""
+        with self.adb_diagnostics_lock:
+            self.adb_probe_count += 1
+            self.adb_probe_failures += 1
+            self.adb_last_command = command
+            self.adb_last_probe_ms = round(elapsed_ms, 1)
+            self.adb_last_returncode = None
+            self.adb_last_error = type(exc).__name__ + ": " + str(exc)[:240]
+            self.adb_last_stderr = ""
+
+    def adb_diagnostics(self) -> dict[str, object]:
+        """返回脱敏前的 ADB 探测诊断快照；sidecar 负责日志脱敏。"""
+        with self.adb_diagnostics_lock:
+            conflict = self.adb_conflict
+            message: str | None = None
+            if conflict:
+                if self.adb_server_version and self.adb_client_version:
+                    message = (
+                        "检测到其他 ADB 工具冲突（server %s / client %s）。"
+                        "请关闭其他 adb/手机助手后重试。"
+                        % (self.adb_server_version, self.adb_client_version)
+                    )
+                else:
+                    message = (
+                        "检测到其他 ADB 工具冲突，请关闭其他 adb/手机助手后重试。"
+                    )
+            return {
+                "adbConflict": conflict,
+                "adbConflictMessage": message,
+                "adbClientVersion": self.adb_client_version,
+                "adbBuildVersion": self.adb_build_version,
+                "adbServerVersion": self.adb_server_version,
+                "adbProbeCount": self.adb_probe_count,
+                "adbProbeFailures": self.adb_probe_failures,
+                "adbLastProbeMs": self.adb_last_probe_ms,
+                "adbLastReturncode": self.adb_last_returncode,
+                "adbLastCommand": self.adb_last_command,
+                "adbLastError": self.adb_last_error,
+                "adbLastStderr": self.adb_last_stderr,
+            }
+
+    @staticmethod
+    def _parse_adb_devices(
+        output: str, models: dict[str, str]
+    ) -> list[AndroidDevice]:
+        """解析 adb devices / adb devices -l 输出；无属性时用缓存的型号。"""
         devices: list[AndroidDevice] = []
-        for raw_line in result.stdout.splitlines()[1:]:
+        in_list = False
+        for raw_line in output.splitlines():
             line = raw_line.strip()
             if not line or line.startswith("*"):
+                continue
+            if line.startswith("List of devices attached"):
+                in_list = True
+                continue
+            if not in_list:
                 continue
             parts = line.split()
             if len(parts) < 2:
@@ -1829,14 +1962,68 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
                 if ":" in part
                 for key, value in [part.split(":", 1)]
             }
+            model = properties.get("model") or models.get(parts[0]) or "Android"
             devices.append(
                 AndroidDevice(
                     serial=parts[0],
                     state=parts[1],
-                    model=properties.get("model", "Android").replace("_", " "),
+                    model=model.replace("_", " "),
                 )
             )
         return devices
+
+    def _devices(self) -> list[AndroidDevice]:
+        """快速探测设备；只有出现新设备时才补一次 -l 获取型号。"""
+        if self.adb_path is None:
+            return []
+        with self.adb_lock:
+            self._remember_adb_version()
+            started = time.monotonic()
+            command = "devices"
+            try:
+                result = self._run_adb(
+                    ["devices"], timeout=self.ADB_PROBE_TIMEOUT_SECONDS
+                )
+            except Exception as exc:
+                self._record_adb_exception(
+                    command, exc, (time.monotonic() - started) * 1000
+                )
+                raise
+            self._record_adb_probe(
+                command, result, (time.monotonic() - started) * 1000
+            )
+            devices = self._parse_adb_devices(result.stdout, self._device_models)
+            need_full = any(
+                device.state == "device"
+                and device.serial not in self._device_models
+                for device in devices
+            )
+            if need_full:
+                full_started = time.monotonic()
+                full_command = "devices -l"
+                try:
+                    full = self._run_adb(
+                        ["devices", "-l"], timeout=self.ADB_PROBE_TIMEOUT_SECONDS
+                    )
+                except Exception as exc:
+                    # 型号补充失败不能抹掉已经发现的设备。
+                    self._record_adb_exception(
+                        full_command, exc, (time.monotonic() - full_started) * 1000
+                    )
+                    full = None
+                if full is not None:
+                    self._record_adb_probe(
+                        full_command, full, (time.monotonic() - full_started) * 1000
+                    )
+                    parsed_full = self._parse_adb_devices(
+                        full.stdout, self._device_models
+                    )
+                    if parsed_full:
+                        devices = parsed_full
+            for device in devices:
+                if device.model and device.model != "Android":
+                    self._device_models[device.serial] = device.model
+            return devices
 
     def device_connected(self) -> bool:
         # Keep discovery from racing pulls and thumbnail generation.
@@ -4183,6 +4370,17 @@ class AutoMediaProvider(MediaProvider):
             self._active_key
             and any(device.key == self._active_key for device in devices)
         )
+
+    def adb_diagnostics(self) -> dict[str, object] | None:
+        """透传 Android 扫描器的 ADB 版本/冲突诊断；其他 Provider 没有。"""
+        getter = getattr(self.android_scanner, "adb_diagnostics", None)
+        if not callable(getter):
+            return None
+        try:
+            diagnostics = getter()
+        except Exception:  # noqa: BLE001 - 诊断失败不影响设备发现
+            return None
+        return diagnostics if isinstance(diagnostics, dict) else None
 
     def list_media(self) -> list[MediaItem]:
         provider = self.active

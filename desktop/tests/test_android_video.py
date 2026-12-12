@@ -140,7 +140,7 @@ class AndroidVideoTests(unittest.TestCase):
         def fake_run(*args, **kwargs):
             calls.append(args[0])
             if args[0] == "push" and calls.count("push") == 1:
-                error = OSError("DebugActiveProcess failed")
+                error = OSError(22, "DebugActiveProcess failed")
                 error.winerror = 590
                 raise error
             return subprocess.CompletedProcess([], 0, b"", b"")
@@ -149,12 +149,70 @@ class AndroidVideoTests(unittest.TestCase):
             device_key="android:test", device_kind="android", device_name="test",
             identifier="device-secret", log=logs.append,
         )
-        with patch.object(session, "_run_adb", side_effect=fake_run):
+        with (
+            patch.object(session, "_probe_adb_processes") as probe,
+            patch.object(session, "_run_adb", side_effect=fake_run),
+        ):
             result = session._adb_push_server(Path("server.jar"))
         self.assertEqual(result.returncode, 0)
         self.assertEqual(calls, ["push", "kill-server", "start-server", "push"])
-        self.assertTrue(any("capture adb push failed" in line and "winerror=590" in line for line in logs))
+        probe.assert_called_once()
+        self.assertTrue(any("capture adb push failed attempt=1" in line and "winerror=590" in line for line in logs))
+        self.assertTrue(any("capture adb push retry attempt=2" in line for line in logs))
+        self.assertTrue(any("capture adb recover begin port=5037" in line for line in logs))
+        self.assertTrue(any("capture adb recover command=kill-server rc=0" in line for line in logs))
         self.assertFalse(any("device-secret" in line for line in logs))
+
+    def test_push_oserror_twice_logs_both_attempts_and_probes_each_time(self):
+        logs = []
+        calls = []
+
+        def fake_run(*args, **kwargs):
+            calls.append(args[0])
+            error = OSError(22, "DebugActiveProcess failed")
+            error.winerror = 590
+            raise error
+
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        with (
+            patch.object(session, "_probe_adb_processes") as probe,
+            patch.object(session, "_run_adb", side_effect=fake_run),
+        ):
+            with self.assertRaises(OSError):
+                session._adb_push_server(Path("server.jar"))
+        self.assertEqual(calls, ["push", "kill-server", "start-server", "push"])
+        self.assertEqual(probe.call_count, 2)
+        self.assertTrue(any("capture adb push failed attempt=1" in line and "errno=22" in line for line in logs))
+        self.assertTrue(any("capture adb push failed attempt=2" in line and "winerror=590" in line for line in logs))
+        self.assertTrue(any("capture adb recover command=kill-server class=OSError" in line for line in logs))
+        self.assertFalse(any("device-secret" in line for line in logs))
+
+    def test_process_probe_logs_oserror_and_success_without_full_path(self):
+        logs = []
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        session._adb = "/Users/private/adb"
+        error = OSError(22, "DebugActiveProcess failed")
+        error.winerror = 590
+        with patch(
+            "android_video.subprocess.run",
+            side_effect=[
+                error,
+                subprocess.CompletedProcess([], 0, b"Android Debug Bridge version 1.0.41", b""),
+            ],
+        ) as run:
+            session._probe_child_process("adb-version", ["/Users/private/adb", "version"])
+            session._probe_child_process("cmd", ["cmd.exe", "/d", "/c", "exit", "0"])
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(any("capture adb probe name=adb-version outcome=oserror" in line and "winerror=590" in line for line in logs))
+        self.assertTrue(any("capture adb probe name=cmd outcome=exited rc=0" in line for line in logs))
+        self.assertTrue(any("adb=adb" in line for line in logs))
+        self.assertFalse(any("/Users/private" in line or "device-secret" in line for line in logs))
 
     def test_push_failure_logs_sanitized_adb_output_and_stage(self):
         logs = []

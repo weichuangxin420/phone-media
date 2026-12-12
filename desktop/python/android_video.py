@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import re
 import secrets
 import shlex
@@ -120,6 +121,119 @@ class AndroidVideoSession(H264StreamSession):
             [self._adb, "-s", self.identifier, *arguments],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
             creationflags=_CREATION_FLAGS,
+        )
+
+    def _adb_server_port(self) -> int:
+        raw = os.environ.get("ANDROID_ADB_SERVER_PORT", "5037")
+        try:
+            port = int(raw)
+        except (TypeError, ValueError):
+            return 5037
+        return port if 0 < port < 65536 else 5037
+
+    def _adb_server_state(self) -> str:
+        """只用本机 TCP 探测 adb server，不额外启动任何 adb 进程。"""
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.settimeout(0.4)
+            code = probe.connect_ex(("127.0.0.1", self._adb_server_port()))
+            return "listening" if code == 0 else "down:%s" % code
+        except OSError as exc:
+            return "down:%s" % type(exc).__name__
+        finally:
+            try:
+                probe.close()
+            except OSError:
+                pass
+
+    def _adb_log_value(self, value: object, limit: int = 400) -> str:
+        text = self._sanitize(str(value)) or "-"
+        text = text.replace("\r", "\\r").replace("\n", "\\n")
+        if len(text) > limit:
+            text = text[:limit] + "…"
+        return text
+
+    def _adb_error_detail(self, exc: BaseException) -> str:
+        """记录 OSError 的结构化字段；不写入完整可执行文件路径或设备 ID。"""
+        adb_name = self._adb_log_value(Path(self._adb).name if self._adb else "-", 80)
+        if isinstance(exc, OSError):
+            errno = getattr(exc, "errno", None)
+            winerror = getattr(exc, "winerror", None)
+            return (
+                "class=%s errno=%s winerror=%s strerror=%s adb=%s"
+                % (
+                    type(exc).__name__,
+                    errno if errno is not None else "-",
+                    winerror if winerror is not None else "-",
+                    self._adb_log_value(getattr(exc, "strerror", None) or "-"),
+                    adb_name,
+                )
+            )
+        return "class=%s error=%s adb=%s" % (
+            type(exc).__name__,
+            self._adb_log_value(str(exc) or "-"),
+            adb_name,
+        )
+
+    def _adb_result_output(self, result: subprocess.CompletedProcess, limit: int = 400) -> str:
+        output = b"\n".join(part for part in (result.stdout, result.stderr) if part)
+        return self._adb_log_value(output.decode("utf-8", "replace") or "-", limit)
+
+    def _probe_child_process(self, name: str, command: list[str]) -> None:
+        """push 进程创建失败后，判断是个别 adb 还是所有子进程都启动不了。"""
+        started = time.perf_counter()
+        try:
+            result = subprocess.run(
+                command, stdin=subprocess.DEVNULL, capture_output=True,
+                timeout=5.0, creationflags=_CREATION_FLAGS,
+            )
+        except OSError as exc:
+            self._log(
+                "capture adb probe name=%s outcome=oserror %s elapsedMs=%d"
+                % (name, self._adb_error_detail(exc), round((time.perf_counter() - started) * 1000))
+            )
+            return
+        except subprocess.TimeoutExpired:
+            self._log(
+                "capture adb probe name=%s outcome=timeout elapsedMs=%d"
+                % (name, round((time.perf_counter() - started) * 1000))
+            )
+            return
+        self._log(
+            "capture adb probe name=%s outcome=exited rc=%s elapsedMs=%d output=%s"
+            % (
+                name,
+                result.returncode,
+                round((time.perf_counter() - started) * 1000),
+                self._adb_result_output(result, limit=300),
+            )
+        )
+
+    def _probe_adb_processes(self) -> None:
+        if self._adb:
+            self._probe_child_process("adb-version", [self._adb, "version"])
+        if os.name == "nt":
+            command = [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", "exit", "0"]
+            self._probe_child_process("cmd", command)
+        else:
+            self._probe_child_process("true", ["/bin/true"])
+
+    def _log_capture_environment(self) -> None:
+        adb = Path(self._adb) if self._adb else None
+        bundled = int(bool(adb and "platform-tools" in adb.parts))
+        self._log(
+            "capture env os=%s release=%s version=%s python=%s adb=%s adbBundled=%d "
+            "creationflags=0x%x serverPort=%s"
+            % (
+                os.name,
+                platform.release() or "-",
+                platform.version() or "-",
+                platform.python_version(),
+                self._adb_log_value(adb.name if adb else "-", 80),
+                bundled,
+                _CREATION_FLAGS,
+                self._adb_server_port(),
+            )
         )
 
     def _server_arguments(self, scid: int, max_size: int) -> list[str]:
@@ -336,48 +450,96 @@ class AndroidVideoSession(H264StreamSession):
         另一个 adb/手机助手留下的旧 server。只在本会话的 push 失败时执行，
         不改变设备轮询使用的 adb 进程。
         """
+        self._log(
+            "capture adb recover begin port=%s state=%s"
+            % (self._adb_server_port(), self._adb_server_state())
+        )
         for command in ("kill-server", "start-server"):
             try:
                 result = self._run_adb(command, timeout=10.0)
                 self._log(
-                    "capture adb recover command=%s rc=%s"
-                    % (command, result.returncode)
+                    "capture adb recover command=%s rc=%s output=%s"
+                    % (command, result.returncode, self._adb_result_output(result))
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 self._log(
-                    "capture adb recover command=%s class=%s error=%s"
-                    % (
-                        command,
-                        type(exc).__name__,
-                        self._sanitize(str(exc)) or "-",
-                    )
+                    "capture adb recover command=%s %s"
+                    % (command, self._adb_error_detail(exc))
                 )
+        self._log(
+            "capture adb recover end port=%s state=%s"
+            % (self._adb_server_port(), self._adb_server_state())
+        )
 
     def _adb_push_server(self, server: Path) -> subprocess.CompletedProcess[bytes]:
         """推送 scrcpy server；首次 OSError 时重启 adb server 再试一次。"""
+        try:
+            server_bytes = server.stat().st_size
+        except OSError:
+            server_bytes = -1
+        self._log(
+            "capture adb push start attempt=1 remoteJar=%s server=%s serverBytes=%s "
+            "timeout=10 port=%s state=%s"
+            % (
+                self._remote_jar or "-",
+                self._adb_log_value(server.name, 80),
+                server_bytes,
+                self._adb_server_port(),
+                self._adb_server_state(),
+            )
+        )
         try:
             return self._run_adb(
                 "push", str(server), self._remote_jar, timeout=10.0
             )
         except OSError as exc:
             self._log(
-                "capture adb push failed class=%s winerror=%s error=%s"
+                "capture adb push failed attempt=1 %s remoteJar=%s server=%s "
+                "port=%s state=%s"
                 % (
-                    type(exc).__name__,
-                    getattr(exc, "winerror", None) or "-",
-                    self._sanitize(str(exc)) or "-",
+                    self._adb_error_detail(exc),
+                    self._remote_jar or "-",
+                    self._adb_log_value(server.name, 80),
+                    self._adb_server_port(),
+                    self._adb_server_state(),
                 )
             )
+            self._probe_adb_processes()
             self._restart_adb_server()
-            return self._run_adb(
-                "push", str(server), self._remote_jar, timeout=10.0
+            self._log(
+                "capture adb push retry attempt=2 remoteJar=%s server=%s port=%s state=%s"
+                % (
+                    self._remote_jar or "-",
+                    self._adb_log_value(server.name, 80),
+                    self._adb_server_port(),
+                    self._adb_server_state(),
+                )
             )
+            try:
+                return self._run_adb(
+                    "push", str(server), self._remote_jar, timeout=10.0
+                )
+            except OSError as retry_exc:
+                self._log(
+                    "capture adb push failed attempt=2 %s remoteJar=%s server=%s "
+                    "port=%s state=%s"
+                    % (
+                        self._adb_error_detail(retry_exc),
+                        self._remote_jar or "-",
+                        self._adb_log_value(server.name, 80),
+                        self._adb_server_port(),
+                        self._adb_server_state(),
+                    )
+                )
+                self._probe_adb_processes()
+                raise
 
     def _capture_video(self, server: Path) -> None:
         stage = "prepare"
         process: subprocess.Popen | None = None
         try:
             self._log("capture start quality=%s server=%s" % (self.quality, SERVER_VERSION))
+            self._log_capture_environment()
             scid = secrets.randbits(31)
             self._remote_jar = f"/data/local/tmp/pmd-video-{scid:08x}.jar"
             stage = "push"

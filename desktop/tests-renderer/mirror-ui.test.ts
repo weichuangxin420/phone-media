@@ -30,6 +30,7 @@ import {
   mirrorConnectionSummary,
   mirrorAudioUrl,
   mirrorQualityLabel,
+  mirrorEscapeAction,
 } from "../src/renderer/mirror/mirror-ui.ts";
 
 const BASE_CONNECTION = {
@@ -40,6 +41,14 @@ const BASE_CONNECTION = {
   fps: 30,
   quality: "native" as const,
 };
+
+test("Esc 对 Android 发送返回键、iPhone 走左边缘返回手势", () => {
+  assert.equal(mirrorEscapeAction("android"), "android-back");
+  assert.equal(mirrorEscapeAction("iphone"), "ios-back");
+  assert.equal(mirrorEscapeAction(null), "close");
+  assert.equal(mirrorEscapeAction("harmony"), "close");
+  assert.equal(mirrorEscapeAction("wpd"), "close");
+});
 
 test("Windows 和 macOS 的 iPhone H.264 会话都上报 MCP 策略", () => {
   assert.equal(shouldReportIosMcpPolicy("darwin", "iphone", "h264"), true);

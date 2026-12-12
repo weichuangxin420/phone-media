@@ -42,6 +42,7 @@ import {
 import { playPcmAudio, type PcmAudioHandle } from "./audio";
 import { playH264 } from "./h264";
 import { continuousInput, appendControlRequest, unicodeTextProblem } from "./input";
+import { androidEdgeBackStart, androidEdgeBackTriggered, type AndroidEdgeBackStart } from "./edge-back";
 import { isCompositionKeyEvent } from "../text/composition";
 import {
   DEFAULT_PREFERENCES,
@@ -86,6 +87,7 @@ import {
   iosAutoControlRetryDelayMs,
   IOS_AUTO_CONTROL_MAX_ATTEMPTS,
   isCaptureShortcut,
+  mirrorEscapeAction,
 } from "./mirror-ui";
 
 const STATUS_POLL_MS = 2000;
@@ -144,6 +146,7 @@ interface GestureStart {
   lastSentAt: number;
   dragging: boolean;
   longPressSent: boolean;
+  edgeBack: AndroidEdgeBackStart | null;
 }
 
 interface ToastState {
@@ -1953,13 +1956,17 @@ export function MirrorWindow() {
       /* 指针可能已经释放。 */
     }
     const pointerId = event.pointerId;
+    const startedAt = performance.now();
+    const edgeBack = sessionRef.current?.deviceKind === "android"
+      ? androidEdgeBackStart(point.x, point.y, startedAt)
+      : null;
     const gesture: GestureStart = {
       pointerId,
       startClientX: event.clientX,
       startClientY: event.clientY,
       fromX: point.x,
       fromY: point.y,
-      startedAt: performance.now(),
+      startedAt,
       lastClientX: event.clientX,
       lastClientY: event.clientY,
       lastX: point.x,
@@ -1967,6 +1974,7 @@ export function MirrorWindow() {
       lastSentAt: 0,
       dragging: false,
       longPressSent: false,
+      edgeBack,
     };
     gestureRef.current = gesture;
     if (continuousInput(sessionRef.current)) {
@@ -2113,6 +2121,20 @@ export function MirrorWindow() {
       return;
     }
     const point = normalizePoint(event.clientX, event.clientY, true);
+    const now = performance.now();
+    if (
+      point &&
+      gesture.edgeBack &&
+      !gesture.longPressSent &&
+      androidEdgeBackTriggered(gesture.edgeBack, point.x, point.y, now)
+    ) {
+      if (continuousInput(sessionRef.current)) {
+        void sendInput({ type: "touch", action: "cancel", x: point.x, y: point.y });
+      }
+      void sendInput({ type: "key", key: "back" });
+      event.preventDefault();
+      return;
+    }
     if (continuousInput(sessionRef.current)) {
       sendIOSTouch("up", point?.x ?? gesture.lastX, point?.y ?? gesture.lastY);
       event.preventDefault();
@@ -2121,7 +2143,6 @@ export function MirrorWindow() {
     if (!point) {
       return;
     }
-    const now = performance.now();
     if (gesture.longPressSent) {
       event.preventDefault();
       return;
@@ -2761,13 +2782,34 @@ export function MirrorWindow() {
         void setFullscreen(false);
         return;
       }
-      closeWindow();
+      const escapeAction = mirrorEscapeAction(sessionRef.current?.deviceKind ?? null);
+      if (escapeAction === "close") {
+        closeWindow();
+        return;
+      }
+      if (!canControl()) {
+        showToast("投屏控制尚未连接，暂时无法返回。");
+        return;
+      }
+      if (escapeAction === "android-back") {
+        void sendInput({ type: "key", key: "back" });
+      } else {
+        // iPhone 没有全局返回键，用系统支持的左边缘返回手势。
+        void sendInput({
+          type: "swipe",
+          fromX: 0.01,
+          fromY: 0.5,
+          toX: 0.38,
+          toY: 0.5,
+          durationMs: 220,
+        });
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [capture, closeKeyboard, closeWindow, dismissCompletedRecording, setFullscreen, settingsOpen, showToast]);
+  }, [canControl, capture, closeKeyboard, closeWindow, dismissCompletedRecording, sendInput, setFullscreen, settingsOpen, showToast]);
 
   useEffect(() => {
     const onWindowBlur = () => {

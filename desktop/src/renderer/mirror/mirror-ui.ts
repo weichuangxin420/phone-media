@@ -42,6 +42,15 @@ export function shouldReportIosMcpPolicy(
     && transport === "h264";
 }
 
+/** Esc 在投屏窗口中的语义：Android 发送系统返回键，iPhone 走左边缘返回手势。 */
+export type MirrorEscapeAction = "android-back" | "ios-back" | "close";
+
+export function mirrorEscapeAction(deviceKind: DeviceKind | null): MirrorEscapeAction {
+  if (deviceKind === "android") return "android-back";
+  if (deviceKind === "iphone") return "ios-back";
+  return "close";
+}
+
 /** 画质菜单顺序：默认的原生画质排在最前面。 */
 export const MIRROR_QUALITY_CHOICES: readonly MirrorQuality[] = ["native", "1080p", "720p"];
 

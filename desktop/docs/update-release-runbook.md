@@ -1,6 +1,6 @@
 # Phone Media 桌面端更新服务 —— 发布与运维 Runbook
 
-版本：1.6（2026-12-12）
+版本：1.7（2026-12-12）
 接口契约：同目录 update-api.md
 服务实现：desktop/update-service/
 当前部署：http://hanshousang-hss.test.net/update/desktop/latest
@@ -74,7 +74,7 @@ SSH 端口 32128，当前用默认 key；命令：
 
 ## 3. 发布前构建
 
-> 2026-12-12 状态：源码/本机安装版为 0.1.40；线上 Windows/x64 与 macOS/arm64 均已发布 0.1.40（publishedAt 2026-12-12T02:35:57Z / 02:36:08Z）。0.1.40 在 0.1.39 基础上新增 Windows iPhone 投屏声音（AAC-ELD，480/512 自动识别）、音频失败原因透传与 FFmpeg stderr 失败保护，并修复 Windows 卸载空目录导致重装中止。Windows 安装器已在 Windows 11 Arm64 VM 完成安装/启动/卸载，但未连接真实手机；发布说明不得写成 Windows 真机音频通过。
+> 2026-12-12 状态：源码/本机安装版为 0.1.41；线上 Windows/x64 与 macOS/arm64 均已发布 0.1.41（publishedAt 2026-12-12T04:14:24Z / 04:14:31Z）。0.1.41 在 0.1.40 基础上新增 Android 投屏左右边缘滑动返回，Esc 改为返回（Android 返回键、iPhone 左边缘返回手势）；macOS 与 Windows 共用渲染层实现。Windows 安装器已构建但未在 Windows 真机运行；发布说明不得写成 Windows 真机通过。
 
 版本号只改 desktop/package.json 和 package-lock.json；客户端源码不动：
 
@@ -451,3 +451,12 @@ WPD 后备通道需要真实的 Windows helper，不能在 macOS 伪造。已有
 - 线上验收：两平台 `currentVersion=0.1.39` 均返回 200、latestVersion 0.1.40 且 size/sha256 与产物一致，`Cache-Control: no-store`；`currentVersion=0.1.40` 均返回 200 且 `asset=null`；`platform=linux` 400、`platform=macos&arch=x64` 404、POST 405（Allow: GET）；两个 asset HEAD 200，Content-Length 224,030,794 / 157,234,937，Cache-Control immutable；完整下载后 size/sha256 与清单一致；下载后的 dmg 再次 verify、版本、codesign、`.pyc` 检查通过。
 - 限制：未在 Windows 真机 + iPhone 上验证投屏声音、480/512 实际帧长、音轨同步与可听声音；Windows 安装器只在 Windows 11 Arm64 VM 完成安装/启动/卸载；未做客户端「检查更新/下载并安装」E2E。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
 - 证据：`desktop/artifacts/manual-test/publish-0140-20261212/`（`report.md`、`results/api-windows.json`、`results/api-macos.json`、`results/headers-*.txt`、`results/publish-verify.txt`、`results/asset-downloads.txt`、`results/local-artifacts.txt`、`results/release-notes.txt`）。
+
+## 26. 2026-12-12 0.1.41 发布记录（已执行）
+
+- 内容：Android 投屏新增左右边缘滑动返回（左右各 6% 起手区，朝中心位移 ≥18%、纵向偏移 ≤max(6%, dx*0.6)、900 ms 内完成）；Esc 改为返回（Android 返回键；iPhone 左边缘 0.01→0.38 / 220 ms 手势；设置页/键盘/录屏完成卡片/全屏仍优先），不再关闭投屏窗口。macOS 与 Windows 共用渲染层实现，协议仍 20。
+- 产物：macOS `desktop/build/Phone-Media-0.1.41-arm64.dmg`，**157,239,435 B**，sha256 `d7fbb6a580bb108ad8dee01522eeac940039c8fcbf799055f57880fe425ad63f`（`hdiutil verify` VALID、dmg 内版本 0.1.41、`codesign --verify --deep --strict` 通过、`.pyc` 0）；Windows `desktop/artifacts/windows-build-20261211/installer-0.1.41/Phone Media Setup 0.1.41.exe`，**224,084,726 B**，sha256 `dc1856f1f3d14e67dde7a61e2b60a2a5444ab3fe8798e9996ab8079b5ef185c2`（NSIS 0.1.41.0，构建 278 秒，staging 779 MB，`.pyc` 0）。
+- 上传与发布：`scp -P 32128` 到 `/Users/anduyin/charles_goods_data/tmp/pmd-0141/`，服务器复算大小与 SHA-256 与本地一致；Windows 优先、macOS 其次，`--operator hanshousang`，`--root /Users/anduyin/charles_goods_data/app/update-service-data`；`publishedAt` windows/x64 **2026-12-12T04:14:24Z**、macos/arm64 **2026-12-12T04:14:31Z**；`publish verify` 两条 OK、`publish list` 两条 asset=ok。发布后删除服务器 tmp 副本。
+- 线上验收：两平台 `currentVersion=0.1.40` 均返回 200、latestVersion 0.1.41 且 size/sha256 与产物一致，`Cache-Control: no-store`；`currentVersion=0.1.41` 均返回 200 且 `asset=null`；`platform=linux` 400、`platform=macos&arch=x64` 404、POST 405（Allow: GET）；两个 asset HEAD 200，Content-Length 224,084,726 / 157,239,435，Cache-Control immutable；完整下载后 size/sha256 与清单一致；下载后的 dmg 再次 verify、版本、codesign、`.pyc` 检查通过。
+- 限制：未在 Windows 真机/VM 安装或运行 0.1.41，Windows 端边缘返回/Esc 无宿主验证；iPhone 的 Esc 返回手势未真机验证；未做客户端「检查更新/下载并安装」E2E。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
+- 证据：`desktop/artifacts/manual-test/publish-0141-20261212/`（`report.md`、`results/api-windows.json`、`results/api-macos.json`、`results/headers-*.txt`、`results/publish-verify.txt`、`results/asset-downloads.txt`、`results/local-artifacts.txt`、`logs/release-notes.txt`）。

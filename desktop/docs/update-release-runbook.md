@@ -1,6 +1,6 @@
 # Phone Media 桌面端更新服务 —— 发布与运维 Runbook
 
-版本：1.5（2026-12-11）
+版本：1.6（2026-12-12）
 接口契约：同目录 update-api.md
 服务实现：desktop/update-service/
 当前部署：http://hanshousang-hss.test.net/update/desktop/latest
@@ -74,7 +74,7 @@ SSH 端口 32128，当前用默认 key；命令：
 
 ## 3. 发布前构建
 
-> 2026-12-11 状态：源码/本机安装版为 0.1.39；线上 Windows/x64 与 macOS/arm64 均已发布 0.1.39（publishedAt 2026-12-11T14:53:58Z / 14:53:59Z）。0.1.39 在 0.1.38 基础上收尾复核 P2：iOS 安装分块 AFC 回退与 Install/Upgrade、iOS 安装临时目录重试与 6 小时清扫、Windows OCR 临时目录清扫。Windows 安装器已上线，但未在 Windows 真机/VM 安装运行；发布说明已按实际能力描述，不能写成 Windows 真机通过。
+> 2026-12-12 状态：源码/本机安装版为 0.1.40；线上 Windows/x64 与 macOS/arm64 均已发布 0.1.40（publishedAt 2026-12-12T02:35:57Z / 02:36:08Z）。0.1.40 在 0.1.39 基础上新增 Windows iPhone 投屏声音（AAC-ELD，480/512 自动识别）、音频失败原因透传与 FFmpeg stderr 失败保护，并修复 Windows 卸载空目录导致重装中止。Windows 安装器已在 Windows 11 Arm64 VM 完成安装/启动/卸载，但未连接真实手机；发布说明不得写成 Windows 真机音频通过。
 
 版本号只改 desktop/package.json 和 package-lock.json；客户端源码不动：
 
@@ -441,3 +441,13 @@ WPD 后备通道需要真实的 Windows helper，不能在 macOS 伪造。已有
 - 线上验收：两平台 `currentVersion=0.1.38` 均返回 200、latestVersion 0.1.39 且 size/sha256 与产物一致；`currentVersion=0.1.39` 返回 200 且 `asset=null`；`platform=linux` 400、`platform=macos&arch=x64` 404、POST 405（Allow: GET）；两个 asset HEAD 200，Content-Length 224,029,335 / 157,224,528，Cache-Control immutable；完整下载后 size/sha256 与清单一致。
 - 限制：未在 Windows 真机/VM 安装或运行 0.1.39；Windows OCR/MCP/iOS 安装/画质仍无 Windows 真机证据；Windows iPhone 投屏仍无声音，1080p/720p 仅显示缩放；本机没有 Android/iPhone 在线，安装版自检未通过；未做客户端「检查更新/下载并安装」E2E。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
 - 证据：`desktop/artifacts/manual-test/publish-0139-20261211/`（`report.md`、`results/api-windows.json`、`results/api-macos.json`、`results/asset-downloads.txt`、`logs/server-verify.log`）。
+
+
+## 25. 2026-12-12 0.1.40 发布记录（已执行）
+
+- 内容：Windows 版 iPhone 投屏新增手机声音（AAC-ELD，设置开启后 worker 启动第二个 DisplayService 音频流，父会话用包内 FFmpeg 流式 Matroska 解码 PCM）；worker 用 RTP 时间戳差值自动识别 480/512 samples 帧长并先发配置包，识别不出回退 480；音频失败原因经 `AUDIO_ERROR_FLAG` 透传，FFmpeg 在 `-loglevel error` 下任何 stderr 行只降级音频、不影响画面。修复 Windows 安装器在卸载留下空目录时把 `.`/`..` 误判为现有文件、导致重装中止；卸载末尾追加 `RMDir /REBOOTOK`。协议仍 20。
+- 产物：macOS `desktop/build/Phone-Media-0.1.40-arm64.dmg`，**157,234,937 B**，sha256 `8d36ba61ee52d76ca7f86ae2824f8f77ad2946d902244bca76c48be1f7f05a6d`（`hdiutil verify` VALID、dmg 内版本 0.1.40、`codesign --verify --deep --strict` 通过、`.pyc` 0）；Windows `desktop/artifacts/windows-build-20261211/installer-0.1.40-final2/Phone Media Setup 0.1.40.exe`，**224,030,794 B**，sha256 `dcefaa918abcf2b88c4663b1fb4003376157d83f2b06eb8ce486dd6d3e35e547`（NSIS 0.1.40.0，构建 200 秒，staging 779 MB，`.pyc` 0）。
+- 上传与发布：`scp -P 32128` 到 `/Users/anduyin/charles_goods_data/tmp/pmd-0140/`，服务器复算大小与 SHA-256 与本地一致；Windows 优先、macOS 其次，`--operator hanshousang`，`--root /Users/anduyin/charles_goods_data/app/update-service-data`；`publishedAt` windows/x64 **2026-12-12T02:35:57Z**、macos/arm64 **2026-12-12T02:36:08Z**；`publish verify` 两条 OK、`publish list` 两条 asset=ok。发布后删除服务器 tmp 副本。
+- 线上验收：两平台 `currentVersion=0.1.39` 均返回 200、latestVersion 0.1.40 且 size/sha256 与产物一致，`Cache-Control: no-store`；`currentVersion=0.1.40` 均返回 200 且 `asset=null`；`platform=linux` 400、`platform=macos&arch=x64` 404、POST 405（Allow: GET）；两个 asset HEAD 200，Content-Length 224,030,794 / 157,234,937，Cache-Control immutable；完整下载后 size/sha256 与清单一致；下载后的 dmg 再次 verify、版本、codesign、`.pyc` 检查通过。
+- 限制：未在 Windows 真机 + iPhone 上验证投屏声音、480/512 实际帧长、音轨同步与可听声音；Windows 安装器只在 Windows 11 Arm64 VM 完成安装/启动/卸载；未做客户端「检查更新/下载并安装」E2E。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
+- 证据：`desktop/artifacts/manual-test/publish-0140-20261212/`（`report.md`、`results/api-windows.json`、`results/api-macos.json`、`results/headers-*.txt`、`results/publish-verify.txt`、`results/asset-downloads.txt`、`results/local-artifacts.txt`、`results/release-notes.txt`）。

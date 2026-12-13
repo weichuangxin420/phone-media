@@ -6,6 +6,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -438,12 +439,118 @@ def read_device_name(device_id: str | None = None) -> str:
         return "iPhone"
 
 
+def _windows_usbmux_port_listening(port: int = 27015) -> bool | None:
+    """Windows 上快速查询本地 usbmuxd 端口（默认 27015）是否处于 LISTEN。
+
+    未安装 Apple Mobile Device Support / Apple Devices 时，直接执行
+    `idevice_id.exe -l` 会对未监听的 127.0.0.1:27015 重试 TCP 连接，
+    每次轮询固定阻塞约 5 秒。通过 iphlpapi.dll 读取内核 TCP 监听表耗时
+    小于 1 毫秒且同时兼容传统 AMDS 服务与商店版 Apple Devices。
+
+    返回：
+    - True：发现 LISTEN 套接字，应正常调用 idevice_id；
+    - False：确认本机无进程监听该端口，可跳过 idevice_id；
+    - None：非 Windows 或系统 API 查询失败，调用方保守回退到正常执行。
+    """
+    if platform.system() != "Windows":
+        return None
+    try:
+        iphlpapi = ctypes.windll.iphlpapi  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        return None
+
+    def _scan_table(
+        getter: object,
+        row_size: int,
+        state_offset: int,
+        port_offset: int,
+    ) -> bool | None:
+        if not callable(getter):
+            return None
+        size = ctypes.c_ulong(0)
+        rc = int(getter(None, ctypes.byref(size), False))
+        # ERROR_INSUFFICIENT_BUFFER = 122, NO_ERROR = 0
+        if rc not in (0, 122) or size.value < 4:
+            return None
+        for _ in range(2):
+            buf = ctypes.create_string_buffer(size.value)
+            rc = int(getter(buf, ctypes.byref(size), False))
+            if rc == 0:
+                break
+            if rc != 122 or size.value < 4:
+                return None
+        else:
+            return None
+        raw = buf.raw
+        count = int.from_bytes(raw[0:4], "little")
+        max_rows = max(0, (len(raw) - 4) // row_size)
+        for index in range(min(count, max_rows)):
+            offset = 4 + index * row_size
+            state = int.from_bytes(raw[offset + state_offset : offset + state_offset + 4], "little")
+            if state != 2:  # MIB_TCP_STATE_LISTEN
+                continue
+            local_port_raw = int.from_bytes(
+                raw[offset + port_offset : offset + port_offset + 4],
+                "little",
+            )
+            if socket.ntohs(local_port_raw & 0xFFFF) == port:
+                return True
+        return False
+
+    try:
+        # MIB_TCPROW: dwState(0), dwLocalAddr(4), dwLocalPort(8), dwRemoteAddr(12), dwRemotePort(16)
+        v4 = _scan_table(getattr(iphlpapi, "GetTcpTable", None), 20, 0, 8)
+    except OSError:
+        return None
+    if v4 is True:
+        return True
+    if v4 is None:
+        return None
+    try:
+        # MIB_TCP6ROW: LocalAddr(0..16), LocalScopeId(16..20), LocalPort(20..24),
+        # RemoteAddr(24..40), RemoteScopeId(40..44), RemotePort(44..48), State(48..52)
+        v6 = _scan_table(getattr(iphlpapi, "GetTcp6Table", None), 52, 48, 20)
+    except OSError:
+        v6 = None
+    if v6 is True:
+        return True
+    return False
+
+
 def connected_device_ids() -> list[str]:
     command = _find_idevice_tool("idevice_id")
     if not command:
         _diagnose("idevice_id missing")
         return []
     started = time.monotonic()
+    global _IDEVICE_EMPTY, _IDEVICE_EMPTY_REPEATS, _IDEVICE_EMPTY_LOG_AT
+    if _windows_usbmux_port_listening() is False:
+        elapsed_ms = (time.monotonic() - started) * 1000
+        now = started + elapsed_ms / 1000.0
+        skipped_message: str | None = None
+        skipped_logged = False
+        with _IDEVICE_STATE_LOCK:
+            _IDEVICE_EMPTY_REPEATS += 1
+            if (
+                not _IDEVICE_EMPTY
+                or now - _IDEVICE_EMPTY_LOG_AT
+                >= _IDEVICE_EMPTY_LOG_INTERVAL_SECONDS
+            ):
+                skipped_message = (
+                    "idevice_id skipped usbmux_port=closed count=0 repeats=%d ms=%.0f"
+                    % (_IDEVICE_EMPTY_REPEATS, elapsed_ms)
+                )
+                _IDEVICE_EMPTY_LOG_AT = now
+                _IDEVICE_EMPTY_REPEATS = 0
+                skipped_logged = True
+            _IDEVICE_EMPTY = True
+        if skipped_message is not None:
+            _diagnose(skipped_message)
+            if skipped_logged:
+                service_status = _apple_mobile_device_service_status()
+                if service_status:
+                    _diagnose(service_status)
+        return []
     try:
         result = subprocess.run(
             [command, "-l"],
@@ -474,7 +581,6 @@ def connected_device_ids() -> list[str]:
     # 共用同一个 60 秒节流窗口，避免每 2 秒一次的失败探测把连接日志刷满。
     # 中间的探测次数累计到 repeats=，仍能看出轮询有没有停；设备恢复时写
     # 一行 recovered。
-    global _IDEVICE_EMPTY, _IDEVICE_EMPTY_REPEATS, _IDEVICE_EMPTY_LOG_AT
     # 时钟只取一次（elapsed），节流用的 now 由 started + elapsed 推出：这样
     # 诊断状态机在最常见的失败/空结果路径上不额外调用 monotonic，也避免
     # 「记录时间」和「测量耗时」取自不同瞬间造成的窗口抖动。

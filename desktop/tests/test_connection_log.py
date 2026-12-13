@@ -166,6 +166,7 @@ class MediaListFailureLogTests(SidecarStateMixin, unittest.TestCase):
         lines: list[str] = []
         provider = mock.Mock()
         provider.active_device_key.return_value = "android:a1b2c3d4"
+        provider.fallback_from_wpd_access_denied.return_value = False
         error = RuntimeError("adb: device 'a1b2c3d4' not found")
         with mock.patch.object(sidecar, "_provider", lambda: provider), mock.patch.object(
             sidecar, "_media_list_impl", side_effect=error
@@ -303,11 +304,15 @@ class ConnectionLogWriteTests(SidecarStateMixin, unittest.TestCase):
 
     def test_unwritable_directory_degrades_silently(self) -> None:
         sidecar._CONNECTION_LOG_READY = False
-        with mock.patch.object(sidecar, "_connection_log_target", return_value=Path("/dev/null/nope/connection.log")), mock.patch.object(
-            sidecar, "_log", lambda message: None
-        ):
-            sidecar._connection_log("should not raise")
-        self.assertIsNone(sidecar._CONNECTION_LOG_PATH)
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = Path(tmp) / "not-a-dir"
+            blocker.write_text("file", encoding="utf-8")
+            bad_target = blocker / "connection.log"
+            with mock.patch.object(sidecar, "_connection_log_target", return_value=bad_target), mock.patch.object(
+                sidecar, "_log", lambda message: None
+            ):
+                sidecar._connection_log("should not raise")
+            self.assertIsNone(sidecar._CONNECTION_LOG_PATH)
 
 
 class InstallDiagnosticsTests(unittest.TestCase):
@@ -332,6 +337,18 @@ class AfcDiagnosticHookTests(unittest.TestCase):
         afc_backend._IDEVICE_EMPTY = False
         afc_backend._IDEVICE_EMPTY_REPEATS = 0
         afc_backend._IDEVICE_EMPTY_LOG_AT = 0.0
+        # 既有子进程测试默认屏蔽 Windows 宿主相关的 usbmux 端口预检和 sc.exe 查询，
+        # 避免在未装 Apple 服务的 Windows 主机上运行单测时跳过或额外消费 subprocess.run mock。
+        self._usbmux_patch = mock.patch.object(
+            afc_backend, "_windows_usbmux_port_listening", return_value=None
+        )
+        self._apple_service_patch = mock.patch.object(
+            afc_backend, "_apple_mobile_device_service_status", return_value=""
+        )
+        self._usbmux_patch.start()
+        self._apple_service_patch.start()
+        self.addCleanup(self._usbmux_patch.stop)
+        self.addCleanup(self._apple_service_patch.stop)
 
     def tearDown(self) -> None:
         afc_backend.set_diagnostic_logger(None)
@@ -478,6 +495,7 @@ class AfcDiagnosticHookTests(unittest.TestCase):
         self.assertIn("idevice_id recovered count=1 ms=50", lines[1])
 
     def test_windows_apple_service_status_is_bounded(self) -> None:
+        self._apple_service_patch.stop()
         with mock.patch.object(afc_backend.platform, "system", return_value="Windows"), mock.patch.object(
             afc_backend.subprocess,
             "run",
@@ -492,6 +510,55 @@ class AfcDiagnosticHookTests(unittest.TestCase):
             self.assertEqual(afc_backend._apple_mobile_device_service_status(), "appleService=missing")
         with mock.patch.object(afc_backend.platform, "system", return_value="Darwin"):
             self.assertEqual(afc_backend._apple_mobile_device_service_status(), "")
+
+    def test_windows_skips_idevice_id_when_usbmux_port_closed(self) -> None:
+        lines: list[str] = []
+        afc_backend.set_diagnostic_logger(lines.append)
+        with mock.patch.object(
+            afc_backend, "_find_idevice_tool", return_value="idevice_id.exe"
+        ), mock.patch.object(
+            afc_backend, "_windows_usbmux_port_listening", return_value=False
+        ), mock.patch.object(
+            afc_backend, "_apple_mobile_device_service_status", return_value="appleService=missing"
+        ), mock.patch.object(
+            afc_backend.subprocess, "run"
+        ) as mock_run, mock.patch.object(
+            afc_backend.time,
+            "monotonic",
+            side_effect=[100.0, 100.001, 102.0, 102.001],
+        ):
+            self.assertEqual(afc_backend.connected_device_ids(), [])
+            self.assertEqual(afc_backend.connected_device_ids(), [])
+        mock_run.assert_not_called()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("idevice_id skipped usbmux_port=closed count=0 repeats=1", lines[0])
+        self.assertEqual(lines[1], "appleService=missing")
+
+    def test_windows_recovers_after_usbmux_port_opens(self) -> None:
+        lines: list[str] = []
+        afc_backend.set_diagnostic_logger(lines.append)
+        present = mock.Mock(returncode=0, stdout="00008150-0000000000000000\n", stderr="")
+        with mock.patch.object(
+            afc_backend, "_find_idevice_tool", return_value="idevice_id.exe"
+        ), mock.patch.object(
+            afc_backend, "_windows_usbmux_port_listening", side_effect=[False, True]
+        ), mock.patch.object(
+            afc_backend, "_apple_mobile_device_service_status", return_value="appleService=missing"
+        ), mock.patch.object(
+            afc_backend.subprocess, "run", return_value=present
+        ) as mock_run, mock.patch.object(
+            afc_backend.time,
+            "monotonic",
+            side_effect=[200.0, 200.001, 202.0, 202.05],
+        ):
+            self.assertEqual(afc_backend.connected_device_ids(), [])
+            self.assertEqual(
+                afc_backend.connected_device_ids(),
+                ["00008150-0000000000000000"],
+            )
+        mock_run.assert_called_once()
+        self.assertIn("idevice_id skipped usbmux_port=closed", lines[0])
+        self.assertIn("idevice_id recovered count=1 ms=50", lines[-1])
 
 
 class RefreshMetricsTests(unittest.TestCase):
@@ -556,6 +623,23 @@ class StartupTimingLogTests(SidecarStateMixin, unittest.TestCase):
             )
         self.assertEqual(len(lines), 1, lines)
         self.assertIn("devices changed ms=42 probeMs=10 snapshotMs=32", lines[0])
+
+    def test_devices_snapshot_log_separates_active_tag_and_adb_summary(self) -> None:
+        lines: list[str] = []
+        snapshot = {
+            "devices": [{"key": "android:d490e50d", "kind": "android", "detail": "Android · USB 调试已连接"}],
+            "activeKey": "android:d490e50d",
+        }
+        with mock.patch.object(sidecar, "_connection_log", side_effect=lines.append):
+            sidecar._log_devices_snapshot(
+                snapshot,
+                42.0,
+                probe_ms=40.0,
+                snapshot_ms=2.0,
+                adb_summary="adb=probeMs=15 rc=0 client=1.0.41 build=37.0.1 server=- conflict=no",
+            )
+        self.assertGreaterEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"active=android#[0-9a-f]{8} adb=probeMs=15\b")
 
 
 if __name__ == "__main__":

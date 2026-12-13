@@ -1120,7 +1120,9 @@ def _log_devices_snapshot(
     _LAST_DEVICES_LOG_AT = current
     suffix = "" if not error else " error=" + _sanitize_connection_text(error)
     if adb_summary:
-        suffix = (suffix + " " + adb_summary).strip()
+        cleaned_adb = adb_summary.strip()
+        if cleaned_adb:
+            suffix = suffix + " " + cleaned_adb
     state = "changed" if changed else ("slow" if slow else "steady")
     timing = ""
     if probe_ms is not None and snapshot_ms is not None:
@@ -4835,7 +4837,20 @@ def _install_signal_handlers() -> None:
             pass
 
 
+def _ensure_utf8_streams() -> None:
+    """Windows 下即使调用方未传 PYTHONIOENCODING，协议管道也固定按 UTF-8 输出。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        encoding = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if callable(reconfigure) and encoding not in ("utf-8", "utf8"):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> None:
+    _ensure_utf8_streams()
     # 必须在打印 ready 之前隔离：主进程看到 ready 才开始写请求，此后的任何
     # 子进程（adb shell/hdc/ffmpeg/自动化脚本）都拿不到协议管道。
     _isolate_protocol_stdin()

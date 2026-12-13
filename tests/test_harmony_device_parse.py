@@ -115,6 +115,28 @@ class HarmonyDeviceParseTests(unittest.TestCase):
         self.assertEqual(len(devices), 1)
         self.assertEqual(devices[0].state, "offline")
 
+    def test_windows_uart_com_port_is_ignored(self) -> None:
+        # 真机复现（Windows 11 Build 26300，无鸿蒙手机）：
+        # `hdc list targets -v` 会把主板串口 COM1 列成 UART Ready，不能识别成鸿蒙手机。
+        output = (
+            "COM1\t\tUART\tReady\tunknown...\thdc\r\n"
+            "COM12\tUART\tConnected\tlocalhost\n"
+            "com3\n"
+            "ttyUSB0\tUART\tReady\tunknown...\thdc\n"
+        )
+        self.assertEqual(app.HarmonyMediaProvider._parse_devices(output), [])
+
+    def test_real_usb_harmony_device_kept_alongside_windows_uart(self) -> None:
+        output = (
+            "COM1\t\tUART\tReady\tunknown...\thdc\r\n"
+            "68Q0224718001131\tUSB\tConnected\tlocalhost\t"
+            "DeviceName:ALT-AL10\tConnectKey:68Q0224718001131\r\n"
+        )
+        devices = app.HarmonyMediaProvider._parse_devices(output)
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0].identifier, "68Q0224718001131")
+        self.assertEqual(devices[0].name, "ALT-AL10")
+
 
 class HarmonyPropertySanitizeTests(unittest.TestCase):
     def setUp(self) -> None:

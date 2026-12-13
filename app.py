@@ -2862,6 +2862,17 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             identifier = key_match.group(1) if key_match else parts[0]
             if identifier.lower() in noise_identifiers:
                 continue
+            # Windows 主板自带串口（如 `COM1  UART  Ready  unknown...  hdc`）会被
+            # `hdc list targets -v` 列为 Ready，绝不是 USB/TCP 鸿蒙手机；跳过
+            # UART 传输与 COM* 串口目标，避免无鸿蒙设备时凭空显示假设备并报错。
+            if re.fullmatch(r"com\d+", identifier, re.I):
+                continue
+            if any(
+                part.lower() == "uart"
+                or re.fullmatch(r"(?:conn)?type[:=]uart", part, re.I)
+                for part in parts[1:]
+            ):
+                continue
             state_match = re.search(r"(?:connstatus|status)[:=](\w+)", line, re.I)
             if state_match:
                 state = state_match.group(1).lower()
@@ -4289,9 +4300,11 @@ class AutoMediaProvider(MediaProvider):
         SYSTEM。所以这里能发现设备却仍然在刷新照片时报权限错误，是本机的
         真实状况，不是这条通道坏了。
 
-        WPD 不区分手机与存储盘，会把 U 盘/移动硬盘一起列出来。这里把 Apple
-        设备排在前面并记录本轮是否认出了 Apple 设备，调用方据此决定是否让
-        WPD 优先；provider 的 device_index 仍使用助手原始枚举序号。
+        WPD 不区分 iPhone、Android/鸿蒙 MTP 与 U 盘/移动硬盘，会把它们一起列出来。
+        本通道只用于 Windows 下的 iPhone：只保留 Apple/iPhone/iPad（含 USB
+        VID_05AC）设备，过滤掉 Android MTP 与外部存储，避免同一台 Android 手机
+        同时以 WPD 和 ADB 出现并抢占默认选中；provider 的 device_index 仍使用
+        助手的原始枚举序号，不能因过滤而错位。
         """
         try:
             devices = list(self.wpd_scanner.devices())
@@ -4299,7 +4312,10 @@ class AutoMediaProvider(MediaProvider):
             self._wpd_apple_present = False
             return []
 
-        def apple_rank(device: object) -> int:
+        def is_apple_wpd(device: object) -> bool:
+            pnp_id = (getattr(device, "pnp_id", "") or "").lower()
+            if "vid_05ac" in pnp_id:
+                return True
             label = " ".join(
                 (
                     getattr(device, "name", "") or "",
@@ -4307,12 +4323,16 @@ class AutoMediaProvider(MediaProvider):
                     getattr(device, "manufacturer", "") or "",
                 )
             ).lower()
-            return 0 if ("apple" in label or "iphone" in label or "ipad" in label) else 1
+            return "apple" in label or "iphone" in label or "ipad" in label
 
-        ordered = sorted(enumerate(devices), key=lambda pair: apple_rank(pair[1]))
-        self._wpd_apple_present = bool(ordered) and apple_rank(ordered[0][1]) == 0
+        apple_devices = [
+            (index, device)
+            for index, device in enumerate(devices)
+            if is_apple_wpd(device)
+        ]
+        self._wpd_apple_present = bool(apple_devices)
         descriptors: list[ConnectedDevice] = []
-        for index, device in ordered:
+        for index, device in apple_devices:
             key = f"wpd:{device.pnp_id}"
             provider = self.providers.get(key)
             if not isinstance(provider, WpdMediaProvider):

@@ -18,6 +18,18 @@ APPLE_DEVICE = WpdDevice(
     description="Apple iPhone",
     manufacturer="Apple Inc.",
 )
+APPLE_CUSTOM_NAME_BY_VID = WpdDevice(
+    pnp_id=r"\\?\usb#vid_05ac&pid_12a8&mi_00#7&1234&0&0000#{6ac27878-a6fa-4155-ba85-f98f491d4f33}",
+    name="张三的手机",
+    description="Portable Device",
+    manufacturer="",
+)
+ANDROID_MTP_DEVICE = WpdDevice(
+    pnp_id=r"\\?\usb#vid_2717&pid_ff48&mi_00#6&2a0704b7&0&0000#{6ac27878-a6fa-4155-ba85-f98f491d4f33}",
+    name="Xiaomi 14",
+    description="Xiaomi 14",
+    manufacturer="Xiaomi",
+)
 USB_DEVICE = WpdDevice(
     pnp_id="usb-pnp-1",
     name="PMDSHARE",
@@ -73,13 +85,41 @@ class IphoneChannelDiscoveryTests(unittest.TestCase):
         self.provider.set_iphone_channel("wpd")
         self.assertEqual(self.keys(), [f"iphone:{self.iphone_ids[0]}"])
 
-    def test_wpd_channel_sorts_apple_first_but_keeps_original_index(self) -> None:
+    def test_wpd_channel_filters_non_apple_and_keeps_original_index(self) -> None:
         self.wpd_devices = [USB_DEVICE, APPLE_DEVICE]
         self.provider.set_iphone_channel("wpd")
-        self.assertEqual(self.keys(), ["wpd:apple-pnp-1", "wpd:usb-pnp-1"])
-        # provider 的 device_index 必须仍是 helper 的原始枚举序号，不能因排序错位。
-        self.assertEqual(self.provider.providers["wpd:usb-pnp-1"].device_index, 0)
+        self.assertEqual(self.keys(), ["wpd:apple-pnp-1"])
+        # 过滤掉前面的非 Apple WPD 设备后，provider 的 device_index 必须仍是 helper 的原始枚举序号。
+        self.assertNotIn("wpd:usb-pnp-1", self.provider.providers)
         self.assertEqual(self.provider.providers["wpd:apple-pnp-1"].device_index, 1)
+
+    def test_wpd_recognizes_apple_by_usb_vid_even_with_custom_name(self) -> None:
+        self.iphone_ids = []
+        self.wpd_devices = [ANDROID_MTP_DEVICE, APPLE_CUSTOM_NAME_BY_VID]
+        self.provider.set_iphone_channel("wpd")
+        self.assertEqual(self.keys(), [f"wpd:{APPLE_CUSTOM_NAME_BY_VID.pnp_id}"])
+        self.assertEqual(
+            self.provider.providers[f"wpd:{APPLE_CUSTOM_NAME_BY_VID.pnp_id}"].device_index,
+            1,
+        )
+
+    def test_android_mtp_wpd_does_not_duplicate_or_preempt_adb_android(self) -> None:
+        # 真机复现（Windows 11 + Xiaomi 14）：Android 开启 MTP 时 WPD 也会枚举到它；
+        # WPD 仅服务 iPhone，不能把 Android 重复列出来或抢占默认选中。
+        self.iphone_ids = []
+        self.wpd_devices = [ANDROID_MTP_DEVICE]
+        self.provider.set_iphone_channel("wpd")
+        fake_android = app.AndroidDevice(
+            serial="d490e50d",
+            state="device",
+            model="23127PN0CC",
+        )
+        with mock.patch.object(
+            self.provider.android_scanner, "_devices", lambda: [fake_android]
+        ):
+            keys = self.keys()
+        self.assertEqual(keys, ["android:d490e50d"])
+        self.assertIsInstance(self.provider.active, app.AndroidMediaProvider)
 
     def test_afc_channel_prefers_afc(self) -> None:
         self.wpd_devices = [APPLE_DEVICE]

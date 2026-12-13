@@ -9,10 +9,11 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from android_video import (  # noqa: E402
-    AndroidVideoSession, CONFIG_FLAG, KEY_FLAG, CLIENT_PACKETS, MAX_GOP_BYTES,
-    _Client, capture_max_size, h264_dimensions, scrcpy_server_path,
+    AndroidPushBlockedError, AndroidVideoSession, CONFIG_FLAG, KEY_FLAG,
+    CLIENT_PACKETS, MAX_GOP_BYTES, _Client, capture_max_size, h264_dimensions,
+    scrcpy_server_path,
 )
-from mirror import MirrorError
+from mirror import MirrorError, MirrorManager, MirrorSession
 
 # SPS/PPS only, from the real Android encoder. Contains no screen pixels/IDs.
 CONFIG = bytes.fromhex("0000000167640033acb402580a7fcb3505060506d0a1350000000168ee06f2c0")
@@ -233,6 +234,124 @@ class AndroidVideoTests(unittest.TestCase):
         self.assertEqual(fail.call_args.kwargs["error_class"], "MirrorError")
         self.assertTrue(any("capture adb stage=push rc=1 output=<device>: device offline" in line for line in logs))
         self.assertFalse(any("device-secret" in line for line in logs))
+
+    def test_winerror_590_with_healthy_adb_version_skips_kill_server(self):
+        logs = []
+        calls = []
+
+        def fake_run(*args, **kwargs):
+            calls.append(args[0])
+            error = OSError(22, "DebugActiveProcess failed")
+            error.winerror = 590
+            raise error
+
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        with (
+            patch("android_video.os.name", "nt"),
+            patch.object(session, "_probe_adb_processes", return_value=True) as probe,
+            patch.object(session, "_run_adb", side_effect=fake_run),
+        ):
+            with self.assertRaises(OSError):
+                session._adb_push_server(Path("server.jar"))
+        self.assertEqual(calls, ["push"])
+        probe.assert_called_once()
+        self.assertTrue(any("skipRecover=1" in line for line in logs))
+
+    def test_start_raises_push_blocked_error_when_adb_push_oserror(self):
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret",
+        )
+
+        def fake_capture(_server):
+            session._push_blocked = True
+            session._push_blocked_winerror = 590
+            session._fail("Windows 无法启动 ADB 文件推送（WinError 590）", phase="android-push")
+
+        with (
+            patch("android_video.scrcpy_server_path", return_value=Path("server.jar")),
+            patch.object(session, "_resolve_tool", return_value="adb.exe"),
+            patch.object(session, "_start_http_server"),
+            patch.object(session, "_capture_video", side_effect=fake_capture),
+            patch.object(session, "stop"),
+        ):
+            with self.assertRaises(AndroidPushBlockedError) as ctx:
+                session.start()
+        self.assertEqual(ctx.exception.winerror, 590)
+
+    def test_mirror_manager_falls_back_to_mjpeg_when_android_push_blocked(self):
+        logs = []
+        manager = MirrorManager(log=logs.append)
+        expected = {
+            "sessionId": "mjpeg-1",
+            "url": "http://127.0.0.1:12345/stream/mjpeg-1",
+            "deviceKey": "android:test",
+            "deviceName": "Xiaomi 14",
+            "deviceKind": "android",
+            "width": 1200,
+            "height": 2670,
+            "fps": 60,
+            "quality": "native",
+            "transport": "mjpeg",
+        }
+        with (
+            patch("android_video.scrcpy_server_path", return_value=Path("server.jar")),
+            patch.object(
+                AndroidVideoSession,
+                "start",
+                side_effect=AndroidPushBlockedError("WinError 590", winerror=590),
+            ),
+            patch.object(AndroidVideoSession, "stop") as h264_stop,
+            patch.object(MirrorSession, "start", return_value=expected) as mjpeg_start,
+            patch.object(MirrorSession, "stop"),
+        ):
+            result = manager.start(
+                device_key="android:test",
+                device_kind="android",
+                device_name="Xiaomi 14",
+                identifier="device-secret",
+                prefer_h264=True,
+                audio=True,
+            )
+            self.assertEqual(result["transport"], "mjpeg")
+            self.assertEqual(result["sessionId"], "mjpeg-1")
+            h264_stop.assert_called_once()
+            mjpeg_start.assert_called_once()
+            self.assertTrue(
+                any(
+                    "backend fallback from=scrcpy-h264 to=screenrecord-mjpeg reason=adb_push_blocked winerror=590"
+                    in line
+                    for line in logs
+                ),
+                logs,
+            )
+            manager.stop()
+
+    def test_mirror_manager_respects_no_fallback_env_for_android_push_blocked(self):
+        manager = MirrorManager(log=lambda _m: None)
+        with (
+            patch.dict("os.environ", {"PMD_ANDROID_VIDEO_NO_FALLBACK": "1"}),
+            patch("android_video.scrcpy_server_path", return_value=Path("server.jar")),
+            patch.object(
+                AndroidVideoSession,
+                "start",
+                side_effect=AndroidPushBlockedError("WinError 590", winerror=590),
+            ),
+            patch.object(AndroidVideoSession, "stop"),
+            patch.object(MirrorSession, "start") as mjpeg_start,
+        ):
+            with self.assertRaises(AndroidPushBlockedError):
+                manager.start(
+                    device_key="android:test",
+                    device_kind="android",
+                    device_name="Xiaomi 14",
+                    identifier="device-secret",
+                    prefer_h264=True,
+                )
+        mjpeg_start.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -69,6 +69,17 @@ def capture_max_size(quality: str, wm_size: str) -> int:
     return max(8, int(max(width, height) * min(1.0, short_edge / min(width, height))) // 8 * 8)
 
 
+class AndroidPushBlockedError(MirrorError):
+    """ADB push 进程启动被操作系统/安全策略拒绝（如 Windows WinError 590）。
+
+    供 MirrorManager 识别并安全回退到不推送任何文件的只读 screenrecord 兼容通道。
+    """
+
+    def __init__(self, message: str, *, winerror: int | None = None) -> None:
+        super().__init__(message)
+        self.winerror = winerror
+
+
 class AndroidVideoSession(H264StreamSession):
     """Forward timestamped H.264 access units without FFmpeg or JPEG encoding."""
 
@@ -81,6 +92,8 @@ class AndroidVideoSession(H264StreamSession):
         self._capture_thread: threading.Thread | None = None
         self._control_channel: AndroidControlChannel | None = None
         self._mcp_geometry_version = 0
+        self._push_blocked = False
+        self._push_blocked_winerror: int | None = None
         # 音频与视频共用一次 scrcpy server 启动；没有音频时只影响声音，不影响画面。
         self._audio_socket: socket.socket | None = None
         self._audio_thread: threading.Thread | None = None
@@ -179,7 +192,7 @@ class AndroidVideoSession(H264StreamSession):
         output = b"\n".join(part for part in (result.stdout, result.stderr) if part)
         return self._adb_log_value(output.decode("utf-8", "replace") or "-", limit)
 
-    def _probe_child_process(self, name: str, command: list[str]) -> None:
+    def _probe_child_process(self, name: str, command: list[str]) -> int | None:
         """push 进程创建失败后，判断是个别 adb 还是所有子进程都启动不了。"""
         started = time.perf_counter()
         try:
@@ -192,13 +205,13 @@ class AndroidVideoSession(H264StreamSession):
                 "capture adb probe name=%s outcome=oserror %s elapsedMs=%d"
                 % (name, self._adb_error_detail(exc), round((time.perf_counter() - started) * 1000))
             )
-            return
+            return None
         except subprocess.TimeoutExpired:
             self._log(
                 "capture adb probe name=%s outcome=timeout elapsedMs=%d"
                 % (name, round((time.perf_counter() - started) * 1000))
             )
-            return
+            return None
         self._log(
             "capture adb probe name=%s outcome=exited rc=%s elapsedMs=%d output=%s"
             % (
@@ -208,15 +221,19 @@ class AndroidVideoSession(H264StreamSession):
                 self._adb_result_output(result, limit=300),
             )
         )
+        return result.returncode
 
-    def _probe_adb_processes(self) -> None:
+    def _probe_adb_processes(self) -> bool | None:
+        adb_version_ok: bool | None = None
         if self._adb:
-            self._probe_child_process("adb-version", [self._adb, "version"])
+            rc = self._probe_child_process("adb-version", [self._adb, "version"])
+            adb_version_ok = rc == 0
         if os.name == "nt":
             command = [os.environ.get("ComSpec", "cmd.exe"), "/d", "/c", "exit", "0"]
             self._probe_child_process("cmd", command)
         else:
             self._probe_child_process("true", ["/bin/true"])
+        return adb_version_ok
 
     def _log_capture_environment(self) -> None:
         adb = Path(self._adb) if self._adb else None
@@ -261,7 +278,11 @@ class AndroidVideoSession(H264StreamSession):
         self._capture_thread.start()
         if not self._first_frame.wait(15.0) or self._error or self._stop.is_set():
             error = self._error or "Android 高清投屏启动超时，请保持手机解锁后重试。"
+            push_blocked = self._push_blocked
+            push_winerror = self._push_blocked_winerror
             self.stop()
+            if push_blocked:
+                raise AndroidPushBlockedError(error, winerror=push_winerror)
             raise MirrorError(error)
         result = self._session_payload(f"http://127.0.0.1:{self._port}/stream/{self.token}")
         result.update(transport="h264", fps=60)
@@ -504,7 +525,16 @@ class AndroidVideoSession(H264StreamSession):
                     self._adb_server_state(),
                 )
             )
-            self._probe_adb_processes()
+            adb_version_ok = self._probe_adb_processes()
+            winerror = getattr(exc, "winerror", None)
+            if os.name == "nt" and winerror == 590 and adb_version_ok is True:
+                # 真机确认：同包 `adb version` 正常退出、仅 `adb push` 在进程创建期即
+                # 触发 WinError 590 时，属于终端安全策略拦截 `adb push`。重启共享
+                # adb server 无法解除策略且会打断正常设备连接，直接跳过恢复交由上层回退。
+                self._log(
+                    "capture adb push blocked winerror=590 adbVersionOk=1 skipRecover=1"
+                )
+                raise
             self._restart_adb_server()
             self._log(
                 "capture adb push retry attempt=2 remoteJar=%s server=%s port=%s state=%s"
@@ -548,10 +578,12 @@ class AndroidVideoSession(H264StreamSession):
                 pushed = self._adb_push_server(server)
             except OSError as exc:
                 winerror = getattr(exc, "winerror", None)
+                self._push_blocked = True
+                self._push_blocked_winerror = winerror
+                self._remote_jar = None
                 raise MirrorError(
                     (
-                        "Windows 无法启动 ADB 文件推送（WinError %s）。"
-                        "已尝试重启 ADB 服务；请关闭其他 adb/手机助手或安全软件后重试。"
+                        "Windows 无法启动 ADB 文件推送（WinError %s），可能被系统安全策略拦截。"
                         % (winerror or "未知",)
                     )
                     if os.name == "nt"

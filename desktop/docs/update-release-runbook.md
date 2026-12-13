@@ -74,7 +74,7 @@ SSH 端口 32128，当前用默认 key；命令：
 
 ## 3. 发布前构建
 
-> 2026-12-12 状态：源码/本机安装版为 0.1.43；线上 Windows/x64 与 macOS/arm64 均已发布 0.1.43（publishedAt 2026-12-12T07:38:44Z / 07:38:54Z）。0.1.43 在 0.1.42 基础上增强 Android 投屏 ADB push 失败排查日志：记录 `capture env`、每次 push 的 attempt/remoteJar/serverBytes/port/state、OSError 的 class/errno/winerror/strerror/adb，随后探测 adb 与系统通用子进程、记录 ADB 重启前后端口状态和 kill/start-server 输出，第二次 push 失败再记录 attempt=2。承接 0.1.42 的 ADB 冲突诊断/push 自愈与 0.1.41 的 Android 投屏边缘返回 / Esc 返回。Windows 安装器已构建但未在 Windows 真机运行；发布说明不得写成 Windows 真机通过。
+> 2026-12-13 状态：源码/Windows 本机安装版为 **0.1.45**；线上 Windows/x64 与 macOS/arm64 均已发布 **0.1.45**（`publishedAt` `2026-12-13T14:10:36Z` / `14:10:37Z`）。0.1.45 承接 0.1.44 的 Windows Android 设备发现修复（过滤串口 COM1 / 非 Apple MTP WPD、27015 未监听时 0 ms 跳过 `idevice_id` 5 秒阻塞）与 Windows 原生 NSIS 打包脚本，并修复 Windows 下企业安全策略拦截 `adb push`（`WinError 590`）时无法投屏的问题：同包 `adb version` 正常时跳过无效的 `adb kill-server` 重启并自动回退到零文件推送的只读 `screenrecord` 兼容通道与 ADB 控制。Windows 0.1.45 已在 Windows 11 + 真实 Xiaomi 14 完成原生构建、`/S` 静默升级、`--self-check` 10/10 与三档投屏/控制/录屏真机验收；macOS 本机安装版仍为 0.1.43（0.1.45 DMG 已验证签名与 `hdiutil verify`）。
 
 版本号只改 desktop/package.json 和 package-lock.json；客户端源码不动：
 
@@ -482,3 +482,13 @@ WPD 后备通道需要真实的 Windows helper，不能在 macOS 伪造。已有
 - 线上验收：两平台 `currentVersion=0.1.42` 均返回 200、latestVersion 0.1.43 且 size/sha256 与产物一致，`Cache-Control: no-store`；`currentVersion=0.1.43` 均返回 200 且 `asset=null`；`platform=linux` 400、`platform=macos&arch=x64` 404、POST 405（Allow: GET）；两个 asset HEAD 200，Content-Length 224,108,233 / 157,100,377，Cache-Control immutable；完整下载的 exe/dmg 与本地构建逐字节一致，下载 dmg 再次 `hdiutil verify`（VALID）、版本 0.1.43、codesign、`.pyc` 通过。
 - 限制：本机无 Android/iPhone，WinError 590 未复现，Windows 安装器未在 Windows 真机安装/运行；新日志为静态单测 + 构建校验，实际字段需用户升级后上传诊断日志确认；未做客户端「检查更新/下载并安装」E2E。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
 - 证据：`desktop/artifacts/manual-test/publish-0143-20261212/`（`report.md`、`results/api-*.json`、`results/headers-*.txt`、`results/api-errors.txt`、`results/api-validation.txt`、`results/asset-heads.txt`、`results/download-verify.txt`、`results/download-dmg-verify.txt`、`results/server-verify.txt`、`results/publish-windows.txt`、`results/publish-macos.txt`、`results/publish-verify.txt`、`logs/release-notes.txt`）。
+
+
+## 29. 2026-12-13 0.1.45 发布记录（已执行）
+
+- 内容：承接 0.1.44（Windows 过滤串口 `COM1`/非 Apple WPD、27015 未监听 0 ms 跳过 `idevice_id` 5 秒阻塞、Windows 原生 NSIS 打包脚本），新增 Windows 下 `adb push` 被系统安全策略拦截（`WinError 590`）时的自动兼容回退：同包 `adb version` 正常时跳过无效的 `adb kill-server` 重启并抛出 `AndroidPushBlockedError`，由 `MirrorManager.start()` 自动回退至零文件推送的只读 `screenrecord` MJPEG 通道与 ADB 控制（可设 `PMD_ANDROID_VIDEO_NO_FALLBACK=1` 关闭回退）。协议仍 20。
+- 验证：根 `tests` **219 OK (skipped=17)**、`desktop/tests` **775 OK (skipped=13)**、`npm run typecheck` rc=0、`npm run test:renderer` **318/318**、`npm run test:mcp` **24/24**；Windows Python 3.12.13 原生执行 `test_android_video.py` **17/17 OK**。Windows 11 Build 26300 + 真实 Xiaomi 14 完成 0.1.45 原生打包、0.1.44→0.1.45 `/S` 静默升级（退出码 0，38 s）、`Phone Media.exe --self-check` **10/10 PASS**（`durationMs=13147`）以及安装版 `sidecar.py` 三档投屏（`native` `1200×2670` / `1080p` `486×1080` / `720p` `324×720`）、ADB 控制与 2.5 s MP4 录屏真机验收，结束后宿主与手机均 0 残留进程。
+- 产物：Windows `Phone-Media-0.1.45-x64.exe`（Windows 原生构建 `Phone Media Setup 0.1.45.exe`），**224,088,106 B**，sha256 `d207a61db3d8df1456b08c194eef6849650f384681cf33c2df094abc4d8888cc`（NSIS 0.1.45.0，构建 342 s，staging 763.9 MiB，`.pyc` 0）；macOS `desktop/build/Phone-Media-0.1.45-arm64.dmg`，**157,086,965 B**，sha256 `1e88d96f9f184c025f49abca9c98644cd3049fa2cc1c938be0156c2b8df9de25`（`hdiutil verify` VALID、dmg 内版本 0.1.45、`codesign --verify --deep --strict` 通过、`.pyc` 0）。
+- 上传与发布：`scp -P 32128` 到 `/Users/anduyin/charles_goods_data/tmp/pmd-0145/`，服务器复算大小与 SHA-256 与本地一致；Windows 优先、macOS 其次，`--operator hanshousang`，`--root /Users/anduyin/charles_goods_data/app/update-service-data`；`publishedAt` windows/x64 **2026-12-13T14:10:36Z**、macos/arm64 **2026-12-13T14:10:37Z**；`publish verify` 两条 OK、`publish list` 两条 asset=ok。发布后删除服务器 tmp 副本。
+- 线上验收：两平台 `currentVersion=0.1.44` 均返回 200、latestVersion 0.1.45 且 size/sha256 与产物一致，`Cache-Control: no-store`；`currentVersion=0.1.45` 均返回 200 且 `asset=null`；`platform=linux` 400、`platform=macos&arch=x64` 404、POST 405（Allow: GET）；两个 asset HEAD 200，Content-Length 224,088,106 / 157,086,965，`Cache-Control: public, max-age=31536000, immutable`；完整流式下载两个资产，精确字节数与 SHA-256 与清单逐字节一致。
+- 限制：Windows 验收期间桌面锁屏，未在解锁桌面内人工点击独立投屏窗口；未做客户端「检查更新/下载并安装」E2E；macOS 本机安装版仍为 0.1.43（未覆盖 `/Applications/Phone Media.app`）。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。

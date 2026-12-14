@@ -389,7 +389,41 @@ class AndroidVideoTests(unittest.TestCase):
         probe.assert_called_once()
         self.assertTrue(any("skipRecover=1" in line for line in logs))
 
-    def test_plain_adb_error_on_windows_restarts_server_before_fallback(self):
+    def test_plain_adb_error_on_windows_retries_after_device_ready(self):
+        from adbutils.errors import AdbError
+
+        logs = []
+        calls = []
+
+        def fake_push(**_kwargs):
+            calls.append("push-adbutils")
+            if calls.count("push-adbutils") == 1:
+                raise AdbError("")
+            return 90624
+
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
+        with (
+            patch("android_video.os.name", "nt"),
+            patch.object(session, "_probe_adb_processes", return_value=True) as probe,
+            patch("android_video.push_file_via_adbutils", side_effect=fake_push),
+            patch.object(session, "_restart_adb_server") as restart,
+            patch.object(session, "_wait_for_adb_device", return_value=True) as wait,
+        ):
+            pushed_bytes = session._adb_push_server(Path("server.jar"))
+        self.assertEqual(pushed_bytes, 90624)
+        self.assertEqual(calls, ["push-adbutils", "push-adbutils"])
+        probe.assert_called_once()
+        restart.assert_called_once()
+        wait.assert_called_once_with(8.0)
+        self.assertTrue(any("recover reason=adbutils=AdbError" in line for line in logs))
+        self.assertTrue(any("retry attempt=2" in line for line in logs))
+        self.assertTrue(any("done attempt=2" in line for line in logs))
+
+    def test_plain_adb_error_on_windows_skips_retry_when_device_not_ready(self):
         from adbutils.errors import AdbError
 
         logs = []
@@ -406,18 +440,34 @@ class AndroidVideoTests(unittest.TestCase):
         session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
         with (
             patch("android_video.os.name", "nt"),
-            patch.object(session, "_probe_adb_processes", return_value=True) as probe,
+            patch.object(session, "_probe_adb_processes", return_value=True),
             patch("android_video.push_file_via_adbutils", side_effect=fake_push),
             patch.object(session, "_restart_adb_server") as restart,
-            patch("android_video.time.sleep") as sleep,
+            patch.object(session, "_wait_for_adb_device", return_value=False) as wait,
         ):
             with self.assertRaises(AdbError):
                 session._adb_push_server(Path("server.jar"))
         self.assertEqual(calls, ["push-adbutils"])
-        probe.assert_called_once()
         restart.assert_called_once()
-        sleep.assert_called_once_with(3.0)
-        self.assertTrue(any("recoverForFallback=1" in line and "adbutils=AdbError" in line for line in logs))
+        wait.assert_called_once_with(8.0)
+        self.assertTrue(any("retry skipped reason=device-not-ready" in line for line in logs))
+
+    def test_wait_for_adb_device_polls_until_device_state(self):
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret",
+        )
+        session._adb = "/fake/adb"
+        results = [
+            subprocess.CompletedProcess([], 1, b"", b"device not found"),
+            subprocess.CompletedProcess([], 0, b"device\n", b""),
+        ]
+        with (
+            patch.object(session, "_run_adb", side_effect=results) as run,
+            patch.object(session._stop, "wait"),
+        ):
+            self.assertTrue(session._wait_for_adb_device(3.0))
+        self.assertEqual(run.call_count, 2)
 
     def test_push_file_via_adbutils_uses_sync_push_and_env_host_port(self):
         fake_device = Mock()
@@ -453,7 +503,7 @@ class AndroidVideoTests(unittest.TestCase):
             Path("scrcpy-server.jar"),
             "/data/local/tmp/pmd-video-12345678.jar",
             mode=0o644,
-            check=True,
+            check=False,
         )
 
     def test_push_file_via_adbutils_raises_mirror_error_when_missing_dependency(self):

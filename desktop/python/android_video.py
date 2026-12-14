@@ -138,7 +138,11 @@ def push_file_via_adbutils(
         socket_timeout=timeout,
     )
     device = client.device(serial=serial)
-    return int(device.sync.push(Path(local_path), remote_path, mode=0o644, check=True))
+    # 使用 adbutils 默认的 check=False：数据通道拿到 OKAY 即成功。
+    # check=True 会在推送结束后再开一条 SYNC 连接做 stat；Windows 上
+    # USB 传输偶发抖动时，第二次 stat 抛出的空 AdbError 会被误判为
+    # 推送失败，而实际文件已经写入。是否需要校验由调用方按场景决定。
+    return int(device.sync.push(Path(local_path), remote_path, mode=0o644, check=False))
 
 
 class AndroidPushBlockedError(MirrorError):
@@ -564,6 +568,29 @@ class AndroidVideoSession(H264StreamSession):
             % (self._adb_server_port(), self._adb_server_state())
         )
 
+    def _wait_for_adb_device(self, timeout: float = 8.0) -> bool:
+        """重启 adb server 后，等待目标设备重新进入 device 状态。
+
+        adb kill-server/start-server 后设备枚举可能滞后几秒；立即重试
+        sync.push 会得到 'device not found'，从而错误地回退到低画质
+        screenrecord 通道。这里只轮询 get-state，不启动投屏 server。
+        """
+        deadline = time.monotonic() + max(0.5, timeout)
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            try:
+                result = self._run_adb("get-state", timeout=2.0)
+            except (OSError, subprocess.SubprocessError):
+                result = None
+            output = (
+                (result.stdout or b"").decode("utf-8", "replace").strip()
+                if result is not None
+                else ""
+            )
+            if result is not None and result.returncode == 0 and output == "device":
+                return True
+            self._stop.wait(0.5)
+        return False
+
     def _push_server_once(self, server: Path) -> int:
         if not self._remote_jar:
             raise MirrorError("Android 投屏目标路径未初始化。")
@@ -621,34 +648,35 @@ class AndroidVideoSession(H264StreamSession):
                 raise
             adb_version_ok = self._probe_adb_processes()
             winerror = getattr(exc, "winerror", None)
-            # Windows 上 adb 本身可用、只有文件推送被拦截时，重启 adb server
-            # 反而会短暂丢掉设备（第二次报 device not found），直接回退到
-            # 只读 screenrecord 通道更可靠。普通 AdbError 文本常为空。
             plain_adb_error = type(exc).__name__ == "AdbError"
-            if os.name == "nt" and adb_version_ok is True and (
-                winerror == 590 or plain_adb_error
-            ):
-                reason = (
-                    "winerror=590" if winerror == 590
-                    else "adbutils=%s" % type(exc).__name__
+            restarted = False
+            if os.name == "nt" and adb_version_ok is True and winerror == 590:
+                # WinError 590 是子进程创建/DebugActiveProcess 失败，不是 USB
+                # 传输抖动；保持原有快速回退，避免无意义地重启 server。
+                self._log(
+                    "capture adb push blocked winerror=590 adbVersionOk=1 skipRecover=1"
                 )
-                if plain_adb_error and winerror != 590:
-                    # adbutils 被拦截时 adb server 可能已卡死：重启后等设备重新
-                    # 枚举，再交给 MirrorManager 回退，避免回退通道也看不到设备。
-                    self._log(
-                        "capture adb push blocked %s adbVersionOk=1 recoverForFallback=1" % reason
-                    )
-                    try:
-                        self._restart_adb_server()
-                    except Exception:
-                        pass
-                    time.sleep(3.0)
-                else:
-                    self._log(
-                        "capture adb push blocked %s adbVersionOk=1 skipRecover=1" % reason
-                    )
                 raise
-            self._restart_adb_server()
+            if os.name == "nt" and adb_version_ok is True and plain_adb_error:
+                # 空文本 AdbError 常见于 adb server 的 USB 传输短暂失效：
+                # 数据可能尚未写入，也可能刚写完。重启 server 后先等设备
+                # 重新进入 device 状态，再真实地重试一次 sync.push；成功则
+                # 继续 scrcpy 高清通道，失败才交给 MirrorManager 回退。
+                self._log(
+                    "capture adb push recover reason=adbutils=AdbError adbVersionOk=1"
+                )
+                try:
+                    self._restart_adb_server()
+                except Exception:
+                    pass
+                restarted = True
+                if not self._wait_for_adb_device(8.0):
+                    self._log(
+                        "capture adb push retry skipped reason=device-not-ready"
+                    )
+                    raise
+            if not restarted:
+                self._restart_adb_server()
             self._log(
                 "capture adb push retry attempt=2 transport=adbutils remoteJar=%s server=%s port=%s state=%s"
                 % (

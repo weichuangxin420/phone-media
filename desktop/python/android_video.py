@@ -99,6 +99,22 @@ def _is_adbutils_transport_error(exc: BaseException) -> bool:
     return type(exc).__name__ in {"AdbConnectionError", "AdbTimeout"}
 
 
+_DEVICE_UNAVAILABLE_MARKERS = (
+    "offline",
+    "unauthorized",
+    "not found",
+    "no devices",
+    "no device",
+    "device not found",
+)
+
+
+def _adbutils_error_is_device_unavailable(exc: BaseException) -> bool:
+    """识别设备已离线/未授权；这类失败不应重试 adb server 或回退投屏通道。"""
+    text = str(exc).lower()
+    return any(marker in text for marker in _DEVICE_UNAVAILABLE_MARKERS)
+
+
 def push_file_via_adbutils(
     *,
     serial: str,
@@ -126,7 +142,7 @@ def push_file_via_adbutils(
 
 
 class AndroidPushBlockedError(MirrorError):
-    """ADB push 进程启动被操作系统/安全策略拒绝（如 Windows WinError 590）。
+    """ADB 文件推送不可用（WinError 590 或 adbutils 传输失败）。
 
     供 MirrorManager 识别并安全回退到不推送任何文件的只读 screenrecord 兼容通道。
     """
@@ -596,13 +612,28 @@ class AndroidVideoSession(H264StreamSession):
                     self._adb_server_state(),
                 )
             )
-            if not _is_adbutils_transport_error(exc):
+            if isinstance(exc, _adbutils_error_types()):
+                # adbutils 的错误文本可能为空（error=-）；只有明确离线/未授权
+                # 才直接失败，其余按传输故障处理，重启 server 后重试一次。
+                if _adbutils_error_is_device_unavailable(exc):
+                    raise
+            elif not _is_adbutils_transport_error(exc):
                 raise
             adb_version_ok = self._probe_adb_processes()
             winerror = getattr(exc, "winerror", None)
-            if os.name == "nt" and winerror == 590 and adb_version_ok is True:
+            # Windows 上 adb 本身可用、只有文件推送被拦截时，重启 adb server
+            # 反而会短暂丢掉设备（第二次报 device not found），直接回退到
+            # 只读 screenrecord 通道更可靠。普通 AdbError 文本常为空。
+            plain_adb_error = type(exc).__name__ == "AdbError"
+            if os.name == "nt" and adb_version_ok is True and (
+                winerror == 590 or plain_adb_error
+            ):
+                reason = (
+                    "winerror=590" if winerror == 590
+                    else "adbutils=%s" % type(exc).__name__
+                )
                 self._log(
-                    "capture adb push blocked winerror=590 adbVersionOk=1 skipRecover=1"
+                    "capture adb push blocked %s adbVersionOk=1 skipRecover=1" % reason
                 )
                 raise
             self._restart_adb_server()
@@ -676,6 +707,13 @@ class AndroidVideoSession(H264StreamSession):
                     "capture adb stage=push transport=adbutils %s"
                     % self._adb_error_detail(exc)
                 )
+                if _adbutils_error_is_device_unavailable(exc):
+                    raise MirrorError("无法准备 Android 投屏组件，请重新确认 USB 调试授权。") from exc
+                # adbutils 在 Windows 上也可能被系统策略拦截（错误文本为空），
+                # 此时和 WinError 590 一样交给 MirrorManager 回退到只读投屏。
+                self._push_blocked = True
+                self._push_blocked_winerror = getattr(exc, "winerror", None)
+                self._remote_jar = None
                 raise MirrorError("无法准备 Android 投屏组件，请重新确认 USB 调试授权。") from exc
             if self._stop.is_set():
                 return

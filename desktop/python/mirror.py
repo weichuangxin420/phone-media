@@ -37,6 +37,40 @@ from typing import Callable, Literal, Sequence
 
 JPEG_SOI = b"\xff\xd8"
 JPEG_EOI = b"\xff\xd9"
+
+
+def wait_for_android_adb_device(
+    adb_path: str | None,
+    serial: str,
+    timeout: float = 8.0,
+) -> bool:
+    """等待 adb server 重新枚举到设备；仅用于推送失败后的只读回退。"""
+    if not adb_path or not serial:
+        return False
+    executable = adb_path
+    if not os.path.isabs(executable):
+        executable = shutil.which(executable) or executable
+    deadline = time.monotonic() + timeout
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    while True:
+        try:
+            result = subprocess.run(
+                [executable, "devices"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=6.0,
+                creationflags=creationflags,
+            )
+        except (OSError, subprocess.SubprocessError):
+            result = None
+        if result is not None and result.returncode == 0:
+            for line in result.stdout.decode("utf-8", "replace").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == serial and parts[1] == "device":
+                    return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
 MAX_JPEG_BYTES = 8 * 1024 * 1024
 MAX_BUFFER_BYTES = 16 * 1024 * 1024
 MIRROR_JPEG_QUALITY = 3
@@ -2111,6 +2145,9 @@ class MirrorManager:
                 )
                 prev_tier = android_tier
                 prev_reason = "adb_push_blocked" if android_tier == "scrcpy-h264" else "start_failed"
+                if device_kind == "android" and prev_reason == "adb_push_blocked" and adb_path:
+                    ready = wait_for_android_adb_device(adb_path, identifier)
+                    self._log("backend fallback adb ready=%d" % int(ready))
                 last_exc: Exception = start_exc
                 result = None
                 for next_tier, next_cls in fallback_chain:

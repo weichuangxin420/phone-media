@@ -14,7 +14,7 @@ from android_video import (  # noqa: E402
     CLIENT_PACKETS, MAX_GOP_BYTES, _Client, capture_max_size, h264_dimensions,
     push_file_via_adbutils, scrcpy_server_path,
 )
-from mirror import MirrorError, MirrorManager, MirrorSession
+from mirror import MirrorError, MirrorManager, MirrorSession, wait_for_android_adb_device
 
 # SPS/PPS only, from the real Android encoder. Contains no screen pixels/IDs.
 CONFIG = bytes.fromhex("0000000167640033acb402580a7fcb3505060506d0a1350000000168ee06f2c0")
@@ -263,6 +263,69 @@ class AndroidVideoTests(unittest.TestCase):
         )
         self.assertFalse(any("device-secret" in line for line in logs))
 
+    def test_push_adbutils_unknown_error_restarts_and_retries(self):
+        from adbutils.errors import AdbError
+
+        logs = []
+        calls = []
+
+        def fake_push(**_kwargs):
+            calls.append("push-adbutils")
+            if calls.count("push-adbutils") == 1:
+                raise AdbError("")
+            return 90624
+
+        def fake_run(*args, **kwargs):
+            calls.append(args[0])
+            return subprocess.CompletedProcess([], 0, b"", b"")
+
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
+        with (
+            patch.object(session, "_probe_adb_processes"),
+            patch("android_video.push_file_via_adbutils", side_effect=fake_push),
+            patch.object(session, "_run_adb", side_effect=fake_run),
+        ):
+            pushed_bytes = session._adb_push_server(Path("server.jar"))
+        self.assertEqual(pushed_bytes, 90624)
+        self.assertEqual(calls, ["push-adbutils", "kill-server", "start-server", "push-adbutils"])
+        self.assertTrue(any("capture adb push retry attempt=2" in line for line in logs))
+
+    def test_capture_video_unknown_adbutils_error_marks_push_blocked(self):
+        from adbutils.errors import AdbError
+
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret",
+        )
+        with (
+            patch.object(session, "_adb_push_server", side_effect=AdbError("")),
+            patch.object(session, "_capture_failed") as failed,
+            patch.object(session, "_cleanup_capture"),
+        ):
+            session._capture_video(Path("server.jar"))
+        self.assertTrue(session._push_blocked)
+        self.assertEqual(failed.call_args.args[0], "push")
+
+    def test_capture_video_offline_adbutils_error_does_not_mark_push_blocked(self):
+        from adbutils.errors import AdbError
+
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret",
+        )
+        with (
+            patch.object(session, "_adb_push_server", side_effect=AdbError("device offline")),
+            patch.object(session, "_capture_failed") as failed,
+            patch.object(session, "_cleanup_capture"),
+        ):
+            session._capture_video(Path("server.jar"))
+        self.assertFalse(session._push_blocked)
+        self.assertEqual(failed.call_args.args[0], "push")
+
     def test_push_adbutils_connection_error_retries_after_restarting_adb(self):
         from adbutils.errors import AdbConnectionError
 
@@ -325,6 +388,34 @@ class AndroidVideoTests(unittest.TestCase):
         self.assertEqual(calls, ["push-adbutils"])
         probe.assert_called_once()
         self.assertTrue(any("skipRecover=1" in line for line in logs))
+
+    def test_plain_adb_error_on_windows_skips_restart_for_fallback(self):
+        from adbutils.errors import AdbError
+
+        logs = []
+        calls = []
+
+        def fake_push(**_kwargs):
+            calls.append("push-adbutils")
+            raise AdbError("")
+
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
+        with (
+            patch("android_video.os.name", "nt"),
+            patch.object(session, "_probe_adb_processes", return_value=True) as probe,
+            patch("android_video.push_file_via_adbutils", side_effect=fake_push),
+            patch.object(session, "_run_adb") as run_adb,
+        ):
+            with self.assertRaises(AdbError):
+                session._adb_push_server(Path("server.jar"))
+        self.assertEqual(calls, ["push-adbutils"])
+        probe.assert_called_once()
+        run_adb.assert_not_called()
+        self.assertTrue(any("skipRecover=1" in line and "adbutils=AdbError" in line for line in logs))
 
     def test_push_file_via_adbutils_uses_sync_push_and_env_host_port(self):
         fake_device = Mock()
@@ -460,6 +551,27 @@ class AndroidVideoTests(unittest.TestCase):
             with self.assertRaises(AndroidPushBlockedError) as ctx:
                 session.start()
         self.assertEqual(ctx.exception.winerror, 590)
+
+    def test_wait_for_android_adb_device_retries_until_ready(self):
+        calls = []
+
+        def fake_run(*args, **kwargs):
+            calls.append(args[0])
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(args[0], 0, b"List of devices attached\n", b"")
+            return subprocess.CompletedProcess(
+                args[0], 0,
+                b"List of devices attached\ndevice-secret\tdevice\n",
+                b"",
+            )
+
+        with (
+            patch("mirror.subprocess.run", side_effect=fake_run),
+            patch("mirror.time.sleep"),
+        ):
+            ready = wait_for_android_adb_device("adb.exe", "device-secret", timeout=3.0)
+        self.assertTrue(ready)
+        self.assertEqual(len(calls), 2)
 
     def test_mirror_manager_falls_back_through_three_tiers_when_android_push_blocked(self):
         from android_screenrecord_h264 import AndroidScreenrecordH264Session

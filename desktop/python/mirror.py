@@ -956,7 +956,7 @@ class MirrorSession:
         return sanitize_log_text(message, identifiers=(self.identifier,))
 
     def status(self) -> dict:
-        return {
+        result = {
             "active": self.active,
             "sessionId": self.token,
             "deviceKey": self.device_key,
@@ -971,6 +971,9 @@ class MirrorSession:
             "transport": "mjpeg",
             "recording": self.recording_status(),
         }
+        if self.device_kind == "android":
+            result["controlTransport"] = "adb"
+        return result
 
     # ---------- 录屏 ----------
 
@@ -1360,7 +1363,7 @@ class MirrorSession:
             fps = self._profile.fps
         else:
             fps = NATIVE_ANDROID_FPS if self.device_kind == "android" else 30
-        return {
+        payload = {
             "sessionId": self.token,
             "url": url,
             "deviceKey": self.device_key,
@@ -1372,6 +1375,9 @@ class MirrorSession:
             "quality": self.quality,
             "transport": "mjpeg",
         }
+        if self.device_kind == "android":
+            payload["controlTransport"] = "adb"
+        return payload
 
     def restart_capture(self) -> bool:
         """在同一个 HTTP 会话内重建采集进程。
@@ -1907,7 +1913,7 @@ class MirrorManager:
         self._on_warning = on_warning
 
     def android_session(self, session_id: str, device_key: str):
-        """只返回请求所属的真实 H.264 会话；不从当前选中设备猜测控制目标。"""
+        """只返回请求所属的真实 scrcpy H.264 会话；不从当前选中设备猜测控制目标。"""
         with self._lock:
             session = self._session
             if session is None or not session.active:
@@ -1915,9 +1921,32 @@ class MirrorManager:
             state = session.status()
             if state.get("sessionId") != session_id or state.get("deviceKey") != device_key:
                 raise MirrorError("投屏会话已变化，请重新操作。")
-            if state.get("deviceKind") != "android" or state.get("transport") != "h264":
+            if (
+                state.get("deviceKind") != "android"
+                or state.get("transport") != "h264"
+                or not callable(getattr(session, "control_channel", None))
+                or not callable(getattr(session, "create_input_controller", None))
+            ):
                 raise MirrorError("当前投屏通道不支持持续控制或剪贴板。")
             return session
+
+    def has_scrcpy_control(self, session_id: str | None, device_key: str | None) -> bool:
+        """判断当前活动会话是否为带 scrcpy 持续控制通道的 Android H.264 会话。"""
+        if not session_id or not device_key:
+            return False
+        with self._lock:
+            session = self._session
+            if session is None or not session.active:
+                return False
+            state = session.status()
+            return (
+                state.get("sessionId") == session_id
+                and state.get("deviceKey") == device_key
+                and state.get("deviceKind") == "android"
+                and state.get("transport") == "h264"
+                and callable(getattr(session, "control_channel", None))
+                and callable(getattr(session, "create_input_controller", None))
+            )
 
     def create_input_controller(self, session_id: str, device_key: str):
         return self.android_session(session_id, device_key).create_input_controller()
@@ -1977,17 +2006,33 @@ class MirrorManager:
             session_type = MirrorSession
             extra_options: dict = {}
             allow_qt_fallback = False
-            allow_android_mjpeg_fallback = False
+            allow_android_fallback = False
+            android_tier: str = ""
             if device_kind == "android" and prefer_h264:
-                # Load lazily: android_video subclasses MirrorSession and reuses
-                # the same lifecycle and token-protected HTTP endpoint.
+                # Android 三级投屏架构：
+                # 1. scrcpy H.264（默认完整功能）
+                # 2. screenrecord H.264（免 adb push 高性能兼容）
+                # 3. screenrecord MJPEG（最终兜底）
+                from android_screenrecord_h264 import AndroidScreenrecordH264Session
                 from android_video import AndroidVideoSession, scrcpy_server_path
 
-                if scrcpy_server_path() is not None:
+                forced_android = os.environ.get("PMD_ANDROID_MIRROR_BACKEND", "").strip().lower()
+                no_fallback = os.environ.get("PMD_ANDROID_VIDEO_NO_FALLBACK", "").strip() == "1"
+                if forced_android == "mjpeg":
+                    session_type = MirrorSession
+                    android_tier = "mjpeg"
+                elif forced_android == "screenrecord-h264":
+                    session_type = AndroidScreenrecordH264Session
+                    android_tier = "screenrecord-h264"
+                    allow_android_fallback = not no_fallback
+                elif scrcpy_server_path() is not None:
                     session_type = AndroidVideoSession
-                    allow_android_mjpeg_fallback = (
-                        os.environ.get("PMD_ANDROID_VIDEO_NO_FALLBACK", "").strip() != "1"
-                    )
+                    android_tier = "scrcpy-h264"
+                    allow_android_fallback = not no_fallback and forced_android != "scrcpy"
+                else:
+                    session_type = AndroidScreenrecordH264Session
+                    android_tier = "screenrecord-h264"
+                    allow_android_fallback = not no_fallback
             if device_kind == "iphone" and prefer_ios_h264 and sys.platform == "darwin":
                 from ios_video import IOSVideoSession
 
@@ -2045,52 +2090,84 @@ class MirrorManager:
                 except Exception as callback_exc:  # noqa: BLE001 - 控制预连不阻断画面
                     self._log("mirror.control preconnect_callback_failed class=%s" % type(callback_exc).__name__)
         except Exception as start_exc:
+            from android_screenrecord_h264 import AndroidScreenrecordH264Session
             from android_video import AndroidPushBlockedError
             from ios_coredevice_video import UnsupportedCoreDeviceIOSError
 
-            if allow_android_mjpeg_fallback and isinstance(start_exc, AndroidPushBlockedError):
-                winerror = start_exc.winerror
+            if allow_android_fallback and (
+                (android_tier == "scrcpy-h264" and isinstance(start_exc, AndroidPushBlockedError))
+                or android_tier == "screenrecord-h264"
+            ):
+                winerror = start_exc.winerror if isinstance(start_exc, AndroidPushBlockedError) else None
                 tag_stop_reason(session, "fallback")
                 session.stop()
-                with self._lock:
-                    if self._start_cancelled or self._session is not session:
-                        self._starting = False
-                        self._start_cancelled = False
-                        if self._session is session:
-                            self._session = None
-                        raise MirrorError("投屏已取消。") from None
-                    self._log(
-                        "backend fallback from=scrcpy-h264 to=screenrecord-mjpeg "
-                        "reason=adb_push_blocked winerror=%s"
-                        % (winerror if winerror is not None else "-")
-                    )
-                    session = MirrorSession(
-                        device_key=device_key,
-                        device_kind=device_kind,
-                        device_name=device_name,
-                        identifier=identifier,
-                        adb_path=adb_path,
-                        ffmpeg_path=ffmpeg_path,
-                        quality=resolved_quality,
-                        audio=False,
-                        log=self._log,
-                    )
-                    self._session = session
-                try:
-                    result = session.start()
-                except Exception as mjpeg_exc:
+                fallback_chain: list[tuple[str, type[MirrorSession]]] = (
+                    [
+                        ("screenrecord-h264", AndroidScreenrecordH264Session),
+                        ("screenrecord-mjpeg", MirrorSession),
+                    ]
+                    if android_tier == "scrcpy-h264"
+                    else [("screenrecord-mjpeg", MirrorSession)]
+                )
+                prev_tier = android_tier
+                prev_reason = "adb_push_blocked" if android_tier == "scrcpy-h264" else "start_failed"
+                last_exc: Exception = start_exc
+                result = None
+                for next_tier, next_cls in fallback_chain:
+                    with self._lock:
+                        if self._start_cancelled or self._session is not session:
+                            self._starting = False
+                            self._start_cancelled = False
+                            if self._session is session:
+                                self._session = None
+                            raise MirrorError("投屏已取消。") from None
+                        if prev_reason == "adb_push_blocked":
+                            self._log(
+                                "backend fallback from=%s to=%s reason=%s winerror=%s"
+                                % (prev_tier, next_tier, prev_reason, winerror if winerror is not None else "-")
+                            )
+                        else:
+                            self._log(
+                                "backend fallback from=%s to=%s reason=%s class=%s"
+                                % (prev_tier, next_tier, prev_reason, type(last_exc).__name__)
+                            )
+                        session = next_cls(
+                            device_key=device_key,
+                            device_kind=device_kind,
+                            device_name=device_name,
+                            identifier=identifier,
+                            adb_path=adb_path,
+                            ffmpeg_path=ffmpeg_path,
+                            quality=resolved_quality,
+                            audio=False,
+                            log=self._log,
+                        )
+                        self._session = session
+                    try:
+                        result = session.start()
+                        break
+                    except Exception as fb_exc:
+                        last_exc = fb_exc
+                        tag_stop_reason(session, "fallback")
+                        session.stop()
+                        prev_tier = next_tier
+                        prev_reason = "start_failed"
+                if result is None:
                     with self._lock:
                         self._starting = False
                         self._start_cancelled = False
                         if self._session is session:
                             self._session = None
-                    tag_stop_reason(session, "error")
-                    session.stop()
-                    detail = f"（WinError {winerror}）" if winerror is not None else ""
-                    raise MirrorError(
-                        f"ADB 文件推送被系统拦截{detail}，"
-                        f"已尝试回退到只读兼容投屏通道但未成功：{mjpeg_exc}"
-                    ) from mjpeg_exc
+                    if android_tier == "scrcpy-h264":
+                        detail = (
+                            f"（WinError {winerror}，ERROR_DEBUG_ATTACH_FAILED）"
+                            if winerror == 590
+                            else (f"（WinError {winerror}）" if winerror is not None else "")
+                        )
+                        raise MirrorError(
+                            f"ADB 文件推送失败{detail}，已依次尝试免推送 H.264 与 MJPEG 兼容投屏通道但均未成功：{last_exc}"
+                        ) from last_exc
+                    raise MirrorError(f"Android 兼容投屏通道启动失败：{last_exc}") from last_exc
             elif allow_qt_fallback and isinstance(start_exc, UnsupportedCoreDeviceIOSError):
                 ios_ver = start_exc.ios_version
                 tag_stop_reason(session, "fallback")

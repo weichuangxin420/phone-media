@@ -65,6 +65,7 @@ import {
   SIDECAR_EVENTS,
   SIDECAR_METHODS,
   clampThumbnailSize,
+  isAndroidScrcpySession,
   type AdbDiagnostics,
   type AutomationDevice,
   type AutomationEvent,
@@ -84,6 +85,7 @@ import {
   type MediaKind,
   type MediaSnapshot,
   type MirrorChromeState,
+  type MirrorControlTransport,
   type MirrorInputErrorEvent,
   type MirrorControlState,
   type MirrorInputEvent,
@@ -604,7 +606,7 @@ const mirrorClipboard = new MirrorClipboard({
     await requireSidecar().request(SIDECAR_METHODS.mirrorClipboardSet, { ...context, text: checkedClipboardText(text), paste }, 5_000);
   },
   isCurrent: (context) => activeMirrorContext?.sessionId === context.sessionId && activeMirrorContext?.deviceKey === context.deviceKey
-    && ((activeMirrorContext?.deviceKind === "android" && activeMirrorContext?.transport === "h264")
+    && (isAndroidScrcpySession(activeMirrorContext, activeMirrorControl)
       || (activeMirrorContext?.deviceKind === "iphone" && activeMirrorControl?.transport === "coredevice" && activeMirrorControl.ready === true && activeMirrorControl.clipboard === true))
     && sidecar?.isRunning === true,
   isFocused: () => mirrorWindow !== null && !mirrorWindow.isDestroyed() && mirrorWindow.isFocused() && mirrorWindow.isVisible(),
@@ -1151,6 +1153,9 @@ function mcpMirrorContext(): MirrorSessionInfo {
   const context = activeMirrorContext;
   if (context === null || context.transport !== "h264" || !isMcpPlatformSupported(process.platform)
       || mirrorWindow === null || mirrorWindow.isDestroyed()) throw mcpError("mirror_unavailable");
+  if (context.deviceKind === "android" && !isAndroidScrcpySession(context, activeMirrorControl)) {
+    throw mcpError("mirror_unavailable");
+  }
   if (lastDevicesSnapshot?.activeKey !== context.deviceKey) throw mcpError("device_changed");
   if (context.deviceKind === "iphone" && (iosMcpAllowed === null || iosMcpAllowed.sessionId !== context.sessionId
       || iosMcpAllowed.deviceKey !== context.deviceKey)) throw mcpError("ios_control_required");
@@ -2310,6 +2315,12 @@ async function stopMirrorSession(): Promise<void> {
   }
 }
 
+function optionalMirrorControlTransport(value: unknown): MirrorControlTransport | undefined {
+  return value === "adb" || value === "scrcpy" || value === "bluetooth_hid" || value === "coredevice"
+    ? value
+    : undefined;
+}
+
 function normalizeMirrorSession(raw: unknown): MirrorSessionInfo {
   const record = expectRecord(raw, "投屏会话格式不正确。");
   const sessionId = expectNonEmptyString(record.sessionId, "投屏会话格式不正确。", MAX_ID_LENGTH);
@@ -2321,6 +2332,7 @@ function normalizeMirrorSession(raw: unknown): MirrorSessionInfo {
   if (deviceKind !== "android" && deviceKind !== "iphone") {
     throw new Error("当前设备不支持投屏。");
   }
+  const controlTransport = optionalMirrorControlTransport(record.controlTransport);
   return {
     sessionId,
     url,
@@ -2335,6 +2347,7 @@ function normalizeMirrorSession(raw: unknown): MirrorSessionInfo {
         : null,
     quality: normalizeMirrorQuality(record.quality),
     transport: record.transport === "h264" ? "h264" : "mjpeg",
+    ...(controlTransport !== undefined ? { controlTransport } : {}),
     ...normalizeMirrorAudio(record.audioUrl, record.audio),
   };
 }
@@ -2611,6 +2624,9 @@ function normalizeMirrorStatus(raw: unknown): MirrorStatus {
     frames,
     sentFrames,
     transport: record.transport === "h264" ? "h264" : "mjpeg",
+    ...(optionalMirrorControlTransport(record.controlTransport) !== undefined
+      ? { controlTransport: optionalMirrorControlTransport(record.controlTransport) }
+      : {}),
     sourceFps: typeof record.sourceFps === "number" && Number.isFinite(record.sourceFps) ? record.sourceFps : undefined,
     ...(record.audioUrl === undefined ? {} : { ...audio, audioUrl: audio.audioUrl ?? null }),
     error: optionalMirrorText(record.error, 400),
@@ -2739,7 +2755,7 @@ function handleMirrorTrackpad(value: unknown): boolean {
   if (!context || context.deviceKey !== deviceKey || context.sessionId !== sessionId) throw new Error("投屏会话已变化。");
   // 两种手机都需要物理滚动时间和松手信号，不把系统惯性再次送到手机。
   const enabled = record.enabled && (context.deviceKind === "iphone"
-    || (context.deviceKind === "android" && context.transport === "h264"));
+    || isAndroidScrcpySession(context, activeMirrorControl));
   try {
     const active = mirrorTrackpad.configure(enabled, window.getNativeWindowHandle(), bounds, (sample) => {
       if (window.isDestroyed() || window !== mirrorWindow || activeMirrorContext?.sessionId !== sessionId) return;
@@ -2876,8 +2892,8 @@ async function handleMirrorStatus(): Promise<MirrorStatus> {
   } else {
     activeMirrorControl = status.control ?? null;
     if (status.deviceKind === "iphone" && !activeMirrorControl?.clipboard) stopMirrorClipboard();
-    // Android H.264 投屏期间自动把手机新复制的内容映射到电脑；窗口不可见时暂停，可见后自动恢复。
-    if (status.deviceKind === "android" && status.transport === "h264" && activeMirrorContext !== null) {
+    // Android scrcpy 投屏期间自动把手机新复制的内容映射到电脑；窗口不可见时暂停，可见后自动恢复。
+    if (isAndroidScrcpySession(status, activeMirrorControl) && activeMirrorContext !== null) {
       const clipboardContext: ClipboardContext = {
         deviceKey: activeMirrorContext.deviceKey,
         sessionId: activeMirrorContext.sessionId,

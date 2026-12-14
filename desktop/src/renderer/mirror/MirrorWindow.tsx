@@ -18,6 +18,7 @@ import type {
   PointerEvent as ReactPointerEvent,
 } from "react";
 import {
+  isAndroidScrcpySession,
   type MirrorInputErrorEvent,
   type MirrorClipboardRequest,
   type MirrorInputEvent,
@@ -634,7 +635,7 @@ export function MirrorWindow() {
     if (controlBusyRef.current) return false;
     const current = sessionRef.current;
     const control = latestStatusRef.current?.control;
-    return (current?.deviceKind === "android" && current.transport === "h264")
+    return isAndroidScrcpySession(current, control)
       || (current?.deviceKind === "iphone" && iphoneControlEnabledRef.current &&
         control?.transport === "coredevice" && control.ready && control.clipboard === true);
   }, []);
@@ -1395,7 +1396,9 @@ export function MirrorWindow() {
     if (!canControl()) {
       return;
     }
-    const problem = sessionRef.current?.transport === "h264" ? unicodeTextProblem(textValue) : validateText(textValue);
+    const unicodeSupported = isAndroidScrcpySession(sessionRef.current, latestStatusRef.current?.control)
+      || (sessionRef.current?.deviceKind === "iphone" && latestStatusRef.current?.control?.textInput === true);
+    const problem = unicodeSupported ? unicodeTextProblem(textValue) : validateText(textValue);
     if (problem) {
       setTextError(problem);
       return;
@@ -2418,9 +2421,10 @@ export function MirrorWindow() {
     let scrollAnchor = { x: .5, y: .5 };
     const canDispatchWheel = () => !disposed && phaseRef.current === "streaming" &&
       !document.hidden && document.hasFocus() && !settingsOpen && !gestureRef.current && canControl();
+    const androidScrcpy = isAndroidScrcpySession(session, status?.control);
     const pump = androidTrackpad
       ? new TrackpadScrollPump({
-          transport: session?.transport,
+          transport: androidScrcpy ? "h264" : "mjpeg",
           now: () => performance.now(), viewport: readViewport,
           canSend: canDispatchWheel,
           send: (step, budgetMs) => sendInput({
@@ -2512,7 +2516,7 @@ export function MirrorWindow() {
     };
 
     const nativeEnabled = !settingsOpen && useTrackpad &&
-      ((deviceKind === "android" && session?.transport === "h264") ||
+      (androidScrcpy ||
         (deviceKind === "iphone" &&
           iosControlInputEnabled(preferences.iphoneMirrorControl, status?.control?.ready)));
     let nativeAndroidActive = false;
@@ -2523,7 +2527,7 @@ export function MirrorWindow() {
       const active = pump?.clear();
       const shouldRelease = active || nativeAndroidActive;
       nativeAndroidActive = false;
-      if (shouldRelease && current?.transport === "h264" && current.sessionId === sessionRef.current?.sessionId) {
+      if (shouldRelease && isAndroidScrcpySession(current, latestStatusRef.current?.control) && current?.sessionId === sessionRef.current?.sessionId) {
         void sendInput({ type: "scroll", deltaX: 0, deltaY: 0, finish });
       }
     };
@@ -2690,7 +2694,7 @@ export function MirrorWindow() {
       iosTrackpadScroll?.dispose();
       if (iosScrollRef.current === iosScroll || iosScrollRef.current === iosTrackpadScroll) iosScrollRef.current = null;
     };
-  }, [canControl, environment?.platform, phase, preferences.iphoneMirrorControl, preferences.trackpadScroll, sendInput, session?.deviceKind, session?.sessionId, session?.transport, settingsOpen, showToast, status?.control?.ready, status?.control?.nativeScroll, status?.control?.transport, status?.width, status?.height]);
+  }, [canControl, environment?.platform, phase, preferences.iphoneMirrorControl, preferences.trackpadScroll, sendInput, session?.controlTransport, session?.deviceKind, session?.sessionId, session?.transport, settingsOpen, showToast, status?.control?.ready, status?.control?.nativeScroll, status?.control?.transport, status?.width, status?.height]);
 
   useEffect(() => {
     const onClipboardKey = (event: KeyboardEvent) => {
@@ -3063,7 +3067,9 @@ export function MirrorWindow() {
               <div className="mirror-keyboard-head">
                 <span className="mirror-keyboard-title">键盘输入</span>
                 <span className="mirror-keyboard-hint">
-                  {session?.transport === "h264" ? "中文 / Unicode · ≤64 KB · Enter 发送" : `ASCII · 最多 ${TEXT_MAX_LENGTH} 字符 · Enter 发送`}
+                  {isAndroidScrcpySession(session, status?.control) || (session?.deviceKind === "iphone" && status?.control?.textInput === true)
+                    ? "中文 / Unicode · ≤64 KB · Enter 发送"
+                    : `ASCII · 最多 ${TEXT_MAX_LENGTH} 字符 · Enter 发送`}
                 </span>
                 <button
                   type="button"
@@ -3081,7 +3087,7 @@ export function MirrorWindow() {
                   className="mirror-keyboard-input"
                   type="text"
                   value={textValue}
-                  maxLength={session?.transport === "h264" ? 65536 : TEXT_MAX_LENGTH}
+                  maxLength={isAndroidScrcpySession(session, status?.control) || (session?.deviceKind === "iphone" && status?.control?.textInput === true) ? 65536 : TEXT_MAX_LENGTH}
                   placeholder="输入文字后按 Enter 发送"
                   aria-label="要发送到手机的文字"
                   autoComplete="off"
@@ -3187,7 +3193,7 @@ export function MirrorWindow() {
           iosPrepareNeeded={session?.deviceKind === "iphone" && phase === "streaming" && status?.control?.needsPreparation === true}
           iosPrepareBusy={controlBusy}
           onIosPrepare={() => { void toggleIOSControl("coredevice", true); }}
-          clipboardSupported={(session?.deviceKind === "android" && session.transport === "h264") || status?.control?.clipboard === true}
+          clipboardSupported={isAndroidScrcpySession(session, status?.control) || status?.control?.clipboard === true}
           clipboardEnabled={status?.clipboard?.enabled ?? false}
           clipboardBusy={clipboardBusy}
           onClipboard={(action) => { void actClipboard(action); }}

@@ -3702,6 +3702,19 @@ def _preconnect_ios_mirror_control(identifier: str, owner: tuple[str, str, int])
     return False
 
 
+def _is_android_scrcpy_session(status: dict) -> bool:
+    """判断当前 Android 会话是否具备 scrcpy 持久控制通道（与 screenrecord H.264 解耦）。"""
+    if not status.get("active") or status.get("deviceKind") != "android":
+        return False
+    checker = getattr(_MIRROR, "has_scrcpy_control", None)
+    if callable(checker):
+        return bool(checker(status.get("sessionId"), status.get("deviceKey")))
+    control_transport = status.get("controlTransport")
+    if control_transport is not None:
+        return control_transport == "scrcpy"
+    return status.get("transport") == "h264"
+
+
 def _mirror_control_for_active_session(
     session_id: str,
     device_key: str,
@@ -3759,7 +3772,7 @@ def _mirror_control_for_active_session(
         controller = (IOSInputController(identifier, str(device.get("name") or "iPhone"))
                       if ios_transport == "bluetooth_hid"
                       else IOSCoreDeviceController(identifier, prepare_image=prepare_image))
-    elif status.get("transport") == "h264":
+    elif _is_android_scrcpy_session(status):
         controller = _MIRROR.create_input_controller(session_id, device_key)
     else:
         adb_path = _resolve_adb_path()
@@ -4076,7 +4089,7 @@ def handle_mirror_input(params: dict) -> dict:
         raise RuntimeError("原生触控板滚动仅适用于 iPhone 投屏。")
     if trackpad_motion or trackpad_release:
         if event["type"] == "scroll":
-            if status.get("deviceKind") != "android" or status.get("transport") != "h264":
+            if not _is_android_scrcpy_session(status):
                 raise RuntimeError("当前投屏不支持原生滚动输入。")
         elif status.get("deviceKind") != "iphone":
             raise RuntimeError("当前投屏不支持原生触摸滚动。")
@@ -4168,7 +4181,7 @@ def handle_mirror_input(params: dict) -> dict:
 
 
 def _mirror_control_state(status: dict) -> dict:
-    if status.get("active") and status.get("deviceKind") == "android" and status.get("transport") == "h264":
+    if _is_android_scrcpy_session(status):
         try:
             return _MIRROR.android_session(status["sessionId"], status["deviceKey"]).control_channel().status()
         except MirrorError:

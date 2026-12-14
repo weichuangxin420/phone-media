@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { appendControlRequest, unicodeTextProblem } from "../src/renderer/mirror/input.ts";
+import { appendControlRequest, continuousInput, unicodeTextProblem } from "../src/renderer/mirror/input.ts";
 import { isCompositionKeyEvent } from "../src/renderer/text/composition.ts";
 import { MacosTrackpadFilter, type NativeTrackpadFilter } from "../src/electron/macos-trackpad.ts";
-import type { MirrorInputEvent, MirrorInputRequest, NativeTrackpadSample } from "../src/shared/contract.ts";
+import { isAndroidScrcpySession, type MirrorInputEvent, type MirrorInputRequest, type MirrorSessionInfo, type NativeTrackpadSample } from "../src/shared/contract.ts";
 const request = (seq: number, event: MirrorInputEvent): MirrorInputRequest => ({ seq, event, sessionId: "unit", deviceKey: "android:unit" });
 test("相邻 MOVE 合并，持续 DOWN/MOVE/UP 次序保持", () => {
   const queue: MirrorInputRequest[] = [];
@@ -127,4 +127,37 @@ test("满队列时原生滚动的 cancel 替换排队手势而不丢失", () => 
   assert.equal(last.seq, 10);
   assert.equal(last.event.type, "native_scroll");
   assert.equal(last.event.type === "native_scroll" ? last.event.phase : null, "cancel");
+});
+
+test("三级架构解耦：screenrecord H.264 画面与 adb 控制不误判为 scrcpy", () => {
+  const base: MirrorSessionInfo = {
+    sessionId: "s1",
+    url: "http://127.0.0.1:9999/stream/abcdefghijklmnop",
+    deviceKey: "android:1",
+    deviceName: "Xiaomi 14",
+    deviceKind: "android",
+    width: 1200,
+    height: 2670,
+    fps: 30,
+    quality: "native",
+    transport: "h264",
+  };
+  // 缺省 controlTransport 时按旧约定兼容 scrcpy
+  assert.equal(isAndroidScrcpySession(base), true);
+  assert.equal(continuousInput(base), true);
+  // 显式 controlTransport="adb"（第 2 级 screenrecord H.264）不启用 scrcpy 能力
+  const tier2: MirrorSessionInfo = { ...base, controlTransport: "adb" };
+  assert.equal(isAndroidScrcpySession(tier2), false);
+  assert.equal(continuousInput(tier2), false);
+  // 显式 controlTransport="scrcpy"（第 1 级）保持完整能力
+  const tier1: MirrorSessionInfo = { ...base, controlTransport: "scrcpy" };
+  assert.equal(isAndroidScrcpySession(tier1), true);
+  assert.equal(continuousInput(tier1), true);
+  // status.control.transport 优先级高于缺省推导
+  assert.equal(isAndroidScrcpySession(base, { transport: "adb" }), false);
+  assert.equal(isAndroidScrcpySession(tier2, { transport: "scrcpy" }), true);
+  // iPhone 无论如何都不是 android scrcpy，但保留 continuousInput
+  const ios: MirrorSessionInfo = { ...base, deviceKind: "iphone", controlTransport: "coredevice" };
+  assert.equal(isAndroidScrcpySession(ios), false);
+  assert.equal(continuousInput(ios), true);
 });

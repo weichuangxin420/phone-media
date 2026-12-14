@@ -69,6 +69,62 @@ def capture_max_size(quality: str, wm_size: str) -> int:
     return max(8, int(max(width, height) * min(1.0, short_edge / min(width, height))) // 8 * 8)
 
 
+def _adb_server_host() -> str:
+    return os.environ.get("ANDROID_ADB_SERVER_HOST", "").strip() or "127.0.0.1"
+
+
+def _adb_server_port() -> int:
+    raw = os.environ.get("ANDROID_ADB_SERVER_PORT", "5037")
+    try:
+        port = int(raw)
+    except (TypeError, ValueError):
+        return 5037
+    return port if 0 < port < 65536 else 5037
+
+
+def _adbutils_error_types() -> tuple[type[BaseException], ...]:
+    """返回 adbutils 异常基类；未安装时返回空元组，避免模块导入期强依赖。"""
+    try:
+        from adbutils.errors import AdbError
+
+        return (AdbError,)
+    except ModuleNotFoundError:
+        return ()
+
+
+def _is_adbutils_transport_error(exc: BaseException) -> bool:
+    """判断异常是否属于可重试的连接/传输错误，而非设备离线/未授权等协议拒绝。"""
+    if isinstance(exc, (OSError, EOFError)):
+        return True
+    return type(exc).__name__ in {"AdbConnectionError", "AdbTimeout"}
+
+
+def push_file_via_adbutils(
+    *,
+    serial: str,
+    local_path: Path | str,
+    remote_path: str,
+    timeout: float = 10.0,
+    adb_path: str | None = None,
+) -> int:
+    """通过 adbutils SYNC 协议推送文件到 Android 设备，不调用 `adb push` 子进程。"""
+    try:
+        import adbutils
+    except ModuleNotFoundError as exc:
+        raise MirrorError("缺少 adbutils 依赖，无法推送 Android 组件。") from exc
+
+    if adb_path and not os.environ.get("ADBUTILS_ADB_PATH") and Path(adb_path).is_file():
+        os.environ["ADBUTILS_ADB_PATH"] = adb_path
+
+    client = adbutils.AdbClient(
+        host=_adb_server_host(),
+        port=_adb_server_port(),
+        socket_timeout=timeout,
+    )
+    device = client.device(serial=serial)
+    return int(device.sync.push(Path(local_path), remote_path, mode=0o644, check=True))
+
+
 class AndroidPushBlockedError(MirrorError):
     """ADB push 进程启动被操作系统/安全策略拒绝（如 Windows WinError 590）。
 
@@ -137,19 +193,14 @@ class AndroidVideoSession(H264StreamSession):
         )
 
     def _adb_server_port(self) -> int:
-        raw = os.environ.get("ANDROID_ADB_SERVER_PORT", "5037")
-        try:
-            port = int(raw)
-        except (TypeError, ValueError):
-            return 5037
-        return port if 0 < port < 65536 else 5037
+        return _adb_server_port()
 
     def _adb_server_state(self) -> str:
         """只用本机 TCP 探测 adb server，不额外启动任何 adb 进程。"""
         probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             probe.settimeout(0.4)
-            code = probe.connect_ex(("127.0.0.1", self._adb_server_port()))
+            code = probe.connect_ex((_adb_server_host(), self._adb_server_port()))
             return "listening" if code == 0 else "down:%s" % code
         except OSError as exc:
             return "down:%s" % type(exc).__name__
@@ -492,14 +543,25 @@ class AndroidVideoSession(H264StreamSession):
             % (self._adb_server_port(), self._adb_server_state())
         )
 
-    def _adb_push_server(self, server: Path) -> subprocess.CompletedProcess[bytes]:
-        """推送 scrcpy server；首次 OSError 时重启 adb server 再试一次。"""
+    def _push_server_once(self, server: Path) -> int:
+        if not self._remote_jar:
+            raise MirrorError("Android 投屏目标路径未初始化。")
+        return push_file_via_adbutils(
+            serial=self.identifier,
+            local_path=server,
+            remote_path=self._remote_jar,
+            timeout=10.0,
+            adb_path=self._adb,
+        )
+
+    def _adb_push_server(self, server: Path) -> int:
+        """通过 adbutils 推送 scrcpy server；首次连接/传输故障时重启 adb server 再试一次。"""
         try:
             server_bytes = server.stat().st_size
         except OSError:
             server_bytes = -1
         self._log(
-            "capture adb push start attempt=1 remoteJar=%s server=%s serverBytes=%s "
+            "capture adb push start attempt=1 transport=adbutils remoteJar=%s server=%s serverBytes=%s "
             "timeout=10 port=%s state=%s"
             % (
                 self._remote_jar or "-",
@@ -509,13 +571,17 @@ class AndroidVideoSession(H264StreamSession):
                 self._adb_server_state(),
             )
         )
+        push_errors = (OSError, EOFError, subprocess.SubprocessError, *_adbutils_error_types())
         try:
-            return self._run_adb(
-                "push", str(server), self._remote_jar, timeout=10.0
-            )
-        except OSError as exc:
+            pushed_bytes = self._push_server_once(server)
             self._log(
-                "capture adb push failed attempt=1 %s remoteJar=%s server=%s "
+                "capture adb push done attempt=1 transport=adbutils remoteJar=%s pushedBytes=%s"
+                % (self._remote_jar or "-", pushed_bytes)
+            )
+            return pushed_bytes
+        except push_errors as exc:
+            self._log(
+                "capture adb push failed attempt=1 transport=adbutils %s remoteJar=%s server=%s "
                 "port=%s state=%s"
                 % (
                     self._adb_error_detail(exc),
@@ -525,19 +591,18 @@ class AndroidVideoSession(H264StreamSession):
                     self._adb_server_state(),
                 )
             )
+            if not _is_adbutils_transport_error(exc):
+                raise
             adb_version_ok = self._probe_adb_processes()
             winerror = getattr(exc, "winerror", None)
             if os.name == "nt" and winerror == 590 and adb_version_ok is True:
-                # 真机确认：同包 `adb version` 正常退出、仅 `adb push` 在进程创建期即
-                # 触发 WinError 590 时，属于终端安全策略拦截 `adb push`。重启共享
-                # adb server 无法解除策略且会打断正常设备连接，直接跳过恢复交由上层回退。
                 self._log(
                     "capture adb push blocked winerror=590 adbVersionOk=1 skipRecover=1"
                 )
                 raise
             self._restart_adb_server()
             self._log(
-                "capture adb push retry attempt=2 remoteJar=%s server=%s port=%s state=%s"
+                "capture adb push retry attempt=2 transport=adbutils remoteJar=%s server=%s port=%s state=%s"
                 % (
                     self._remote_jar or "-",
                     self._adb_log_value(server.name, 80),
@@ -546,12 +611,15 @@ class AndroidVideoSession(H264StreamSession):
                 )
             )
             try:
-                return self._run_adb(
-                    "push", str(server), self._remote_jar, timeout=10.0
-                )
-            except OSError as retry_exc:
+                pushed_bytes = self._push_server_once(server)
                 self._log(
-                    "capture adb push failed attempt=2 %s remoteJar=%s server=%s "
+                    "capture adb push done attempt=2 transport=adbutils remoteJar=%s pushedBytes=%s"
+                    % (self._remote_jar or "-", pushed_bytes)
+                )
+                return pushed_bytes
+            except push_errors as retry_exc:
+                self._log(
+                    "capture adb push failed attempt=2 transport=adbutils %s remoteJar=%s server=%s "
                     "port=%s state=%s"
                     % (
                         self._adb_error_detail(retry_exc),
@@ -575,7 +643,7 @@ class AndroidVideoSession(H264StreamSession):
             stage = "push"
             self._log("capture stage=push")
             try:
-                pushed = self._adb_push_server(server)
+                self._adb_push_server(server)
             except OSError as exc:
                 winerror = getattr(exc, "winerror", None)
                 self._push_blocked = True
@@ -589,9 +657,15 @@ class AndroidVideoSession(H264StreamSession):
                     if os.name == "nt"
                     else "无法启动 ADB 文件推送，请重新连接手机后重试。"
                 ) from exc
-            if pushed.returncode:
-                self._log_adb_failure(stage, pushed)
-                raise MirrorError("无法准备 Android 投屏组件，请重新确认 USB 调试授权。")
+            except MirrorError:
+                self._remote_jar = None
+                raise
+            except (EOFError, subprocess.SubprocessError, struct.error, AssertionError, *_adbutils_error_types()) as exc:
+                self._log(
+                    "capture adb stage=push transport=adbutils %s"
+                    % self._adb_error_detail(exc)
+                )
+                raise MirrorError("无法准备 Android 投屏组件，请重新确认 USB 调试授权。") from exc
             if self._stop.is_set():
                 return
             stage = "forward"

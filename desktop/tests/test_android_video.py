@@ -8,10 +8,11 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+from android_clipboard_watch import AndroidClipboardWatch  # noqa: E402
 from android_video import (  # noqa: E402
     AndroidPushBlockedError, AndroidVideoSession, CONFIG_FLAG, KEY_FLAG,
     CLIENT_PACKETS, MAX_GOP_BYTES, _Client, capture_max_size, h264_dimensions,
-    scrcpy_server_path,
+    push_file_via_adbutils, scrcpy_server_path,
 )
 from mirror import MirrorError, MirrorManager, MirrorSession
 
@@ -105,11 +106,17 @@ class AndroidVideoTests(unittest.TestCase):
         )
         def cancel_push(*_args, **_kwargs):
             session._stop.set()
-            return subprocess.CompletedProcess([], 0, b"", b"")
-        with patch.object(session, "_run_adb", side_effect=cancel_push) as adb, patch.object(session, "_cleanup_capture") as cleanup:
+            return 90624
+        with (
+            patch("android_video.push_file_via_adbutils", side_effect=cancel_push) as push,
+            patch.object(session, "_run_adb") as adb,
+            patch.object(session, "_cleanup_capture") as cleanup,
+        ):
             session._capture_video(Path("server.jar"))
-        self.assertEqual(adb.call_count, 1)
-        self.assertEqual(adb.call_args.args[0], "push")
+        self.assertEqual(push.call_count, 1)
+        self.assertEqual(push.call_args.kwargs["serial"], "test")
+        self.assertEqual(push.call_args.kwargs["local_path"], Path("server.jar"))
+        adb.assert_not_called()
         cleanup.assert_called_once()
 
     def test_capture_failure_preserves_stage_exception_and_server_tail(self):
@@ -138,28 +145,34 @@ class AndroidVideoTests(unittest.TestCase):
         logs = []
         calls = []
 
-        def fake_run(*args, **kwargs):
-            calls.append(args[0])
-            if args[0] == "push" and calls.count("push") == 1:
+        def fake_push(**_kwargs):
+            calls.append("push-adbutils")
+            if calls.count("push-adbutils") == 1:
                 error = OSError(22, "DebugActiveProcess failed")
                 error.winerror = 590
                 raise error
+            return 90624
+
+        def fake_run(*args, **kwargs):
+            calls.append(args[0])
             return subprocess.CompletedProcess([], 0, b"", b"")
 
         session = AndroidVideoSession(
             device_key="android:test", device_kind="android", device_name="test",
             identifier="device-secret", log=logs.append,
         )
+        session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
         with (
             patch.object(session, "_probe_adb_processes") as probe,
+            patch("android_video.push_file_via_adbutils", side_effect=fake_push),
             patch.object(session, "_run_adb", side_effect=fake_run),
         ):
-            result = session._adb_push_server(Path("server.jar"))
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(calls, ["push", "kill-server", "start-server", "push"])
+            pushed_bytes = session._adb_push_server(Path("server.jar"))
+        self.assertEqual(pushed_bytes, 90624)
+        self.assertEqual(calls, ["push-adbutils", "kill-server", "start-server", "push-adbutils"])
         probe.assert_called_once()
-        self.assertTrue(any("capture adb push failed attempt=1" in line and "winerror=590" in line for line in logs))
-        self.assertTrue(any("capture adb push retry attempt=2" in line for line in logs))
+        self.assertTrue(any("capture adb push failed attempt=1" in line and "transport=adbutils" in line and "winerror=590" in line for line in logs))
+        self.assertTrue(any("capture adb push retry attempt=2" in line and "transport=adbutils" in line for line in logs))
         self.assertTrue(any("capture adb recover begin port=5037" in line for line in logs))
         self.assertTrue(any("capture adb recover command=kill-server rc=0" in line for line in logs))
         self.assertFalse(any("device-secret" in line for line in logs))
@@ -167,6 +180,12 @@ class AndroidVideoTests(unittest.TestCase):
     def test_push_oserror_twice_logs_both_attempts_and_probes_each_time(self):
         logs = []
         calls = []
+
+        def fake_push(**_kwargs):
+            calls.append("push-adbutils")
+            error = OSError(22, "DebugActiveProcess failed")
+            error.winerror = 590
+            raise error
 
         def fake_run(*args, **kwargs):
             calls.append(args[0])
@@ -178,13 +197,15 @@ class AndroidVideoTests(unittest.TestCase):
             device_key="android:test", device_kind="android", device_name="test",
             identifier="device-secret", log=logs.append,
         )
+        session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
         with (
             patch.object(session, "_probe_adb_processes") as probe,
+            patch("android_video.push_file_via_adbutils", side_effect=fake_push),
             patch.object(session, "_run_adb", side_effect=fake_run),
         ):
             with self.assertRaises(OSError):
                 session._adb_push_server(Path("server.jar"))
-        self.assertEqual(calls, ["push", "kill-server", "start-server", "push"])
+        self.assertEqual(calls, ["push-adbutils", "kill-server", "start-server", "push-adbutils"])
         self.assertEqual(probe.call_count, 2)
         self.assertTrue(any("capture adb push failed attempt=1" in line and "errno=22" in line for line in logs))
         self.assertTrue(any("capture adb push failed attempt=2" in line and "winerror=590" in line for line in logs))
@@ -215,50 +236,208 @@ class AndroidVideoTests(unittest.TestCase):
         self.assertTrue(any("adb=adb" in line for line in logs))
         self.assertFalse(any("/Users/private" in line or "device-secret" in line for line in logs))
 
-    def test_push_failure_logs_sanitized_adb_output_and_stage(self):
+    def test_push_failure_logs_sanitized_adbutils_error_without_restarting_adb(self):
+        from adbutils.errors import AdbError
+
         logs = []
         session = AndroidVideoSession(
             device_key="android:test", device_kind="android", device_name="test",
             identifier="device-secret", log=logs.append,
         )
-        result = subprocess.CompletedProcess(
-            [], 1, stdout=b"", stderr=b"device-secret: device offline"
-        )
         with (
-            patch.object(session, "_run_adb", return_value=result),
+            patch(
+                "android_video.push_file_via_adbutils",
+                side_effect=AdbError("device-secret: device offline"),
+            ),
+            patch.object(session, "_restart_adb_server") as restart,
             patch.object(session, "_fail") as fail,
             patch.object(session, "_cleanup_capture"),
         ):
             session._capture_video(Path("server.jar"))
+        restart.assert_not_called()
         self.assertEqual(fail.call_args.kwargs["phase"], "android-push")
         self.assertEqual(fail.call_args.kwargs["error_class"], "MirrorError")
-        self.assertTrue(any("capture adb stage=push rc=1 output=<device>: device offline" in line for line in logs))
+        self.assertTrue(
+            any("capture adb stage=push transport=adbutils" in line and "<device>: device offline" in line for line in logs),
+            logs,
+        )
         self.assertFalse(any("device-secret" in line for line in logs))
+
+    def test_push_adbutils_connection_error_retries_after_restarting_adb(self):
+        from adbutils.errors import AdbConnectionError
+
+        logs = []
+        calls = []
+
+        def fake_push(**_kwargs):
+            calls.append("push-adbutils")
+            if calls.count("push-adbutils") == 1:
+                raise AdbConnectionError("connect to adb server failed")
+            return 90624
+
+        def fake_run(*args, **kwargs):
+            calls.append(args[0])
+            return subprocess.CompletedProcess([], 0, b"", b"")
+
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
+        with (
+            patch.object(session, "_probe_adb_processes") as probe,
+            patch("android_video.push_file_via_adbutils", side_effect=fake_push),
+            patch.object(session, "_run_adb", side_effect=fake_run),
+        ):
+            pushed_bytes = session._adb_push_server(Path("server.jar"))
+        self.assertEqual(pushed_bytes, 90624)
+        self.assertEqual(calls, ["push-adbutils", "kill-server", "start-server", "push-adbutils"])
+        probe.assert_called_once()
+        self.assertTrue(any("AdbConnectionError" in line for line in logs))
 
     def test_winerror_590_with_healthy_adb_version_skips_kill_server(self):
         logs = []
         calls = []
 
-        def fake_run(*args, **kwargs):
-            calls.append(args[0])
+        def fake_push(**_kwargs):
+            calls.append("push-adbutils")
             error = OSError(22, "DebugActiveProcess failed")
             error.winerror = 590
             raise error
+
+        def fake_run(*args, **kwargs):
+            calls.append(args[0])
+            return subprocess.CompletedProcess([], 0, b"", b"")
 
         session = AndroidVideoSession(
             device_key="android:test", device_kind="android", device_name="test",
             identifier="device-secret", log=logs.append,
         )
+        session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
         with (
             patch("android_video.os.name", "nt"),
             patch.object(session, "_probe_adb_processes", return_value=True) as probe,
+            patch("android_video.push_file_via_adbutils", side_effect=fake_push),
             patch.object(session, "_run_adb", side_effect=fake_run),
         ):
             with self.assertRaises(OSError):
                 session._adb_push_server(Path("server.jar"))
-        self.assertEqual(calls, ["push"])
+        self.assertEqual(calls, ["push-adbutils"])
         probe.assert_called_once()
         self.assertTrue(any("skipRecover=1" in line for line in logs))
+
+    def test_push_file_via_adbutils_uses_sync_push_and_env_host_port(self):
+        fake_device = Mock()
+        fake_device.sync.push.return_value = 90624
+        fake_client = Mock()
+        fake_client.device.return_value = fake_device
+        fake_adbutils = Mock()
+        fake_adbutils.AdbClient.return_value = fake_client
+
+        with (
+            patch.dict(
+                "os.environ",
+                {"ANDROID_ADB_SERVER_HOST": "127.0.0.1", "ANDROID_ADB_SERVER_PORT": "5039"},
+                clear=False,
+            ),
+            patch.dict("sys.modules", {"adbutils": fake_adbutils}),
+        ):
+            pushed = push_file_via_adbutils(
+                serial="xiaomi-14",
+                local_path=Path("scrcpy-server.jar"),
+                remote_path="/data/local/tmp/pmd-video-12345678.jar",
+                timeout=10.0,
+            )
+
+        self.assertEqual(pushed, 90624)
+        fake_adbutils.AdbClient.assert_called_once_with(
+            host="127.0.0.1",
+            port=5039,
+            socket_timeout=10.0,
+        )
+        fake_client.device.assert_called_once_with(serial="xiaomi-14")
+        fake_device.sync.push.assert_called_once_with(
+            Path("scrcpy-server.jar"),
+            "/data/local/tmp/pmd-video-12345678.jar",
+            mode=0o644,
+            check=True,
+        )
+
+    def test_push_file_via_adbutils_raises_mirror_error_when_missing_dependency(self):
+        real_import = __import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == "adbutils":
+                raise ModuleNotFoundError("No module named 'adbutils'")
+            return real_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", side_effect=fake_import):
+            with self.assertRaisesRegex(MirrorError, "adbutils"):
+                push_file_via_adbutils(
+                    serial="xiaomi-14",
+                    local_path=Path("scrcpy-server.jar"),
+                    remote_path="/data/local/tmp/pmd-video-12345678.jar",
+                )
+
+    def test_clipboard_watch_open_session_uses_adbutils_instead_of_adb_push(self):
+        logs = []
+        watch = AndroidClipboardWatch(
+            identifier="device-secret",
+            session_id="clip-1",
+            adb_path="adb.exe",
+            log=logs.append,
+        )
+        watch._adb = "adb.exe"
+        adb_calls = []
+
+        def fake_run_adb(*args, **kwargs):
+            adb_calls.append(args)
+            return subprocess.CompletedProcess([], 0, b"55123\n", b"")
+
+        fake_proc = Mock()
+        fake_proc.stdout = None
+        fake_channel = Mock()
+        with (
+            patch("android_clipboard_watch.push_file_via_adbutils", return_value=90624) as push,
+            patch.object(watch, "_run_adb", side_effect=fake_run_adb),
+            patch("android_clipboard_watch.subprocess.Popen", return_value=fake_proc),
+            patch.object(watch, "_connect_control", return_value=fake_channel),
+        ):
+            watch._open_session(Path("scrcpy-server.jar"))
+
+        push.assert_called_once()
+        self.assertEqual(push.call_args.kwargs["serial"], "device-secret")
+        self.assertEqual(push.call_args.kwargs["local_path"], Path("scrcpy-server.jar"))
+        self.assertTrue(push.call_args.kwargs["remote_path"].startswith("/data/local/tmp/pmd-clipboard-"))
+        self.assertEqual(len(adb_calls), 1)
+        self.assertEqual(adb_calls[0][0], "forward")
+        self.assertEqual(watch._channel, fake_channel)
+        self.assertTrue(any("push done transport=adbutils" in line and "pushedBytes=90624" in line for line in logs))
+        self.assertFalse(any("device-secret" in line for line in logs))
+
+    def test_clipboard_watch_push_error_sanitizes_device_id_and_raises_mirror_error(self):
+        from adbutils.errors import AdbError
+
+        logs = []
+        watch = AndroidClipboardWatch(
+            identifier="device-secret",
+            session_id="clip-2",
+            adb_path="adb.exe",
+            log=logs.append,
+        )
+        watch._adb = "adb.exe"
+        with patch(
+            "android_clipboard_watch.push_file_via_adbutils",
+            side_effect=AdbError("device-secret: device unauthorized"),
+        ):
+            with self.assertRaisesRegex(MirrorError, "无法准备 Android 剪贴板组件"):
+                watch._open_session(Path("scrcpy-server.jar"))
+
+        self.assertTrue(
+            any("push failed transport=adbutils class=AdbError" in line and "<device>: device unauthorized" in line for line in logs),
+            logs,
+        )
+        self.assertFalse(any("device-secret" in line for line in logs))
 
     def test_start_raises_push_blocked_error_when_adb_push_oserror(self):
         session = AndroidVideoSession(

@@ -156,6 +156,7 @@ class AndroidAudioDegradeTests(unittest.TestCase):
             video_remote.sendall(b"\x00")
             with mock.patch("android_video.socket.create_connection", side_effect=fake_connect), \
                  mock.patch("android_video.subprocess.Popen", return_value=fake_process), \
+                 mock.patch("android_video.push_file_via_adbutils", return_value=90624), \
                  mock.patch.object(session, "_run_adb", side_effect=fake_adb):
                 thread = threading.Thread(
                     target=session._capture_video, args=(Path("scrcpy-server.jar"),), daemon=True

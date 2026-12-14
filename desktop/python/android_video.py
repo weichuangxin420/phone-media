@@ -632,9 +632,21 @@ class AndroidVideoSession(H264StreamSession):
                     "winerror=590" if winerror == 590
                     else "adbutils=%s" % type(exc).__name__
                 )
-                self._log(
-                    "capture adb push blocked %s adbVersionOk=1 skipRecover=1" % reason
-                )
+                if plain_adb_error and winerror != 590:
+                    # adbutils 被拦截时 adb server 可能已卡死：重启后等设备重新
+                    # 枚举，再交给 MirrorManager 回退，避免回退通道也看不到设备。
+                    self._log(
+                        "capture adb push blocked %s adbVersionOk=1 recoverForFallback=1" % reason
+                    )
+                    try:
+                        self._restart_adb_server()
+                    except Exception:
+                        pass
+                    time.sleep(3.0)
+                else:
+                    self._log(
+                        "capture adb push blocked %s adbVersionOk=1 skipRecover=1" % reason
+                    )
                 raise
             self._restart_adb_server()
             self._log(

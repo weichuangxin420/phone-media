@@ -389,7 +389,7 @@ class AndroidVideoTests(unittest.TestCase):
         probe.assert_called_once()
         self.assertTrue(any("skipRecover=1" in line for line in logs))
 
-    def test_plain_adb_error_on_windows_skips_restart_for_fallback(self):
+    def test_plain_adb_error_on_windows_restarts_server_before_fallback(self):
         from adbutils.errors import AdbError
 
         logs = []
@@ -408,14 +408,16 @@ class AndroidVideoTests(unittest.TestCase):
             patch("android_video.os.name", "nt"),
             patch.object(session, "_probe_adb_processes", return_value=True) as probe,
             patch("android_video.push_file_via_adbutils", side_effect=fake_push),
-            patch.object(session, "_run_adb") as run_adb,
+            patch.object(session, "_restart_adb_server") as restart,
+            patch("android_video.time.sleep") as sleep,
         ):
             with self.assertRaises(AdbError):
                 session._adb_push_server(Path("server.jar"))
         self.assertEqual(calls, ["push-adbutils"])
         probe.assert_called_once()
-        run_adb.assert_not_called()
-        self.assertTrue(any("skipRecover=1" in line and "adbutils=AdbError" in line for line in logs))
+        restart.assert_called_once()
+        sleep.assert_called_once_with(3.0)
+        self.assertTrue(any("recoverForFallback=1" in line and "adbutils=AdbError" in line for line in logs))
 
     def test_push_file_via_adbutils_uses_sync_push_and_env_host_port(self):
         fake_device = Mock()

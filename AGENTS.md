@@ -30,13 +30,13 @@
 
 ## 3. 当前状态（2026-12-14）
 
-- 两平台安装版均为 `0.1.49`，已发布到线上更新服务（Windows/x64、macOS/arm64 `publishedAt=2026-12-14T06:38:34Z`）。开发中的 Windows iPhone 截图筛选尚未发布。
+- 两平台安装版均为 `0.1.49`，已发布到线上更新服务（Windows/x64、macOS/arm64 `publishedAt=2026-12-14T06:38:34Z`）。开发中的 Windows iPhone 截图筛选、WPD 投屏设备识别和控制状态提示尚未发布。
 - Windows 安装器：224,321,029 B，SHA-256 `86f95baca3e24d80c1fc975838351549a27bcca18e1dc1c49f1b31adff8c82b6`。
 - macOS dmg：157,191,531 B，SHA-256 `9daf10adebeb14feb14eba4b02c8d572d071fdd5484e102d0bfc05c25e945e83`。
 - 0.1.49 的 Windows 修复：Android 投屏的 adbutils 推送在 Windows 上改用 `check=False`；遇到空 `AdbError` 时重启 ADB、等待设备回到 `device` 状态后重试一次；明确 `WinError 590`、offline、unauthorized 不重试。
 - Windows 11 + Xiaomi 14（`d490e50d`）真机：静默升级到 0.1.49，scrcpy H.264 投屏 2/2 PASS，控制与输入正常；每轮 adbutils 推送 90,980 B 成功。自然空 `AdbError` 未复现，重试分支仅通过注入失败验证。
 - macOS 安装版 0.1.49：renderer `index-mpKD8kWa.js`（426,436 B，sha256 `d5236d37…`）、CSS `index-fENJQX6q.css`（sha256 `1da6e27f…`）、`dist-electron/electron/main.js` `6a89ad31…`、`python/android_video.py` `e43ca2fc…`（41,386 B）；`codesign --verify --deep --strict` 通过、`.pyc` 0。
-- 最新验证数字：`npm run typecheck` rc=0；`npm run test:renderer` 319/319；`npm run test:mcp` 24/24；`desktop/tests` 820 OK（skipped=12，必须从仓库根运行）；根 `tests` 219 OK（skipped=17）；`npm run build` 通过。
+- 0.1.49 发布验证通过。renderer 319/319，MCP 24/24，`desktop/tests` 820 项（跳过 12 项，必须从仓库根运行），根 `tests` 219 项（跳过 17 项），类型检查与构建通过。
 - 证据：`desktop/artifacts/manual-test/publish-0149-20261214/report.md`（release、Windows 安装/投屏、macOS 安装与限制）。
 
 ## 4. 功能边界
@@ -57,7 +57,7 @@
 - Android 投屏窗口：左右边缘横向滑动返回；`Esc` 发送 Android 返回键，不再关闭投屏窗口。设置页/键盘/录屏卡片/全屏仍优先处理 Esc。默认不采集手机声音。
 - Android 剪贴板：投屏期间手机→电脑纯文本自动同步，窗口可见即可、不要求前台；会话开始只建基线，电脑侧同时在变或当前为图片/文件剪贴板时不覆盖。没有投屏会话时也通过协议 20 的 `clipboard.watch.*` 只读同步；启动投屏、切换设备或退出应用即停止。投屏画面通道中断后自动关窗回首页，不停在错误页。
 - **macOS iPhone**：`ios_video.py` → 打包 Swift helper，CMIO muxed 屏幕 + VideoToolbox H.264；首次需摄像头权限。控制走独立 CoreDevice USB helper（pymobiledevice3 11.52.1，要求 iOS 27+、开发者模式与镜像），默认开启，设置页可关闭。支持中文/表情输入、纯文本剪贴板、原生双指滚动和 `F3` 画面复制。
-- **Windows iPhone**：两条通道，iOS 27+ 优先 CoreDevice USB（HEVC + 控制），否则回退 QuickTime H.264。两条都未在 Windows 真机验证；CoreDevice 需要系统 HEVC 视频扩展，QuickTime 需要现成可信的 libusb0 过滤驱动，包内不提供。CoreDevice 声音代码已实现，但未在 Windows 真机验证。
+- **Windows iPhone** 使用所选 AFC 或 WPD 设备。WPD 组合接口只有位置号时，只能从该接口经核对的 Apple USB 父设备读取完整序列号。保留原设备 key，切换设备后拒绝旧投屏输入。iOS 27+ 使用 CoreDevice USB，画面与控制共用会话，需 Apple 移动设备服务、信任、开发者模式、开发者镜像和 HEVC 视频扩展。低版本可尝试 QuickTime H.264，仅查看，需现成可信的 libusb0 过滤驱动，包内不提供。
 - 画面/控制与 AFC 是独立通道：不要承诺一条 AFC 连接同时完成媒体、画面和控制。蓝牙 HID 仅作为 macOS iPhone 的后备，仍需完成真实配对验证。
 - 不自动安装驱动、不自动开启开发者模式、不自动准备/替换开发者镜像；涉及 Apple 授权端点的操作必须由用户明确确认。
 
@@ -185,7 +185,7 @@ hdc list targets -v
 ## 8. 已知限制与待验证
 
 - iPhone 应用安装：代码、静态/离线测试和下载校验完成，但没有执行真实 iPhone 安装；Coordinator 残留、签名失败、断连、超时、取消等错误分支未真机覆盖。
-- Windows iPhone 投屏：CoreDevice/QuickTime 两条通道均未真机；Windows 的 iPhone 音频、MCP、OCR 也未真机。Windows 安装器未签名。
+- Windows iPhone 已真机验证 WPD 到 USB 的身份核对和 Apple 移动设备服务不可用时的失败清理。CoreDevice 与 QuickTime 画面、USB 触控、按键、输入、剪贴板、音频、MCP 和 OCR 未真机验证。排查相册时用的 `--disable-gpu` 会导致本次目标机的 HEVC 配置探测失败。Windows 安装器未签名。
 - Android 中文输入：部分输入法/浏览器注入粘贴会丢字，不能宣称整体真机通过。
 - HarmonyOS `mediatool` 回退路径未全面真机覆盖。
 - 蓝牙 HID 后备未完成真实配对；Windows QuickTime 需要用户自行准备可信 libusb0 过滤驱动。
@@ -195,6 +195,7 @@ hdc list targets -v
 
 ## 9. 当前验证结果（2026-12-14）
 
+- Windows 开发版（协议 21）已在 Windows 11 上从真实 iPhone 的 WPD 接口找到 USB 父设备，投屏连接停在 Apple 移动设备服务不可用。类型检查、构建与离线测试通过，renderer 323 项、MCP 24 项、desktop 828 项（跳过 12 项）、根目录 229 项（跳过 17 项）。详见 `desktop/artifacts/manual-test/windows-iphone-control-20261214/report.md`。
 - Windows 开发版（协议 21）通过真实 iPhone 的 WPD 通道读取 300 项最近媒体，验证了截图筛选、双击预览和还原列表。离线测试通过，renderer 321 项、MCP 24 项、desktop 822 项（跳过 12 项）、根目录 229 项（跳过 17 项）。详见 `desktop/artifacts/manual-test/windows-ios-screenshots-20261214/report.md`。
 - 0.1.49 已发布线上：Windows/x64 与 macOS/arm64 `publishedAt=2026-12-14T06:38:34Z`；`publish verify` 两条 OK；线上清单、HEAD、完整下载大小/SHA-256 通过。
 - macOS 安装版 0.1.49 覆盖安装；`codesign` 通过、`.pyc` 0；干净实例无 CDP。

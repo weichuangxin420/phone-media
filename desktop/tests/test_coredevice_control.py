@@ -99,6 +99,21 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(c.status()["needsPreparation"])
         self.assertFalse(c.status()["ready"])
 
+    def test_windows_setup_errors_do_not_request_a_developer_image(self):
+        for code, hint in (
+            ("ConnectionFailedToUsbmuxdError", "Apple 移动设备服务"),
+            ("usb_device_not_found", "所选 iPhone"),
+            ("not_paired", "信任此电脑"),
+            ("developer_mode_required", "开发者模式"),
+        ):
+            with self.subTest(code=code), mock.patch.object(bridge.sys, "platform", "win32"):
+                c = self.controller()
+                c._consume({"event": "state", "phase": "error", "code": code})
+                self.assertIn(hint, c.status()["message"])
+                self.assertFalse(c.status()["needsPreparation"])
+                self.assertNotIn("准备 USB", c.status()["message"])
+        self.assertIsNone(bridge.error_message_for_code("ConnectionFailedToUsbmuxdError", platform_name="darwin"))
+
     def test_caps_only_after_connected(self):
         c = self.controller()
         c._consume({"event": "state", "phase": "connecting", "ready": True, "clipboard": True})
@@ -188,6 +203,7 @@ class SidecarCoreDeviceTests(unittest.TestCase):
             def close(self): self.closed = True
         self.fake = FakeUSB
         self.patch = mock.patch.multiple(sidecar, _MIRROR=self.manager, _devices_snapshot=_snapshot,
+                                        _active_device_key=lambda: self.context["deviceKey"],
                                         IOSCoreDeviceController=FakeUSB, _ensure_mirror_input_worker=lambda: None)
         self.patch.start()
 
@@ -316,6 +332,7 @@ class WindowsCoreDeviceVideoTests(unittest.TestCase):
                 self.closed = False
                 self.geometry = None
                 self.events: list[dict] = []
+                self.sent = threading.Event()
                 self._sock = socket.create_connection(("127.0.0.1", video_port), timeout=3)
                 self._sock.sendall(video_token.encode("ascii"))
                 self._sock.sendall(struct.pack(">QI", CONFIG_FLAG, len(config_data)) + config_data)
@@ -340,6 +357,7 @@ class WindowsCoreDeviceVideoTests(unittest.TestCase):
 
             def send(self, event):
                 self.events.append(event)
+                self.sent.set()
 
             def get_clipboard(self, copy=False):
                 return "Windows纯USB剪贴板"
@@ -398,21 +416,37 @@ class WindowsCoreDeviceVideoTests(unittest.TestCase):
                 fake_manager = mock.Mock()
                 fake_manager.status.return_value = session.status()
                 fake_manager.ios_coredevice_session.return_value = session
-                snapshot = {"activeKey": "wpd:selected", "devices": [{
-                    "key": "wpd:selected", "kind": "iphone", "identifier": serial, "name": "iPhone", "detail": "已连接"
-                }]}
+                selected = "wpd:selected"
+                context = {"deviceKey": selected, "sessionId": info["sessionId"]}
                 sidecar._invalidate_mirror_input_queue()
                 sidecar._close_mirror_control()
-                with mock.patch.multiple(sidecar, _MIRROR=fake_manager, _devices_snapshot=lambda: snapshot):
+                with mock.patch.multiple(sidecar, _MIRROR=fake_manager, _active_device_key=lambda: selected,
+                                         _devices_snapshot=mock.Mock(side_effect=AssertionError("不能重复枚举"))):
                     state = sidecar.handle_mirror_status({})
                     self.assertTrue(state["control"]["ready"])
                     self.assertEqual(state["control"]["transport"], "coredevice")
+                    self.assertTrue(sidecar.handle_mirror_control_start(context)["ready"])
                     self.assertEqual(
-                        sidecar.handle_mirror_clipboard_get({"deviceKey": "wpd:selected", "sessionId": info["sessionId"]}),
+                        sidecar.handle_mirror_clipboard_get(context),
                         {"text": "Windows纯USB剪贴板"},
                     )
+                    events = [{"type": "touch", "action": action, "x": 0.5, "y": y}
+                              for action, y in (("down", 0.8), ("move", 0.6), ("up", 0.4))]
+                    events.append({"type": "key", "key": "home"})
+                    for seq, event in enumerate(events, 1):
+                        session.control_channel().sent.clear()
+                        sidecar.handle_mirror_input({**context, "seq": seq, "event": event})
+                        self.assertTrue(session.control_channel().sent.wait(2))
+                    self.assertEqual(session.control_channel().events, events)
+                    selected = "wpd:other"
+                    with self.assertRaisesRegex(RuntimeError, "已切换"):
+                        sidecar.handle_mirror_input({**context, "seq": 5, "event": events[-1]})
+                    with self.assertRaisesRegex(RuntimeError, "已切换"):
+                        sidecar.handle_mirror_clipboard_set({**context, "text": "other"})
+                    self.assertEqual(session.control_channel().events, events)
                     self.assertEqual(FakeWorkerController.created, 1)
             finally:
+                sidecar._invalidate_mirror_input_queue()
                 session.stop()
         self.assertTrue(any("started backend=coredevice-usb" in line for line in logs))
         self.assertEqual(sum("stopped reason=" in line for line in logs), 1)

@@ -199,6 +199,12 @@ class WindowsIOSVideoSession(H264StreamSession):
     def status(self):
         result = super().status()
         result["fps"] = None
+        # 不能因为安装包带了 CoreDevice 运行时，就给 QuickTime 会话启动另一个控制进程。
+        result["control"] = {
+            "supported": False, "ready": False, "phase": "unsupported", "transport": None,
+            "message": "QuickTime 仅支持查看画面。USB 控制需要 iOS 27 或更高版本及 CoreDevice 通道。",
+            "hostName": "", "supportedKeys": [],
+        }
         result.update(self._audio_fields())
         display_w, display_h = display_dimensions(self._width, self._height, self.quality)
         result["displayWidth"] = display_w

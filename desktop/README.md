@@ -178,6 +178,17 @@ sidecar ──> automation_backend.py ──> 脚本子进程（独立进程组 
 
 在远程 Windows 会话连接真实 iPhone 时，WPD 已验证筛选、缩略图、双击预览和恢复完整列表。默认渲染下偶尔会出现列表有结果但缩略图和预览不刷新的情况。遇到此现象可完全退出应用，再在命令提示符中运行 `"%LOCALAPPDATA%\Programs\Phone Media\Phone Media.exe" --disable-gpu`。该启动参数只影响本次运行。Windows AFC 截图筛选未真机验证。
 
+## Windows 控制 iPhone
+
+开发版的控制入口在「投屏」。相册可以继续使用默认 WPD，也可以选 AFC。WPD 能看到照片只说明媒体读取可用，投屏和控制还需要独立的 Apple USB 连接。
+
+1. 在 Windows x64 上安装或打开「Apple 设备」（Apple Devices），用 USB 连接并解锁 iPhone，按提示信任电脑，确认能在侧栏看到这台手机。可参考 [Apple 连接说明](https://support.apple.com/zh-cn/108643)。
+2. 使用 iOS 27 或更高版本，手动开启手机的开发者模式。电脑需要支持 HEVC 解码并安装 HEVC 视频扩展。投屏前请按默认方式启动应用，去掉排查相册显示问题时使用的 `--disable-gpu`。
+3. 在设置中开启「iPhone 投屏控制」，选中手机并点击「投屏」。如果提示缺少开发服务，阅读「准备 USB 投屏与控制」的说明并自行决定是否确认。只有确认后才会访问 Apple 授权服务并尝试挂载临时开发者镜像。
+4. 顶栏显示「USB 可控制」后，可用鼠标点击、拖动、滚动，用键盘输入文字，或使用侧栏按键和纯文本剪贴板。关闭控制或使用 QuickTime 时显示「仅查看」。切换到另一台手机后，请为新设备重新打开投屏。
+
+**验证范围**　2026-12-14 在 Windows 11 真机上已从所选 WPD 接口识别 USB 父设备并启动 CoreDevice 组件。目标机缺少可用的 Apple 移动设备服务，已验证错误提示与退出清理。默认渲染通过 HEVC 配置探测，禁用 GPU 后探测失败。画面解码、触控、按键、文字输入和剪贴板未真机验证。详见 [CoreDevice 控制说明](docs/ios-coredevice-control.md)。
+
 ## 复制媒体、Android 截图与 APK 安装
 
 - 图片：`Command+C` / `Ctrl+C` 复制高清图片（预览内或列表单选），保持原有 150 MB 内剪贴板链路；

@@ -80,6 +80,7 @@ import {
   shouldReportIosMcpPolicy,
   mirrorAudioUrl,
   mirrorControlsHint,
+  windowsIphoneControlLabel,
   mirrorLossAction,
   nextDeviceLossRounds,
   nextSessionLossRounds,
@@ -2908,6 +2909,11 @@ export function MirrorWindow() {
           </span>
           <span className="mirror-brand-title">投屏</span>
         </div>
+        {environment?.platform === "win32" && session?.deviceKind === "iphone" && phase === "streaming" ? (
+          <span className="mirror-ios-control" role="status" title={controlsHint}>
+            {windowsIphoneControlLabel(preferences.iphoneMirrorControl, status?.control ?? undefined)}
+          </span>
+        ) : null}
         {recordingActive ? (
           <button
             type="button"

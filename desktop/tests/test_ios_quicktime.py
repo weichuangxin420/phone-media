@@ -497,6 +497,23 @@ class CaptureAndSessionTests(unittest.TestCase):
         self.assertFalse(result["audioSupported"])
         self.assertEqual(result["audioReason"], "quicktime_usb_video_only")
 
+    def test_quicktime_does_not_offer_or_start_a_second_controller(self):
+        import sidecar
+        status = dict(self.session().status(), active=True, sessionId="session-1")
+        manager = Mock()
+        manager.status.return_value = status
+        manager.ios_coredevice_session.return_value = None
+        ctx = {"deviceKey": status["deviceKey"], "sessionId": status["sessionId"]}
+        with patch.object(sys, "platform", "win32"), patch.object(sidecar, "_MIRROR", manager), \
+                patch.object(sidecar, "IOSCoreDeviceController") as controller:
+            control = sidecar._mirror_control_state(status)
+            self.assertFalse(control["supported"])
+            self.assertFalse(control["ready"])
+            self.assertEqual(control["phase"], "unsupported")
+            with self.assertRaisesRegex(RuntimeError, "QuickTime"):
+                sidecar.handle_mirror_control_start(ctx)
+            controller.assert_not_called()
+
     def test_platform_quality_identity_dependency_gates_precede_processes(self):
         cases = [("darwin", "native", None, 10), ("win32", "720p", CaptureError(11), 11), ("win32", "native", CaptureError(11), 11)]
         for platform, quality, failure, code in cases:
@@ -734,6 +751,10 @@ class CaptureAndSessionTests(unittest.TestCase):
 
 
 class WpdRoutingTests(unittest.TestCase):
+    INSTANCE = r"USB\VID_05AC&PID_12A8&MI_00\6&1234567&0&0000"
+    INTERFACE = "\\\\?\\" + INSTANCE.lower().replace("\\", "#") + "#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+    PARENT = "USB\\VID_05AC&PID_12A8\\" + SERIAL
+
     def start_for(self, identifier, platform="win32", kind="wpd"):
         import sidecar
         result = {}
@@ -757,6 +778,42 @@ class WpdRoutingTests(unittest.TestCase):
         self.assertEqual(result["device_key"], "wpd:selected")
         self.assertEqual(result["identifier"], SERIAL)
         self.assertEqual(result["device_kind"], "iphone")
+
+    def test_wpd_interface_uses_its_exact_parent_but_keeps_the_media_key(self):
+        with patch("ios_quicktime_runtime._windows_usb_parent", return_value=(self.INSTANCE, self.PARENT)) as lookup:
+            result = self.start_for(self.INTERFACE)
+            lookup.assert_called_once_with(self.INTERFACE)
+            self.assertEqual(result["identifier"], SERIAL)
+            self.assertEqual(result["device_kind"], "iphone")
+            self.assertEqual(result["device_key"], "wpd:selected")
+            lookup.reset_mock()
+            self.assertEqual(self.start_for(self.PARENT)["identifier"], SERIAL)
+            lookup.assert_not_called()
+
+    def test_wpd_rejects_other_interface_or_usb_parent_and_hides_details(self):
+        for instance, parent in (
+            (self.INSTANCE.replace("MI_00", "MI_01"), self.PARENT),
+            (self.INSTANCE, self.PARENT.replace("05AC", "1234")),
+            (self.INSTANCE, self.PARENT.replace("12A8", "1299")),
+            (self.INSTANCE, self.INSTANCE), (self.INSTANCE, self.PARENT + "suffix"),
+        ):
+            with patch("ios_quicktime_runtime._windows_usb_parent", return_value=(instance, parent)), \
+                    self.assertRaisesRegex(RuntimeError, "USB 身份") as caught:
+                self.start_for(self.INTERFACE)
+            self.assertNotIn(SERIAL, str(caught.exception))
+            self.assertNotIn(self.INTERFACE, str(caught.exception))
+        with patch("ios_quicktime_runtime._windows_usb_parent", side_effect=OSError(SERIAL)), \
+                self.assertRaises(RuntimeError) as caught:
+            self.start_for(self.INTERFACE)
+        self.assertNotIn(SERIAL, str(caught.exception))
+
+    def test_only_apple_composite_interfaces_use_the_windows_device_tree(self):
+        with patch("ios_quicktime_runtime._windows_usb_parent") as lookup:
+            for path in (self.INTERFACE.replace("05ac", "0000"), self.INTERFACE + "extra",
+                         self.INTERFACE.replace("&mi_00", ""), "6&1234567&0&0000"):
+                with self.assertRaises(RuntimeError):
+                    self.start_for(path)
+            lookup.assert_not_called()
 
     def test_generic_wpd_and_wrong_host_never_become_iphone_capture(self):
         for identifier, platform in (("generic-storage", "win32"), ("USB\\VID_05AC&PID_12A8\\" + SERIAL, "darwin")):

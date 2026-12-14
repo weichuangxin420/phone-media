@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import re
 import signal
 import socket
@@ -1051,7 +1052,7 @@ class Controller:
 
         exact_serial, pre_ios = await check_usb_lockdown(
             self.identifier,
-            require_dev_mode=bool(prepare_image),
+            require_dev_mode=prepare_image or sys.platform == "win32",
             log_cb=self.log,
         )
         if prepare_image:

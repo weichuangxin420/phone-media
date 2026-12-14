@@ -77,6 +77,15 @@ body[data-platform="win32"] .mirror-topbar {
   white-space: nowrap;
 }
 
+.mirror-ios-control {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
 .mirror-topbar-spacer {
   flex: 1 1 auto;
   min-width: 8px;

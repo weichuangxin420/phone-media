@@ -110,6 +110,15 @@ def error_message_for_code(
 ) -> str | None:
     plat = sys.platform if platform_name is None else platform_name
     ver_prefix = f"当前手机为 iOS {ios_version}；" if ios_version else ""
+    if plat == "win32" and code == "ConnectionFailedToUsbmuxdError":
+        return ("无法连接 Apple 移动设备服务。请在 Windows 上安装或打开“Apple 设备”（Apple Devices），"
+                "用 USB 重新连接并解锁 iPhone，点按“信任此电脑”，确认侧栏显示手机后重试。")
+    if plat == "win32" and code == "usb_device_not_found":
+        return "Apple 设备服务未找到所选 iPhone。请用 USB 重新连接，在“Apple 设备”侧栏确认这台手机后重试。"
+    if plat == "win32" and code == "not_paired":
+        return "这台 iPhone 尚未信任电脑。请打开“Apple 设备”，解锁手机并点按“信任此电脑”后重试。"
+    if plat == "win32" and code == "developer_mode_required":
+        return "请在 iPhone 的“设置 → 隐私与安全性 → 开发者模式”中手动开启，按手机提示完成后重新连接。"
     if code == "services_unavailable" and plat == "win32":
         return "未发现 iPhone 开发投屏与控制服务。请先在手机设置中开启开发者模式，再点击“准备 USB 投屏与控制”。"
     if code == "unsupported_ios":

@@ -1,17 +1,25 @@
 # iPhone 纯 USB 投屏与高级控制（macOS / Windows，实验功能）
 
 - **macOS**：画面继续使用原生 CoreMediaIO / AVFoundation / VideoToolbox（H.264，原生分辨率，目标上限 60 fps）；控制是独立的 CoreDevice 子进程。
-- **Windows**：在内置 `coredevice-runtime` 时，连接前先通过纯有线 `usbmux` `lockdown`（<50 ms，区分大小写无关精确序列号匹配，禁用 Bonjour Wi-Fi 回退）校验手机版本：
-  - **iOS 27+**：默认通过用户态 `UserspaceRsdTunnel`（无需 `libusb0` 内核过滤驱动、无需管理员 UAC 提权、与 WPD / AFC 导图通道无冲突共存）在同一个隔离 `coredevice_helper --video` 子进程内同时完成 **HEVC 硬件视频流采集（WebCodecs `hev1` / `hvcC` 解码；需系统安装 HEVC 视频扩展）** 与 **60 Hz 连续触控、滚轮滚动、物理按键、中文/Unicode 键盘输入及纯文本剪贴板同步**；
-  - **iOS < 27（如 iOS 16 / 17 / 18 / 26）**：前置拦截（绝不触发 DDI 下载或挂载提示），并**自动无缝回退至 `WindowsIOSVideoSession`（QuickTime USB H.264 通道）**；若未内置 CoreDevice 运行时或显式设置 `PMD_WIN_IOS_BACKEND=quicktime` 同样走 QuickTime 通道。
+- **Windows** 在内置 `coredevice-runtime` 时，通过有线 `usbmux` 和 `lockdown` 精确匹配所选手机，检查信任、系统版本和开发者模式。禁止自动配对与 Bonjour Wi-Fi 回退。
+  - **iOS 27 及以上**通过用户态 `UserspaceRsdTunnel` 连接。隔离的 `coredevice_helper --video` 进程提供 HEVC 视频、连续触控、滚轮、按键、中文输入和纯文本剪贴板。WebCodecs 需要系统支持 HEVC 解码。此通道无需 `libusb0`。
+  - **iOS 低于 27** 时不提示准备开发者镜像，可尝试 [QuickTime USB H.264](ios-windows-quicktime.md) 后备。未内置 CoreDevice 运行时或显式设置 `PMD_WIN_IOS_BACKEND=quicktime` 时也走此通道。它需要已有的可信过滤驱动，仅支持查看画面。
 - 蓝牙 HID 通道代码仍保留，但 2026-11-26 起界面不再暴露「蓝牙后备」入口。
+
+## Windows 识别当前手机
+
+选择 WPD 或 AFC 后，投屏保留原媒体设备 key。AFC 的 UDID 或 WPD 路径内完整的 USB 序列号可直接用于匹配。有些 WPD 组合接口只带 `6&...` 位置编号。此时通过 Windows [接口属性](https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_get_device_interface_propertyw) 读取设备实例 ID，逐段核对后只查其[直接父设备](https://learn.microsoft.com/en-us/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_get_parent)。只接受匹配的 Apple USB 设备及完整的 24 或 40 位十六进制序列号。若无法确认归属则停止，不按名称、位置号或枚举顺序选机。
+
+控制复用投屏的 USB 会话。输入及剪贴板操作须匹配当前设备和会话，连续拖动期间无需再枚举 WPD。选择其他设备后旧会话拒绝输入。QuickTime 报告控制不可用，窗口显示「仅查看」。
+
+2026-12-14 在 Windows 11 上连接真实 iPhone，已从 WPD 位置编号定位 USB 父设备。目标机的 Apple USB 服务未响应，程序显示连接指导并释放会话，未触发镜像准备。默认启动的 Electron 可接受本次 HEVC 配置，使用 `--disable-gpu` 后不接受。实际画面、输入和剪贴板未真机验证。
 
 ## 使用
 
 1. CoreDevice 主通道要求 macOS 或 Windows x64、iOS 27 或更新、受信任的 USB 有线连接（Windows 需安装 Apple Mobile Device / Apple Devices 自带的 `usbmux` 服务）及手机开发者模式；Windows 的 iOS 26 及以下会回退 QuickTime 只读画面。
 2. 打开实验功能与投屏：
    - **macOS**：原生采集先启动；视频首帧成功后才预连独立 CoreDevice 控制 helper（2026-12-09 起，避免控制辅助媒体会话被视频流顶掉），控制就绪和画面可用后才接受输入，失败时自动重试最多 6 次并可在投屏窗口手动重试。设置页关闭「iPhone 投屏控制」后只查看画面。
-   - **Windows**：点击投屏后直接拉起一体化的 CoreDevice USB 视频+控制会话（USB 采集保持原生画面，渲染端可选 1080p/720p 缩放，WebCodecs HEVC 解码）；画面出来后鼠标点击/拖动、鼠标滚轮连续滚动、主页/音量/电源键、中文键盘输入、`Ctrl+C`/`Ctrl+V` 剪贴板及 `F3` 截屏在代码目标上与 Android `scrcpy` 对齐，仍待 Windows 真机验收。
+   - **Windows** 先按照 [Apple 连接说明](https://support.apple.com/zh-cn/108643) 在「Apple 设备」的侧栏中确认手机。保持默认渲染，打开设置里的「iPhone 投屏控制」，选中手机并点击「投屏」。顶栏会显示「正在连接控制…」「USB 可控制」「控制未连接」或「仅查看」。服务不可用、未信任或开发者模式关闭时，先按相应提示操作并重试。
    - 普通启动、设备发现和日常导图绝不会自动挂载镜像或启动 CoreDevice 通道。
 3. 提示缺少开发服务时：
    - **macOS**：点击右侧 Dock 的「准备 USB 控制（开发者镜像）」，使用本机 Xcode 的 `/Library/Developer/DeveloperDiskImages/iOS_DDI/Restore`。

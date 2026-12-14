@@ -664,7 +664,7 @@ export function SettingsPage({
                   <span className="settings-label-text">iPhone 投屏控制</span>
                   <span className="settings-help">
                     {isWindowsPlatform ? (
-                      "Windows 端仅在 CoreDevice 通道可用时支持控制；若回退到 QuickTime，则为只读 H.264 画面，不支持控制/声音。CoreDevice 使用 HEVC 解码，需要系统安装 HEVC 视频扩展。"
+                      "用 USB 连接 iOS 27 或更高版本的 iPhone，在“Apple 设备”中确认手机已受信任，手动开启开发者模式。投屏时按提示准备开发者镜像，即可用鼠标、滚轮和键盘控制。WPD 和 AFC 都可使用，需 HEVC 视频扩展。QuickTime 只能查看画面。"
                     ) : (
                       <>
                         默认开启，只影响 iPhone 投屏窗口：开启后才能用鼠标、滚轮、键盘与纯文本剪贴板

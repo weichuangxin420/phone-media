@@ -634,6 +634,7 @@ class VideoWorkerTests(unittest.IsolatedAsyncioTestCase):
         # and iOS 18.2 is rejected BEFORE DDI download or tunnel establishment.
         fake_usb_dev = SimpleNamespace(serial="00008130-001A2B3C4D5E6F70", connection_type="USB")
         fake_lockdown = SimpleNamespace(
+            paired=True,
             product_version="18.2",
             all_values={"ProductVersion": "18.2"},
             get_developer_mode_status=mock.AsyncMock(return_value=True),
@@ -661,6 +662,25 @@ class VideoWorkerTests(unittest.IsolatedAsyncioTestCase):
             )
             ddi_dl.assert_not_called()
             self.assertTrue(any("result=unsupported_ios ios=18.2" in line for line in logs))
+
+    async def test_windows_checks_trust_and_developer_mode_before_tunnel_or_preparation(self):
+        for paired, reason in ((False, "not_paired"), (True, "developer_mode_required")):
+            client = SimpleNamespace(
+                product_version="27.0", paired=paired, close=mock.AsyncMock(),
+                get_developer_mode_status=mock.AsyncMock(return_value=False),
+            )
+            with self.subTest(paired=paired), mock.patch.object(prepare.sys, "platform", "win32"), \
+                    mock.patch.object(prepare, "resolve_usb_serial", return_value="selected"), \
+                    mock.patch("pymobiledevice3.lockdown.create_using_usbmux", return_value=client) as connect, \
+                    mock.patch.object(prepare, "open_usb_rsd_tunnel") as tunnel, \
+                    mock.patch.object(prepare, "prepare") as prepare_ddi:
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    await worker.Controller("selected", log_cb=lambda _: None).connect()
+                connect.assert_awaited_once_with(serial="selected", connection_type="USB", autopair=False)
+                self.assertEqual(client.get_developer_mode_status.await_count, int(paired))
+                client.close.assert_awaited_once()
+                tunnel.assert_not_called()
+                prepare_ddi.assert_not_called()
 
     async def test_resolve_usb_serial_waits_for_transient_usb_reenumeration(self):
         # 投屏采集启动时 iOS 会短暂重枚举 USB；helper 首次查不到不能直接失败。

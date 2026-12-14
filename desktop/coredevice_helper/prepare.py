@@ -247,6 +247,9 @@ async def check_usb_lockdown(
     exact_serial = await resolve_usb_serial(identifier, log_cb=log_cb)
     lockdown = await create_using_usbmux(serial=exact_serial, connection_type="USB", autopair=False)
     try:
+        # autopair=False 时 SDK 可能返回尚未配对的客户端，不能把读不到版本误报为旧系统。
+        if sys.platform == "win32" and not lockdown.paired:
+            raise RuntimeError("not_paired")
         raw_ver = getattr(lockdown, "product_version", None) or (getattr(lockdown, "all_values", None) or {}).get("ProductVersion") or ""
         safe_ver = _safe_ios_version(raw_ver)
         try:

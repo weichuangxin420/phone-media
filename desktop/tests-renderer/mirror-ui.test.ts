@@ -11,6 +11,7 @@ import {
   formatMirrorRecordingDuration,
   formatMirrorRecordingSize,
   mirrorControlsHint,
+  windowsIphoneControlLabel,
   mirrorLossAction,
   mirrorRecordingAutoStopMessage,
   mirrorRecordingSummaryMeta,
@@ -403,6 +404,23 @@ test("Windows iPhone QuickTime 重枚举与 WPD/AFC 通道切换不会误判为�
     nextDeviceLossRounds(1, emptySnapshot, wpdKey, { windowsIosSessionActive: false }),
     2,
   );
+});
+
+test("Windows iPhone 在其他设备被选中时退出旧会话，即使采集流仍在运行", () => {
+  const other = { key: "wpd:other", kind: "wpd" as const, identifier: "other", name: "iPhone", detail: "" };
+  assert.equal(deviceSessionLost(
+    { activeKey: other.key, devices: [other] }, "wpd:selected", { windowsIosSessionActive: true },
+  ), true);
+});
+
+test("Windows 顶栏仅在控制开启且已连接时标明可控制", () => {
+  const connected = { supported: true, phase: "connected" as const, ready: true };
+  assert.equal(windowsIphoneControlLabel(true, undefined), "正在连接控制…");
+  assert.equal(windowsIphoneControlLabel(true, connected), "USB 可控制");
+  assert.equal(windowsIphoneControlLabel(false, connected), "仅查看");
+  assert.equal(windowsIphoneControlLabel(true, { supported: false, phase: "unsupported", ready: false }), "仅查看");
+  assert.equal(windowsIphoneControlLabel(true, { supported: true, phase: "error", ready: false }), "控制未连接");
+  assert.equal(canPrepareIosMirrorOnError("无法连接 Apple 移动设备服务。", "win32"), false);
 });
 
 test("mirrorControlsHint 区分 Windows CoreDevice 控制与不支持控制的后备通道", () => {

@@ -58,6 +58,61 @@ def usb_identifier(identifier: str) -> str:
     return candidate.replace("-", "").lower()
 
 
+def _windows_usb_parent(interface: str) -> tuple[str, str]:
+    """从选中的 WPD 接口读取当前实例及其直接父设备。只查本机设备树。"""
+    import ctypes as ct
+    import uuid
+
+    cm = ct.WinDLL("cfgmgr32.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+    word = ct.c_uint32
+    ref = ct.POINTER(word)
+    prop = cm.CM_Get_Device_Interface_PropertyW
+    prop.argtypes = (ct.c_wchar_p, ct.c_void_p, ref, ct.c_void_p, ref, word)
+    locate = cm.CM_Locate_DevNodeW
+    locate.argtypes = (ref, ct.c_wchar_p, word)
+    get_parent = cm.CM_Get_Parent
+    get_parent.argtypes = (ref, word, word)
+    get_id = cm.CM_Get_Device_IDW
+    get_id.argtypes = (word, ct.c_wchar_p, word, word)
+    # Windows SDK devpkey.h 的 DEVPKEY_Device_InstanceId，GUID 后跟 DWORD 256。
+    instance_key = uuid.UUID("78c34fc8-104a-4aca-9ea4-524d52996e57").bytes_le + (256).to_bytes(4, "little")
+    buffer = ct.create_unicode_buffer(512)
+    size, kind, node, parent = word(ct.sizeof(buffer)), word(), word(), word()
+    if prop(interface, instance_key, ct.byref(kind), buffer, ct.byref(size), 0) or kind.value != 0x12:
+        raise CaptureError(18)  # 必须是 DEVPROP_TYPE_STRING
+    instance = buffer.value
+    if (not instance or locate(ct.byref(node), instance, 0)
+            or get_parent(ct.byref(parent), node, 0)
+            or get_id(parent, buffer, len(buffer), 0)):
+        raise CaptureError(18)
+    return instance, buffer.value
+
+
+def wpd_usb_identifier(identifier: str) -> str:
+    """组合 USB 接口的 6&... 是位置编号，只接受其 Apple 父设备的完整序列号。"""
+    try:
+        return usb_identifier(identifier)
+    except CaptureError:
+        if sys.platform != "win32" or not isinstance(identifier, str) or len(identifier) > 4096:
+            raise
+    match = re.fullmatch(
+        r"\\\\\?\\(usb#vid_05ac&pid_12a8&mi_[0-9a-f]{2}#[0-9a-f]+(?:&[0-9a-f]+){3})"
+        r"#\{[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\}", identifier, re.I,
+    )
+    if not match:
+        raise CaptureError(18)
+    try:
+        instance, parent = _windows_usb_parent(identifier)
+    except (AttributeError, OSError, ValueError):
+        raise CaptureError(18) from None
+    if instance.casefold() != match.group(1).replace("#", "\\").casefold():
+        raise CaptureError(18)
+    serial = re.fullmatch(r"USB\\VID_05AC&PID_12A8\\([0-9a-f]{8}-?[0-9a-f]{16}|[0-9a-f]{40})", parent, re.I)
+    if not serial:
+        raise CaptureError(18)
+    return usb_identifier(serial.group(1))
+
+
 def runtime_directory() -> Path:
     desktop = Path(__file__).resolve().parents[1]
     packaged = desktop / "vendor" / "ios-quicktime"

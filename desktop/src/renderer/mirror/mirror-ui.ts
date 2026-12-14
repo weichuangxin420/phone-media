@@ -308,11 +308,9 @@ export function deviceSessionLost(
   if (snapshot === null) return false;
   if (snapshot.activeKey !== null) {
     const activeDevice = snapshot.devices.find((device) => device.key === snapshot.activeKey);
-    if (
-      activeDevice !== undefined &&
-      sameMirrorPhysicalDevice(deviceKey, activeDevice.key, activeDevice.identifier)
-    ) {
-      return false;
+    if (activeDevice !== undefined) {
+      // Windows USB 重枚举时只容忍短暂空列表。已选中其他设备就要结束旧会话。
+      return !sameMirrorPhysicalDevice(deviceKey, activeDevice.key, activeDevice.identifier);
     }
   }
   if (options?.windowsIosSessionActive === true) return false;
@@ -434,6 +432,7 @@ export interface IosAutoControlRetryInput {
 
 /** 这些失败必须先由用户操作，自动重启 helper 不会恢复。 */
 const IOS_AUTO_CONTROL_TERMINAL_MARKERS = [
+  "Apple 移动设备服务",
   "开发者模式",
   "信任此电脑",
   "需要 iOS 27",
@@ -474,6 +473,17 @@ export interface MirrorControlsHintInput {
   controlSupported?: boolean | null;
   controlPhase?: string | null;
   controlMessage?: string | null;
+}
+
+/** 与投屏画面分开指示 Windows iPhone 的输入状态。 */
+export function windowsIphoneControlLabel(
+  enabled: boolean,
+  control: Pick<NonNullable<MirrorStatus["control"]>, "supported" | "ready" | "phase"> | undefined,
+): string {
+  if (!enabled || control?.supported === false || control?.phase === "unsupported") return "仅查看";
+  if (control?.ready) return "USB 可控制";
+  if (control?.phase === "error" || control?.phase === "stopped") return "控制未连接";
+  return "正在连接控制…";
 }
 
 /**

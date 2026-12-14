@@ -3753,6 +3753,17 @@ def _is_android_scrcpy_session(status: dict) -> bool:
     return status.get("transport") == "h264"
 
 
+def _check_windows_iphone_control(status: dict) -> None:
+    """控制只属于当前选择和同一投屏会话，不能用另一台手机或只读通道顶替。"""
+    if sys.platform != "win32" or status.get("deviceKind") != "iphone":
+        return
+    control = status.get("control")
+    if isinstance(control, dict) and control.get("supported") is False:
+        raise RuntimeError(control["message"])
+    if _active_device_key() != status.get("deviceKey"):
+        raise RuntimeError("设备已切换，请重新打开投屏。")
+
+
 def _mirror_control_for_active_session(
     session_id: str,
     device_key: str,
@@ -3779,6 +3790,20 @@ def _mirror_control_for_active_session(
     kind = str(status.get("deviceKind") or "")
     if kind not in {"android", "iphone"}:
         raise RuntimeError("当前设备不支持投屏控制。")
+    # Windows 控制已绑定投屏时解析出的 USB 手机。每一帧拖动都只检查当前选择和
+    # 会话归属，避免重复枚举设备或把 WPD 的接口位置号传给第二个控制进程。
+    if kind == "iphone":
+        _check_windows_iphone_control(status)
+        ios_finder = getattr(_MIRROR, "ios_coredevice_session", None)
+        unified = ios_finder(session_id, device_key) if callable(ios_finder) else None
+        if unified is not None:
+            if ios_transport != "coredevice" or prepare_image:
+                raise RuntimeError("当前投屏已使用 USB 控制。如需重新准备，请关闭投屏后重试。")
+            channel = unified.control_channel()
+            channel.set_geometry(status.get("width"), status.get("height"))
+            return channel
+        if sys.platform == "win32" and device_key.startswith("wpd:"):
+            raise RuntimeError("当前 iPhone USB 控制通道已断开，请重新连接投屏。")
     snapshot = _devices_snapshot()
     device = next((item for item in snapshot.get("devices", []) if item.get("key") == device_key), None)
     if device is None:
@@ -3799,12 +3824,6 @@ def _mirror_control_for_active_session(
     # 构造控制器不持锁：真实实现会启动子进程，旧实现持锁期间 stop/start
     # 只能排队，反而放大竞态窗口。
     if kind == "iphone":
-        ios_finder = getattr(_MIRROR, "ios_coredevice_session", None)
-        unified = ios_finder(session_id, device_key) if callable(ios_finder) else None
-        if unified is not None and ios_transport == "coredevice" and not prepare_image:
-            channel = unified.control_channel()
-            channel.set_geometry(status.get("width"), status.get("height"))
-            return channel
         if not allow_start_ios:
             raise RuntimeError("请先连接 iPhone 控制。")
         controller = (IOSInputController(identifier, str(device.get("name") or "iPhone"))
@@ -3904,14 +3923,13 @@ def handle_mirror_start(params: dict) -> dict:
     kind = str(device.get("kind") or "")
     identifier = str(device.get("identifier") or "")
     if kind == "wpd" and sys.platform == "win32":
-        # WPD is a media channel, not a capture identity. Only an Apple USB PnP
-        # ID containing a real serial can bridge to the selected physical phone.
-        from ios_quicktime_runtime import CaptureError, usb_identifier
+        # 保留媒体设备 key，只有投屏和控制使用该 WPD 接口所属手机的 USB 身份。
+        from ios_quicktime_runtime import CaptureError, wpd_usb_identifier
 
         try:
-            identifier = usb_identifier(identifier)
+            identifier = wpd_usb_identifier(identifier)
         except CaptureError as exc:
-            raise RuntimeError("无法从当前 WPD 设备确认 iPhone 的 USB 身份；请在设置中切换 AFC 或重新连接。") from exc
+            raise RuntimeError("无法确认所选 iPhone 的 USB 身份。请重新连接并在“Apple 设备”中确认手机，或在设置中切换 AFC。") from exc
         kind = "iphone"
     kind_label, quality_label = _mirror_start_labels(params, kind)
     if kind not in {"android", "iphone"}:
@@ -4219,6 +4237,8 @@ def handle_mirror_input(params: dict) -> dict:
 
 
 def _mirror_control_state(status: dict) -> dict:
+    if status.get("deviceKind") == "iphone" and isinstance(status.get("control"), dict):
+        return status["control"]
     if _is_android_scrcpy_session(status):
         try:
             return _MIRROR.android_session(status["sessionId"], status["deviceKey"]).control_channel().status()
@@ -4270,9 +4290,11 @@ def handle_mirror_control_start(params: dict) -> dict:
     with _MIRROR_INPUT_LOCK:
         generation = _MIRROR_INPUT_GENERATION
     key, session_id = _validate_control_context(params)
-    if _MIRROR.status().get("deviceKind") == "iphone":
+    status = _MIRROR.status()
+    _check_windows_iphone_control(status)
+    if status.get("deviceKind") == "iphone":
         _ANDROID_MCP.interrupt()
-    if prepare_image and (_MIRROR.status().get("deviceKind") != "iphone" or sys.platform not in {"darwin", "win32"}):
+    if prepare_image and (status.get("deviceKind") != "iphone" or sys.platform not in {"darwin", "win32"}):
         raise RuntimeError("只允许为当前 iPhone 显式准备开发者镜像。")
     ios_finder = getattr(_MIRROR, "ios_coredevice_session", None)
     unified = ios_finder(session_id, key) if callable(ios_finder) else None
@@ -4448,6 +4470,7 @@ def handle_mirror_clipboard_get(params: dict) -> dict:
     channel = _mirror_clipboard_channel(session_id, key)
     text = channel.get_clipboard(copy=copy)
     _validate_control_context(params)  # 等待期间切设备，不把旧手机文字交给新窗口。
+    _check_windows_iphone_control(_MIRROR.status())
     if copy:
         _log(
             "mirror.clipboard get copy=1 hasText=%d ms=%.1f"
@@ -4478,6 +4501,7 @@ def handle_mirror_clipboard_set(params: dict) -> dict:
 
 def _mirror_clipboard_channel(session_id: str, key: str):
     status = _MIRROR.status()
+    _check_windows_iphone_control(status)
     if status.get("deviceKind") == "android":
         return _MIRROR.android_session(session_id, key).control_channel()
     ios_finder = getattr(_MIRROR, "ios_coredevice_session", None)

@@ -19,7 +19,7 @@
 
 当前准入条件：
 
-1. 能从所选 AFC UDID 或 WPD USB PnP ID 提取真实的 24/40 位 USB 序列号；WPD 的容器 GUID、`6&...` 实例号、名字与序号均不能代替。无法确认时要求切到 AFC 或重新连接，绝不选择“第一台 iPhone”。
+1. 从所选 AFC UDID、WPD USB PnP ID 或已核实的 WPD 组合接口的直接父设备提取真实的 24/40 位 USB 序列号。与 [CoreDevice 共用身份核对逻辑](ios-coredevice-control.md#windows-识别当前手机)。容器 GUID、`6&...` 位置号、名称与枚举顺序均不能代替序列号。无法确认时要求切到 AFC 或重新连接。
 2. 唯一匹配的 USB 父设备使用系统 `usbccgp`，且有**设备级** `libusb0` UpperFilter。设备状态正常，过滤驱动处于 Running，系统目录内 `libusb0.sys` 的 Authenticode 签名为 Valid；使用系统目录内的 x64 `libusb0.dll`。
 3. 没有另一个本应用采集会话，也没有已经启用的 QuickTime USB 配置。后者可能属于其他程序，原型拒绝接管或关闭它。
 

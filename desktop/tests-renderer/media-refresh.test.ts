@@ -1,6 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatMediaRefresh, normalizeScannedAt } from "../src/shared/media-refresh.ts";
+import {
+  canFilterIosScreenshots, formatMediaRefresh, normalizeScannedAt, normalizeScreenshotScan,
+} from "../src/shared/media-refresh.ts";
+
+test("仅 Windows 上的 WPD 和 AFC iPhone 可筛选截图", () => {
+  assert.equal(canFilterIosScreenshots("win32", "wpd"), true);
+  assert.equal(canFilterIosScreenshots("win32", "iphone"), true);
+  assert.equal(canFilterIosScreenshots("darwin", "iphone"), false);
+  assert.equal(canFilterIosScreenshots("win32", "android"), false);
+  assert.equal(canFilterIosScreenshots("win32", "harmony"), false);
+  assert.equal(canFilterIosScreenshots("win32"), false);
+});
+
+test("截图进度只保留计数，不接受超过列表上限或与结果矛盾的数字", () => {
+  const valid = { total: 10, skipped: 2, pending: 4 };
+  assert.deepEqual(normalizeScreenshotScan({ ...valid, extra: true }, 3), valid);
+  for (const raw of [undefined, null, {}, { ...valid, total: 301 }, { ...valid, skipped: -1 },
+    { ...valid, pending: 1.1 }, { ...valid, total: "10" }, { ...valid, pending: 6 }]) {
+    assert.throws(() => normalizeScreenshotScan(raw, 3), /截图进度/);
+  }
+});
 
 test("检查时间边界拒绝非法值、未来时间和小数", () => {
   for (const value of [null, undefined, "1000", -1, 0, NaN, Infinity, 1.5, 10001, Number.MAX_SAFE_INTEGER + 1]) {

@@ -53,13 +53,15 @@ ApkInstallCancelled = type("ApkInstallCancelled", (RuntimeError,), {})
 
 
 class ContractCapabilityTests(unittest.TestCase):
-    """协议 20 的静态契约：TS 侧与 sidecar 必须使用同一套方法/通道/事件名。"""
+    """协议 21 的静态契约：TS 侧与 sidecar 必须使用同一套方法/通道/事件名。"""
 
-    def test_protocol_bumped_to_20(self) -> None:
+    def test_protocol_bumped_to_21(self) -> None:
         contract = CONTRACT_PATH.read_text(encoding="utf-8")
-        self.assertIn("export const DESKTOP_PROTOCOL_VERSION = 20;", contract)
-        self.assertEqual(sidecar.SIDECAR_PROTOCOL, 20)
+        self.assertIn("export const DESKTOP_PROTOCOL_VERSION = 21;", contract)
+        self.assertEqual(sidecar.SIDECAR_PROTOCOL, 21)
         self.assertIn("scannedAt: number | null", contract)
+        self.assertIn("iosScreenshotsFor: string", contract)
+        self.assertIn("screenshotScan?", contract)
 
     def test_contract_exposes_new_ipc_and_bridge(self) -> None:
         contract = CONTRACT_PATH.read_text(encoding="utf-8")

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -86,6 +88,100 @@ class WpdProgressiveTests(unittest.TestCase):
                 root / "download.jpg", object_id="", persistent_id="stable-1"
             )
             self.assertEqual(restored.ensure_thumbnails(cached), set())
+
+    def test_screenshot_batches_reuse_results_and_skip_disk_only_and_oversize(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = self._provider(Path(tmp))
+            items = [app.MediaItem(str(i), "a.png", "image", datetime.now(), 100) for i in range(6)]
+            provider.object_index = {item.id: (item.id, None) for item in items}
+            provider.object_index["5"] = ("", "pending")
+            items.append(replace(items[0], id="large", size=21 * 1024 * 1024))
+            provider._read_screenshot_marker = Mock(side_effect=lambda item, **_: item.id in ("0", "4"))
+            scan = lambda: provider.ios_screenshots(items, lambda: None)
+            self.assertEqual(scan(), ({"0"}, 2, 1))
+            self.assertEqual(provider._read_screenshot_marker.call_count, 4)
+            self.assertEqual(scan(), ({"0", "4"}, 1, 1))
+            provider.object_index["5"] = ("5", "pending")
+            self.assertEqual(scan(), ({"0", "4"}, 0, 1))
+            self.assertEqual(scan(), ({"0", "4"}, 0, 1))
+            self.assertEqual(provider._read_screenshot_marker.call_count, 6)
+            items[2] = replace(items[2], modified_at=10.0)
+            scan()
+            self.assertEqual(provider._read_screenshot_marker.call_count, 7)
+            provider.reset_device_state()
+            self.assertFalse(provider.screenshot_cache)
+
+    def test_screenshot_scan_never_queues_behind_wpd_reconcile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = self._provider(Path(tmp))
+            item = app.MediaItem("a", "a.png", "image", datetime.now(), 100)
+            provider.object_index = {"a": ("object", None)}
+            provider.wpd_lock = threading.Lock()
+            provider._read_screenshot_marker = Mock(return_value=True)
+            with provider.wpd_lock:
+                self.assertEqual(provider.ios_screenshots([item], lambda: None), (set(), 1, 0))
+            provider._read_screenshot_marker.assert_not_called()
+
+    def test_recent_screenshot_preview_reuses_the_validated_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = self._provider(Path(tmp))
+            items = [app.MediaItem(str(i), "a.png", "image", datetime.now(), 100) for i in range(7)]
+            provider.object_index = {item.id: (item.id, None) for item in items}
+            provider._read_object = Mock(side_effect=lambda _, path: path.write_bytes(b"x" * 100))
+            with patch("app._has_ios_screenshot_marker", side_effect=[False] + [True] * 6):
+                provider.ios_screenshots(items, lambda: None)
+                provider.ios_screenshots(items, lambda: None)
+            self.assertFalse(provider._preview_cache_path(items[0]).exists())
+            self.assertFalse(provider._preview_cache_path(items[6]).exists())
+            path = provider.preview_file(items[1])
+            try:
+                self.assertEqual(path.stat().st_size, 100)
+                self.assertEqual(provider._read_object.call_count, 7)
+            finally:
+                provider.release_preview_file(path)
+
+    def test_screenshot_incomplete_read_does_not_block_following_images(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = self._provider(Path(tmp))
+            item = app.MediaItem("a", "a.png", "image", datetime.now(), 100)
+            provider.object_index = {"a": ("object", None), "b": ("other", None)}
+            provider._read_object = Mock(side_effect=lambda _, path: path.write_bytes(b"short"))
+            result = provider.ios_screenshots([item, replace(item, id="b")], lambda: None)
+            self.assertEqual(result, (set(), 0, 2))
+            self.assertEqual(provider._read_object.call_count, 2)
+            for call in provider._read_object.call_args_list:
+                self.assertFalse(call.args[1].parent.exists())
+            self.assertIsNone(provider.screenshot_cache[provider._screenshot_key(item)])
+
+    def test_wpd_disk_cache_restores_confirmed_flags_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            provider = self._provider(root)
+            provider.helper.list_media = Mock(return_value=([self._object()], {"partial": False}))
+            items = provider.list_media()
+            item = items[0]
+            key = provider._screenshot_key(item)
+            provider.screenshot_cache[key] = True
+            provider._save_listing_cache(items)
+            restored = self._provider(root)
+            cached = restored.load_cached_media()
+            self.assertEqual(restored.ios_screenshots(cached, lambda: None), ({item.id}, 0, 0))
+            provider.screenshot_cache[key] = None
+            provider._save_listing_cache(items)
+            restored = self._provider(root)
+            cached = restored.load_cached_media()
+            self.assertEqual(restored.ios_screenshots(cached, lambda: None), (set(), 1, 0))
+
+    def test_screenshot_switch_during_read_discards_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = self._provider(Path(tmp))
+            item = app.MediaItem("a", "a.png", "image", datetime.now(), 100)
+            provider.object_index = {"a": ("object", None)}
+            provider._read_screenshot_marker = Mock(return_value=True)
+            guard = Mock(side_effect=[None, RuntimeError("设备已切换")])
+            with self.assertRaisesRegex(RuntimeError, "设备已切换"):
+                provider.ios_screenshots([item], guard)
+            self.assertFalse(provider.screenshot_cache)
 
     def test_session_only_ids_are_not_written_to_listing_cache(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -6,7 +6,7 @@
 
 - 不使用 mock、演示媒体或随机设备数据，所有内容来自当前连接的真实手机；
 - 媒体与缩略图仍在本机处理，不上传；渲染层永远拿不到本地文件路径，只拿到 `media-preview://preview/<token>` 令牌地址；
-- 当前状态：**MVP 原型**，契约协议 **20**；已在本机 macOS + 真实 iPhone 上完成网格、预览、图片/视频复制、Android 截图复制、APK 拖放安装、传输文字与「自动化脚本控制台」的迁移，并新增 **Android / iPhone USB 有线投屏**（Android USB 控制；iPhone 在 macOS 与 Windows 上支持 USB 控制，Windows 使用 CoreDevice 纯 USB 通道并可回退 QuickTime）、**投屏录屏（MP4）**、**设置页 / 实验功能开关**（默认隐藏自动化脚本入口）与 **软件更新检查/下载**（清单接口与下载校验，见 [docs/update-api.md](docs/update-api.md)）（功能实现与验证状态见下文，自动化控制台详见 [docs/automation-scripts.md](docs/automation-scripts.md)）；并已打包为 macOS `.app` 安装到 `/Applications/Phone Media.app`（ad-hoc 签名，未公证，仅本机使用）。
+- 当前状态：**MVP 原型**，源码契约协议 **21**（已发布的 0.1.49 使用协议 20）；已在本机 macOS + 真实 iPhone 上完成网格、预览、图片/视频复制、Android 截图复制、APK 拖放安装、传输文字与「自动化脚本控制台」的迁移，并新增 **Android / iPhone USB 有线投屏**（Android USB 控制；iPhone 在 macOS 与 Windows 上支持 USB 控制，Windows 使用 CoreDevice 纯 USB 通道并可回退 QuickTime）、**投屏录屏（MP4）**、**设置页 / 实验功能开关**（默认隐藏自动化脚本入口）与 **软件更新检查/下载**（清单接口与下载校验，见 [docs/update-api.md](docs/update-api.md)）（功能实现与验证状态见下文，自动化控制台详见 [docs/automation-scripts.md](docs/automation-scripts.md)）；并已打包为 macOS `.app` 安装到 `/Applications/Phone Media.app`（ad-hoc 签名，未公证，仅本机使用）。
 
 ## 技术栈与结构
 
@@ -167,6 +167,16 @@ sidecar ──> automation_backend.py ──> 脚本子进程（独立进程组 
 - 焦点链与 Tk 0.6.8 一致：输入框聚焦清除媒体单选，输入框 `↑` 到开头、`↓` 先到末尾、连续第二次 `↓` 选中第一张媒体；第一张媒体 `↑` 回到输入框末尾；改字、鼠标或其他按键重置连续 `↓`；
 - 粘贴行为（渲染层 `src/renderer/text/paste.ts`）：粘贴多行文本时**内部换行各被压成一个空格**，并**去掉输入框首尾空白**（末尾换行、首尾空格与 NBSP 都不再留下），中间的空格、制表符与 U+2028 原样保留（插入点在中段时，换行压平出的空格属于中间内容、不会被去掉；纯空白剪贴板不插入字符也不改变已有选区）。只对粘贴生效，普通键入不受影响。Chromium 单行输入框的原生语义（内部换行→空格、末尾换行丢弃）实测见 `artifacts/manual-test/text-paste-space-20261026/`，改后安装版真机矩阵（18 例值与光标全过）见 `artifacts/manual-test/text-paste-trim-20261026/`，`artifacts/` 被 git 忽略；单测入口 `npm run test:renderer`。
 - 默认后端是明文 HTTP；只有用户主动点击「获取」「发送」或「上传日志」才发出请求。改成 `https` 域名不会自动校验后端是否已迁移 HTTPS；Tk 主应用没有域名设置和日志上传，仍使用代码里的固定地址。
+
+## Windows 读取 iPhone 已保存的截图
+
+用 USB 连接并解锁 iPhone，选择该设备后点击「最近媒体」旁的「仅看截图」。结果按原列表顺序显示，可以双击预览、用左右键切换或按 `Ctrl+C` 复制。再次点击可恢复完整列表。切换设备会退出筛选并作废在途请求。此功能无需打开投屏，不会在手机上创建截图。
+
+- 默认 WPD 在最近最多 300 项中识别，AFC 在最近最多 100 项中识别。判断依据是图片前 64 KiB 内 EXIF 的 `UserComment=Screenshot`。仅文件名、分辨率或 PNG 后缀匹配不会入选。标记被编辑器移除、元数据在文件后部或不在最近媒体范围内的截图可能看不到。
+- WPD 缩略图缺少原图标记。打开筛选后优先复用本机预览，否则由助手逐项暂存原文件。最近 5 张匹配项可复用已有的设备独立预览缓存，其余临时文件读完即清理。每次轮询最多读取 4 张，约 2 秒后不再开始下一张。大小未知、超过 20 MiB 或本轮无法读取的图片会计入跳过数。后台枚举占用设备时先显示已有结果。确认的识别结果随下一次完整列表写入该设备的本地缓存。AFC 只读文件头。
+- WPD 初次建立会话时先按最新相册扫描最多 600 个候选对象。临时列表的 `scannedAt` 为 `null`，15 秒后随可见轮询在后台整库核对。协议 21 的 `media.list` 接受可选的 `iosScreenshotsFor` 当前设备 key，筛选响应附 `screenshotScan` 计数，普通列表和缩略图查找表保持完整。
+
+在远程 Windows 会话连接真实 iPhone 时，WPD 已验证筛选、缩略图、双击预览和恢复完整列表。默认渲染下偶尔会出现列表有结果但缩略图和预览不刷新的情况。遇到此现象可完全退出应用，再在命令提示符中运行 `"%LOCALAPPDATA%\Programs\Phone Media\Phone Media.exe" --disable-gpu`。该启动参数只影响本次运行。Windows AFC 截图筛选未真机验证。
 
 ## 复制媒体、Android 截图与 APK 安装
 

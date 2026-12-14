@@ -533,6 +533,52 @@ class SidecarMediaListCacheTests(unittest.TestCase):
         return FakeProvider()
 
 
+    def test_wpd_first_page_and_screenshots_share_the_complete_cache(self) -> None:
+        provider = self._provider(revision=None)
+        sidecar._PROVIDER = provider
+        key = "wpd:unit"
+        provider.active_device_key = lambda: key
+        entries = self._items(3)
+        for i, item in enumerate(entries):
+            item.id = f"{key}:{i}"
+        entries[1].kind = "video"
+        provider.list_media_fast = mock.Mock(return_value=(entries, True))
+        provider.ios_screenshots = mock.Mock(return_value=({entries[2].id}, 1, 0))
+        first = sidecar.handle_media_list({})
+        self.assertIsNone(first["scannedAt"])
+        provider.ios_screenshots.assert_not_called()
+        filtered = sidecar.handle_media_list({"iosScreenshotsFor": key})
+        self.assertEqual(filtered["items"], [first["items"][2]])
+        self.assertEqual(filtered["screenshotScan"], {"total": 2, "pending": 1, "skipped": 0})
+        self.assertEqual(provider.ios_screenshots.call_args.args[0], [entries[0], entries[2]])
+        self.assertEqual(sidecar.handle_media_list({})["items"], first["items"])
+        self.assertEqual(sidecar._lookup_item(entries[1].id), entries[1])
+        self.assertEqual(provider.list_calls, 0)
+        sidecar._MEDIA_CACHE["fullAt"] = time.monotonic() - 16
+        sidecar.handle_media_list({})
+        self.assertTrue(self._wait_until(lambda: not sidecar._MEDIA_RECONCILE_ACTIVE))
+        provider.list_media_fast.assert_called_once()
+        self.assertEqual(provider.list_calls, 1)
+        self.assertIsNotNone(sidecar._MEDIA_CACHE["scannedAt"])
+
+    def test_screenshot_rejects_wrong_key_and_switch_away_and_back(self) -> None:
+        provider = self._provider()
+        sidecar._PROVIDER = provider
+        key = "iphone:unit"
+        provider.active_device_key = lambda: key
+        for target in ["iphone:other", "android:unit", "", 123]:
+            with self.assertRaisesRegex(RuntimeError, "iPhone"):
+                sidecar.handle_media_list({"iosScreenshotsFor": target})
+        self.assertEqual(provider.list_calls, 0)
+
+        def switch_during_filter(images, check):
+            sidecar._bump_media_device_epoch()
+            return {images[0].id}, 0, 0
+
+        provider.ios_screenshots = switch_during_filter
+        with self.assertRaisesRegex(RuntimeError, "设备已切换"):
+            sidecar.handle_media_list({"iosScreenshotsFor": key})
+
     def test_reconcile_failure_backs_off_before_retry(self) -> None:
         """后台核对失败后短暂退避，设备不稳定时不要每 3 秒又扫一次整库。"""
         provider = self._provider()

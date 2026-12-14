@@ -4,7 +4,7 @@
 
 通过 USB 读取真实 iPhone、Android、HarmonyOS 设备中的最近照片和视频，并可在本机对当前 Android 或 iPhone 进行投屏、控制与本地自动化。所有媒体处理都在电脑本地完成，不使用 mock 或演示数据，也不会上传媒体与文件名。
 
-> 当前版本：Electron 桌面端 **0.1.38**（契约协议 20），Python/Tk 桌面端 **0.7.0**。两套前端共用同一套真实设备 Provider，可安装在同一台机器上，但不要同时启动两个实例争抢同一台手机连接。
+> 已发布 Electron 桌面端 **0.1.49**（协议 20），当前源码协议 **21**。Python/Tk 桌面端 **0.7.0**。两套前端共用同一套真实设备 Provider，可安装在同一台机器上，但不要同时启动两个实例争抢同一台手机连接。
 
 ## 主要能力
 
@@ -12,6 +12,7 @@
 
 - 自动识别同时连接的 iPhone、Android、HarmonyOS 设备，左侧切换当前设备；每台设备独立保留列表、选中项、滚动位置、草稿与缓存。
 - 读取最近媒体并显示真实文件名、时间、大小、图片尺寸和视频时长；缩略图按需加载、有界缓存，列表无变化时不重建界面。
+- Windows 桌面端开发版选中 iPhone 后，在最近媒体旁点击「仅看截图」，可浏览、预览和复制手机已保存的系统截图。默认 WPD 分批识别最近最多 300 项，AFC 最多 100 项。缺少系统截图标记的图片可能被漏掉，详见 [Windows 截图筛选](desktop/README.md#windows-读取-iphone-已保存的截图)。
 - 高清预览支持图片缩放/拖动、视频播放与倍速、左右切换、`⌘C` / `Ctrl+C` 复制；图片预览支持箭头/画框标注并直接导出到剪贴板。
 - Android 未选中媒体时，复制快捷键会获取当前手机屏幕截图；视频复制完整原文件（超过 150 MB 拒绝）。
 - 当前选中 Android 时，可把单个 `.apk` 拖入窗口，经 ADB 安装到该设备。
@@ -149,7 +150,8 @@ phone-media/
 
 ## 已知限制
 
-- 主要验证环境是 macOS + 真实 iPhone/Android；Windows 安装器已在 Windows 11 Arm64 虚拟机完成静默安装、启动与卸载，但尚未在 Windows 连接真实手机做完整功能回归；Windows 侧 MCP、OCR、iOS 应用安装、iPhone CoreDevice/QuickTime 投屏与控制均只有代码与离线测试，不能写成 Windows 真机通过。
+- Windows 开发版已通过 USB 连接真实 iPhone，验证默认 WPD 读取原图、筛选截图和预览。远程会话使用软件渲染时连续两轮通过，默认渲染下曾出现界面没有刷新的情况。Windows AFC 截图筛选、MCP、OCR、iOS 应用安装、iPhone CoreDevice/QuickTime 投屏与控制均未真机验证。
+- 主要验证环境是 macOS + 真实 iPhone/Android。Windows 安装器已在 Windows 11 Arm64 虚拟机完成静默安装、启动与卸载。Windows 尚未完成真机全功能回归。
 - HarmonyOS 仅支持媒体读取，不支持投屏或控制；iPhone 高级控制依赖 iOS 27+、开发者模式与开发者镜像，Windows 的 iPhone 真机链路仍未完成端到端验证。
 - Windows iPhone 限制：当前无声音；CoreDevice 通道需系统安装 HEVC 视频扩展，QuickTime 后备需现成可信的 libusb0 过滤驱动（安装包不提供）；默认 WPD 通道安装 iOS 应用前需切到 AFC。
 - 中文输入在部分 Android 输入法/浏览器中仍存在兼容性问题；不同机型、系统版本与 USB 驱动的行为可能不同。

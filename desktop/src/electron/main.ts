@@ -142,7 +142,7 @@ import {
 import { PreviewProtocol, isPreviewToken, registerPreviewScheme } from "./preview-protocol";
 import { BoundedLogFile, SidecarClient } from "./sidecar";
 import { MirrorWarningNotifier } from "./mirror-warning";
-import { normalizeScannedAt } from "../shared/media-refresh";
+import { canFilterIosScreenshots, normalizeScannedAt, normalizeScreenshotScan } from "../shared/media-refresh";
 import {
   createMirrorSessionTrace,
   formatMirrorSessionSummary,
@@ -4062,10 +4062,27 @@ async function handleDownloadUpdate(request: unknown): Promise<UpdateDownloadRes
   }
 }
 
-async function handleListMedia(): Promise<MediaSnapshot> {
+async function handleListMedia(request?: unknown): Promise<MediaSnapshot> {
   const started = Date.now();
-  const raw = await requireSidecar().request(SIDECAR_METHODS.mediaList);
+  const params: Record<string, unknown> = {};
+  if (request !== undefined) {
+    const record = expectRecord(request, "截图筛选参数不正确。");
+    const key = expectNonEmptyString(record.iosScreenshotsFor, "截图筛选参数不正确。", MAX_ID_LENGTH);
+    const device = lastDevicesSnapshot?.devices.find((entry) => entry.key === key);
+    if (lastDevicesSnapshot?.activeKey !== key || !canFilterIosScreenshots(process.platform, device?.kind)) {
+      throw new Error("请先选择已连接的 iPhone。");
+    }
+    params.iosScreenshotsFor = key;
+  }
+  const raw = await requireSidecar().request(SIDECAR_METHODS.mediaList, params);
   const snapshot = normalizeMediaSnapshot(raw);
+  if (request !== undefined) {
+    if (params.iosScreenshotsFor !== snapshot.deviceKey || snapshot.deviceKey !== lastDevicesSnapshot?.activeKey) {
+      throw new Error("设备已切换，请重新读取截图。");
+    }
+    const record = expectRecord(raw, "截图列表格式不正确。");
+    snapshot.screenshotScan = normalizeScreenshotScan(record.screenshotScan, snapshot.items.length);
+  }
   lastMediaSnapshot = snapshot;
   logPerformanceOnce(
     "first-media",
@@ -4757,7 +4774,8 @@ function registerIpcHandlers() {
     handleIpc(IPC.listDevices, () => invokeWithChineseError("读取设备列表失败，请稍后重试。", handleListDevices));
     handleIpc(IPC.selectDevice, (_event, deviceKey) => invokeWithChineseError("切换设备失败，请稍后重试。", () => handleSelectDevice(deviceKey)));
     handleIpc(IPC.setIphoneChannel, (_event, channel) => invokeWithChineseError("切换 iPhone 连接通道失败，请稍后重试。", () => handleSetIphoneChannel(channel)));
-    handleIpc(IPC.listMedia, () => invokeWithChineseError("读取最近媒体失败，请稍后重试。", handleListMedia));
+    handleIpc(IPC.listMedia, (_event, request) =>
+      invokeWithChineseError("读取最近媒体失败，请稍后重试。", () => handleListMedia(request)));
     handleIpc(IPC.loadThumbnail, (_event, request) => invokeWithChineseError("加载缩略图失败，请稍后重试。", () => handleLoadThumbnail(request)));
     handleIpc(IPC.openPreview, (_event, itemId) => invokeWithChineseError("打开预览失败，请稍后重试。", () => handleOpenPreview(itemId)));
     handleIpc(IPC.releasePreview, (_event, token) => invokeWithChineseError("释放预览失败。", () => handleReleasePreview(token)));

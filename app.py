@@ -615,6 +615,33 @@ class BoundedDiskCacheMediaProvider(MediaProvider):
         return make_fallback_thumbnail(item, size)
 
 
+def _has_ios_screenshot_marker(header: bytes) -> bool:
+    """只认原图 EXIF UserComment 中的 Screenshot，不根据尺寸或扩展名推断。"""
+    if b"Screenshot" not in header:
+        return False
+    try:
+        if header[4:8] == b"ftyp":
+            # 只处理文件头内完整的 HEIF Exif 段，不用解码器打开截断的 HEIF。
+            marker = re.search(rb"Exif\x00\x00(?:MM\x00\*|II\*\x00)", header)
+            if marker is None:
+                return False
+            metadata = header[marker.start():]
+        else:
+            with Image.open(io.BytesIO(header), formats=("PNG", "JPEG")) as image:
+                metadata = image.info.get("exif")
+        if not metadata:
+            return False
+        exif = Image.Exif()
+        exif.load(metadata)
+        comment = exif.get_ifd(0x8769).get(0x9286)  # ExifIFD → UserComment
+        if isinstance(comment, bytes):
+            return comment.removeprefix(b"ASCII\0\0\0").rstrip(b"\0") == b"Screenshot"
+        return comment == "Screenshot"
+    except Exception:
+        # 截断、编辑器移除或损坏的元数据不影响其它图片，也不写出原始元数据。
+        return False
+
+
 class AfcMediaProvider(BoundedDiskCacheMediaProvider):
     MEDIA_LIMIT = 100
     VIDEO_RESERVE = 20
@@ -650,6 +677,7 @@ class AfcMediaProvider(BoundedDiskCacheMediaProvider):
         self.afc_lock = threading.RLock()
         self.afc_client: AfcClient | None = None
         self.media_cache: dict[str, MediaItem] = {}
+        self.screenshot_cache: dict[tuple[str, int, datetime], bool] = {}
         self.device_identity: str | None = device_id
         self.device_name_loaded = bool(device_name)
         self.name = device_name or "iPhone"
@@ -673,6 +701,7 @@ class AfcMediaProvider(BoundedDiskCacheMediaProvider):
                 identity = device_ids[0]
                 if identity != self.device_identity:
                     self.media_cache.clear()
+                    self.screenshot_cache.clear()
                     self.device_identity = identity
             return bool(device_ids)
 
@@ -856,6 +885,29 @@ class AfcMediaProvider(BoundedDiskCacheMediaProvider):
             self.device_name_loaded = True
         self.detail = "USB · 已信任 · AFC 媒体通道"
         return items
+
+    def is_ios_screenshot(self, item: MediaItem) -> bool:
+        """桌面端按需筛选当前设备最近图片，普通列表和 Tk 不额外读取文件。"""
+        if item.kind != "image" or item.size <= 0:
+            return False
+        path = self._remote_path(item)
+        if not re.fullmatch(r"DCIM/[0-9]+APPLE/[^/\\]+", path, re.IGNORECASE):
+            return False
+        key = (item.id, item.size, item.created_at)
+        with self.afc_lock:
+            if key in self.screenshot_cache:
+                return self.screenshot_cache[key]
+            try:
+                with self._afc_session() as client:
+                    header = client.read_header(path)
+            except (AfcError, OSError) as exc:
+                raise RuntimeError("无法读取截图信息，请保持 iPhone 解锁后重试。") from exc
+            matched = _has_ios_screenshot_marker(header)
+            if len(self.screenshot_cache) >= self.MEDIA_LIMIT:
+                expired = next((k for k in self.screenshot_cache if k[0] not in self.media_cache), None)
+                self.screenshot_cache.pop(expired or next(iter(self.screenshot_cache)))
+            self.screenshot_cache[key] = matched
+            return matched
 
     def _attach_recent_thumbnails(
         self, client: AfcClient, items: list[MediaItem]
@@ -1163,6 +1215,7 @@ class AfcMediaProvider(BoundedDiskCacheMediaProvider):
         with self.afc_lock:
             self._close_afc_client_locked()
         self.media_cache.clear()
+        self.screenshot_cache.clear()
         self.thumbnail_attempted_ids.clear()
         self.device_identity = self.target_device_id
         self.device_name_loaded = bool(self.target_device_id and self.name != "iPhone")
@@ -1208,6 +1261,9 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
     VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v"}
     # 缩略图由设备直接提供，首屏可以比 AFC 多取一些：AFC 每张都要下载原图解码。
     THUMBNAIL_BATCH = 48
+    # WPD 缩略图缺少 EXIF。仅当用户打开截图筛选时，分批读取原图。
+    SCREENSHOT_BATCH = 4
+    SCREENSHOT_MAX_BYTES = 20 * 1024 * 1024
 
     def __init__(
         self,
@@ -1245,6 +1301,8 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         self.wpd_lock = threading.RLock()
         self.helper = WpdHelper(device_index=device_index)
         self.media_cache: dict[str, MediaItem] = {}
+        # None 表示本轮对象不可读，下一次枚举后重试，不作为识别结论落盘。
+        self.screenshot_cache: dict[tuple[str, int, float], bool | None] = {}
         # item.id → (会话内 object_id, persistent_id)。WPD 的 object_id 只在
         # 一次设备会话里有效，每次枚举后必须重新登记。
         self.object_index: dict[str, tuple[str, str | None]] = {}
@@ -1278,6 +1336,10 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         suffix = PurePosixPath(obj.name or "").suffix.lower()
         return "video" if suffix in WpdMediaProvider.VIDEO_EXTENSIONS else "image"
 
+    @staticmethod
+    def _screenshot_key(item: MediaItem) -> tuple[str, int, float]:
+        return (item.id, item.size, item.modified_at or item.created_at.timestamp())
+
     def load_cached_media(self) -> list[MediaItem]:
         """Return the last successful listing for an instant first render.
 
@@ -1295,6 +1357,7 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
                 return []
             items: list[MediaItem] = []
             cached_references: dict[str, tuple[str, str]] = {}
+            screenshot_flags: dict[tuple[str, int, float], bool | None] = {}
             for record in records:
                 try:
                     persistent_id = record["persistent_id"]
@@ -1324,6 +1387,9 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
                         item = replace(item, thumbnail_path=thumb)
                     items.append(item)
                     cached_references[item_id] = ("", persistent_id)
+                    flag = record.get("screenshot")
+                    if kind == "image" and isinstance(flag, bool):
+                        screenshot_flags[self._screenshot_key(item)] = flag
                 except (KeyError, TypeError, ValueError, OSError):
                     continue
                 if len(items) >= self.MEDIA_LIMIT:
@@ -1331,6 +1397,7 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
             # A persistent ID can be resolved in a fresh WPD session, unlike
             # an object ID. This keeps cached cards usable before enumeration.
             self.object_index.update(cached_references)
+            self.screenshot_cache = screenshot_flags
             return items[: self.MEDIA_LIMIT]
         except (OSError, ValueError, TypeError):
             return []
@@ -1352,6 +1419,7 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
                         "created_at": item.created_at.isoformat(),
                         "size": item.size,
                         "modified_at": item.modified_at,
+                        "screenshot": self.screenshot_cache.get(self._screenshot_key(item)),
                     }
                     for item in items[: self.MEDIA_LIMIT]
                     if item.id in self.object_index and self.object_index[item.id][1]
@@ -1417,6 +1485,8 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
                 ),
                 scan_cap=scan_cap,
             )
+        if meta.get("device_id") and meta["device_id"] != self.identifier:
+            raise RuntimeError("iPhone 连接顺序已变化，请刷新设备后重试。")
         if meta.get("device_name"):
             self.name = str(meta["device_name"])
 
@@ -1443,19 +1513,23 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
             item_id = self._item_id(obj)
             object_index[item_id] = (obj.object_id, obj.persistent_id)
             cached = self.media_cache.get(item_id)
-            if cached is not None:
+            created_at = obj.created or obj.modified or datetime.fromtimestamp(0)
+            modified = obj.modified or obj.created
+            modified_at = modified.timestamp() if modified else None
+            if (
+                cached is not None and cached.size == obj.size and cached.created_at == created_at
+                and cached.modified_at == modified_at and cached.filename == obj.name
+            ):
                 items.append(cached)
                 active_cache[item_id] = cached
                 continue
-            created_at = obj.created or obj.modified or datetime.fromtimestamp(0)
-            modified_at = obj.modified or obj.created
             media_item = MediaItem(
                 id=item_id,
                 filename=obj.name or "未命名",
                 kind=self._kind_of(obj),
                 created_at=created_at,
                 size=obj.size,
-                modified_at=modified_at.timestamp() if modified_at else None,
+                modified_at=modified_at,
             )
             adopted = self._adopt_thumbnail(media_item, obj)
             if adopted is not None:
@@ -1463,8 +1537,13 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
             items.append(media_item)
             active_cache[item_id] = media_item
 
-        self.media_cache = active_cache
-        self.object_index = object_index
+        with self.wpd_lock:
+            self.media_cache = active_cache
+            self.object_index = object_index
+            self.screenshot_cache = {
+                key: flag for key, flag in self.screenshot_cache.items()
+                if key[0] in object_index and flag is not None
+            }
         self.detail = self._channel_detail()
         partial = bool(meta.get("partial"))
         if not partial:
@@ -1534,6 +1613,80 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         return loaded
 
     # ---- 读取 -------------------------------------------------------------
+
+    def _read_screenshot_marker(self, item: MediaItem, *, keep_preview: bool) -> bool | None:
+        preview = self._preview_cache_path(item)
+        if preview.is_file() and preview.stat().st_size == item.size:
+            with preview.open("rb") as stream:
+                return _has_ios_screenshot_marker(stream.read(64 * 1024))
+        # WPD 助手只支持整文件读取。最近几张匹配项转入有界预览缓存，
+        # 避免双击后又排在缩略图和整库枚举后面，重新读取同一张原图。
+        with tempfile.TemporaryDirectory(prefix="pmd-ios-") as directory:
+            target = Path(directory) / "source"
+            try:
+                self._read_object(item, target)
+            except WpdError as exc:
+                if exc.code in ("object_not_found", "read_failed"):
+                    return None
+                raise
+            if target.stat().st_size != item.size:
+                return None
+            with target.open("rb") as stream:
+                matched = _has_ios_screenshot_marker(stream.read(64 * 1024))
+            if matched and keep_preview:
+                try:
+                    preview.parent.mkdir(parents=True, exist_ok=True)
+                    target.replace(preview)
+                    self._prune_caches(protected_previews={preview})
+                except OSError:
+                    pass  # 缓存失败不改变识别结果
+            return matched
+
+    def ios_screenshots(
+        self, images: list[MediaItem], ensure_current: Callable[[], None]
+    ) -> tuple[set[str], int, int]:
+        """从最新图片开始，每次可见轮询只处理一小批。未完成时保留已识别项。"""
+        keys = {
+            self._screenshot_key(item): item
+            for item in images[:self.MEDIA_LIMIT]
+            if 0 < item.size <= self.SCREENSHOT_MAX_BYTES
+        }
+        skipped = len(images) - len(keys)
+        started = time.monotonic()
+        reads = recent_matches = 0
+        for key, item in keys.items():
+            if key in self.screenshot_cache:
+                recent_matches += int(self.screenshot_cache.get(key) is True)
+                continue
+            # 后台整库核对可能持锁几十秒，这时立即显示已有识别结果。
+            if reads >= self.SCREENSHOT_BATCH or time.monotonic() - started >= 2.0:
+                break
+            if not self.wpd_lock.acquire(blocking=False):
+                break
+            try:
+                ensure_current()
+                # 磁盘首屏只有持久 ID，等待本轮枚举补齐会话 ID。
+                if not self.object_index.get(item.id, ("", None))[0]:
+                    continue
+                if key in self.screenshot_cache:
+                    continue
+                found = self._read_screenshot_marker(
+                    item, keep_preview=recent_matches < RECENT_IMAGE_CACHE_COUNT,
+                )
+                ensure_current()
+                recent_matches += int(found is True)
+                reads += 1
+                if len(self.screenshot_cache) >= self.MEDIA_LIMIT:
+                    self.screenshot_cache = {k: v for k, v in self.screenshot_cache.items() if k in keys}
+                self.screenshot_cache[key] = found
+            except (OSError, WpdError) as exc:
+                raise RuntimeError("无法读取截图信息，请保持 iPhone 解锁后重试。") from exc
+            finally:
+                self.wpd_lock.release()
+        flags = self.screenshot_cache.copy()
+        matched = {key[0] for key in keys if flags.get(key)}
+        skipped += sum(key in flags and flags[key] is None for key in keys)
+        return matched, len(keys.keys() - flags.keys()), skipped
 
     def _read_object(self, item: MediaItem, destination: Path) -> None:
         with self.wpd_lock:
@@ -1615,12 +1768,14 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         with self.wpd_lock:
             self.media_cache.clear()
             self.object_index.clear()
+            self.screenshot_cache.clear()
         self._prune_caches()
 
     def reset_device_state(self) -> None:
         with self.wpd_lock:
             self.media_cache.clear()
             self.object_index.clear()
+            self.screenshot_cache.clear()
             self.thumbnail_attempted_ids.clear()
         self.detail = "请通过 USB 连接并解锁手机"
 
@@ -4335,7 +4490,7 @@ class AutoMediaProvider(MediaProvider):
         for index, device in apple_devices:
             key = f"wpd:{device.pnp_id}"
             provider = self.providers.get(key)
-            if not isinstance(provider, WpdMediaProvider):
+            if not isinstance(provider, WpdMediaProvider) or provider.device_index != index:
                 provider = WpdMediaProvider(
                     device.pnp_id, index, device.name or None
                 )
@@ -4445,6 +4600,25 @@ class AutoMediaProvider(MediaProvider):
         if provider is None:
             return None
         return provider.media_revision()
+
+    def ios_screenshots(
+        self, images: list[MediaItem], ensure_current: Callable[[], None]
+    ) -> tuple[set[str], int, int]:
+        ensure_current()
+        provider = self.active
+        if (
+            not isinstance(provider, (AfcMediaProvider, WpdMediaProvider))
+            or any(not item.id.startswith(f"{self._active_key}:") for item in images)
+        ):
+            raise RuntimeError("请先选择已连接的 iPhone。")
+        if isinstance(provider, WpdMediaProvider):
+            return provider.ios_screenshots(images, ensure_current)
+        matched = set()
+        for item in images:
+            ensure_current()
+            if provider.is_ios_screenshot(item):
+                matched.add(item.id)
+        return matched, 0, 0
 
     def thumbnail(self, item: MediaItem, size: tuple[int, int]) -> Image.Image:
         return self._provider_for_item(item).thumbnail(item, size)

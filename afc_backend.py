@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -334,7 +335,8 @@ class AfcClient:
         values = self._strings(self._library.afc_get_file_info, path)
         return dict(zip(values[::2], values[1::2]))
 
-    def copy_file(self, remote_path: str, local_path: Path) -> None:
+    @contextmanager
+    def _open_readonly(self, remote_path: str):
         handle = ctypes.c_uint64()
         result = self._library.afc_file_open(
             self._client,
@@ -344,30 +346,42 @@ class AfcClient:
         )
         if result != 0:
             raise AfcError(f"无法打开 {Path(remote_path).name}（AFC 错误 {result}）")
-
-        buffer_size = 1024 * 1024
-        buffer = ctypes.create_string_buffer(buffer_size)
         try:
-            with local_path.open("wb") as output:
-                while True:
-                    bytes_read = ctypes.c_uint32()
-                    result = self._library.afc_file_read(
-                        self._client,
-                        handle,
-                        buffer,
-                        buffer_size,
-                        ctypes.byref(bytes_read),
-                    )
-                    if result != 0:
-                        raise AfcError(f"读取 {Path(remote_path).name} 失败（AFC 错误 {result}）")
-                    if bytes_read.value == 0:
-                        break
-                    output.write(buffer.raw[: bytes_read.value])
-        except Exception:
-            local_path.unlink(missing_ok=True)
-            raise
+            yield handle
         finally:
             self._library.afc_file_close(self._client, handle)
+
+    def _read_chunks(self, handle: ctypes.c_uint64, limit: int | None = None):
+        buffer_size = 1024 * 1024 if limit is None else limit
+        buffer = ctypes.create_string_buffer(buffer_size)
+        while limit is None or limit > 0:
+            bytes_read = ctypes.c_uint32()
+            requested = buffer_size if limit is None else limit
+            result = self._library.afc_file_read(
+                self._client, handle, buffer, requested, ctypes.byref(bytes_read)
+            )
+            if result != 0 or bytes_read.value > requested:
+                raise AfcError(f"读取 iPhone 文件失败（AFC 错误 {result}）")
+            if bytes_read.value == 0:
+                break
+            yield buffer.raw[: bytes_read.value]
+            if limit is not None:
+                limit -= bytes_read.value
+
+    def read_header(self, remote_path: str) -> bytes:
+        """仅取图片开头的元数据，不落盘或继续下载像素数据。"""
+        with self._open_readonly(remote_path) as handle:
+            return b"".join(self._read_chunks(handle, 64 * 1024))
+
+    def copy_file(self, remote_path: str, local_path: Path) -> None:
+        with self._open_readonly(remote_path) as handle:
+            try:
+                with local_path.open("wb") as output:
+                    for chunk in self._read_chunks(handle):
+                        output.write(chunk)
+            except Exception:
+                local_path.unlink(missing_ok=True)
+                raise
 
 
 def _find_idevice_tool(name: str) -> str | None:

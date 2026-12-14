@@ -15,7 +15,7 @@ import type {
 } from "./update";
 import type { McpState } from "./mcp";
 
-export const DESKTOP_PROTOCOL_VERSION = 20;
+export const DESKTOP_PROTOCOL_VERSION = 21;
 export const PREVIEW_SCHEME = "media-preview";
 export const PREVIEW_URL_PREFIX = PREVIEW_SCHEME + "://preview/";
 
@@ -233,6 +233,11 @@ export interface MediaItemInfo {
   duration: number | null;
 }
 
+/** 仅筛选 Windows 当前 iPhone 的最近媒体，不接受文件路径或任意媒体 ID。 */
+export interface MediaListRequest {
+  iosScreenshotsFor: string;
+}
+
 export interface MediaSnapshot {
   deviceKey: string | null;
   items: MediaItemInfo[];
@@ -240,6 +245,8 @@ export interface MediaSnapshot {
   refreshedAt: number;
   /** 本次设备最近一次成功全量扫描完成时间；磁盘首屏/未扫描时为 null。 */
   scannedAt: number | null;
+  /** 仅在筛选 iPhone 截图时返回，避免把正在读取误报成没有截图。 */
+  screenshotScan?: { pending: number; skipped: number; total: number };
 }
 
 export interface ThumbnailRequest {
@@ -832,7 +839,7 @@ export interface DesktopBridge {
   selectDevice(deviceKey: string): Promise<DevicesSnapshot>;
   /** 设置 Windows 上 iPhone 的首选连接通道；其它平台是 no-op。 */
   setIphoneChannel(channel: IphoneChannel): Promise<void>;
-  listMedia(): Promise<MediaSnapshot>;
+  listMedia(request?: MediaListRequest): Promise<MediaSnapshot>;
   loadThumbnail(request: ThumbnailRequest): Promise<ThumbnailPayload>;
   openPreview(itemId: string): Promise<PreviewPayload>;
   releasePreview(token: string): Promise<void>;

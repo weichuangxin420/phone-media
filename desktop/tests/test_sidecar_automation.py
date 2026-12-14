@@ -276,11 +276,11 @@ class SidecarAutomationValidationTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.harness.close()
 
-    def test_protocol_version_bumped_to_20(self) -> None:
-        self.assertEqual(sidecar.SIDECAR_PROTOCOL, 20)
+    def test_protocol_version_bumped_to_21(self) -> None:
+        self.assertEqual(sidecar.SIDECAR_PROTOCOL, 21)
         response = self.harness.request("ping", timeout=60.0)
         self.assertNotIn("error", response)
-        self.assertEqual(response["result"]["protocol"], 20)
+        self.assertEqual(response["result"]["protocol"], 21)
 
     def test_contract_sidecar_methods_are_all_registered(self) -> None:
         text = CONTRACT_PATH.read_text(encoding="utf-8")

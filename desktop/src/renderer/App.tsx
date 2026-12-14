@@ -34,7 +34,7 @@ import { IosInstallDialog } from "./ios/IosInstallDialog";
 import { canInstallIosApp, iosInstallNeedsAfc } from "./ios/install-event";
 import { SettingsPage } from "./settings/SettingsPage";
 import { resolveMediaPollInterval } from "./mediaPolling";
-import { formatMediaRefresh } from "../shared/media-refresh";
+import { canFilterIosScreenshots, formatMediaRefresh } from "../shared/media-refresh";
 import { shouldApplyDeviceSnapshot, shouldApplyMediaSnapshot } from "./snapshotGuards";
 import { isOfflineDevice, visibleDevices } from "./deviceVisibility";
 import { thumbnailCacheKey } from "./thumbnails";
@@ -1263,6 +1263,8 @@ export function App() {
   /* ADB 版本冲突/探测失败：只用于本机排障，不写入任何日志内容。 */
   const [adbDiagnostics, setAdbDiagnostics] = useState<AdbDiagnostics | null>(null);
   const [media, setMedia] = useState<MediaSnapshot | null>(null);
+  const [screenshotsOnly, setScreenshotsOnly] = useState(false);
+  const [screenshotScan, setScreenshotScan] = useState<MediaSnapshot["screenshotScan"]>();
   const [mediaLoading, setMediaLoading] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
@@ -1394,14 +1396,26 @@ export function App() {
   }, []);
 
   const closePreview = useCallback(() => {
+    previewOpenSeqRef.current += 1;
     const current = previewRef.current;
     if (!current) {
       return;
     }
-    previewOpenSeqRef.current += 1;
     releaseToken(current.payload.token);
     setPreview(null);
   }, [releaseToken]);
+
+  const toggleScreenshots = () => {
+    // 过滤前后的设备相同，仍必须作废旧轮询、重试与在途预览。
+    mediaRequestSeqRef.current += 1;
+    closePreview();
+    setSelectedId(null);
+    setMedia(null);
+    setMediaError(null);
+    setMediaLoading(true);
+    setScreenshotScan(undefined);
+    setScreenshotsOnly((active) => !active);
+  };
 
   /* 挂载时落盘一次归一化后的偏好（含历史字段迁移）；跨窗口同步走 storage/可见性监听，
      避免隐藏态主窗口用旧内存覆盖投屏窗口刚写入的设置。 */
@@ -1499,6 +1513,7 @@ export function App() {
         });
       }
       setLastCheckedAt(snapshot.refreshedAt);
+      setScreenshotScan(snapshot.screenshotScan);
       setMediaError(null);
       setMediaLoading(false);
     },
@@ -1530,6 +1545,9 @@ export function App() {
       const changed = activeKeyRef.current !== snapshot.activeKey;
       if (changed) {
         activeKeyRef.current = snapshot.activeKey;
+        mediaRequestSeqRef.current += 1;
+        setScreenshotsOnly(false);
+        setScreenshotScan(undefined);
         setActiveKey(snapshot.activeKey);
         setEpoch((value) => value + 1);
         setThumbStats(EMPTY_THUMB_STATS);
@@ -1620,7 +1638,7 @@ export function App() {
     setMediaLoading(true);
     setMediaError(null);
     try {
-      const snapshot = await window.desktop.listMedia();
+      const snapshot = await window.desktop.listMedia(screenshotsOnly ? { iosScreenshotsFor: deviceKey } : undefined);
       /* 落地前比对发起时固定的 deviceKey：切设备后旧响应不能写进新设备。 */
       applyMediaSnapshot(snapshot, requestSeq, deviceKey);
     } catch (error) {
@@ -1630,7 +1648,7 @@ export function App() {
         setMediaLoading(false);
       }
     }
-  }, [applyMediaSnapshot]);
+  }, [applyMediaSnapshot, screenshotsOnly]);
 
   /* P3-1：设备已连接但迟迟没有 activeKey 时给出兜底提示与重试入口，不再永久骨架屏。 */
   const retryPendingDevice = useCallback(() => {
@@ -1970,7 +1988,9 @@ export function App() {
       request: async () => {
         const requestSeq = ++mediaRequestSeqRef.current;
         try {
-          const snapshot = await window.desktop.listMedia();
+          const snapshot = await window.desktop.listMedia(
+            screenshotsOnly ? { iosScreenshotsFor: requestedDeviceKey } : undefined,
+          );
           if (cancelled) {
             return true;
           }
@@ -1998,6 +2018,7 @@ export function App() {
   }, [
     activeKey,
     applyMediaSnapshot,
+    screenshotsOnly,
     preferences.autoMediaRefresh,
     preferences.mediaPollIntervalMs,
   ]);
@@ -2190,6 +2211,8 @@ export function App() {
   const previewItem = previewIndex >= 0 ? items[previewIndex] : null;
   const photoCount = items.filter((item) => item.kind === "image").length;
   const videoCount = items.filter((item) => item.kind === "video").length;
+  const canFilterScreenshots = canFilterIosScreenshots(environment?.platform, activeDevice?.kind);
+  const checkingScreenshots = screenshotsOnly && (screenshotScan?.pending ?? 0) > 0;
   const activeDeviceOffline = activeDevice !== null && isOfflineDevice(activeDevice);
   const iosInstallNeedsAfcChannel = iosInstallNeedsAfc(environment?.platform, activeDevice?.kind);
   const statusTone = devicesError
@@ -2405,21 +2428,51 @@ export function App() {
           <section className="hero">
             <div className="hero-copy">
               <div className="eyebrow">Recent media</div>
+              {canFilterScreenshots ? (
+                <button
+                  type="button"
+                  className="screenshot-filter"
+                  aria-pressed={screenshotsOnly}
+                  onClick={toggleScreenshots}
+                  onKeyDown={(event) => { if (event.key === "Enter") event.stopPropagation(); }}
+                  title="在最近媒体中查找带系统截图标记的图片"
+                >
+                  <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.3">
+                    <path d="M1.5 5V1.5H5M11 1.5h3.5V5M14.5 11v3.5H11M5 14.5H1.5V11" />
+                    <rect x="4" y="5" width="8" height="6" rx=".5" />
+                  </svg>
+                  仅看截图
+                </button>
+              ) : null}
             </div>
-            <div className="hero-stats">
-              <div className="hero-stat">
-                <div className="hero-stat-value">{photoCount}</div>
-                <div className="hero-stat-label">Photos</div>
+            {screenshotsOnly ? (
+              <div className="screenshot-count" role="status">
+                {screenshotScan && checkingScreenshots
+                  ? `正在识别 ${screenshotScan.total - screenshotScan.pending}/${screenshotScan.total} · `
+                  : null}
+                {screenshotScan ? `已找到 ${photoCount} 张截图` : mediaLoading ? "正在读取截图…" : null}
               </div>
-              <div className="hero-stat">
-                <div className="hero-stat-value">{videoCount}</div>
-                <div className="hero-stat-label">Videos</div>
+            ) : (
+              <div className="hero-stats">
+                <div className="hero-stat">
+                  <div className="hero-stat-value">{photoCount}</div>
+                  <div className="hero-stat-label">Photos</div>
+                </div>
+                <div className="hero-stat">
+                  <div className="hero-stat-value">{videoCount}</div>
+                  <div className="hero-stat-label">Videos</div>
+                </div>
               </div>
-            </div>
+            )}
           </section>
           <div className="hero-rule" />
 
           <div className="grid-scroll">
+            {screenshotsOnly && !!screenshotScan?.skipped ? (
+              <div className="banner" role="status">
+                已跳过 {screenshotScan.skipped} 张暂时无法读取、大小未知或超过 20 MB 的图片。
+              </div>
+            ) : null}
             {showNoDevice ? (
               <div className="state">
                 <div className="state-display">{showOfflineOnly ? "Offline" : "No device"}</div>
@@ -2462,7 +2515,7 @@ export function App() {
                   </button>
                 </div>
               </div>
-            ) : showSkeleton ? (
+            ) : showSkeleton || (showEmpty && checkingScreenshots) ? (
               <div className="skeleton-grid" aria-hidden="true">
                 {Array.from({ length: 18 }, (_, index) => (
                   <div className="skeleton-card" key={index}>
@@ -2473,6 +2526,12 @@ export function App() {
                     </div>
                   </div>
                 ))}
+              </div>
+            ) : showEmpty && screenshotsOnly ? (
+              <div className="state">
+                <div className="state-title">最近媒体中未识别到截图</div>
+                <div className="state-text">只显示保留系统截图标记的图片。编辑或转存后的截图可能没有这个标记。</div>
+                <button type="button" className="button" onClick={toggleScreenshots}>查看全部最近媒体</button>
               </div>
             ) : showEmpty ? (
               <div className="state">

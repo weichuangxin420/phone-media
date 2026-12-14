@@ -24,13 +24,13 @@
 - Windows 仓库：`D:\dev\iphone-media-desktop`
 - 远程仓库：`weichuangxin420/phone-media`（`origin`），默认分支 `main`
 - Tk 版本：`0.7.0`，定义在 `app.py` 的 `APP_VERSION`
-- 桌面端版本：`0.1.49`；桌面端 sidecar 协议：`20`
+- 桌面端版本：`0.1.49`；开发中源码 sidecar 协议：`21`；线上 0.1.49 协议：`20`
 - 当前 macOS 安装版：`/Applications/Phone Media.app` `0.1.49`
 - 当前 Windows 目标机：`0.1.49`
 
 ## 3. 当前状态（2026-12-14）
 
-- 桌面端源码和两平台安装版均为 `0.1.49`，已发布到线上更新服务（Windows/x64、macOS/arm64 `publishedAt=2026-12-14T06:38:34Z`）。
+- 两平台安装版均为 `0.1.49`，已发布到线上更新服务（Windows/x64、macOS/arm64 `publishedAt=2026-12-14T06:38:34Z`）。开发中的 Windows iPhone 截图筛选尚未发布。
 - Windows 安装器：224,321,029 B，SHA-256 `86f95baca3e24d80c1fc975838351549a27bcca18e1dc1c49f1b31adff8c82b6`。
 - macOS dmg：157,191,531 B，SHA-256 `9daf10adebeb14feb14eba4b02c8d572d071fdd5484e102d0bfc05c25e945e83`。
 - 0.1.49 的 Windows 修复：Android 投屏的 adbutils 推送在 Windows 上改用 `check=False`；遇到空 `AdbError` 时重启 ADB、等待设备回到 `device` 状态后重试一次；明确 `WinError 590`、offline、unauthorized 不重试。
@@ -46,7 +46,7 @@
 - iPhone：`libimobiledevice` 的 AFC/DCIM，只读媒体，不要求手机装 App。
 - Android：ADB 查询 MediaStore、拉取媒体、获取截图、安装 APK，不要求手机装 App。
 - HarmonyOS：官方 HDC + Media Library/`mediatool` 读取媒体；不提供投屏或控制。
-- Windows 的 iPhone 可走 WPD 后备通道；设置页可切换 AFC（默认 WPD）。
+- Windows 的 iPhone 默认 WPD，设置页可切换 AFC。桌面端「仅看截图」只在 Windows 选中 iPhone 时提供，筛选最近媒体中的 EXIF 截图标记，范围为 WPD 最多 300 项、AFC 最多 100 项。未开启筛选时不额外读取原图。
 - 所有媒体处理在本机完成，不上传媒体或文件名。只有用户主动触发的“传输文字”、日志上传和更新请求会联网。
 - 所有前端都只刷新当前选中设备；切换设备时使媒体缓存、列表请求和异步响应失效，不能把旧设备的结果写进新设备。
 - 不要同时启动 Tk 主应用和桌面端，也不要开两个桌面端实例争抢同一台手机。
@@ -113,7 +113,7 @@
 - Tk 主应用只刷新当前设备：macOS iPhone/Android 每 3 秒读最近 100 项，HarmonyOS 每 9 秒读最近 100 项；Windows WPD 最多 300 项，两次完整扫描至少间隔 15 秒。当前设备短暂探测不到时保留约 15 秒重试窗口；确认断开后停止预览/子进程并释放卡片、图片、线程和会话。
 - 桌面端媒体列表默认自动档：按距上次变化的空闲时长 3 → 5 → 10 秒（静置阈值 15/60 秒）；窗口隐藏时停止轮询，回到前台立即补刷并做 1 秒节流。也可在设置页固定 3/5/10 秒。设备轮询固定约 2 秒；失败按设备 2/4/8/16 秒、媒体 3/6/12/24/30 秒退避，成功即重置；同一轮询同一时刻只允许一个在飞请求。
 - 媒体列表逐项比较 id/文件名/类型/时间/大小/宽高/时长；完全一致时不重建卡片、不自动重选第一项。列表默认单选第一项，左右键切换。
-- sidecar 以“设备 key + 媒体目录 mtime 指纹”缓存完整 100 项列表；指纹一致且距上次全量查询不足 15 秒才复用；满 15 秒即使指纹未变也后台核对。切换设备立即失效。WPD/非 macOS AFC/探测失败按设备 key 复用，仍受 15 秒上限约束。
+- sidecar 以“设备 key + 媒体目录 mtime 指纹”缓存媒体列表（WPD 最多 300 项，其余最多 100 项）；指纹一致且距上次全量查询不足 15 秒才复用；满 15 秒即使指纹未变也后台核对。切换设备立即失效。WPD/非 macOS AFC/探测失败按设备 key 复用。WPD 首次会话可先读最多 600 个候选对象，临时列表的 `scannedAt` 为 `null`，15 秒后后台全量核对。
 - 缩略图限制在 96×64–640×480；渲染层同时最多 3 个缩略图请求、最多缓存 400 张 data URL。图片预览支持缩放和拖动，详情导航用左右键、不循环；视频详情默认暂停、1.0×、0.5–2×。`Cmd/Ctrl+C` 复制当前详情或列表单选媒体；视频复制完整原文件，超过 150 MB 明确拒绝。没有选中媒体时，`Cmd/Ctrl+C` 通过 `adb exec-out screencap -p` 获取当前 Android 屏幕，这是一张按需截图，不是持续镜像。
 - 内存上界是正确性要求：高风险版本曾出现 7–12 GB 内存问题。磁盘缓存按设备隔离并有容量/文件数/过期淘汰；高清只在需要时解码；最多一个读取 + 一个待处理；FFmpeg 短生命周期；线程/队列有界；关闭后不得持有 Tk 对象；保留 `memory_diagnostics.py` 5 秒采样。
 - 日志常开、1 MiB 轮转。设备 ID 只以 `kind#sha256(id)[:8]` tag 出现；错误文本统一脱敏；不得记录媒体文件名、令牌或截图。诊断日志单文件 ≤1 MiB 尾部、总上限 2 MiB。
@@ -190,10 +190,12 @@ hdc list targets -v
 - HarmonyOS `mediatool` 回退路径未全面真机覆盖。
 - 蓝牙 HID 后备未完成真实配对；Windows QuickTime 需要用户自行准备可信 libusb0 过滤驱动。
 - 更新通道为明文 HTTP；Windows 安装器未签名，macOS 仅 ad-hoc 签名。旧版（<0.1.26）Windows 自动更新器有 VBS 引号 bug，需手动安装一次 0.1.49。
-- 0.1.49 的自然空 `AdbError` 未复现；重试分支只通过注入失败验证。Windows 全新 VM 安装/卸载未重复覆盖，iPhone 未验证。
+- 0.1.49 的自然空 `AdbError` 未复现。重试分支只通过注入失败验证。该次发布未重复覆盖 Windows 全新 VM 安装/卸载或 iPhone 真机。
+- Windows 开发版的截图筛选已在 WPD 真机读取原图。远程会话默认渲染下曾出现预览没有刷新的情况，软件渲染连续两轮通过。Windows AFC 截图筛选未真机验证。
 
 ## 9. 当前验证结果（2026-12-14）
 
+- Windows 开发版（协议 21）通过真实 iPhone 的 WPD 通道读取 300 项最近媒体，验证了截图筛选、双击预览和还原列表。离线测试通过，renderer 321 项、MCP 24 项、desktop 822 项（跳过 12 项）、根目录 229 项（跳过 17 项）。详见 `desktop/artifacts/manual-test/windows-ios-screenshots-20261214/report.md`。
 - 0.1.49 已发布线上：Windows/x64 与 macOS/arm64 `publishedAt=2026-12-14T06:38:34Z`；`publish verify` 两条 OK；线上清单、HEAD、完整下载大小/SHA-256 通过。
 - macOS 安装版 0.1.49 覆盖安装；`codesign` 通过、`.pyc` 0；干净实例无 CDP。
 - Windows 11 + Xiaomi 14：线上下载 → `/S` 静默安装 → 版本 0.1.49 → 启动 → scrcpy H.264 投屏 2/2 PASS → 关闭无残留；adbutils 推送每轮成功。

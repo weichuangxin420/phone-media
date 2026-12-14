@@ -56,7 +56,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-SIDECAR_PROTOCOL = 20
+SIDECAR_PROTOCOL = 21
 # 64 KiB Unicode 原文经 JSON 转义最坏约 384 KiB；仍在协议入口设置硬上限。
 MAX_REQUEST_LINE_CHARS = 512 * 1024
 PREVIEW_MAX_SIDE = 2560
@@ -1761,8 +1761,16 @@ def _run_full_media_list(
     # 缓存必须绑定扫描开始前的指纹。若扫描期间又新增媒体，下一次探测会
     # 再次失效；不能把未扫描到的变化用“扫描后指纹”盖住，拖到兜底才发现。
     full_revision = fallback_revision or _probe_media_revision(provider)
-    items = provider.list_media()
-    scanned_at = int(time.time() * 1000)
+    # WPD 整库枚举可能超过 IPC 的 45 秒。本轮尚无会话 ID 时先扫描最新相册，
+    # 15 秒后的后台核对仍走无上限枚举，临时首屏不冒充一次完整扫描。
+    fast_list = getattr(provider, "list_media_fast", None)
+    first_page = None
+    if isinstance(scan_key, str) and scan_key.startswith("wpd:") and callable(fast_list):
+        previous = _media_cache_lookup_device(scan_key)
+        if previous is None or _cache_entry_source(previous) == "disk":
+            first_page = fast_list()
+    items, partial = first_page if first_page is not None else (provider.list_media(), False)
+    scanned_at = None if partial else int(time.time() * 1000)
     current_key = provider.active_device_key()
     current_epoch = _media_device_epoch()
     if current_key != scan_key or current_epoch != scan_epoch:
@@ -1799,8 +1807,8 @@ def _run_full_media_list(
     if not committed:
         return recover(commit_key, commit_epoch, allow_retry)
     _log(
-        "media full scan done ms=%.0f items=%d"
-        % ((time.monotonic() - started) * 1000, len(items))
+        "media %s scan done ms=%.0f items=%d"
+        % ("partial" if partial else "full", (time.monotonic() - started) * 1000, len(items))
     )
     return {
         "deviceKey": scan_key,
@@ -1971,6 +1979,15 @@ def handle_media_list(params: dict) -> dict:
     global _LAST_MEDIA_ITEMS
     provider = _provider()
     started = time.monotonic()
+    screenshot_key = params.get("iosScreenshotsFor")
+    if screenshot_key is not None:
+        epoch = _media_device_epoch()
+        if (
+            not isinstance(screenshot_key, str)
+            or not screenshot_key.startswith(("iphone:", "wpd:"))
+            or screenshot_key != provider.active_device_key()
+        ):
+            raise RuntimeError("请先选择已连接的 iPhone。")
     source: list[str] = []
     try:
         result = _media_list_impl(provider, source)
@@ -1985,6 +2002,27 @@ def handle_media_list(params: dict) -> dict:
         except Exception as retry_exc:
             _log_media_list_failure(provider, retry_exc, started)
             raise
+    if screenshot_key is not None:
+        # 只筛本次响应，不修改完整媒体缓存、缩略图查找表或扫描时间。
+        def ensure_current() -> None:
+            if (
+                result.get("deviceKey") != screenshot_key
+                or provider.active_device_key() != screenshot_key
+                or _media_device_epoch() != epoch
+            ):
+                raise RuntimeError("设备已切换，请重新读取截图。")
+
+        ensure_current()
+        images = [entry for entry in result["items"] if entry["kind"] == "image"]
+        matches, pending, skipped = provider.ios_screenshots(
+            [_lookup_item(entry["id"]) for entry in images], ensure_current
+        )
+        ensure_current()
+        result = {
+            **result,
+            "items": [entry for entry in images if entry["id"] in matches],
+            "screenshotScan": {"pending": pending, "skipped": skipped, "total": len(images)},
+        }
     elapsed_ms = (time.monotonic() - started) * 1000
     metrics_line = _MEDIA_REFRESH_METRICS.record(elapsed_ms)
     if metrics_line:

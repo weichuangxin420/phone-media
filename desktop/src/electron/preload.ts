@@ -7,6 +7,7 @@
  * 协议 18 的媒体快照追加 scannedAt，listMedia 原样传递，不新增 IPC 通道。
  * 协议 19 只新增 MCP 开关/状态/显式复制配置；截图与控制不经渲染层转发。
  * 协议 20 新增无投屏时的 Android 剪贴板只读同步（clipboard.watch.*），渲染层不直接调用。
+ * 协议 21 的 listMedia 可指定 Windows 当前 iPhone，仅返回已识别的截图。
  */
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import {
@@ -35,6 +36,7 @@ import {
   type IosAppInstallEvent,
   type IosAppInstallRequest,
   type IosAppInstallStartResult,
+  type MediaListRequest,
   type MediaSnapshot,
   type MirrorInputErrorEvent,
   type MirrorChromeState,
@@ -91,7 +93,8 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.selectDevice, deviceKey) as Promise<DevicesSnapshot>,
   setIphoneChannel: (channel: IphoneChannel): Promise<void> =>
     ipcRenderer.invoke(IPC.setIphoneChannel, channel) as Promise<void>,
-  listMedia: (): Promise<MediaSnapshot> => ipcRenderer.invoke(IPC.listMedia) as Promise<MediaSnapshot>,
+  listMedia: (request?: MediaListRequest): Promise<MediaSnapshot> =>
+    ipcRenderer.invoke(IPC.listMedia, request) as Promise<MediaSnapshot>,
   loadThumbnail: (request: ThumbnailRequest): Promise<ThumbnailPayload> =>
     ipcRenderer.invoke(IPC.loadThumbnail, request) as Promise<ThumbnailPayload>,
   openPreview: (itemId: string): Promise<PreviewPayload> =>

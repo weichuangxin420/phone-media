@@ -20,7 +20,7 @@
 
 - macOS 仓库：`/Applications/dev/iphone-media-desktop`
 - Windows 仓库：`D:\dev\iphone-media-desktop`
-- 远程仓库：`weichuangxin420/iphone-media-desktop`，默认分支 `main`
+- 远程仓库：`weichuangxin420/phone-media`（`origin`），默认分支 `main`
 - Tk 版本：`0.7.0`，定义在 `app.py` 的 `APP_VERSION`
 - 桌面端版本：`0.1.49`；桌面端 sidecar 协议：`20`
 - 当前 macOS 安装版：`/Applications/Phone Media.app` `0.1.49`

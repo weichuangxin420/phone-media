@@ -19,6 +19,7 @@ WPD_HELPER_DIR=""
 HDC_DIR=""
 DEFAULT_APPLE_USB_DRIVER="$REPO_ROOT/dist/windows/apple-usb-driver-x64-538.0.0.0"
 APPLE_USB_DRIVER_DIR=""
+ADBUTILS_WHEELS=""
 # 安装器必须放在 desktop/dist 之外：npm run build 的 Vite 构建会先清空 dist，
 # 把安装器写在 dist/windows 下会被下一次前端构建误删。
 OUT_DIR="$BUILD_DIR/installer"
@@ -47,6 +48,9 @@ usage() {
                              默认 dist/windows/apple-usb-driver-x64-538.0.0.0，也可用
                              PHONE_MEDIA_APPLE_USB_DRIVER_DIR。该目录会被放进安装包
                              resources/apple-usb-driver，设置页只展示路径，不自动安装
+  --adbutils-wheels <路径>   adbutils 2.12.0 离线 wheel 目录或 .zip 包（默认自动复用
+                             desktop/artifacts/toolchains/adbutils-wheels 或校验后从 PyPI 下载，
+                             也可用 PMD_ADBUTILS_WHEELS）
   --out <目录>               安装器输出目录（默认 desktop/artifacts/windows-desktop-20261103/build/installer；不要用 desktop/dist/windows）
   --dist-dir <目录>          自定义渲染层产物目录（仅配合 --no-build）
   --dist-electron-dir <目录> 自定义 Electron 主进程产物目录（仅配合 --no-build）
@@ -120,6 +124,11 @@ while [ "$#" -gt 0 ]; do
     --apple-usb-driver-dir)
       need_value "$@"
       APPLE_USB_DRIVER_DIR="$2"
+      shift 2
+      ;;
+    --adbutils-wheels)
+      need_value "$@"
+      ADBUTILS_WHEELS="$2"
       shift 2
       ;;
     --out)
@@ -350,6 +359,13 @@ printf '%s\n' '{"pythonPath":"runtime/python.exe","pathDirs":["runtime","ffmpeg/
 
 mkdir -p "$APP_DIR/runtime" "$RESOURCES_DIR/bin/wpd" "$APP_DIR/ffmpeg/bin" "$APP_DIR/platform-tools"
 cp -R "$WINDOWS_RUNTIME/runtime"/. "$APP_DIR/runtime"/
+# 将 adbutils 2.12.0 及其纯 Python 依赖打入 Windows 内嵌 Python 的 site-packages，
+# 并剔除 adbutils 自带旧版 adb.exe / DLL，统一复用安装包 platform-tools/adb.exe。
+if [ -n "$ADBUTILS_WHEELS" ]; then
+  python3 "$SCRIPT_DIR/prepare_adbutils.py" "$APP_DIR/runtime/Lib/site-packages" --wheels-source "$ADBUTILS_WHEELS"
+else
+  python3 "$SCRIPT_DIR/prepare_adbutils.py" "$APP_DIR/runtime/Lib/site-packages"
+fi
 if [ "$BUNDLED_WIN_COREDEVICE" -eq 1 ]; then
   # 必须只匹配 python312.dll 这类带次版本号的 DLL；python3.dll 是 stable ABI
   # forwarder，名字里没有次版本号，会让下面的正则无法解析版本。
@@ -539,6 +555,11 @@ check_required "resources/app/package.json"
 check_required "resources/app/icon.png"
 check_required "resources/app/runtime.json"
 check_required "resources/app/runtime/python.exe"
+check_required "resources/app/runtime/Lib/site-packages/adbutils/__init__.py"
+check_required "resources/app/runtime/Lib/site-packages/adbutils/sync.py"
+check_required "resources/app/runtime/Lib/site-packages/requests/__init__.py"
+check_required "resources/app/runtime/Lib/site-packages/deprecation.py"
+check_required "resources/app/runtime/Lib/site-packages/retry/__init__.py"
 check_required "resources/app/ffmpeg/bin/ffmpeg.exe"
 check_required "resources/app/platform-tools/adb.exe"
 check_required "resources/hdc/hdc.exe"
@@ -597,6 +618,10 @@ for rel in actual["pathDirs"]:
 PY
 then
   fail "runtime.json 校验失败"
+fi
+
+if ! python3 "$SCRIPT_DIR/prepare_adbutils.py" "$APP_DIR/runtime/Lib/site-packages" --verify-only; then
+  fail "runtime/Lib/site-packages adbutils 完整性校验失败"
 fi
 
 if ! python3 - "$DESKTOP_DIR/python" "$APP_DIR/vendor/ios-quicktime" <<'PY'

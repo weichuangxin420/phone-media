@@ -11,6 +11,7 @@ param(
     [string]$HdcDir = '',
     [string]$CoreDeviceDir = '',
     [string]$AppleUsbDriverDir = '',
+    [string]$AdbutilsWheels = '',
     [string]$OutDir = '',
     [string]$DistDir = '',
     [string]$DistElectronDir = '',
@@ -38,6 +39,7 @@ function Show-Usage {
   -HdcDir <目录>             鸿蒙 hdc.exe 所在目录
   -CoreDeviceDir <目录>      Windows CoreDevice 运行时目录（含 manifest.json）
   -AppleUsbDriverDir <目录>  Apple USB 538 驱动原始包目录（含 driver\appleusb.inf）
+  -AdbutilsWheels <路径>     adbutils 2.12.0 离线 wheel 目录或 .zip 包（默认自动探测 AssetsDir/toolchains 或 Downloads）
   -OutDir <目录>             安装器输出目录（默认 desktop\artifacts\windows-native\installer；不能位于 desktop\dist 下）
   -DistDir <目录>            自定义渲染层产物目录（仅配合 -NoBuild）
   -DistElectronDir <目录>    自定义 Electron 主进程产物目录（仅配合 -NoBuild）
@@ -208,6 +210,26 @@ $ToolchainsDir = Resolve-FirstDir @(
     $(if ($AssetsDir) { Join-Path $AssetsDir 'toolchains' })
 )
 
+if (-not $AdbutilsWheels) {
+    $AdbutilsWheels = Resolve-FirstDir @(
+        $(if ($env:PMD_ADBUTILS_WHEELS -and (Test-Path -LiteralPath $env:PMD_ADBUTILS_WHEELS -PathType Container)) { $env:PMD_ADBUTILS_WHEELS }),
+        $(if ($AssetsDir) { Join-Path $AssetsDir 'adbutils-wheels' }),
+        $(if ($ToolchainsDir) { Join-Path $ToolchainsDir 'adbutils-wheels' })
+    )
+    if (-not $AdbutilsWheels) {
+        $AdbutilsWheels = Resolve-FirstFile @(
+            $(if ($env:PMD_ADBUTILS_WHEELS) { $env:PMD_ADBUTILS_WHEELS }),
+            $(if ($AssetsDir) { Join-Path $AssetsDir 'adbutils-2.12.0-py312-win_amd64-offline.zip' }),
+            $(if ($ToolchainsDir) { Join-Path $ToolchainsDir 'adbutils-2.12.0-py312-win_amd64-offline.zip' }),
+            $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'Downloads\adbutils-2.12.0-py312-win_amd64-offline.zip' })
+        )
+    }
+} elseif (Test-Path -LiteralPath $AdbutilsWheels) {
+    $AdbutilsWheels = (Resolve-Path -LiteralPath $AdbutilsWheels).Path
+} else {
+    Fail "指定的 -AdbutilsWheels 不存在：$AdbutilsWheels"
+}
+
 # 解析 Python 与 makensis
 if (-not $PythonPath) {
     $PythonPath = Resolve-FirstFile @(
@@ -292,6 +314,7 @@ if ($ElectronZip) { $stageArgs += @('--electron-zip', $ElectronZip) }
 if ($ElectronDir) { $stageArgs += @('--electron-dir', $ElectronDir) }
 if ($CoreDeviceDir) { $stageArgs += @('--coredevice-dir', $CoreDeviceDir) }
 if ($ToolchainsDir) { $stageArgs += @('--toolchains-dir', $ToolchainsDir) }
+if ($AdbutilsWheels) { $stageArgs += @('--adbutils-wheels', $AdbutilsWheels) }
 if ($NoBuild) { $stageArgs += '--check-stale' }
 if ($AllowNoCoreDevice) { $stageArgs += '--allow-no-coredevice' }
 

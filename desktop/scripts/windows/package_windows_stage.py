@@ -101,6 +101,11 @@ REQUIRED_STAGING_FILES = (
     "resources/app/icon.png",
     "resources/app/runtime.json",
     "resources/app/runtime/python.exe",
+    "resources/app/runtime/Lib/site-packages/adbutils/__init__.py",
+    "resources/app/runtime/Lib/site-packages/adbutils/sync.py",
+    "resources/app/runtime/Lib/site-packages/requests/__init__.py",
+    "resources/app/runtime/Lib/site-packages/deprecation.py",
+    "resources/app/runtime/Lib/site-packages/retry/__init__.py",
     "resources/app/ffmpeg/bin/ffmpeg.exe",
     "resources/app/platform-tools/adb.exe",
     "resources/hdc/hdc.exe",
@@ -317,13 +322,15 @@ def cmd_stage(args: argparse.Namespace) -> None:
         if not (repo_root / provider).is_file():
             fail(f"仓库根缺少 Provider：{provider}")
 
-    # 预热本地 toolchains 缓存（scrcpy-server / pyusb wheel），避免重复走公网下载。
+    # 预热本地 toolchains 缓存（scrcpy-server / pyusb wheel / adbutils wheels），避免重复走公网下载。
     if toolchains_cache and toolchains_cache.is_dir():
         target_tc = desktop_dir / "artifacts" / "toolchains"
         target_tc.mkdir(parents=True, exist_ok=True)
         for item in toolchains_cache.iterdir():
             if item.is_file() and not (target_tc / item.name).is_file():
                 shutil.copy2(item, target_tc / item.name)
+            elif item.is_dir() and item.name == "adbutils-wheels":
+                copy_tree_contents(item, target_tc / item.name)
 
     print("[2/6] 组装 Electron Windows x64 到 staging...")
     shutil.rmtree(staging_dir, ignore_errors=True)
@@ -390,6 +397,13 @@ def cmd_stage(args: argparse.Namespace) -> None:
     )
 
     copy_tree_contents(windows_runtime / "runtime", app_dir / "runtime")
+    adbutils_args = [str(app_dir / "runtime" / "Lib" / "site-packages")]
+    if args.adbutils_wheels:
+        adbutils_args.extend(["--wheels-source", str(Path(args.adbutils_wheels).resolve())])
+    run_python_script(
+        desktop_dir / "scripts" / "prepare_adbutils.py",
+        *adbutils_args,
+    )
     if bundled_coredevice:
         py_dlls = [
             p
@@ -525,6 +539,30 @@ def cmd_verify(args: argparse.Namespace) -> None:
         if p.is_absolute() or ".." in p.parts or not (app_dir / p).is_dir():
             fail(f"runtime.json pathDirs 校验失败：{rel!r}")
 
+    run_python_script(
+        desktop_dir / "scripts" / "prepare_adbutils.py",
+        str(app_dir / "runtime" / "Lib" / "site-packages"),
+        "--verify-only",
+    )
+    if sys.platform == "win32":
+        check_adbutils = subprocess.run(
+            [
+                str(app_dir / "runtime" / "python.exe"),
+                "-B",
+                "-c",
+                "import adbutils; assert adbutils.__version__ == '2.12.0', adbutils.__version__",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if check_adbutils.returncode != 0:
+            fail(
+                "Windows 内嵌 Python 导入 adbutils 2.12.0 失败："
+                f"{(check_adbutils.stderr or check_adbutils.stdout).strip()}"
+            )
+        print("    内嵌 Python 导入检查：adbutils 2.12.0 OK")
+
     sys.path.insert(0, str(desktop_dir / "python"))
     from ios_quicktime_runtime import verify_runtime  # noqa: PLC0415
 
@@ -588,6 +626,7 @@ def main() -> int:
     p_stage.add_argument("--coredevice-dir", default="")
     p_stage.add_argument("--apple-usb-driver-dir", required=True)
     p_stage.add_argument("--toolchains-dir", default="")
+    p_stage.add_argument("--adbutils-wheels", default="")
     p_stage.add_argument("--check-stale", action="store_true")
     p_stage.add_argument("--allow-no-coredevice", action="store_true")
 

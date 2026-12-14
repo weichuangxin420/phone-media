@@ -282,10 +282,71 @@ class AndroidVideoTests(unittest.TestCase):
                 session.start()
         self.assertEqual(ctx.exception.winerror, 590)
 
-    def test_mirror_manager_falls_back_to_mjpeg_when_android_push_blocked(self):
+    def test_mirror_manager_falls_back_through_three_tiers_when_android_push_blocked(self):
+        from android_screenrecord_h264 import AndroidScreenrecordH264Session
+
         logs = []
         manager = MirrorManager(log=logs.append)
-        expected = {
+        expected_sr_h264 = {
+            "sessionId": "sr-h264-1",
+            "url": "http://127.0.0.1:12345/stream/sr-h264-1",
+            "deviceKey": "android:test",
+            "deviceName": "Xiaomi 14",
+            "deviceKind": "android",
+            "width": 1200,
+            "height": 2670,
+            "fps": 30,
+            "quality": "native",
+            "transport": "h264",
+            "controlTransport": "adb",
+        }
+        with (
+            patch("android_video.scrcpy_server_path", return_value=Path("server.jar")),
+            patch.object(
+                AndroidVideoSession,
+                "start",
+                side_effect=AndroidPushBlockedError("WinError 590", winerror=590),
+            ),
+            patch.object(AndroidVideoSession, "stop") as scrcpy_stop,
+            patch.object(
+                AndroidScreenrecordH264Session,
+                "start",
+                return_value=expected_sr_h264,
+            ) as sr_h264_start,
+            patch.object(AndroidScreenrecordH264Session, "stop"),
+            patch.object(MirrorSession, "start") as mjpeg_start,
+        ):
+            result = manager.start(
+                device_key="android:test",
+                device_kind="android",
+                device_name="Xiaomi 14",
+                identifier="device-secret",
+                prefer_h264=True,
+                audio=True,
+            )
+            self.assertEqual(result["transport"], "h264")
+            self.assertEqual(result["controlTransport"], "adb")
+            self.assertEqual(result["sessionId"], "sr-h264-1")
+            scrcpy_stop.assert_called_once()
+            sr_h264_start.assert_called_once()
+            mjpeg_start.assert_not_called()
+            self.assertFalse(manager.has_scrcpy_control("sr-h264-1", "android:test"))
+            self.assertTrue(
+                any(
+                    "backend fallback from=scrcpy-h264 to=screenrecord-h264 reason=adb_push_blocked winerror=590"
+                    in line
+                    for line in logs
+                ),
+                logs,
+            )
+            manager.stop()
+
+    def test_mirror_manager_falls_back_to_mjpeg_when_tier2_also_fails(self):
+        from android_screenrecord_h264 import AndroidScreenrecordH264Session
+
+        logs = []
+        manager = MirrorManager(log=logs.append)
+        expected_mjpeg = {
             "sessionId": "mjpeg-1",
             "url": "http://127.0.0.1:12345/stream/mjpeg-1",
             "deviceKey": "android:test",
@@ -296,6 +357,7 @@ class AndroidVideoTests(unittest.TestCase):
             "fps": 60,
             "quality": "native",
             "transport": "mjpeg",
+            "controlTransport": "adb",
         }
         with (
             patch("android_video.scrcpy_server_path", return_value=Path("server.jar")),
@@ -304,8 +366,14 @@ class AndroidVideoTests(unittest.TestCase):
                 "start",
                 side_effect=AndroidPushBlockedError("WinError 590", winerror=590),
             ),
-            patch.object(AndroidVideoSession, "stop") as h264_stop,
-            patch.object(MirrorSession, "start", return_value=expected) as mjpeg_start,
+            patch.object(AndroidVideoSession, "stop"),
+            patch.object(
+                AndroidScreenrecordH264Session,
+                "start",
+                side_effect=MirrorError("screenrecord h264 timeout"),
+            ) as sr_h264_start,
+            patch.object(AndroidScreenrecordH264Session, "stop") as sr_h264_stop,
+            patch.object(MirrorSession, "start", return_value=expected_mjpeg) as mjpeg_start,
             patch.object(MirrorSession, "stop"),
         ):
             result = manager.start(
@@ -318,11 +386,12 @@ class AndroidVideoTests(unittest.TestCase):
             )
             self.assertEqual(result["transport"], "mjpeg")
             self.assertEqual(result["sessionId"], "mjpeg-1")
-            h264_stop.assert_called_once()
+            sr_h264_start.assert_called_once()
+            sr_h264_stop.assert_called_once()
             mjpeg_start.assert_called_once()
             self.assertTrue(
                 any(
-                    "backend fallback from=scrcpy-h264 to=screenrecord-mjpeg reason=adb_push_blocked winerror=590"
+                    "backend fallback from=screenrecord-h264 to=screenrecord-mjpeg reason=start_failed"
                     in line
                     for line in logs
                 ),
@@ -331,6 +400,8 @@ class AndroidVideoTests(unittest.TestCase):
             manager.stop()
 
     def test_mirror_manager_respects_no_fallback_env_for_android_push_blocked(self):
+        from android_screenrecord_h264 import AndroidScreenrecordH264Session
+
         manager = MirrorManager(log=lambda _m: None)
         with (
             patch.dict("os.environ", {"PMD_ANDROID_VIDEO_NO_FALLBACK": "1"}),
@@ -341,6 +412,7 @@ class AndroidVideoTests(unittest.TestCase):
                 side_effect=AndroidPushBlockedError("WinError 590", winerror=590),
             ),
             patch.object(AndroidVideoSession, "stop"),
+            patch.object(AndroidScreenrecordH264Session, "start") as sr_h264_start,
             patch.object(MirrorSession, "start") as mjpeg_start,
         ):
             with self.assertRaises(AndroidPushBlockedError):
@@ -351,6 +423,7 @@ class AndroidVideoTests(unittest.TestCase):
                     identifier="device-secret",
                     prefer_h264=True,
                 )
+        sr_h264_start.assert_not_called()
         mjpeg_start.assert_not_called()
 
 

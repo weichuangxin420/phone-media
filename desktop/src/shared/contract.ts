@@ -547,6 +547,11 @@ export interface MirrorSessionInfo {
   quality: MirrorQuality;
   /** 省略时兼容旧版 MJPEG；H.264 保留设备编码和 PTS，不重新压缩。 */
   transport?: "mjpeg" | "h264";
+  /**
+   * 画面与控制解耦后的控制通道类型：例如 Android screenrecord H.264 画面走 h264，
+   * 控制仍走 adb（不含 scrcpy 剪贴板/音频/持久控制 socket）。省略时按旧逻辑推导。
+   */
+  controlTransport?: MirrorControlTransport;
   /** 手机声音的原始 PCM 流；Android scrcpy 与 iPhone USB H.264 会话提供，其余省略。 */
   audioUrl?: string;
   /** audioUrl 的格式描述；省略时不要猜测音频参数。 */
@@ -573,6 +578,7 @@ export interface MirrorStatus {
   error: string | null;
   quality: MirrorQuality | null;
   transport?: "mjpeg" | "h264";
+  controlTransport?: MirrorControlTransport;
   sourceFps?: number;
   /** macOS iPhone 音轨可能晚于画面就绪；null 表示明确没有可用音轨。 */
   audioUrl?: string | null;
@@ -626,11 +632,13 @@ export interface MirrorControlRequest {
   prepareImage?: boolean;
 }
 
+export type MirrorControlTransport = "adb" | "scrcpy" | "bluetooth_hid" | "coredevice";
+
 export interface MirrorControlState {
   supported: boolean;
   ready: boolean;
   phase: "idle" | "starting" | "pairing" | "connecting" | "connected" | "error" | "stopped" | "unsupported";
-  transport: "adb" | "scrcpy" | "bluetooth_hid" | "coredevice" | null;
+  transport: MirrorControlTransport | null;
   message: string;
   hostName: string;
   supportedKeys: MirrorKey[];
@@ -639,6 +647,23 @@ export interface MirrorControlState {
   needsPreparation?: boolean;
   /** 当前 CoreDevice 控制通道支持原生滚动；只有 true 时才发送 native_scroll。 */
   nativeScroll?: boolean;
+}
+
+/**
+ * 判断当前 Android 投屏是否具备 scrcpy 持久控制/剪贴板能力。
+ *
+ * 三级架构下，第 2 级 screenrecord H.264 的画面是 h264 但控制通道为 adb；
+ * 显式存在 controlTransport 或 control.transport 时以控制通道为准，
+ * 两者均缺省时才回退旧约定（android + h264）。
+ */
+export function isAndroidScrcpySession(
+  session: { deviceKind?: DeviceKind | null; transport?: string | null; controlTransport?: MirrorControlTransport | null } | null | undefined,
+  control?: { transport?: MirrorControlTransport | null } | null,
+): boolean {
+  if (!session || session.deviceKind !== "android") return false;
+  if (control?.transport != null) return control.transport === "scrcpy";
+  if (session.controlTransport != null) return session.controlTransport === "scrcpy";
+  return session.transport === "h264";
 }
 
 /** 投屏窗口可注入的 Android 按键。 */

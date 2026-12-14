@@ -285,10 +285,15 @@ class AndroidVideoSession(H264StreamSession):
                 raise AndroidPushBlockedError(error, winerror=push_winerror)
             raise MirrorError(error)
         result = self._session_payload(f"http://127.0.0.1:{self._port}/stream/{self.token}")
-        result.update(transport="h264", fps=60)
-        self._log("started kind=android transport=h264 quality=%s audio=%d size=%sx%s" % (
+        result.update(transport="h264", controlTransport="scrcpy", fps=60)
+        self._log("started kind=android transport=h264 control=scrcpy quality=%s audio=%d size=%sx%s" % (
             self.quality, 1 if self._audio_enabled else 0, self._width, self._height,
         ))
+        return result
+
+    def status(self) -> dict:
+        result = super().status()
+        result["controlTransport"] = "scrcpy"
         return result
 
     def _recv(self, count: int) -> bytes:
@@ -581,14 +586,20 @@ class AndroidVideoSession(H264StreamSession):
                 self._push_blocked = True
                 self._push_blocked_winerror = winerror
                 self._remote_jar = None
-                raise MirrorError(
-                    (
-                        "Windows 无法启动 ADB 文件推送（WinError %s），可能被系统安全策略拦截。"
-                        % (winerror or "未知",)
-                    )
-                    if os.name == "nt"
-                    else "无法启动 ADB 文件推送，请重新连接手机后重试。"
-                ) from exc
+                if os.name == "nt":
+                    if winerror == 590:
+                        msg = (
+                            "Windows 启动 ADB 文件推送失败（WinError 590，ERROR_DEBUG_ATTACH_FAILED），"
+                            "可能受系统环境或安全策略限制。"
+                        )
+                    else:
+                        msg = (
+                            "Windows 启动 ADB 文件推送失败（WinError %s），可能受系统环境或安全策略限制。"
+                            % (winerror or "未知",)
+                        )
+                else:
+                    msg = "无法启动 ADB 文件推送，请重新连接手机后重试。"
+                raise MirrorError(msg) from exc
             if pushed.returncode:
                 self._log_adb_failure(stage, pushed)
                 raise MirrorError("无法准备 Android 投屏组件，请重新确认 USB 调试授权。")

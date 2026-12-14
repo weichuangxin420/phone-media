@@ -69,6 +69,7 @@ REQUIRED_STAGING_FILES = (
     "resources/app/python/mirror_recorder.py",
     "resources/app/python/mirror_control.py",
     "resources/app/python/android_video.py",
+    "resources/app/python/android_screenrecord_h264.py",
     "resources/app/python/android_control.py",
     "resources/app/python/android_clipboard_watch.py",
     "resources/app/python/android_mcp.py",

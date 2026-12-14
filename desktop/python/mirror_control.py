@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import math
 import os
+import queue
 import re
+import secrets
+import shlex
 import subprocess
 import sys
 import threading
@@ -42,6 +45,196 @@ def _default_runner(argv: list[str], **kwargs: object) -> object:
     """默认 runner：调用真实 adb，并在 Windows 上隐藏控制台窗口。"""
 
     return subprocess.run(argv, creationflags=_CREATION_FLAGS, **kwargs)
+
+
+class _ShellResult:
+    __slots__ = ("returncode", "stdout")
+
+    def __init__(self, returncode: int, stdout: str) -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+
+
+class _ShellBrokenError(RuntimeError):
+    """常驻 adb shell 管道意外中断时抛出，由调用方按需重连或报错。"""
+
+
+class _PersistentAdbShell:
+    """复用单个常驻 `adb -s <id> shell` 子进程，省去 Windows 每次点按新建进程的 ~45 ms 开销。"""
+
+    def __init__(
+        self,
+        adb_path: str,
+        identifier: str,
+        *,
+        popen_factory: Callable[..., subprocess.Popen[bytes]] | None = None,
+    ) -> None:
+        self._adb_path = adb_path
+        self._identifier = identifier
+        self._popen_factory = popen_factory or subprocess.Popen
+        self._proc_lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._reader: threading.Thread | None = None
+        self._closed = False
+
+    def _start(self, timeout: float) -> None:
+        if self._closed:
+            raise _ShellBrokenError("shell closed")
+        self._reset_proc()
+        self._lines = queue.Queue()
+        proc = self._popen_factory(
+            [self._adb_path, "-s", self._identifier, "shell"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+            creationflags=_CREATION_FLAGS,
+        )
+        with self._proc_lock:
+            if self._closed:
+                self._terminate_proc(proc)
+                raise _ShellBrokenError("shell closed")
+            self._proc = proc
+        self._reader = threading.Thread(
+            target=self._read_loop,
+            args=(proc, self._lines),
+            name="pmd-adb-shell",
+            daemon=True,
+        )
+        self._reader.start()
+        # 启动握手：排空可能存在的初始提示行，同时确认 shell 已就绪。
+        nonce = secrets.token_hex(6)
+        marker = f"__PMD_INIT_{nonce}__"
+        self._write_line(proc, f"echo {marker}\n")
+        deadline = time.monotonic() + min(timeout, 4.0)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._reset_proc()
+                raise subprocess.TimeoutExpired([self._adb_path, "shell"], timeout)
+            try:
+                line = self._lines.get(timeout=remaining)
+            except queue.Empty as exc:
+                self._reset_proc()
+                raise subprocess.TimeoutExpired([self._adb_path, "shell"], timeout) from exc
+            if line is None:
+                self._reset_proc()
+                raise _ShellBrokenError("shell exited during handshake")
+            if marker in line:
+                return
+
+    @staticmethod
+    def _read_loop(proc: subprocess.Popen[bytes], out_queue: queue.Queue[str | None]) -> None:
+        stdout = proc.stdout
+        if stdout is None:
+            out_queue.put(None)
+            return
+        try:
+            for raw in iter(stdout.readline, b""):
+                out_queue.put(raw.decode("utf-8", "replace").rstrip("\r\n"))
+        except (OSError, ValueError):
+            pass
+        finally:
+            out_queue.put(None)
+
+    @staticmethod
+    def _write_line(proc: subprocess.Popen[bytes], text: str) -> None:
+        stdin = proc.stdin
+        if stdin is None:
+            raise _ShellBrokenError("stdin closed")
+        try:
+            stdin.write(text.encode("utf-8"))
+            stdin.flush()
+        except OSError as exc:
+            raise _ShellBrokenError("write failed") from exc
+
+    def run(self, command: list[str], timeout: float) -> _ShellResult:
+        """在常驻 shell 中串行执行一条命令；若连接在命令前已断开则自动重建一次。"""
+        for attempt in range(2):
+            if self._proc is None or self._proc.poll() is not None:
+                self._start(timeout)
+            proc = self._proc
+            assert proc is not None
+            nonce = secrets.token_hex(6)
+            prefix = f"__PMD_RC_{nonce}__:"
+            quoted = " ".join(shlex.quote(part) for part in command)
+            payload = f"{quoted}; __pmd_rc=$?; echo ''; echo '{prefix}'$__pmd_rc\n"
+            try:
+                self._write_line(proc, payload)
+                return self._collect_until(prefix, timeout)
+            except _ShellBrokenError:
+                self._reset_proc()
+                if attempt == 1 or self._closed:
+                    raise
+        raise _ShellBrokenError("shell unavailable")
+
+    def _collect_until(self, prefix: str, timeout: float) -> _ShellResult:
+        deadline = time.monotonic() + timeout
+        output_lines: list[str] = []
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._reset_proc()
+                raise subprocess.TimeoutExpired([self._adb_path, "shell"], timeout)
+            try:
+                line = self._lines.get(timeout=remaining)
+            except queue.Empty as exc:
+                self._reset_proc()
+                raise subprocess.TimeoutExpired([self._adb_path, "shell"], timeout) from exc
+            if line is None:
+                raise _ShellBrokenError("shell EOF before sentinel")
+            if line.startswith(prefix):
+                raw_rc = line[len(prefix) :].strip()
+                try:
+                    rc = int(raw_rc)
+                except ValueError:
+                    rc = 1
+                # 去掉我们在 echo '' 里人为插入的分隔空行（如果有）。
+                if output_lines and output_lines[-1] == "":
+                    output_lines.pop()
+                return _ShellResult(rc, "\n".join(output_lines))
+            output_lines.append(line)
+
+    def _reset_proc(self) -> None:
+        with self._proc_lock:
+            proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        self._terminate_proc(proc)
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
+        try:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write(b"exit\n")
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self._closed = True
+        self._reset_proc()
 
 
 def _command_label(command: list[str]) -> str:
@@ -188,6 +381,7 @@ class AndroidInputController:
         *,
         runner: Runner | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        persistent_shell: bool | None = None,
     ) -> None:
         if not isinstance(adb_path, str) or not adb_path.strip():
             raise MirrorControlError("ADB 路径不正确。")
@@ -201,6 +395,10 @@ class AndroidInputController:
         self._identifier = identifier
         self._runner: Runner = runner if runner is not None else _default_runner
         self._timeout = float(timeout)
+        use_shell = (runner is None) if persistent_shell is None else bool(persistent_shell)
+        self._shell: _PersistentAdbShell | None = (
+            _PersistentAdbShell(adb_path, identifier) if use_shell else None
+        )
         self._lock = threading.Lock()
         # wm size 给的是设备自然方向尺寸，横屏时必须按 user_rotation 交换宽高。
         self._physical_size: tuple[int, int] | None = None
@@ -253,10 +451,12 @@ class AndroidInputController:
                 self._rotation_checked_at = time.monotonic()
 
     def close(self) -> None:
-        """标记控制器不可再用；幂等，可重复调用。"""
+        """标记控制器不可再用并立即关闭常驻 adb shell；幂等，可重复调用。"""
 
-        with self._lock:
-            self._closed = True
+        self._closed = True
+        shell, self._shell = self._shell, None
+        if shell is not None:
+            shell.close()
 
     # ---------- 内部控制 ----------
 
@@ -302,9 +502,27 @@ class AndroidInputController:
         return value
 
     def _execute_locked(self, command: list[str]) -> object:
-        argv = [self._adb_path, "-s", self._identifier, "shell", *command]
         label = _command_label(command)
         started_at = time.perf_counter()
+        shell = self._shell
+        if shell is not None:
+            try:
+                completed = shell.run(command, timeout=self._timeout)
+            except subprocess.TimeoutExpired as exc:
+                _debug_adb(label, started_at, "timeout")
+                raise MirrorControlError("设备输入执行超时，请重试。") from exc
+            except OSError as exc:
+                _debug_adb(label, started_at, "oserror")
+                raise MirrorControlError("无法执行 ADB 命令，请确认 ADB 已安装。") from exc
+            except _ShellBrokenError as exc:
+                _debug_adb(label, started_at, "broken")
+                raise MirrorControlError("设备输入执行失败，请重新连接后重试。") from exc
+            _debug_adb(label, started_at, "ok" if completed.returncode == 0 else str(completed.returncode))
+            if completed.returncode != 0:
+                raise MirrorControlError("设备输入执行失败，请重新连接后重试。")
+            return completed
+
+        argv = [self._adb_path, "-s", self._identifier, "shell", *command]
         try:
             completed = self._runner(
                 argv,

@@ -9,7 +9,11 @@ function isTrackpadRelease(event: MirrorInputEvent): boolean {
 }
 
 export function continuousInput(session: MirrorSessionInfo | null): boolean {
-  return session?.deviceKind === "iphone" || (session?.deviceKind === "android" && session.transport === "h264");
+  if (!session) return false;
+  if (session.deviceKind === "iphone") return true;
+  if (session.deviceKind !== "android") return false;
+  if (session.controlTransport !== undefined) return session.controlTransport === "scrcpy";
+  return session.transport === "h264";
 }
 
 /** 合并相邻 MOVE，优先保留抬手。普通触控的 DOWN 不因触控板松手而丢弃。 */

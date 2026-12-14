@@ -639,5 +639,138 @@ class ControllerSerializationTests(unittest.TestCase):
         self.assertEqual(len([cmd for cmd in runner.commands() if cmd[:2] == ["input", "tap"]]), 2)
 
 
+class PersistentAdbShellTests(unittest.TestCase):
+    def _make_fake_shell_popen(self, replies: list[tuple[int, str]], *, drop_on_call: int | None = None):
+        """用纯内存管道模拟 `adb shell`，不依赖外部进程，跨 macOS / Windows 一致。"""
+        import queue as _queue
+
+        spawn_count = {"n": 0}
+        executed: list[str] = []
+
+        class _FakeStdin:
+            def __init__(self, out_q, state):
+                self._out_q = out_q
+                self._state = state
+                self.closed = False
+
+            def write(self, data: bytes) -> int:
+                if self.closed or self._state["dead"]:
+                    raise BrokenPipeError("broken pipe")
+                text = data.decode("utf-8")
+                self._state["buf"] += text
+                while "\n" in self._state["buf"]:
+                    line, self._state["buf"] = self._state["buf"].split("\n", 1)
+                    if line == "exit":
+                        self._state["dead"] = True
+                        self._out_q.put(b"")
+                    elif line.startswith("echo __PMD_INIT_"):
+                        self._out_q.put((line.split(" ", 1)[1] + "\n").encode("utf-8"))
+                    else:
+                        executed.append(line)
+                        idx = len(executed) - 1
+                        if drop_on_call is not None and idx == drop_on_call:
+                            self._state["dead"] = True
+                            self._out_q.put(b"")
+                            continue
+                        rc, out = replies[min(idx, len(replies) - 1)]
+                        marker_start = line.find("__PMD_RC_")
+                        marker_end = line.find("__:", marker_start) + 3
+                        prefix = line[marker_start:marker_end]
+                        if out:
+                            self._out_q.put((out + "\n").encode("utf-8"))
+                        self._out_q.put(b"\n")
+                        self._out_q.put(f"{prefix}{rc}\n".encode("utf-8"))
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeStdout:
+            def __init__(self, out_q):
+                self._out_q = out_q
+
+            def readline(self) -> bytes:
+                return self._out_q.get()
+
+        class _FakeProc:
+            def __init__(self):
+                self._out_q: _queue.Queue[bytes] = _queue.Queue()
+                self._state = {"buf": "", "dead": False}
+                self.stdin = _FakeStdin(self._out_q, self._state)
+                self.stdout = _FakeStdout(self._out_q)
+                self.terminated = False
+
+            def poll(self):
+                return 0 if self._state["dead"] else None
+
+            def terminate(self):
+                self.terminated = True
+                self._state["dead"] = True
+                self._out_q.put(b"")
+
+            def kill(self):
+                self.terminate()
+
+            def wait(self, timeout=None):
+                return 0
+
+        procs: list[_FakeProc] = []
+
+        def factory(argv, **kwargs):
+            spawn_count["n"] += 1
+            proc = _FakeProc()
+            procs.append(proc)
+            return proc
+
+        return factory, spawn_count, executed, procs
+
+    def test_persistent_shell_reuses_single_process_across_commands(self):
+        factory, spawn_count, executed, procs = self._make_fake_shell_popen(
+            [
+                (0, "Physical size: 1200x2670"),
+                (0, "0"),
+                (0, ""),
+                (0, ""),
+            ]
+        )
+        shell = mc._PersistentAdbShell("/usr/bin/adb", "dev-1", popen_factory=factory)
+        r1 = shell.run(["wm", "size"], timeout=2.0)
+        r2 = shell.run(["settings", "get", "system", "user_rotation"], timeout=2.0)
+        r3 = shell.run(["input", "tap", "100", "200"], timeout=2.0)
+        self.assertEqual(r1.returncode, 0)
+        self.assertEqual(r1.stdout, "Physical size: 1200x2670")
+        self.assertEqual(r2.stdout, "0")
+        self.assertEqual(r3.returncode, 0)
+        self.assertEqual(spawn_count["n"], 1)
+        self.assertEqual(len(executed), 3)
+        shell.close()
+        self.assertEqual(procs[0].poll(), 0)
+
+    def test_persistent_shell_propagates_nonzero_rc_and_recovers_once_on_eof(self):
+        factory, spawn_count, executed, _procs = self._make_fake_shell_popen(
+            [
+                (1, "error text"),
+                (0, "ok-after-respawn"),
+            ],
+            drop_on_call=0,
+        )
+        shell = mc._PersistentAdbShell("/usr/bin/adb", "dev-1", popen_factory=factory)
+        # 第一次 EOF 后自动重建并重试一次成功
+        res = shell.run(["input", "keyevent", "KEYCODE_HOME"], timeout=2.0)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout, "ok-after-respawn")
+        self.assertEqual(spawn_count["n"], 2)
+        shell.close()
+
+        factory2, _, _, _ = self._make_fake_shell_popen([(127, "not found")])
+        shell2 = mc._PersistentAdbShell("/usr/bin/adb", "dev-1", popen_factory=factory2)
+        res2 = shell2.run(["badcmd"], timeout=2.0)
+        self.assertEqual(res2.returncode, 127)
+        shell2.close()
+
+
 if __name__ == "__main__":
     unittest.main()

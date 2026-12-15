@@ -14,7 +14,7 @@
 
 2026-12-14 在 Windows 11 上连接真实 iPhone，已从 WPD 位置编号定位 USB 父设备。目标机的 Apple USB 服务未响应，程序显示连接指导并释放会话，未触发镜像准备。默认启动的 Electron 可接受本次 HEVC 配置，使用 `--disable-gpu` 后不接受。
 
-2026-12-15 在另一台 Windows 11 目标机上，经用户授权把 iPhone 的 Apple USB 复合设备改绑 `libusb-win32`，停用 Apple Devices 用户态进程，运行 qvh 用户态 `usbmuxd`（37015）并以管理员 `portproxy` 转发到 27015，再手工把 `pytun_pmd3`/Wintun 补入安装版 `coredevice-runtime`。0.1.49 安装版随即可从 WPD/AFC 看到真实 iPhone（iOS 27.2.1），建立 CoreDevice 隧道并得到 H.264 投屏（1216×2656，约 56–60 fps，3 秒 157–173 帧），投屏 UI 5/5 PASS，真实锁屏上发送竖向滑动后截图画面改变。该方案需要管理员、会破坏 Apple Devices 的正常用途；0.1.50 开发版的 Windows 安装器已把同一驱动栈做成默认不勾选的可选实验组件（交互勾选或 `/EnableIosUsbStack`，UAC 提权），并把 `pytun_pmd3`/Wintun 打入运行时。步骤、风险与恢复见 [Windows iPhone USB 替代驱动栈](windows-usbmuxd-libusb.md)。
+2026-12-15 在另一台 Windows 11 目标机上，经用户授权把 iPhone 的 Apple USB 复合设备改绑 `libusb-win32`，停用 Apple Devices 用户态进程，运行 qvh 用户态 `usbmuxd`（37015）并以管理员 `portproxy` 转发到 27015，再手工把 `pytun_pmd3`/Wintun 补入安装版 `coredevice-runtime`。0.1.49 安装版随即可从 WPD/AFC 看到真实 iPhone（iOS 27.2.1），建立 CoreDevice 隧道并得到 H.264 投屏（1216×2656，约 56–60 fps，3 秒 157–173 帧），投屏 UI 5/5 PASS，真实锁屏上发送竖向滑动后截图画面改变。该方案需要管理员、会破坏 Apple Devices 的正常用途；0.1.50 开发版的 Windows 安装器已把同一驱动栈做成默认不勾选的可选实验组件（交互勾选或 `/EnableIosUsbStack`，UAC 提权），并把 `pytun_pmd3`/Wintun 打入运行时。步骤、风险与恢复见 [Windows iPhone USB 替代驱动栈](windows-usbmuxd-libusb.md)。 0.1.50 final2 安装器又在同一台真实 iPhone 上验证了安装器提供的可选驱动栈路径（安装/ProgramData 任务/UDID/投屏 UI 5/5/卸载恢复 usbccgp）；真机暴露的问题修复后，final3 真机复测待完成。
 
 ## 使用
 

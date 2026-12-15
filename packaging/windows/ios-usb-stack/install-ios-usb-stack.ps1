@@ -240,7 +240,13 @@ try {
     if ($service -ne 'libusb0') {
         Write-Log ('binding driver: current service=' + $service + '; running wdi-simple for libusb-win32')
         $wdiLog = Join-Path $LogDir ('wdi-simple-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
-        $wdiArgs = @('-n', $DriverLabel, '-m', 'Apple Inc.', '-v', '0x05ac', '-p', ('0x' + $PhonePid), '-t', '1', '-s', '-l', '2')
+        # wdi-simple extracts its embedded libusb-win32 files to its current
+        # directory unless -d is given. Running without -d left an unmanaged
+        # usb_driver\ folder in the app install directory after uninstall.
+        $wdiWork = Join-Path $stateDir 'wdi-work'
+        if (Test-Path -LiteralPath $wdiWork) { Remove-Item -LiteralPath $wdiWork -Recurse -Force -ErrorAction SilentlyContinue }
+        New-Item -ItemType Directory -Force -Path $wdiWork | Out-Null
+        $wdiArgs = @('-d', $wdiWork, '-n', $DriverLabel, '-m', 'Apple Inc.', '-v', '0x05ac', '-p', ('0x' + $PhonePid), '-t', '1', '-s', '-l', '2')
         $previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try { & $wdi @wdiArgs *> $wdiLog } finally { $ErrorActionPreference = $previous }
@@ -266,6 +272,7 @@ try {
             exit 4
         }
         Write-Log 'driver binding OK: service=libusb0'
+        try { Remove-Item -LiteralPath $wdiWork -Recurse -Force -ErrorAction Stop } catch { Write-Log ('warning: could not remove wdi extraction directory: ' + $_.Exception.Message) }
     } else {
         Write-Log 'iPhone composite device is already bound to libusb0; skipping driver install.'
     }
@@ -293,7 +300,9 @@ try {
     if ($targetHash -ne $UsbmuxdHash) { throw 'copied usbmuxd.exe hash mismatch' }
 
     $taskLog = Join-Path $LogDir 'usbmuxd.log'
-    $taskArgs = '-f -t -v -v -w -p -l "' + $taskLog + '"'
+    # Do not add -v/-w: libusb verbose logging grew usbmuxd.log past 1 GB
+    # within minutes of real-device streaming. Default logging is sufficient.
+    $taskArgs = '-f -t -p -l "' + $taskLog + '"'
     $action = New-ScheduledTaskAction -Execute $targetExe -Argument $taskArgs -WorkingDirectory $StackRoot
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $trigger = New-ScheduledTaskTrigger -AtStartup
@@ -356,15 +365,22 @@ try {
     }
     $udidText = ''
     $ideviceRc = -1
+    $udidLines = @()
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $udidText = ((& $ideviceId -l 2>&1 | Out-String).Trim())
-        $ideviceRc = $LASTEXITCODE
+        # Fresh libusb-win32 binding re-enumerates the iPhone. In real-device
+        # testing idevice_id was briefly empty for ~2 s after the proxy opened.
+        for ($attempt = 0; $attempt -lt 40; $attempt++) {
+            $udidText = ((& $ideviceId -l 2>&1 | Out-String).Trim())
+            $ideviceRc = $LASTEXITCODE
+            $udidLines = @($udidText -split '\s+' | Where-Object { $_ -match '^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16})$' })
+            if ($ideviceRc -eq 0 -and $udidLines.Count -gt 0) { break }
+            Start-Sleep -Milliseconds 500
+        }
     } finally { $ErrorActionPreference = $previous }
-    $udidLines = @($udidText -split '\s+' | Where-Object { $_ -match '^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16})$' })
     if ($ideviceRc -ne 0 -or $udidLines.Count -eq 0) {
-        Write-Log ('IDEVICE_ID_EMPTY: rc=' + $ideviceRc + ' output=' + $udidText + '. The stack is configured; unlock and trust the iPhone (or replug it), then rerun the installer with the option checked.')
+        Write-Log ('IDEVICE_ID_EMPTY: rc=' + $ideviceRc + ' output=' + $udidText + ' after 20s; the stack is configured. Unlock and trust the iPhone (or replug it), then rerun the installer with the option checked.')
         exit 6
     }
     Write-Log ('SUCCESS: iPhone UDID visible through 27015 -> 37015 (' + $udidText + ')')

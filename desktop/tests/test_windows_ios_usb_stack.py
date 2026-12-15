@@ -145,6 +145,17 @@ class WindowsIosUsbStackTests(unittest.TestCase):
         self.assertIn("PORTPROXY_VERIFY_FAILED", install)
         self.assertIn("$udidLines.Count -eq 0", install)
 
+    def test_install_task_avoids_usb_verbose_logging_and_retries_udid(self) -> None:
+        install = (STACK_SRC / "install-ios-usb-stack.ps1").read_text(encoding="utf-8")
+        self.assertIn("$taskArgs = '-f -t -p -l \"' + $taskLog + '\"'", install)
+        self.assertNotIn("-v -v -w", install)
+        self.assertIn("for ($attempt = 0; $attempt -lt 40; $attempt++)", install)
+        self.assertIn("Start-Sleep -Milliseconds 500", install)
+        self.assertIn("after 20s", install)
+        self.assertIn("$wdiArgs = @('-d', $wdiWork, '-n', $DriverLabel", install)
+        self.assertIn("Join-Path $stateDir 'wdi-work'", install)
+        self.assertIn("Remove-Item -LiteralPath $wdiWork -Recurse -Force -ErrorAction Stop", install)
+
     def test_uninstall_script_supports_pending_driver_restore(self) -> None:
         uninstall = (STACK_SRC / "uninstall-ios-usb-stack.ps1").read_text(encoding="utf-8")
         self.assertIn("pnputil /remove-device", uninstall)

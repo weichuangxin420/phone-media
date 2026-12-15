@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "description": "Phone Media Windows iPhone USB alternative stack tools (not committed; fetched into artifacts/toolchains/ios-usb-stack by packager)",
+  "files": [
+    {
+      "file": "wdi-simple.exe",
+      "bytes": 3976704,
+      "sha256": "27b6d9847d874674b7c412af124acf64b0b1efa397e3bbea8eab9950a6a08ee0",
+      "source": "https://github.com/Timocop/libwdi-wdi-releases/releases/tag/v1.0 (x64.zip) - wdi-simple from libwdi (LGPLv3)"
+    },
+    {
+      "file": "usbmuxd.exe",
+      "bytes": 2757632,
+      "sha256": "9d8253830bebddafd0444e1e8a04a9a35615a9666070ed20619aa379d1c60707",
+      "source": "https://github.com/chotgpt/quicktime_video_hack_windows tool/usbmuxd.exe at HEAD 9e67447 (MIT; build Feb 2 2024; listens on 37015)"
+    }
+  ]
+}

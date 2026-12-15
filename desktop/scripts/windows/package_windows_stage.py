@@ -122,6 +122,23 @@ REQUIRED_STAGING_FILES = (
     "resources/apple-usb-driver/检查USB驱动包.cmd",
 )
 
+IOS_USB_STACK_FILE_NAMES = (
+    "wdi-simple.exe",
+    "usbmuxd.exe",
+    "install-ios-usb-stack.ps1",
+    "uninstall-ios-usb-stack.ps1",
+    "install-ios-usb-stack.cmd",
+    "uninstall-ios-usb-stack.cmd",
+    "README.txt",
+    "THIRD-PARTY-NOTICES.txt",
+    "libwdi-COPYING.txt",
+    "libwdi-COPYING.LESSER.txt",
+    "usbmuxd-LICENSE.txt",
+)
+REQUIRED_STAGING_FILES += tuple(
+    "resources/app/native/ios-usb-stack/" + name for name in IOS_USB_STACK_FILE_NAMES
+)
+
 
 def fail(message: str) -> None:
     print(f"错误: {message}", file=sys.stderr)
@@ -282,6 +299,7 @@ def cmd_stage(args: argparse.Namespace) -> None:
     wpd_helper_dir = Path(args.wpd_helper_dir).resolve()
     hdc_dir = Path(args.hdc_dir).resolve()
     apple_driver_dir = Path(args.apple_usb_driver_dir).resolve()
+    ios_usb_stack_dir = Path(args.ios_usb_stack_dir).resolve()
     coredevice_dir = Path(args.coredevice_dir).resolve() if args.coredevice_dir else None
     toolchains_cache = Path(args.toolchains_dir).resolve() if args.toolchains_dir else None
 
@@ -379,6 +397,15 @@ def cmd_stage(args: argparse.Namespace) -> None:
                 "Windows CoreDevice runtime manifest 不匹配"
                 f"（需要 platform=win32 且 pymobiledevice3={EXPECTED_PYMOBILEDEVICE3}）"
             )
+        for rel in (
+            "site-packages/pytun_pmd3/wintun.py",
+            "site-packages/pytun_pmd3/wintun/bin/amd64/wintun.dll",
+        ):
+            if not (coredevice_dir / rel).is_file():
+                fail(
+                    "Windows CoreDevice runtime 缺少 pytun-pmd3 Wintun 支持："
+                    f"{coredevice_dir / rel}。请用 prepare_coredevice_runtime.py 重新生成。"
+                )
         copy_tree_contents(coredevice_dir, app_dir / "native" / "coredevice-runtime")
         bundled_coredevice = True
         print(f"    已内置 Windows CoreDevice 运行时：{coredevice_dir}")
@@ -389,6 +416,14 @@ def cmd_stage(args: argparse.Namespace) -> None:
             f"缺少 Windows CoreDevice 运行时：{coredevice_dir}。"
             "请先准备 coredevice-runtime-win32，或显式传 -AllowNoCoreDevice。"
         )
+
+    run_python_script(
+        desktop_dir / "scripts" / "prepare_windows_ios_usb_stack.py",
+        "stage",
+        str(ios_usb_stack_dir),
+        str(app_dir / "native" / "ios-usb-stack"),
+    )
+    print("    已内置 Windows iPhone USB 替代驱动栈（安装器选项 /EnableIosUsbStack）")
 
     shutil.copy2(icon_png, app_dir / "icon.png")
     shutil.copy2(installer_ico, staging_dir / "installer.ico")
@@ -505,6 +540,13 @@ def cmd_verify(args: argparse.Namespace) -> None:
         )
         if not init_py.is_file():
             fail(f"staging 缺少 CoreDevice 必需文件：{init_py}")
+        for rel in (
+            "site-packages/pytun_pmd3/wintun.py",
+            "site-packages/pytun_pmd3/wintun/bin/amd64/wintun.dll",
+        ):
+            wintun_file = staging_dir / "resources/app/native/coredevice-runtime" / rel
+            if not wintun_file.is_file():
+                fail(f"staging 缺少 CoreDevice 的 pytun-pmd3 Wintun 文件：{rel}")
 
     if not (app_dir / "dist" / "assets").is_dir():
         fail("staging 缺少渲染层 assets 目录")
@@ -514,7 +556,14 @@ def cmd_verify(args: argparse.Namespace) -> None:
 
     assert_pe(staging_dir / "Phone Media.exe")
     assert_pe(resources_dir / "hdc" / "hdc.exe")
+    assert_pe(app_dir / "native" / "ios-usb-stack" / "wdi-simple.exe")
+    assert_pe(app_dir / "native" / "ios-usb-stack" / "usbmuxd.exe")
     assert_pe(installer_path)
+    run_python_script(
+        desktop_dir / "scripts" / "prepare_windows_ios_usb_stack.py",
+        "verify",
+        str(app_dir / "native" / "ios-usb-stack"),
+    )
 
     for bad in staging_dir.rglob("*"):
         if bad.name == "__pycache__" or bad.suffix.lower() in (".pyc", ".pyo"):
@@ -626,6 +675,7 @@ def main() -> int:
     p_stage.add_argument("--hdc-dir", required=True)
     p_stage.add_argument("--coredevice-dir", default="")
     p_stage.add_argument("--apple-usb-driver-dir", required=True)
+    p_stage.add_argument("--ios-usb-stack-dir", required=True)
     p_stage.add_argument("--toolchains-dir", default="")
     p_stage.add_argument("--adbutils-wheels", default="")
     p_stage.add_argument("--check-stale", action="store_true")

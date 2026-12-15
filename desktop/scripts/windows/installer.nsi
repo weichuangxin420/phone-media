@@ -60,11 +60,22 @@ VIAddVersionKey "LegalCopyright" "Phone Media"
 
 ; 目录页只改安装位置，不改变下面的归属检查：目标目录非空且无法确认属于
 ; Phone Media 时安装仍会中止，卸载也只删本应用文件。
-!define MUI_DIRECTORYPAGE_TEXT_TOP "选择 ${PRODUCT_NAME} 的安装位置。安装只写入当前用户可写的目录，不需要管理员权限。$\r$\n如果选择已有目录，安装器会先确认它属于 ${PRODUCT_NAME}，不会覆盖无关文件。"
+!define MUI_DIRECTORYPAGE_TEXT_TOP "选择 ${PRODUCT_NAME} 的安装位置。应用文件写入当前用户可写的目录，不需要管理员权限；附加任务页的 iPhone USB 替代驱动栈为可选项，需要管理员权限。$\r$\n如果选择已有目录，安装器会先确认它属于 ${PRODUCT_NAME}，不会覆盖无关文件。"
 !define MUI_DIRECTORYPAGE_TEXT_DESTINATION "安装位置"
 
 Var DesktopShortcutCheckbox
 Var DesktopShortcutState
+Var IosUsbStackCheckbox
+Var IosUsbStackState
+Var PowerShellExe
+
+; 32 位 NSIS 在 64 位 Windows 上调用 64 位 PowerShell（Sysnative 虚拟目录），
+; 避免 WOW64 文件系统重定向和 32 位 PnpDevice/NetTCPIP 模块差异；32 位系统回退原路径。
+!macro InitPowerShellExe
+  StrCpy $PowerShellExe "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  IfFileExists "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" 0 +2
+    StrCpy $PowerShellExe "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+!macroend
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -85,7 +96,14 @@ Page custom OptionsPage OptionsPageLeave
 ; 版本没有这个值，就按“桌面上是否还有快捷方式”推断；首次安装默认 1。
 Function .onInit
   SetShellVarContext current
+  !insertmacro InitPowerShellExe
   StrCpy $DesktopShortcutState ${BST_CHECKED}
+  ; 可选的 iPhone USB 替代驱动栈：默认关闭；静默安装可用 /EnableIosUsbStack 打开。
+  StrCpy $IosUsbStackState "0"
+  ${GetOptions} $CMDLINE "/EnableIosUsbStack" $0
+  ${IfNot} ${Errors}
+    StrCpy $IosUsbStackState "1"
+  ${EndIf}
 
   ${GetOptions} $CMDLINE "/D=" $0
   ${If} ${Errors}
@@ -198,14 +216,18 @@ Function OptionsPage
     Abort
   ${EndIf}
 
-  ${NSD_CreateLabel} 0 0 100% 22u "选择附加任务："
-  Pop $0
-
-  ${NSD_CreateCheckbox} 0 28u 100% 12u "在桌面创建 ${PRODUCT_NAME} 快捷方式（推荐）"
+  ${NSD_CreateCheckbox} 0 0 100% 12u "在桌面创建 ${PRODUCT_NAME} 快捷方式（推荐）"
   Pop $DesktopShortcutCheckbox
   ${NSD_SetState} $DesktopShortcutCheckbox $DesktopShortcutState
 
-  ${NSD_CreateLabel} 0 50u 100% 34u "快捷方式创建在当前用户的桌面。不勾选时仍会创建开始菜单快捷方式，之后也可以从安装目录手动创建桌面快捷方式。"
+  ${NSD_CreateLabel} 0 15u 100% 16u "快捷方式创建在当前用户桌面；不勾选时仍会创建开始菜单快捷方式。"
+  Pop $0
+
+  ${NSD_CreateCheckbox} 0 34u 100% 12u "安装 iPhone USB 替代驱动栈（实验，需要管理员权限）"
+  Pop $IosUsbStackCheckbox
+  ${NSD_SetState} $IosUsbStackCheckbox $IosUsbStackState
+
+  ${NSD_CreateLabel} 0 50u 100% 34u "仅在 Apple 设备的 iPhone USB 通道不可用时勾选。会请求管理员权限，停用 Apple 设备进程并把 USB 驱动绑定替换为 libusb-win32，安装 usbmuxd 与 27015→37015 端口转发；之后 Apple 设备/iTunes 的 USB 功能可能不可用。不会改动 PDD 安全组件。详见 resources\app\native\ios-usb-stack\README.txt；手机需连接并解锁，且已信任此电脑。"
   Pop $0
 
   nsDialogs::Show
@@ -213,6 +235,7 @@ FunctionEnd
 
 Function OptionsPageLeave
   ${NSD_GetState} $DesktopShortcutCheckbox $DesktopShortcutState
+  ${NSD_GetState} $IosUsbStackCheckbox $IosUsbStackState
 FunctionEnd
 
 Section "安装" SecInstall
@@ -287,7 +310,7 @@ Section "安装" SecInstall
       InitPluginsDir
       SetOutPath "$PLUGINSDIR"
       File /oname=pmd-stop-resident.ps1 "${RESIDENT_PS}"
-      nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\pmd-stop-resident.ps1" "$INSTDIR"'
+      nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\pmd-stop-resident.ps1" "$INSTDIR"'
       Pop $0
       Sleep 800
     ${EndIf}
@@ -338,6 +361,21 @@ Section "安装" SecInstall
     WriteRegStr HKCU "Software\Classes\Applications\Phone Media.exe\FriendlyAppName" "" "Phone Media"
     WriteRegStr HKCU "Software\Classes\Applications\Phone Media.exe\shell\open\command" "" "$\"$INSTDIR\Phone Media.exe$\" $\"%1$\""
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
+    ; ---- 可选的 iPhone USB 替代驱动栈（需要管理员） ----
+    ${If} $IosUsbStackState == ${BST_CHECKED}
+      DetailPrint "安装 iPhone USB 替代驱动栈（将请求管理员权限）..."
+      nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\app\native\ios-usb-stack\install-ios-usb-stack.ps1" -InstallDir "$INSTDIR"'
+      Pop $0
+      ${If} $0 == "0"
+        DetailPrint "iPhone USB 替代驱动栈已安装。"
+      ${Else}
+        DetailPrint "iPhone USB 替代驱动栈未安装成功（退出代码 $0）；Phone Media 本身已安装。"
+        ${IfNot} ${Silent}
+          ReadEnvStr $R3 "ProgramData"
+          MessageBox MB_ICONEXCLAMATION|MB_OK "iPhone USB 替代驱动栈没有安装成功（退出代码 $0）。$\r$\n$\r$\nPhone Media 已安装，但 iPhone 的 USB 投屏可能仍不可用。请确认 iPhone 已连接并解锁，在 UAC 提示中允许，然后重新运行安装器并再次勾选该项；也可先卸载 Phone Media 以清理已做的栈改动。$\r$\n$\r$\n日志：$R3\Phone Media\ios-usb-stack\logs"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
     Goto install_done
 
   install_marker_failed:
@@ -349,6 +387,7 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
+  !insertmacro InitPowerShellExe
 
   ; ---- 卸载前运行中检查 ----
   ; 应用运行时会锁住 Phone Media.exe 与 resources 下的文件，静默卸载最多
@@ -409,6 +448,37 @@ Section "Uninstall"
     DeleteRegKey HKCU "Software\Classes\PhoneMedia.Apk"
     DeleteRegKey HKCU "Software\Classes\Applications\Phone Media.exe"
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
+    ; ---- 移除可选的 iPhone USB 替代驱动栈（若安装过） ----
+    ReadEnvStr $R1 "ProgramData"
+    IfFileExists "$R1\Phone Media\ios-usb-stack\installed.json" 0 uninstall_ios_stack_done
+    IfFileExists "$INSTDIR\resources\app\native\ios-usb-stack\uninstall-ios-usb-stack.ps1" 0 uninstall_ios_stack_missing
+    DetailPrint "移除 iPhone USB 替代驱动栈（将请求管理员权限）..."
+    nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\app\native\ios-usb-stack\uninstall-ios-usb-stack.ps1"'
+    Pop $0
+    ${If} $0 == "0"
+      DetailPrint "iPhone USB 替代驱动栈已移除，Apple USB 驱动绑定已恢复或原本未使用替代栈。"
+    ${ElseIf} $0 == "7"
+      DetailPrint "iPhone USB 替代驱动栈服务已移除，但 Apple 驱动恢复待完成（退出代码 7）。"
+      ${IfNot} ${Silent}
+        MessageBox MB_ICONEXCLAMATION|MB_OK "iPhone USB 替代驱动栈的计划任务和端口转发已移除，但 Apple USB 驱动绑定尚未恢复（通常是因为 iPhone 没有连接）。$\r$\n$\r$\n连接并解锁 iPhone 后，用管理员 PowerShell 运行：$\r$\n$R1\Phone Media\ios-usb-stack\remove-stack.ps1$\r$\n$\r$\n然后重新打开 Apple 设备。"
+      ${EndIf}
+    ${Else}
+      DetailPrint "移除 iPhone USB 替代驱动栈未完成（退出代码 $0）。"
+      ${IfNot} ${Silent}
+        MessageBox MB_ICONEXCLAMATION|MB_OK "移除 iPhone USB 替代驱动栈没有完成（退出代码 $0）。$\r$\n$\r$\n请查看 $R1\Phone Media\ios-usb-stack\logs，或用管理员 PowerShell 运行 $R1\Phone Media\ios-usb-stack\remove-stack.ps1。"
+      ${EndIf}
+    ${EndIf}
+    Goto uninstall_ios_stack_done
+  uninstall_ios_stack_missing:
+    IfFileExists "$R1\Phone Media\ios-usb-stack\remove-stack.ps1" 0 uninstall_ios_stack_missing_done
+    DetailPrint "安装目录缺少卸载脚本，尝试使用 ProgramData 中的 remove-stack.ps1。"
+    nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$R1\Phone Media\ios-usb-stack\remove-stack.ps1"'
+    Pop $0
+    DetailPrint "ProgramData 卸载脚本退出代码：$0"
+    Goto uninstall_ios_stack_done
+  uninstall_ios_stack_missing_done:
+    DetailPrint "安装目录与 ProgramData 都缺少 iPhone USB 替代驱动栈卸载脚本，跳过清理。"
+  uninstall_ios_stack_done:
     Goto uninstall_delete_files
 
   uninstall_delete_files:
@@ -428,7 +498,7 @@ Section "Uninstall"
     InitPluginsDir
     SetOutPath "$PLUGINSDIR"
     File /oname=pmd-stop-resident.ps1 "${RESIDENT_PS}"
-    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\pmd-stop-resident.ps1" "$INSTDIR"'
+    nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\pmd-stop-resident.ps1" "$INSTDIR"'
     Pop $0
     Sleep 1500
 

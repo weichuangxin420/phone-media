@@ -24,21 +24,22 @@
 - Windows 仓库：`D:\dev\iphone-media-desktop`
 - 远程仓库：`weichuangxin420/phone-media`（`origin`），默认分支 `main`
 - Tk 版本：`0.7.0`，定义在 `app.py` 的 `APP_VERSION`
-- 桌面端版本：`0.1.49`；开发中源码 sidecar 协议：`21`；线上 0.1.49 协议：`20`
+- 桌面端版本：`0.1.50`（开发中，尚未发布）；线上 0.1.49 协议：`20`；开发中源码 sidecar 协议：`21`
 - 当前 macOS 安装版：`/Applications/Phone Media.app` `0.1.49`
-- 当前 Windows 目标机：`0.1.49`
+- 当前 Windows 目标机：`0.1.50` 开发版（2026-12-15 用最终 0.1.50 安装器静默升级；iPhone USB 替代栈仍是更早的手工栈，未迁移；应用测试后已停止；0.1.50 未发布线上）
 
 ## 3. 当前状态（2026-12-15）
 
 - 两平台安装版均为 `0.1.49`，已发布到线上更新服务（Windows/x64、macOS/arm64 `publishedAt=2026-12-14T06:38:34Z`）。开发中的 Windows iPhone 截图筛选、WPD 投屏设备识别和控制状态提示尚未发布。
-- Windows 安装器：224,321,029 B，SHA-256 `86f95baca3e24d80c1fc975838351549a27bcca18e1dc1c49f1b31adff8c82b6`。
-- macOS dmg：157,191,531 B，SHA-256 `9daf10adebeb14feb14eba4b02c8d572d071fdd5484e102d0bfc05c25e945e83`。
+- 已发布的 0.1.49 Windows 安装器：224,321,029 B，SHA-256 `86f95baca3e24d80c1fc975838351549a27bcca18e1dc1c49f1b31adff8c82b6`。
+- 已发布的 0.1.49 macOS dmg：157,191,531 B，SHA-256 `9daf10adebeb14feb14eba4b02c8d572d071fdd5484e102d0bfc05c25e945e83`。
 - 0.1.49 的 Windows 修复：Android 投屏的 adbutils 推送在 Windows 上改用 `check=False`；遇到空 `AdbError` 时重启 ADB、等待设备回到 `device` 状态后重试一次；明确 `WinError 590`、offline、unauthorized 不重试。
 - Windows 11 + Xiaomi 14（`d490e50d`）真机：静默升级到 0.1.49，scrcpy H.264 投屏 2/2 PASS，控制与输入正常；每轮 adbutils 推送 90,980 B 成功。自然空 `AdbError` 未复现，重试分支仅通过注入失败验证。
 - macOS 安装版 0.1.49：renderer `index-mpKD8kWa.js`（426,436 B，sha256 `d5236d37…`）、CSS `index-fENJQX6q.css`（sha256 `1da6e27f…`）、`dist-electron/electron/main.js` `6a89ad31…`、`python/android_video.py` `e43ca2fc…`（41,386 B）；`codesign --verify --deep --strict` 通过、`.pyc` 0。
 - 0.1.49 发布验证通过。renderer 319/319，MCP 24/24，`desktop/tests` 820 项（跳过 12 项，必须从仓库根运行），根 `tests` 219 项（跳过 17 项），类型检查与构建通过。
 - 证据：`desktop/artifacts/manual-test/publish-0149-20261214/report.md`（release、Windows 安装/投屏、macOS 安装与限制）。
-- **2026-12-15 Windows + 真实 iPhone 突破**：在用户授权（IT 默许的手工实验）下，把 iPhone 的 Apple USB 复合设备改绑 libusb-win32（WinUSB 试验失败），停 Apple Devices 三进程，用 qvh 构建的用户态 usbmuxd（37015）+ `portproxy` 27015→37015 枚举到真实 iPhone iOS 27.2.1；发现安装版 `coredevice-runtime` 误排除 `pytun-pmd3`（Windows Wintun 支持）并修复打包脚本，手工补入后 0.1.49 安装版建立 CoreDevice 隧道：H.264 1216×2656、约 56–60 fps、控制就绪、真实锁屏滑动后画面改变。手工驱动栈、风险、恢复与限制见 `desktop/docs/windows-usbmuxd-libusb.md`。此修复尚未重打 0.1.49 安装包或发布；正常 Apple 服务路径、音频、文字、剪贴板、MCP/OCR、QuickTime 与长稳仍未验证。
+- **2026-12-15 Windows 安装器 0.1.50 集成（开发版，未发布）**：把手工 libusb-win32 + qvh 用户态 usbmuxd 方案做成默认不勾选的可选实验组件（交互勾选或 `/EnableIosUsbStack`，需管理员/UAC），并打包 `pytun_pmd3`/Wintun。最终安装器 **228,370,924 B** sha256 `fde390a601255fee9eeb7ca5ad89e221dcc76e051f243bf4a503cb57064a8e25`；Windows 11 目标机只完成非真机验证：静默升级 `/S` exit 0 且不改已有手工栈；`/S /EnableIosUsbStack` 无手机时 exit 0，helper 日志显示 `admin=True; ps64=True` 后 `NO_IPHONE` 退出 2，`installed.json` 未写、旧手工栈/端口保持，栈目录 ACL 收紧为仅 SYSTEM/Administrators 可写。独立静态复核（task-140）后已修复：NSIS 优先经 Sysnative 调 64 位 PowerShell、`installed.json` 在任何系统改动前写入（complete=false）、卸载恢复只认记录 `instanceId` 且需服务回到 `usbccgp`、计划任务加 AtStartup 触发与重试、ProgramData 目录所有者/reparse/ACL 校验、portproxy 精确匹配、37015 监听者核对、`netsh` 退出码检查、UDID 严格格式校验。**真实 iPhone 未接（APPLE_COUNT=0），替绑、ProgramData 任务迁移、投屏、卸载恢复未在 0.1.50 真机验证；应用自身 Wintun 仍要求管理员令牌，普通非提升双击未验证。**
+- **2026-12-15 Windows + 真实 iPhone 突破**：在用户授权（IT 默许的手工实验）下，把 iPhone 的 Apple USB 复合设备改绑 libusb-win32（WinUSB 试验失败），停 Apple Devices 三进程，用 qvh 构建的用户态 usbmuxd（37015）+ `portproxy` 27015→37015 枚举到真实 iPhone iOS 27.2.1；发现安装版 `coredevice-runtime` 误排除 `pytun-pmd3`（Windows Wintun 支持）并修复打包脚本，手工补入后 0.1.49 安装版建立 CoreDevice 隧道：H.264 1216×2656、约 56–60 fps、控制就绪、真实锁屏滑动后画面改变。手工驱动栈、风险、恢复与限制见 `desktop/docs/windows-usbmuxd-libusb.md`。0.1.50 开发版的 Windows 安装器将同一驱动栈做成默认不勾选的可选实验组件（交互勾选或静默 `/EnableIosUsbStack`，需管理员/UAC），并把修复后的 `pytun_pmd3`/Wintun 打入运行时且在打包时强制检查。0.1.49 安装包仍不含这些修复；正常 Apple 服务路径、音频、文字、剪贴板、MCP/OCR、QuickTime 与长稳仍未验证。
 
 ## 4. 功能边界
 
@@ -58,9 +59,9 @@
 - Android 投屏窗口：左右边缘横向滑动返回；`Esc` 发送 Android 返回键，不再关闭投屏窗口。设置页/键盘/录屏卡片/全屏仍优先处理 Esc。默认不采集手机声音。
 - Android 剪贴板：投屏期间手机→电脑纯文本自动同步，窗口可见即可、不要求前台；会话开始只建基线，电脑侧同时在变或当前为图片/文件剪贴板时不覆盖。没有投屏会话时也通过协议 20 的 `clipboard.watch.*` 只读同步；启动投屏、切换设备或退出应用即停止。投屏画面通道中断后自动关窗回首页，不停在错误页。
 - **macOS iPhone**：`ios_video.py` → 打包 Swift helper，CMIO muxed 屏幕 + VideoToolbox H.264；首次需摄像头权限。控制走独立 CoreDevice USB helper（pymobiledevice3 11.52.1，要求 iOS 27+、开发者模式与镜像），默认开启，设置页可关闭。支持中文/表情输入、纯文本剪贴板、原生双指滚动和 `F3` 画面复制。
-- **Windows iPhone** 使用所选 AFC 或 WPD 设备。WPD 组合接口只有位置号时，只能从该接口经核对的 Apple USB 父设备读取完整序列号。保留原设备 key，切换设备后拒绝旧投屏输入。iOS 27+ 使用 CoreDevice USB，画面与控制共用会话，需 Apple 移动设备服务、信任、开发者模式、开发者镜像和 HEVC 视频扩展。低版本可尝试 QuickTime H.264，仅查看，需现成可信的 libusb0 过滤驱动，包内不提供。2026-12-15 在用户授权的手工驱动栈（libusb-win32 + qvh 用户态 usbmuxd + portproxy + `pytun-pmd3`/Wintun）上已验证真实 Windows 与 iPhone：CoreDevice H.264 画面约 56–60 fps、控制就绪、真实锁屏滑动生效；该栈需管理员且会让 Apple Devices 不可用，不是应用自动功能，详见 `desktop/docs/windows-usbmuxd-libusb.md`。
+- **Windows iPhone** 使用所选 AFC 或 WPD 设备。WPD 组合接口只有位置号时，只能从该接口经核对的 Apple USB 父设备读取完整序列号。保留原设备 key，切换设备后拒绝旧投屏输入。iOS 27+ 使用 CoreDevice USB，画面与控制共用会话，需 Apple 移动设备服务、信任、开发者模式、开发者镜像和 HEVC 视频扩展。低版本可尝试 QuickTime H.264，仅查看，需现成可信的 libusb0 过滤驱动，包内不提供。2026-12-15 在用户授权的手工驱动栈（libusb-win32 + qvh 用户态 usbmuxd + portproxy + `pytun-pmd3`/Wintun）上已验证真实 Windows 与 iPhone：CoreDevice H.264 画面约 56–60 fps、控制就绪、真实锁屏滑动生效；该栈需管理员且会让 Apple Devices 不可用。0.1.50 开发版 Windows 安装器将它做成默认不勾选的可选实验组件（停 Apple 设备进程、绑定 libusb-win32、以 SYSTEM 计划任务运行 ProgramData 下的 usbmuxd 并加 27015→37015 portproxy；卸载尝试恢复 Apple 绑定），详见 `desktop/docs/windows-usbmuxd-libusb.md`。
 - 画面/控制与 AFC 是独立通道：不要承诺一条 AFC 连接同时完成媒体、画面和控制。蓝牙 HID 仅作为 macOS iPhone 的后备，仍需完成真实配对验证。
-- 不自动安装驱动、不自动开启开发者模式、不自动准备/替换开发者镜像；涉及 Apple 授权端点的操作必须由用户明确确认。
+- 应用本身不自动安装驱动、不自动开启开发者模式、不自动准备/替换开发者镜像；涉及 Apple 授权端点的操作必须由用户明确确认。Windows 安装器只有在用户勾选「iPhone USB 替代驱动栈」或传 `/EnableIosUsbStack` 并确认 UAC 时，才运行管理员脚本改 USB 驱动绑定；默认安装/静默升级不触碰它。
 
 ### 4.3 APK 安装
 
@@ -164,7 +165,7 @@ python3 -m unittest discover -s desktop/tests   # 必须在仓库根运行
 - 修改包清单时同步 `scripts/windows_build_helpers.py` 与两种构建脚本；`automation_backend.py`、WPD 助手及启动入口都是启动必需文件。
 - Windows 启动必须走 `packaging/windows/launch_windows.ps1` → 包内 `python.exe -I` → `launch_app.py` 链路，禁止直接 `pythonw.exe app.py`，否则会丢失启动日志。启动日志按 1 MiB 轮转，不能记录含媒体名或设备 ID 的运行时异常消息。
 - 中文 PowerShell 脚本必须保存为 UTF-8 BOM；`.cmd` 使用 CRLF。
-- Windows 的 iPhone 功能依赖系统 Apple Mobile Device 驱动；应用包不替代该驱动。不要自动卸载或重装 Apple Devices/USB 驱动，也不要强制降级。2026-12-15 的 libusb-win32 + 用户态 usbmuxd 是用户授权后的手工排障栈（见 `desktop/docs/windows-usbmuxd-libusb.md`），不是应用功能；应用仍不自动改驱动。
+- Windows 的 iPhone 功能默认依赖系统 Apple Mobile Device 驱动；应用包不替代该驱动。不要自动卸载或重装 Apple Devices/USB 驱动，也不要强制降级。0.1.50 起安装器的可选 iPhone USB 替代驱动栈（libusb-win32 + 用户态 usbmuxd）只可在用户明确勾选/传参并确认 UAC 时运行，不得改成默认或自动启用；它需要管理员、会停用 Apple 设备并改 USB 绑定，详见 `desktop/docs/windows-usbmuxd-libusb.md`。
 - 跨平台构建 Windows wheel 时必须按 pip 的 target 安装规则重定位 `.data/platlib` 与 `.data/purelib`，不能直接解压 wheel；打包前逐文件校验导入位置和 SHA-256。
 - HEIC 支持必须调用 `pi_heif.register_heif_opener(thumbnails=False)` 验证，不能只检查 `import pi_heif`，否则会漏掉原生 DLL 加载失败。
 
@@ -196,6 +197,7 @@ hdc list targets -v
 
 ## 9. 当前验证结果（2026-12-15）
 
+- 0.1.50 开发版 Windows 安装器（未发布）：最终安装器 228,370,924 B sha256 `fde390a601255fee9eeb7ca5ad89e221dcc76e051f243bf4a503cb57064a8e25`，NSIS 0.1.50.0，staging 789M（808,444 KiB）、`.pyc` 0。Windows 11 目标机（无 iPhone，APPLE_COUNT=0）：`/S` 静默升级退出 0，安装后 0.1.50 且栈脚本/README 哈希与 staging 一致、未触碰旧手工栈；`/S /EnableIosUsbStack` 退出 0，helper 日志 `admin=True; ps64=True` → `NO_IPHONE`（退出 2），`installed.json` 不存在、旧任务/端口保持，栈目录 ACL 收紧；`import pytun_pmd3` 成功。**真实 iPhone 的替绑/任务迁移/CoreDevice 投屏/卸载恢复未验证。** 测试：`npm run typecheck` rc=0、`test:renderer` 323/323、`test:mcp` 24/24、`desktop/tests` Ran 830 OK (skipped=13)（discover 843 个、3 个 setUpClass 整类跳过）、根 `tests` 229 OK (skipped=17)、`test_windows_ios_usb_stack.py` 11/11；`git diff --check` 通过。证据：`desktop/artifacts/manual-test/windows-ios-usb-installer-20261215/report.md`、独立复核 `desktop/artifacts/static-review/ios-usb-stack-installer-20261215/report.md`。
 - Windows 11 + 真实 iPhone（iOS 27.2.1，**手工** libusb-win32 + qvh 用户态 usbmuxd + 手工补入 `pytun-pmd3`/Wintun 驱动栈）验证 0.1.49 安装版：`media.list` 100 项；H.264 1216×2656、约 56–60 fps（3 秒 157–173 帧）、控制就绪；真实锁屏竖向滑动后截图改变。修复 `prepare_coredevice_runtime.py` 误排除 `pytun-pmd3`（新增 win32 Wintun 文件检查）和 `h264_transport.py` 的 `status()` 首帧同时间戳除零，各新增 2 项单测。`npm run typecheck` rc=0、`test:renderer` 323/323、`test:mcp` 24/24、`desktop/tests` 832 OK (skipped=10)、根 `tests` 229 OK (skipped=17)、`git diff --check` 通过。证据与截图：`desktop/artifacts/manual-test/windows-ios-mirror-20261215/`。未重打安装包、未发布；默认 Apple 服务路径及音频、文字输入、剪贴板、滚轮/多指、MCP、OCR、QuickTime、长稳未真机验证。
 
 - Windows 开发版（协议 21）已在 Windows 11 上从真实 iPhone 的 WPD 接口找到 USB 父设备，投屏连接停在 Apple 移动设备服务不可用。类型检查、构建与离线测试通过，renderer 323 项、MCP 24 项、desktop 828 项（跳过 12 项）、根目录 229 项（跳过 17 项）。详见 `desktop/artifacts/manual-test/windows-iphone-control-20261214/report.md`。

@@ -19,6 +19,7 @@ WPD_HELPER_DIR=""
 HDC_DIR=""
 DEFAULT_APPLE_USB_DRIVER="$REPO_ROOT/dist/windows/apple-usb-driver-x64-538.0.0.0"
 APPLE_USB_DRIVER_DIR=""
+IOS_USB_STACK_DIR=""
 ADBUTILS_WHEELS=""
 # 安装器必须放在 desktop/dist 之外：npm run build 的 Vite 构建会先清空 dist，
 # 把安装器写在 dist/windows 下会被下一次前端构建误删。
@@ -48,6 +49,9 @@ usage() {
                              默认 dist/windows/apple-usb-driver-x64-538.0.0.0，也可用
                              PHONE_MEDIA_APPLE_USB_DRIVER_DIR。该目录会被放进安装包
                              resources/apple-usb-driver，设置页只展示路径，不自动安装
+  --ios-usb-stack-dir <目录> iPhone USB 替代驱动栈二进制目录（需含 wdi-simple.exe、usbmuxd.exe）；
+                             默认 desktop/artifacts/toolchains/ios-usb-stack，也可用 PMD_IOS_USB_STACK_DIR。
+                             文件会进安装包，由安装器附加任务页的可选项启用（需管理员）
   --adbutils-wheels <路径>   adbutils 2.12.0 离线 wheel 目录或 .zip 包（默认自动复用
                              desktop/artifacts/toolchains/adbutils-wheels 或校验后从 PyPI 下载，
                              也可用 PMD_ADBUTILS_WHEELS）
@@ -124,6 +128,11 @@ while [ "$#" -gt 0 ]; do
     --apple-usb-driver-dir)
       need_value "$@"
       APPLE_USB_DRIVER_DIR="$2"
+      shift 2
+      ;;
+    --ios-usb-stack-dir)
+      need_value "$@"
+      IOS_USB_STACK_DIR="$2"
       shift 2
       ;;
     --adbutils-wheels)
@@ -236,6 +245,20 @@ for entry in manifest["files"]:
         raise SystemExit("驱动包文件校验失败: %s" % path)
 print("    Apple USB 驱动包校验通过（%d 个文件）" % len(manifest["files"]))
 PY
+
+if [ -z "$IOS_USB_STACK_DIR" ] && [ -n "${PMD_IOS_USB_STACK_DIR:-}" ]; then
+  IOS_USB_STACK_DIR="$PMD_IOS_USB_STACK_DIR"
+fi
+if [ -z "$IOS_USB_STACK_DIR" ]; then
+  IOS_USB_STACK_DIR="$DESKTOP_DIR/artifacts/toolchains/ios-usb-stack"
+fi
+IOS_USB_STACK_DIR="$(resolve_dir "$IOS_USB_STACK_DIR")"
+for rel in wdi-simple.exe usbmuxd.exe; do
+  [ -s "$IOS_USB_STACK_DIR/$rel" ] || fail "Windows iPhone USB 替代驱动栈缺少文件：$IOS_USB_STACK_DIR/$rel"
+done
+if ! python3 "$SCRIPT_DIR/prepare_windows_ios_usb_stack.py" verify-tools "$IOS_USB_STACK_DIR"; then
+  fail "Windows iPhone USB 替代驱动栈文件校验失败：$IOS_USB_STACK_DIR"
+fi
 
 ELECTRON_ZIP="$(resolve_file "$ELECTRON_ZIP")"
 ACTUAL_ELECTRON_SHA256="$(python3 - "$ELECTRON_ZIP" <<'PY'
@@ -350,6 +373,12 @@ elif [ "$ALLOW_NO_COREDEVICE" -eq 1 ]; then
 else
   fail "缺少 Windows CoreDevice 运行时：$WIN_COREDEVICE_BUNDLE/manifest.json。缺它时 Windows 上 iPhone 投屏/控制会静默降级为需要 libusb0 过滤驱动的 QuickTime 原型。请先运行 scripts/prepare_coredevice_runtime.py --target-platform win32 --python-version 3.12 artifacts/coredevice-runtime-win32 生成；仅在明确接受降级时使用 --allow-no-coredevice。"
 fi
+if [ "$BUNDLED_WIN_COREDEVICE" -eq 1 ]; then
+  for rel in site-packages/pytun_pmd3/wintun.py site-packages/pytun_pmd3/wintun/bin/amd64/wintun.dll; do
+    [ -s "$APP_DIR/native/coredevice-runtime/$rel" ] || fail "Windows CoreDevice 运行时缺少 pytun-pmd3 Wintun 支持：$rel。请用 prepare_coredevice_runtime.py 重新生成 Windows 运行时。"
+  done
+fi
+python3 "$SCRIPT_DIR/prepare_windows_ios_usb_stack.py" stage "$IOS_USB_STACK_DIR" "$APP_DIR/native/ios-usb-stack" || fail "无法准备 Windows iPhone USB 替代驱动栈"
 cp "$BUILD_DIR/icon.png" "$APP_DIR/icon.png"
 cp "$BUILD_DIR/installer.ico" "$STAGING_DIR/installer.ico"
 # Provider .py 在 resources/ 下，AFC DLL 与 WPD 助手必须与它同级放在
@@ -575,6 +604,21 @@ check_required "resources/apple-usb-driver/使用说明.txt"
 check_required "resources/apple-usb-driver/install.ps1"
 check_required "resources/apple-usb-driver/安装USB驱动.cmd"
 check_required "resources/apple-usb-driver/检查USB驱动包.cmd"
+check_required "resources/app/native/ios-usb-stack/wdi-simple.exe"
+check_required "resources/app/native/ios-usb-stack/usbmuxd.exe"
+check_required "resources/app/native/ios-usb-stack/install-ios-usb-stack.ps1"
+check_required "resources/app/native/ios-usb-stack/uninstall-ios-usb-stack.ps1"
+check_required "resources/app/native/ios-usb-stack/install-ios-usb-stack.cmd"
+check_required "resources/app/native/ios-usb-stack/uninstall-ios-usb-stack.cmd"
+check_required "resources/app/native/ios-usb-stack/README.txt"
+check_required "resources/app/native/ios-usb-stack/THIRD-PARTY-NOTICES.txt"
+check_required "resources/app/native/ios-usb-stack/libwdi-COPYING.txt"
+check_required "resources/app/native/ios-usb-stack/libwdi-COPYING.LESSER.txt"
+check_required "resources/app/native/ios-usb-stack/usbmuxd-LICENSE.txt"
+if [ "$BUNDLED_WIN_COREDEVICE" -eq 1 ]; then
+  check_required "resources/app/native/coredevice-runtime/site-packages/pytun_pmd3/wintun.py"
+  check_required "resources/app/native/coredevice-runtime/site-packages/pytun_pmd3/wintun/bin/amd64/wintun.dll"
+fi
 [ -d "$APP_DIR/dist/assets" ] || fail "staging 缺少渲染层 assets 目录"
 [ ! -f "$STAGING_DIR/electron.exe" ] || fail "staging 仍包含未改名的 electron.exe"
 
@@ -623,6 +667,10 @@ fi
 
 if ! python3 "$SCRIPT_DIR/prepare_adbutils.py" "$APP_DIR/runtime/Lib/site-packages" --verify-only; then
   fail "runtime/Lib/site-packages adbutils 完整性校验失败"
+fi
+
+if ! python3 "$SCRIPT_DIR/prepare_windows_ios_usb_stack.py" verify "$APP_DIR/native/ios-usb-stack"; then
+  fail "Windows iPhone USB 替代驱动栈完整性校验失败"
 fi
 
 if ! python3 - "$DESKTOP_DIR/python" "$APP_DIR/vendor/ios-quicktime" <<'PY'

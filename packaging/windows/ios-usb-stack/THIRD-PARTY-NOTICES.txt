@@ -1,0 +1,16 @@
+Phone Media Windows iPhone USB alternative stack - third-party notices
+
+1. wdi-simple.exe
+   Source: https://github.com/Timocop/libwdi-wdi-releases/releases/tag/v1.0
+   Project: libwdi by Pete Batard (https://github.com/pbatard/libwdi)
+   License: GNU Lesser General Public License v3 or later (LGPL-3.0-or-later).
+   Full license texts are provided in libwdi-COPYING.txt and libwdi-COPYING.LESSER.txt.
+   SHA-256: 27b6d9847d874674b7c412af124acf64b0b1efa397e3bbea8eab9950a6a08ee0
+
+2. usbmuxd.exe
+   Source: https://github.com/chotgpt/quicktime_video_hack_windows (tool/usbmuxd.exe, HEAD 9e67447)
+   License: MIT License, Copyright (c) 2025 chotgpt.
+   Full license text is provided in usbmuxd-LICENSE.txt.
+   SHA-256: 9d8253830bebddafd0444e1e8a04a9a35615a9666070ed20619aa379d1c60707
+
+These binaries are not modified by Phone Media. They are copied into the installer as an opt-in component and installed to C:\ProgramData\Phone Media\ios-usb-stack only when the user selects the optional iPhone USB alternative stack.

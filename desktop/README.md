@@ -189,6 +189,8 @@ sidecar ──> automation_backend.py ──> 脚本子进程（独立进程组 
 
 **验证范围**　2026-12-14 在 Windows 11 真机上已从所选 WPD 接口识别 USB 父设备并启动 CoreDevice 组件。目标机缺少可用的 Apple 移动设备服务，已验证错误提示与退出清理。默认渲染通过 HEVC 配置探测，禁用 GPU 后探测失败。画面解码、触控、按键、文字输入和剪贴板未真机验证。详见 [CoreDevice 控制说明](docs/ios-coredevice-control.md)。
 
+2026-12-15 在另一位目标机上，经用户授权的手工 libusb-win32 + 用户态 usbmuxd 驱动栈补通了真实 Windows 11 + iPhone（iOS 27.2.1）的 CoreDevice 路径：0.1.49 安装版（手工补入 `pytun_pmd3`/Wintun 后）建立隧道并显示 H.264 画面（1216×2656，约 56–60 fps），在真实锁屏上发送竖向滑动后画面改变；同时修复了 win32 `coredevice-runtime` 打包时误排除 `pytun-pmd3` 的缺陷。该路径需要管理员权限并手工更换 Apple USB 驱动，不是应用自动功能；音频、文字输入、剪贴板、MCP/OCR、QuickTime 后备和长时间稳定性仍未验证。步骤、风险与恢复方式见 [Windows 手工 usbmuxd / libusb-win32 驱动栈](docs/windows-usbmuxd-libusb.md)。
+
 ## 复制媒体、Android 截图与 APK 安装
 
 - 图片：`Command+C` / `Ctrl+C` 复制高清图片（预览内或列表单选），保持原有 150 MB 内剪贴板链路；
@@ -212,7 +214,7 @@ sidecar ──> automation_backend.py ──> 脚本子进程（独立进程组 
 
 ## 投屏（USB 画面，Android USB 控制 / iPhone 独立控制）
 
-2026-11-16：Windows 新增 [QuickTime USB / 原生 H.264 采集原型](docs/ios-windows-quicktime.md)，通过独立 worker 复用现有投屏窗口。2026-11-27 安装包内置 Windows x64 `coredevice-runtime` 后，iOS 27 及以上优先走纯 USB CoreDevice 通道（HEVC 硬件解码 + 触控/滚轮/按键/中文输入/剪贴板，无需 libusb0 过滤驱动或管理员提权）；iOS 26 及以下或未内置运行时时自动回退 QuickTime USB H.264。CoreDevice 的 HEVC 解码需要系统安装 HEVC 视频扩展；QuickTime 后备需要现成可信的设备级 libusb0 过滤驱动（安装包不提供）。两条 Windows 通道均尚无真实 Windows 主机 + iPhone 真机的端到端验证，下方历史 Mac 验证不能视为 Windows 通过；详见 [iPhone 纯 USB 投屏与高级控制](docs/ios-coredevice-control.md)。
+2026-11-16：Windows 新增 [QuickTime USB / 原生 H.264 采集原型](docs/ios-windows-quicktime.md)，通过独立 worker 复用现有投屏窗口。2026-11-27 安装包内置 Windows x64 `coredevice-runtime` 后，iOS 27 及以上优先走纯 USB CoreDevice 通道（HEVC 硬件解码 + 触控/滚轮/按键/中文输入/剪贴板）；使用正常的 Apple Mobile Device / usbmux 服务时不需要 libusb0 过滤驱动。iOS 26 及以下或未内置运行时时自动回退 QuickTime USB H.264。CoreDevice 的 HEVC 解码需要系统安装 HEVC 视频扩展；QuickTime 后备需要现成可信的设备级 libusb0 过滤驱动（安装包不提供），这条后备仍**未真机验证**。**2026-12-15**：在 Windows 11 + 真实 iPhone（iOS 27.2.1）上经手工 libusb-win32 驱动 + qvh 用户态 usbmuxd（系统 portproxy 把 37015 转发到 27015）+ 补入 `pytun-pmd3`/Wintun 的运行时，验证了 0.1.49 安装版的真实 H.264 投屏（1216×2656，约 56–60 fps，3 秒 157–173 帧）以及锁屏竖向滑动后画面改变；该路径需要管理员，会替换 Apple USB 绑定并停用 Apple Devices。默认 Apple 服务路径和音频、文字输入、剪贴板、滚轮/多指、MCP/OCR、长稳仍未真机验证，下方历史 Mac 验证不能视为 Windows 全面通过；详见 [iPhone 纯 USB 投屏与高级控制](docs/ios-coredevice-control.md) 与 [Windows 手工 usbmuxd / libusb-win32 驱动栈](docs/windows-usbmuxd-libusb.md)。
 
 投屏入口始终显示（2026-11-27 起不再受实验功能开关控制）。它是一个开关（`role="switch"`）：打开后默认让首页让位给投屏窗口（首页窗口隐藏，侧栏/网格都不可见；设置页关闭「投屏时隐藏首页」后，打开投屏时首页保持可见、投屏窗口单独显示），再点顶栏开关、投屏窗口顶栏的关闭按钮都会结束投屏并恢复首页（2026-11-12 起删除了 Dock 最底部的投屏开关）；`Esc` 不再关闭投屏，而是对 Android 发送系统返回键、对 iPhone 走左边缘返回手势（2026-12-12 起；设置页、键盘、录屏完成卡片和全屏仍优先处理，其他设备类型才关闭窗口）。投屏窗口的内容宽 = 舞台 + 右侧 Dock：Android 1200×2664 竖屏实测 560×1182（2026-11-26 起默认内容宽 560；iPhone 1206×2622 实测 560×1158，底部不再有任何信息栏），收起 Dock 后舞台占满整宽，高度随流宽高比自适应并夹在当前显示器工作区内。参考 `wormhole-reversed` 的投屏布局复刻了控制 Dock；画质只有设置页「投屏画质」一处入口（2026-11-12 起删除 Dock 底部「使用功能」画质菜单与底部画质徽标，写同一个 `mirrorQuality` 偏好，默认原生画质，修改后重开投屏或重新连接生效）。投屏窗口顶栏 36px 只留品牌、折叠按钮与关闭（2026-11-11 起不再显示设备信息）；画面与舞台之间不留白；底部不展示任何信息（连接信息栏 2026-11-12 删除）；`F3` 截屏写入系统剪贴板（Android 与 iPhone）；支持把单个 `.apk` 拖进窗口安装：
 

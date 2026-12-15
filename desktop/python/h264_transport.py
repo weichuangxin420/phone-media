@@ -285,7 +285,10 @@ class H264StreamSession(MirrorSession):
         now = time.monotonic()
         with self._lock:
             times = [value for value in self._frame_times if value >= now - 2.0]
-            fps = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 1 and now - times[-1] < 0.5 else 0.0
+            # Windows monotonic ticks can be coarse; two frames may share a timestamp.
+            # Avoid ZeroDivisionError while keeping the true 0 fps for a single frame.
+            span = times[-1] - times[0] if len(times) > 1 else 0.0
+            fps = (len(times) - 1) / span if span > 0 and now - times[-1] < 0.5 else 0.0
             result.update(transport="h264", sourceFps=round(fps, 1), encodedBytes=self._encoded_bytes)
         return result
 

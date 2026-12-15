@@ -28,7 +28,7 @@
 - 当前 macOS 安装版：`/Applications/Phone Media.app` `0.1.49`
 - 当前 Windows 目标机：`0.1.49`
 
-## 3. 当前状态（2026-12-14）
+## 3. 当前状态（2026-12-15）
 
 - 两平台安装版均为 `0.1.49`，已发布到线上更新服务（Windows/x64、macOS/arm64 `publishedAt=2026-12-14T06:38:34Z`）。开发中的 Windows iPhone 截图筛选、WPD 投屏设备识别和控制状态提示尚未发布。
 - Windows 安装器：224,321,029 B，SHA-256 `86f95baca3e24d80c1fc975838351549a27bcca18e1dc1c49f1b31adff8c82b6`。
@@ -38,6 +38,7 @@
 - macOS 安装版 0.1.49：renderer `index-mpKD8kWa.js`（426,436 B，sha256 `d5236d37…`）、CSS `index-fENJQX6q.css`（sha256 `1da6e27f…`）、`dist-electron/electron/main.js` `6a89ad31…`、`python/android_video.py` `e43ca2fc…`（41,386 B）；`codesign --verify --deep --strict` 通过、`.pyc` 0。
 - 0.1.49 发布验证通过。renderer 319/319，MCP 24/24，`desktop/tests` 820 项（跳过 12 项，必须从仓库根运行），根 `tests` 219 项（跳过 17 项），类型检查与构建通过。
 - 证据：`desktop/artifacts/manual-test/publish-0149-20261214/report.md`（release、Windows 安装/投屏、macOS 安装与限制）。
+- **2026-12-15 Windows + 真实 iPhone 突破**：在用户授权（IT 默许的手工实验）下，把 iPhone 的 Apple USB 复合设备改绑 libusb-win32（WinUSB 试验失败），停 Apple Devices 三进程，用 qvh 构建的用户态 usbmuxd（37015）+ `portproxy` 27015→37015 枚举到真实 iPhone iOS 27.2.1；发现安装版 `coredevice-runtime` 误排除 `pytun-pmd3`（Windows Wintun 支持）并修复打包脚本，手工补入后 0.1.49 安装版建立 CoreDevice 隧道：H.264 1216×2656、约 56–60 fps、控制就绪、真实锁屏滑动后画面改变。手工驱动栈、风险、恢复与限制见 `desktop/docs/windows-usbmuxd-libusb.md`。此修复尚未重打 0.1.49 安装包或发布；正常 Apple 服务路径、音频、文字、剪贴板、MCP/OCR、QuickTime 与长稳仍未验证。
 
 ## 4. 功能边界
 
@@ -57,7 +58,7 @@
 - Android 投屏窗口：左右边缘横向滑动返回；`Esc` 发送 Android 返回键，不再关闭投屏窗口。设置页/键盘/录屏卡片/全屏仍优先处理 Esc。默认不采集手机声音。
 - Android 剪贴板：投屏期间手机→电脑纯文本自动同步，窗口可见即可、不要求前台；会话开始只建基线，电脑侧同时在变或当前为图片/文件剪贴板时不覆盖。没有投屏会话时也通过协议 20 的 `clipboard.watch.*` 只读同步；启动投屏、切换设备或退出应用即停止。投屏画面通道中断后自动关窗回首页，不停在错误页。
 - **macOS iPhone**：`ios_video.py` → 打包 Swift helper，CMIO muxed 屏幕 + VideoToolbox H.264；首次需摄像头权限。控制走独立 CoreDevice USB helper（pymobiledevice3 11.52.1，要求 iOS 27+、开发者模式与镜像），默认开启，设置页可关闭。支持中文/表情输入、纯文本剪贴板、原生双指滚动和 `F3` 画面复制。
-- **Windows iPhone** 使用所选 AFC 或 WPD 设备。WPD 组合接口只有位置号时，只能从该接口经核对的 Apple USB 父设备读取完整序列号。保留原设备 key，切换设备后拒绝旧投屏输入。iOS 27+ 使用 CoreDevice USB，画面与控制共用会话，需 Apple 移动设备服务、信任、开发者模式、开发者镜像和 HEVC 视频扩展。低版本可尝试 QuickTime H.264，仅查看，需现成可信的 libusb0 过滤驱动，包内不提供。
+- **Windows iPhone** 使用所选 AFC 或 WPD 设备。WPD 组合接口只有位置号时，只能从该接口经核对的 Apple USB 父设备读取完整序列号。保留原设备 key，切换设备后拒绝旧投屏输入。iOS 27+ 使用 CoreDevice USB，画面与控制共用会话，需 Apple 移动设备服务、信任、开发者模式、开发者镜像和 HEVC 视频扩展。低版本可尝试 QuickTime H.264，仅查看，需现成可信的 libusb0 过滤驱动，包内不提供。2026-12-15 在用户授权的手工驱动栈（libusb-win32 + qvh 用户态 usbmuxd + portproxy + `pytun-pmd3`/Wintun）上已验证真实 Windows 与 iPhone：CoreDevice H.264 画面约 56–60 fps、控制就绪、真实锁屏滑动生效；该栈需管理员且会让 Apple Devices 不可用，不是应用自动功能，详见 `desktop/docs/windows-usbmuxd-libusb.md`。
 - 画面/控制与 AFC 是独立通道：不要承诺一条 AFC 连接同时完成媒体、画面和控制。蓝牙 HID 仅作为 macOS iPhone 的后备，仍需完成真实配对验证。
 - 不自动安装驱动、不自动开启开发者模式、不自动准备/替换开发者镜像；涉及 Apple 授权端点的操作必须由用户明确确认。
 
@@ -163,7 +164,7 @@ python3 -m unittest discover -s desktop/tests   # 必须在仓库根运行
 - 修改包清单时同步 `scripts/windows_build_helpers.py` 与两种构建脚本；`automation_backend.py`、WPD 助手及启动入口都是启动必需文件。
 - Windows 启动必须走 `packaging/windows/launch_windows.ps1` → 包内 `python.exe -I` → `launch_app.py` 链路，禁止直接 `pythonw.exe app.py`，否则会丢失启动日志。启动日志按 1 MiB 轮转，不能记录含媒体名或设备 ID 的运行时异常消息。
 - 中文 PowerShell 脚本必须保存为 UTF-8 BOM；`.cmd` 使用 CRLF。
-- Windows 的 iPhone 功能依赖系统 Apple Mobile Device 驱动；应用包不替代该驱动。不要自动卸载或重装 Apple Devices/USB 驱动，也不要强制降级。
+- Windows 的 iPhone 功能依赖系统 Apple Mobile Device 驱动；应用包不替代该驱动。不要自动卸载或重装 Apple Devices/USB 驱动，也不要强制降级。2026-12-15 的 libusb-win32 + 用户态 usbmuxd 是用户授权后的手工排障栈（见 `desktop/docs/windows-usbmuxd-libusb.md`），不是应用功能；应用仍不自动改驱动。
 - 跨平台构建 Windows wheel 时必须按 pip 的 target 安装规则重定位 `.data/platlib` 与 `.data/purelib`，不能直接解压 wheel；打包前逐文件校验导入位置和 SHA-256。
 - HEIC 支持必须调用 `pi_heif.register_heif_opener(thumbnails=False)` 验证，不能只检查 `import pi_heif`，否则会漏掉原生 DLL 加载失败。
 
@@ -185,7 +186,7 @@ hdc list targets -v
 ## 8. 已知限制与待验证
 
 - iPhone 应用安装：代码、静态/离线测试和下载校验完成，但没有执行真实 iPhone 安装；Coordinator 残留、签名失败、断连、超时、取消等错误分支未真机覆盖。
-- Windows iPhone 已真机验证 WPD 到 USB 的身份核对和 Apple 移动设备服务不可用时的失败清理。CoreDevice 与 QuickTime 画面、USB 触控、按键、输入、剪贴板、音频、MCP 和 OCR 未真机验证。排查相册时用的 `--disable-gpu` 会导致本次目标机的 HEVC 配置探测失败。Windows 安装器未签名。
+- Windows iPhone 已真机验证 WPD 到 USB 的身份核对和 Apple 移动设备服务不可用时的失败清理。2026-12-15 在**手工 libusb-win32 + 用户态 usbmuxd 驱动栈**上验证了安装版 0.1.49 的 CoreDevice H.264 画面（1216×2656，约 56–60 fps）与真实锁屏滑动；默认 Apple 服务路径、音频、文字输入、剪贴板、滚轮/多指、MCP、OCR、QuickTime、长时间稳定性和普通非管理员令牌未真机验证。排查相册时用的 `--disable-gpu` 会在该目标机导致 HEVC 配置探测失败。Windows 安装器未签名。
 - Android 中文输入：部分输入法/浏览器注入粘贴会丢字，不能宣称整体真机通过。
 - HarmonyOS `mediatool` 回退路径未全面真机覆盖。
 - 蓝牙 HID 后备未完成真实配对；Windows QuickTime 需要用户自行准备可信 libusb0 过滤驱动。
@@ -193,7 +194,9 @@ hdc list targets -v
 - 0.1.49 的自然空 `AdbError` 未复现。重试分支只通过注入失败验证。该次发布未重复覆盖 Windows 全新 VM 安装/卸载或 iPhone 真机。
 - Windows 开发版的截图筛选已在 WPD 真机读取原图。远程会话默认渲染下曾出现预览没有刷新的情况，软件渲染连续两轮通过。Windows AFC 截图筛选未真机验证。
 
-## 9. 当前验证结果（2026-12-14）
+## 9. 当前验证结果（2026-12-15）
+
+- Windows 11 + 真实 iPhone（iOS 27.2.1，**手工** libusb-win32 + qvh 用户态 usbmuxd + 手工补入 `pytun-pmd3`/Wintun 驱动栈）验证 0.1.49 安装版：`media.list` 100 项；H.264 1216×2656、约 56–60 fps（3 秒 157–173 帧）、控制就绪；真实锁屏竖向滑动后截图改变。修复 `prepare_coredevice_runtime.py` 误排除 `pytun-pmd3`（新增 win32 Wintun 文件检查）和 `h264_transport.py` 的 `status()` 首帧同时间戳除零，各新增 2 项单测。`npm run typecheck` rc=0、`test:renderer` 323/323、`test:mcp` 24/24、`desktop/tests` 832 OK (skipped=10)、根 `tests` 229 OK (skipped=17)、`git diff --check` 通过。证据与截图：`desktop/artifacts/manual-test/windows-ios-mirror-20261215/`。未重打安装包、未发布；默认 Apple 服务路径及音频、文字输入、剪贴板、滚轮/多指、MCP、OCR、QuickTime、长稳未真机验证。
 
 - Windows 开发版（协议 21）已在 Windows 11 上从真实 iPhone 的 WPD 接口找到 USB 父设备，投屏连接停在 Apple 移动设备服务不可用。类型检查、构建与离线测试通过，renderer 323 项、MCP 24 项、desktop 828 项（跳过 12 项）、根目录 229 项（跳过 17 项）。详见 `desktop/artifacts/manual-test/windows-iphone-control-20261214/report.md`。
 - Windows 开发版（协议 21）通过真实 iPhone 的 WPD 通道读取 300 项最近媒体，验证了截图筛选、双击预览和还原列表。离线测试通过，renderer 321 项、MCP 24 项、desktop 822 项（跳过 12 项）、根目录 229 项（跳过 17 项）。详见 `desktop/artifacts/manual-test/windows-ios-screenshots-20261214/report.md`。

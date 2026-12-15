@@ -32,7 +32,7 @@ DESKTOP = Path(__file__).resolve().parents[1]
 PROFILE = DESKTOP / "coredevice_helper/runtime-profile.json"
 COPYLEFT = frozenset({"pymobiledevice3", "pmd-pytcp", "pmd-net-addr", "pmd-net-proto", "ioregistry",
                       "ipsw-parser", "opack2", "pylzss", "certifi"})
-MACOS_ONLY_PACKAGES = frozenset({"ioregistry", "pytun-pmd3"})
+MACOS_ONLY_PACKAGES = frozenset({"ioregistry"})
 WIN32_EXTRA_PACKAGES = {
     "colorama": "0.4.6",
     "win32-setctime": "1.2.1",
@@ -260,6 +260,13 @@ def build(destination: Path, *, target_platform: str | None = None, python_versi
     else:
         if not (vendor / "pymobiledevice3" / "__init__.py").is_file():
             raise RuntimeError("staged win32 runtime missing pymobiledevice3")
+        if resolved_platform == "win32":
+            # pymobiledevice3 imports userspace_tunnel -> tunnel_service -> pytun_pmd3
+            # unconditionally. Its Wintun backend is required for iPhone USB control on Windows.
+            if not (vendor / "pytun_pmd3" / "wintun.py").is_file() or not (
+                vendor / "pytun_pmd3" / "wintun" / "bin" / "amd64" / "wintun.dll"
+            ).is_file():
+                raise RuntimeError("staged win32 runtime missing pytun-pmd3 Wintun support")
     if destination.exists():
         previous = destination.with_name(destination.name + ".previous-" + uuid.uuid4().hex[:8])
         destination.rename(previous)  # Recoverable build artifacts, no destructive cleanup.

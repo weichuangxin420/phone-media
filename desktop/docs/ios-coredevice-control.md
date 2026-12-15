@@ -2,7 +2,7 @@
 
 - **macOS**：画面继续使用原生 CoreMediaIO / AVFoundation / VideoToolbox（H.264，原生分辨率，目标上限 60 fps）；控制是独立的 CoreDevice 子进程。
 - **Windows** 在内置 `coredevice-runtime` 时，通过有线 `usbmux` 和 `lockdown` 精确匹配所选手机，检查信任、系统版本和开发者模式。禁止自动配对与 Bonjour Wi-Fi 回退。
-  - **iOS 27 及以上**通过用户态 `UserspaceRsdTunnel` 连接。隔离的 `coredevice_helper --video` 进程提供 HEVC 视频、连续触控、滚轮、按键、中文输入和纯文本剪贴板。WebCodecs 需要系统支持 HEVC 解码。此通道无需 `libusb0`。
+  - **iOS 27 及以上**通过用户态 `UserspaceRsdTunnel` 连接。隔离的 `coredevice_helper --video` 进程提供 HEVC 视频、连续触控、滚轮、按键、中文输入和纯文本剪贴板。WebCodecs 需要系统支持 HEVC 解码。此通道不依赖 `libusb0` 过滤驱动，但 Windows 上创建 TUN 需要管理员权限（Wintun，`pytun_pmd3` 的 `wintun.dll`）。2026-12-15 在手工 `libusb-win32` + 用户态 `usbmuxd` 驱动栈上真机验证了此通道（见下文）；正常的 Apple Mobile Device / usbmux 服务路径仍未验证。
   - **iOS 低于 27** 时不提示准备开发者镜像，可尝试 [QuickTime USB H.264](ios-windows-quicktime.md) 后备。未内置 CoreDevice 运行时或显式设置 `PMD_WIN_IOS_BACKEND=quicktime` 时也走此通道。它需要已有的可信过滤驱动，仅支持查看画面。
 - 蓝牙 HID 通道代码仍保留，但 2026-11-26 起界面不再暴露「蓝牙后备」入口。
 
@@ -12,11 +12,13 @@
 
 控制复用投屏的 USB 会话。输入及剪贴板操作须匹配当前设备和会话，连续拖动期间无需再枚举 WPD。选择其他设备后旧会话拒绝输入。QuickTime 报告控制不可用，窗口显示「仅查看」。
 
-2026-12-14 在 Windows 11 上连接真实 iPhone，已从 WPD 位置编号定位 USB 父设备。目标机的 Apple USB 服务未响应，程序显示连接指导并释放会话，未触发镜像准备。默认启动的 Electron 可接受本次 HEVC 配置，使用 `--disable-gpu` 后不接受。实际画面、输入和剪贴板未真机验证。
+2026-12-14 在 Windows 11 上连接真实 iPhone，已从 WPD 位置编号定位 USB 父设备。目标机的 Apple USB 服务未响应，程序显示连接指导并释放会话，未触发镜像准备。默认启动的 Electron 可接受本次 HEVC 配置，使用 `--disable-gpu` 后不接受。
+
+2026-12-15 在另一台 Windows 11 目标机上，经用户授权把 iPhone 的 Apple USB 复合设备改绑 `libusb-win32`，停用 Apple Devices 用户态进程，运行 qvh 用户态 `usbmuxd`（37015）并以管理员 `portproxy` 转发到 27015，再手工把 `pytun_pmd3`/Wintun 补入安装版 `coredevice-runtime`。0.1.49 安装版随即可从 WPD/AFC 看到真实 iPhone（iOS 27.2.1），建立 CoreDevice 隧道并得到 H.264 投屏（1216×2656，约 56–60 fps，3 秒 157–173 帧），投屏 UI 5/5 PASS，真实锁屏上发送竖向滑动后截图画面改变。该方案不是应用自动功能，需要管理员、会破坏 Apple Devices 的正常用途；步骤、风险与恢复见 [Windows 手工 usbmuxd / libusb-win32 驱动栈](windows-usbmuxd-libusb.md)。
 
 ## 使用
 
-1. CoreDevice 主通道要求 macOS 或 Windows x64、iOS 27 或更新、受信任的 USB 有线连接（Windows 需安装 Apple Mobile Device / Apple Devices 自带的 `usbmux` 服务）及手机开发者模式；Windows 的 iOS 26 及以下会回退 QuickTime 只读画面。
+1. CoreDevice 主通道要求 macOS 或 Windows x64、iOS 27 或更新、受信任的 USB 有线连接（Windows 需安装 Apple Mobile Device / Apple Devices 自带的 `usbmux` 服务）及手机开发者模式；Windows 的 iOS 26 及以下会回退 QuickTime 只读画面。若本机 Apple 服务不提供设备，维护者只能在用户知情授权下使用 [手工 libusb-win32 + 用户态 usbmuxd 驱动栈](windows-usbmuxd-libusb.md)（非应用自动功能，需管理员，且会让 Apple Devices 不可用）。Windows 用户态 TUN 所需 Wintun 驱动来自 `pytun-pmd3`，同样需要管理员权限。
 2. 打开实验功能与投屏：
    - **macOS**：原生采集先启动；视频首帧成功后才预连独立 CoreDevice 控制 helper（2026-12-09 起，避免控制辅助媒体会话被视频流顶掉），控制就绪和画面可用后才接受输入，失败时自动重试最多 6 次并可在投屏窗口手动重试。设置页关闭「iPhone 投屏控制」后只查看画面。
    - **Windows** 先按照 [Apple 连接说明](https://support.apple.com/zh-cn/108643) 在「Apple 设备」的侧栏中确认手机。保持默认渲染，打开设置里的「iPhone 投屏控制」，选中手机并点击「投屏」。顶栏会显示「正在连接控制…」「USB 可控制」「控制未连接」或「仅查看」。服务不可用、未信任或开发者模式关闭时，先按相应提示操作并重试。
@@ -42,7 +44,7 @@
 
 - 开始时固定真实 device ID；主进程、sidecar 和辅助进程均保留 deviceKey/sessionId/代次检查。旧响应不得写到新手机；输入有界排队，抬起优先，失焦取消触点。
 - 触点按至少 1/60 秒间隔发送；输入源或队列合并产生大跨度位置跳变时，最多补成 9 段短路径，抬起前补送最后位置。正常细粒度移动不额外插值，取消和退出时的释放不等待补点。
-- 不自动开启开发者模式，不主动重启手机、不改 USB 驱动、不替换或卸载已有镜像、不自动配对。个性化使用系统信任库验证 HTTPS 证书，不允许 HTTP、证书跳过或跨站重定向，响应上限 2 MiB；不记录授权参数、票据或输入内容。
+- 不自动开启开发者模式，不主动重启手机、不改 USB 驱动、不替换或卸载已有镜像、不自动配对。发送任何开发者镜像/DDI 请求前必须由用户明确确认。个性化使用系统信任库验证 HTTPS 证书，不允许 HTTP、证书跳过或跨站重定向，响应上限 2 MiB；不记录授权参数、票据或输入内容。应用不会自动安装或更换 USB 驱动；[手工驱动栈](windows-usbmuxd-libusb.md) 仅由维护者按用户授权在目标机执行。
 - 镜像配置 `persistence=0` / `nonce_persistence=0`；不主动重启手机验证该配置，也不在退出时卸载镜像。
 - Windows `--video` 模式与 HID 共用同一条 `DisplayService` 会话（不额外打开竞争流），实时发送每帧回执、20 Hz RCTL 速率反馈、1 Hz RTCP RR 保活以及丢包时的限频 RTCP PLI 关键帧恢复，并持有 `PreventUserIdleDisplaySleep` 防息屏断言。
 - 关闭先释放触点和键盘，再关本应用的连接。若 DDI 返回明确绑定本会话 UUID 的数字 token，才按 token 停止；当前真机 DDI 不返回 token，因此仅关闭自己的接收端，由手机在 RTCP 超时后回收会话（可能延迟约 20 秒）。**绝不调用全局 stopAll，也不猜测别人的 token**。
@@ -82,7 +84,8 @@ bash scripts/package_windows_app.sh
 
 ## 当前验证边界
 
+- **Windows + 真实 iPhone / iOS 27.2.1（2026-12-15，手工驱动栈）**：在 Windows 11 + 0.1.49 安装版上，经手工 `libusb-win32` 绑定 + qvh 用户态 `usbmuxd` + `portproxy` 27015→37015 + 手工补入 `pytun_pmd3`/Wintun 后，成功建立隧道：`media.list` 100 项、`mirror.start` H.264 1216×2656，首帧约 1.6–1.8 s，3 秒 157–173 帧（约 56–60 fps），控制 `connected`，真实锁屏竖向滑动后画面改变。**未验证**：正常 Apple Mobile Device 服务路径、音频、文字输入、剪贴板、滚轮/多指、MCP、OCR、QuickTime、长时间稳定性与普通非管理员令牌。详见 [Windows 手工 usbmuxd / libusb-win32 驱动栈](windows-usbmuxd-libusb.md)。
 - **macOS + 真实 iPhone / iOS 27.2**：已在真机验证连续触控、主屏快速翻页、中文/表情/特殊字符输入、剪贴板复制粘贴与互通及长稳运行（详见历史记录 `desktop/artifacts/manual-test/ios-control-20261111.mNGjoC/report.md`）。
-- **Windows 纯 USB CoreDevice 视频 + 控制（2026-11-26）**：已完成代码实现与离线单元回归验证（覆盖 RTP/HEVC 聚合与分片解包、Apple 14 字节私有尾部剥离、SPS/hvcC 编解码配置生成、丢包 PLI 恢复、Windows 跨平台 stdin/信号处理、DDI 缓存与下载边界校验、一体化视频+控制会话生命周期及日志脱敏白名单）。**尚未在真实 Windows 10/11 主机 + iPhone iOS 27 真机上执行端到端联调验收**（待真机核验：Windows D3D11 WebCodecs HEVC 硬解兼容性、首次在线 DDI 准备耗时、滚轮与触控跟手度及长时间稳定性）。
+- **Windows 纯 USB CoreDevice 视频 + 控制（2026-11-26）**：已完成代码实现与离线单元回归验证（覆盖 RTP/HEVC 聚合与分片解包、Apple 14 字节私有尾部剥离、SPS/hvcC 编解码配置生成、丢包 PLI 恢复、Windows 跨平台 stdin/信号处理、DDI 缓存与下载边界校验、一体化视频+控制会话生命周期及日志脱敏白名单）。2026-12-15 已在**手工驱动栈**上通过真实 Windows 11 + iPhone iOS 27.2.1 验证 H.264 画面、控制就绪和一次真实锁屏滑动（见上）；正常的 Apple 服务路径仍待验证。音频、文字输入、剪贴板、滚轮/多指、首次在线 DDI 准备耗时、MCP、OCR、QuickTime 与长时间稳定性仍未真机验证。
 
 实现参考：[pymobiledevice3 HID](https://github.com/doronz88/pymobiledevice3/blob/v11.52.1/pymobiledevice3/remote/core_device/hid_service.py)、[剪贴板](https://github.com/doronz88/pymobiledevice3/blob/v11.52.1/pymobiledevice3/remote/core_device/pasteboard_service.py)、[Cryptex](https://github.com/doronz88/pymobiledevice3/blob/v11.52.1/pymobiledevice3/services/cryptexd.py)、[Truststore](https://truststore.readthedocs.io/en/latest/)。

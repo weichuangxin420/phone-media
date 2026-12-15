@@ -21,8 +21,8 @@
 
 - Android：通过 USB/ADB 使用 MediaCodec → H.264，目标上限 60 fps，支持原生分辨率、1080p、720p 三档；投屏窗口可点击、滑动、滚动、输入中文、使用手机按键与剪贴板。
 - macOS iPhone 使用 AVFoundation/VideoToolbox 原生 USB 采集，首帧后连接 CoreDevice 控制。首次麦克风授权不阻塞画面。
-- Windows 桌面端开发版可以从默认 WPD 或 AFC 所选的 iPhone 启动 CoreDevice USB 投屏与控制。使用 iOS 27 或更高版本，先在 Windows 的「Apple 设备」中[连接并信任手机](https://support.apple.com/zh-cn/108643)，再手动开启开发者模式。投屏窗口显示「USB 可控制」后可用鼠标、滚轮、键盘和纯文本剪贴板。QuickTime 后备仅供查看。[使用步骤和验证范围](desktop/README.md#windows-控制-iphone)
-- Android 和 macOS iPhone 投屏可播放手机声音，支持在投屏窗口静音和恢复。Windows iPhone 已接入 CoreDevice 音频，声音与控制均未真机验证。
+- Windows 桌面端可以从默认 WPD 或 AFC 所选的 iPhone 启动 CoreDevice USB 投屏与控制。使用 iOS 27 或更高版本，先在 Windows 的「Apple 设备」中[连接并信任手机](https://support.apple.com/zh-cn/108643)，再手动开启开发者模式。投屏窗口显示「USB 可控制」后可用鼠标、滚轮、键盘和纯文本剪贴板。QuickTime 后备仅供查看。2026-12-15 经用户授权，在手工 libusb-win32 + 用户态 usbmuxd 驱动栈上验证了真实 Windows 11 + iPhone（iOS 27.2.1）的 H.264 画面（1216×2656，约 56–60 fps）和锁屏滑动；该栈需管理员且会停用 Apple Devices 正常通道，不是应用自动功能，详见 [手工驱动栈](desktop/docs/windows-usbmuxd-libusb.md)。[使用步骤和验证范围](desktop/README.md#windows-控制-iphone)
+- Android 和 macOS iPhone 投屏可播放手机声音，支持在投屏窗口静音和恢复。Windows iPhone 已接入 CoreDevice 音频，音频、文字输入、剪贴板和滚轮/多指未真机验证；CoreDevice 画面与一次真实锁屏滑动已在上述手工驱动栈上验证。
 - 窗口按画面比例自适应，支持全屏、置顶、截屏与 MP4 录屏。
 - 可选的本机 MCP 服务：显式开启后，本机 MCP 客户端可对正在投屏的设备截图、点击、滑动与 OCR；默认关闭，不接入业务后端。macOS 已真机验证；Windows 仅完成代码/静态回归，未在 Windows 真机验证。
 
@@ -151,10 +151,10 @@ phone-media/
 
 ## 已知限制
 
-- Windows 开发版已通过 USB 连接真实 iPhone，验证默认 WPD 读取原图、筛选截图和预览。远程会话使用软件渲染时连续两轮通过，默认渲染下曾出现界面没有刷新的情况。Windows AFC 截图筛选、MCP、OCR、iOS 应用安装、iPhone CoreDevice/QuickTime 投屏与控制均未真机验证。
+- Windows 开发版已通过 USB 连接真实 iPhone，验证默认 WPD 读取原图、筛选截图和预览。远程会话使用软件渲染时连续两轮通过，默认渲染下曾出现界面没有刷新的情况。Windows AFC 截图筛选、MCP、OCR、iOS 应用安装、QuickTime 后备，以及 CoreDevice 音频/文字/剪贴板仍未真机验证；Windows CoreDevice 的 H.264 画面与一次锁屏滑动仅在手工 libusb-win32 + 用户态 usbmuxd 驱动栈上通过（见上）。
 - 主要验证环境是 macOS + 真实 iPhone/Android。Windows 安装器已在 Windows 11 Arm64 虚拟机完成静默安装、启动与卸载。Windows 尚未完成真机全功能回归。
-- HarmonyOS 仅支持媒体读取，不支持投屏或控制；iPhone 高级控制依赖 iOS 27+、开发者模式与开发者镜像，Windows 的 iPhone 真机链路仍未完成端到端验证。
-- Windows iPhone 开发版已在真机上从 WPD 接口找到对应的 USB 设备。目标机的 Apple 移动设备服务不可用，验证停在连接阶段。CoreDevice 还需系统 HEVC 视频扩展，QuickTime 仅查看画面且需现成可信的 libusb0 过滤驱动（安装包不提供）。默认 WPD 通道安装 iOS 应用前需切到 AFC。
+- HarmonyOS 仅支持媒体读取，不支持投屏或控制；iPhone 高级控制依赖 iOS 27+、开发者模式与开发者镜像，Windows 的 iPhone 默认 Apple 服务端到端链路仍未完成验证（2026-12-15 仅手工驱动栈通过画面与一次滑动）。
+- Windows iPhone 已在真机上从 WPD 接口找到对应的 USB 设备。在 Apple 移动设备服务不可用的目标机上，2026-12-15 经用户授权使用手工 libusb-win32 + qvh 用户态 usbmuxd 驱动栈，验证了 0.1.49 安装版的 CoreDevice H.264 画面与真实锁屏滑动（详见 [手工驱动栈](desktop/docs/windows-usbmuxd-libusb.md)）；默认 Apple 服务路径、音频/文字/剪贴板/长稳仍待验证。CoreDevice 还需系统 HEVC 视频扩展，Windows 用户态 TUN 需管理员权限创建 Wintun 网卡；QuickTime 仅查看画面且需现成可信的 libusb0 过滤驱动（安装包不提供）。默认 WPD 通道安装 iOS 应用前需切到 AFC。
 - 中文输入在部分 Android 输入法/浏览器中仍存在兼容性问题；不同机型、系统版本与 USB 驱动的行为可能不同。
 - macOS 应用为 ad-hoc 签名，Windows 安装器未签名，更新清单也未签名；当前仅适合本机或受控环境使用。
 - Tk 桌面端与 Electron 桌面端的部分功能并不对等，详见 [desktop/README.md](desktop/README.md)。

@@ -189,13 +189,6 @@ class AndroidControlChannel:
         meta = 0x1000 if key == "select_all" else 0  # CTRL+A
         self._write(struct.pack(">BBIII", 0, 0, code, 0, meta) + struct.pack(">BBIII", 0, 1, code, 0, meta))
 
-    def scroll(self, dx: object, dy: object) -> None:
-        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in (dx, dy)):
-            raise MirrorControlError("滚动参数不正确。")
-        # renderer 以一屏的比例传递滚轮量；协议以 1/16 缩放的有符号定点数传递。
-        h, v = (max(-32768, min(32767, round(-float(n) * 3 / 16 * 32768))) for n in (dx, dy))
-        self._write(bytes([3]) + self._position(*self._point) + struct.pack(">hhI", h, v, 0))
-
     def _recv(self, size: int) -> bytes:
         result = bytearray()
         while len(result) < size and not self.closed:

@@ -89,8 +89,6 @@ IOS_APP_INSTALL_TIMEOUT_SECONDS = 900
 MIRROR_INPUT_ERROR_EVENT = "mirror.input-error"
 # Capture restoration warnings outlive the session/window that initiated stop.
 MIRROR_WARNING_EVENT = "mirror.warning"
-# 与 app.AndroidMediaProvider.install_apk 内部的 600 秒超时保持一致。
-APK_INSTALL_TIMEOUT_SECONDS = 600
 # 安装期间轮询目标设备是否仍连接；确认断开即终止 adb install。
 APK_DISCONNECT_POLL_SECONDS = 2.0
 
@@ -99,7 +97,6 @@ APK_DISCONNECT_POLL_SECONDS = 2.0
 AUTOMATION_LOG_EVENT = "automation.log"
 AUTOMATION_STATE_EVENT = "automation.state"
 AUTOMATION_ERROR_EVENT = "automation.error"
-AUTOMATION_MAX_LINE_CHARS = 4000
 # 监控线程空闲时的轮询间隔；有输出时会连续排空，避免突发大量输出被后端
 # 默认 400 行缓冲截断而丢行。
 AUTOMATION_MONITOR_INTERVAL_SECONDS = 0.01
@@ -3981,8 +3978,6 @@ def handle_mirror_start(params: dict) -> dict:
         start_params["audio"] = audio
     if kind == "android" and "prefer_h264" in parameters:
         start_params["prefer_h264"] = True
-    if kind == "iphone" and "prefer_ios_h264" in parameters:
-        start_params["prefer_ios_h264"] = True
     if prepare_image and ("prepare_image" in parameters or has_var_kw):
         start_params["prepare_image"] = True
     preconnected_owner = None

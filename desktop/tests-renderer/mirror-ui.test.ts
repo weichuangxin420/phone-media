@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  MIRROR_QUALITY_CHOICES,
   SESSION_LOSS_CLOSE_ROUNDS,
   apkDragBanner,
   canPrepareIosMirrorOnError,
@@ -28,20 +27,9 @@ import {
   IOS_AUTO_CONTROL_MAX_ATTEMPTS,
   isApkFileName,
   isCaptureShortcut,
-  mirrorConnectionSummary,
   mirrorAudioUrl,
-  mirrorQualityLabel,
   mirrorEscapeAction,
 } from "../src/renderer/mirror/mirror-ui.ts";
-
-const BASE_CONNECTION = {
-  phase: "streaming" as const,
-  deviceName: "Xiaomi 14",
-  width: 1080,
-  height: 2400,
-  fps: 30,
-  quality: "native" as const,
-};
 
 test("Esc 对 Android 发送返回键、iPhone 走左边缘返回手势", () => {
   assert.equal(mirrorEscapeAction("android"), "android-back");
@@ -69,73 +57,6 @@ test("iPhone 音轨晚到或断开时只更新本会话的音频地址", () => {
   assert.equal(mirrorAudioUrl(session, { ...ownStatus, sessionId: "s1", audioUrl: "old" }), "initial");
   assert.equal(mirrorAudioUrl(session, { ...ownStatus, active: false, audioUrl: "ready" }), undefined);
   assert.equal(mirrorAudioUrl(null, ownStatus), undefined);
-});
-
-test("mirrorConnectionSummary 拼出状态、设备名、分辨率、帧率与画质", () => {
-  const summary = mirrorConnectionSummary(BASE_CONNECTION);
-  assert.equal(summary.tone, "ok");
-  assert.equal(summary.state, "已连接");
-  assert.equal(summary.device, "Xiaomi 14");
-  assert.equal(summary.resolution, "1080×2400");
-  assert.equal(summary.fps, "30 fps");
-  assert.equal(summary.quality, "原生画质");
-  assert.equal(summary.text, "已连接 · Xiaomi 14 · 1080×2400 · 30 fps · 原生画质");
-});
-
-test("mirrorConnectionSummary 过滤无效尺寸与帧率", () => {
-  const summary = mirrorConnectionSummary({
-    ...BASE_CONNECTION,
-    phase: "error",
-    width: 0,
-    height: Number.NaN,
-    fps: null,
-  });
-  assert.equal(summary.tone, "error");
-  assert.equal(summary.resolution, null);
-  assert.equal(summary.fps, null);
-  assert.equal(summary.text, "连接失败 · Xiaomi 14 · 原生画质");
-});
-
-test("mirrorConnectionSummary 帧率取整，设备名空白时回落到当前设备", () => {
-  const summary = mirrorConnectionSummary({
-    ...BASE_CONNECTION,
-    phase: "connecting",
-    deviceName: "   ",
-    width: 720.4,
-    height: 1559.6,
-    fps: 59.6,
-    quality: "720p",
-  });
-  assert.equal(summary.tone, "busy");
-  assert.equal(summary.device, "当前设备");
-  assert.equal(summary.resolution, "720×1560");
-  assert.equal(summary.fps, "60 fps");
-  assert.equal(summary.quality, "720p");
-});
-
-test("mirrorConnectionSummary 各阶段的状态与色调", () => {
-  const cases = [
-    ["idle", "未连接", "idle"],
-    ["starting", "正在启动", "busy"],
-    ["connecting", "正在连接", "busy"],
-    ["streaming", "已连接", "ok"],
-    ["error", "连接失败", "error"],
-  ] as const;
-  for (const [phase, state, tone] of cases) {
-    const summary = mirrorConnectionSummary({ ...BASE_CONNECTION, phase });
-    assert.equal(summary.state, state);
-    assert.equal(summary.tone, tone);
-    assert.ok(summary.text.startsWith(state + " · "));
-  }
-});
-
-test("画质选项以原生画质开头且不重复", () => {
-  assert.equal(MIRROR_QUALITY_CHOICES[0], "native");
-  assert.equal(new Set(MIRROR_QUALITY_CHOICES).size, MIRROR_QUALITY_CHOICES.length);
-  assert.deepEqual([...MIRROR_QUALITY_CHOICES], ["native", "1080p", "720p"]);
-  assert.equal(mirrorQualityLabel("native"), "原生画质");
-  assert.equal(mirrorQualityLabel("1080p"), "1080p");
-  assert.equal(mirrorQualityLabel("720p"), "720p");
 });
 
 test("isApkFileName 只接受单个 .apk 扩展名", () => {

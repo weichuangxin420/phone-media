@@ -50,7 +50,7 @@ desktop/
 │   └── styles/automation.css     # 控制台窗口样式（同一套浅色终端主题）
 ├── python/sidecar.py             # 真实设备 sidecar，不创建 Tk 窗口；含自动化、截图、APK/iOS 应用安装与投屏会话管理
 ├── python/ios_app_install.py    # iPhone 应用安装：Volantis/itms/ipa 解析、下载校验与 ideviceinstaller
-├── python/mirror.py              # 投屏采集编排：JPEG 分帧、本地 MJPEG 服务、Android 命令 / iPhone helper 编排
+├── python/mirror.py              # 投屏编排：JPEG 分帧、本地 MJPEG 服务、Android MJPEG 命令、iOS/Windows 会话调度
 ├── python/android_video.py       # Android MediaCodec/H.264、PTS 与有界视频转发；客户端 WebCodecs 直接解码
 ├── python/mirror_control.py      # Android 投屏控制：tap/swipe/scroll/按键/旋转/文本转 adb input 命令
 ├── python/audio_transport.py     # 投屏声音：Android scrcpy / iPhone USB 的 raw PCM 有界广播与本地 /audio/<token> 输出

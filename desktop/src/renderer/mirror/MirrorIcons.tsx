@@ -309,17 +309,6 @@ export function PrepareIcon() {
   );
 }
 
-/** 展开/收起：向下的折线箭头，展开时由 CSS 旋转 180°。 */
-export function ChevronDownIcon() {
-  return (
-    <Icon>
-      <g stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M4 6.4 8 10.4l4-4" />
-      </g>
-    </Icon>
-  );
-}
-
 /** 手机声音（扬声器 + 声波）。 */
 export function SpeakerIcon() {
   return (
@@ -340,17 +329,6 @@ export function SpeakerMutedIcon() {
       <g stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
         <path d="M2.5 6.2h2.1L7 3.8v8.4L4.6 9.8H2.5z" />
         <path d="M9.6 6.4l3.2 3.2M12.8 6.4l-3.2 3.2" />
-      </g>
-    </Icon>
-  );
-}
-
-/** 画质菜单的选中标记。 */
-export function CheckIcon() {
-  return (
-    <Icon>
-      <g stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M3.2 8.4 6.4 11.6 12.8 4.8" />
       </g>
     </Icon>
   );

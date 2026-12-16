@@ -10,19 +10,16 @@
   解码；native 保持**原生分辨率**（不 scale、不 -r），发送侧按 60Hz 重定时，把 adb
   成簇交付的帧平滑后只发最新帧；1080p/720p 按档位缩放并限帧。静态画面下 screenrecord
   可能迟迟不吐完整帧，此时用一次 screencap 截图兜底首帧。
-- iPhone：ffmpeg avfoundation 采集有线投屏设备（需在手机上信任本机），
-  不缩小分辨率、不额外限帧后编码成 MJPEG；不实现无线 AirPlay 接收端。
-- 画面只在 127.0.0.1 上传输；Android 的触控/按键由 mirror_control.py 经 adb 注入，
-  iPhone 控制另由 iphone_control.py 负责。本模块不上传任何画面。
+- iPhone 不在这里采集画面：macOS 使用 ios_video.py 的 CoreDevice/H.264，Windows 使用
+  ios_coredevice_video.py 或 ios_quicktime.py；本模块只保留 Android MJPEG 兼容通道。
+- 画面只在 127.0.0.1 上传输；Android 的触控/按键由 mirror_control.py 经 adb 注入；本模块不上传任何画面。
 - 不引入第三方 Python 依赖，HTTP/JPEG 分帧都用标准库完成。
 """
 from __future__ import annotations
 
 import http.server
-import json
 import os
 import queue
-import re
 import secrets
 import shutil
 import socketserver
@@ -77,10 +74,6 @@ MIRROR_JPEG_QUALITY = 3
 ANDROID_CAPTURE_BITRATE = 50_000_000
 BOUNDARY = "pmdframe"
 FIRST_FRAME_TIMEOUT_SECONDS = 8.0
-# iPhone 首次使用必须等用户在系统弹窗里允许相机/屏幕采集权限，
-# helper 内部最多等 60 秒；列表调用不能按 Android 的 8 秒提前杀掉。
-IPHONE_CAPTURE_PERMISSION_WAIT_SECONDS = 60.0
-IPHONE_CAPTURE_LIST_TIMEOUT_SECONDS = 70.0
 # 原生 helper 在同一进程完成授权、发现和采集；首次授权最多等 60 秒，
 # 不能先启动一次 --list 再关闭屏幕通道。还需给发现和首帧留足时间。
 IPHONE_FIRST_FRAME_TIMEOUT_SECONDS = 90.0
@@ -498,155 +491,9 @@ def jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
     return None
 
 
-def avfoundation_video_devices(ffmpeg: str) -> list[tuple[int, str]]:
-    """执行 ffmpeg 的设备列表查询，返回 [(index, name)]。失败返回空列表。"""
-    try:
-        result = subprocess.run(
-            [ffmpeg, "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    lines = (result.stderr or "").splitlines() + (result.stdout or "").splitlines()
-    devices: list[tuple[int, str]] = []
-    in_video = False
-    for line in lines:
-        if "AVFoundation video devices:" in line:
-            in_video = True
-            continue
-        if "AVFoundation audio devices:" in line:
-            break
-        if not in_video:
-            continue
-        match = re.search(r"\[(\d+)\]\s+(.+?)\s*$", line)
-        if match:
-            devices.append((int(match.group(1)), match.group(2).strip()))
-    return devices
-
-
-_IPHONE_DEVICE_NAME = re.compile(r"iphone|ipad", re.IGNORECASE)
-# ffmpeg 在多个同名采集设备后追加 " (2)" 一类的序号；这是展示后缀，不是设备
-# 真实名称。比较时去掉它，才能发现“两台同名 iPhone”，而不是把序号当成区分。
-_DEVICE_DUPLICATE_SUFFIX = re.compile(r"\s*\(\d+\)\s*$")
-
-
-def _iphone_devices(devices: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    return [
-        (index, name)
-        for index, name in devices
-        if _IPHONE_DEVICE_NAME.search(name)
-    ]
-
-
-def _normalize_device_label(value: str) -> str:
-    text = " ".join(str(value or "").split()).strip().casefold()
-    # iOS/macOS 的设备名可能用弯引号；与 ASCII 引号统一，避免同一台手机在
-    # ideviceinfo（应用侧 DeviceName）与 AVFoundation 之间出现不同写法。
-    return text.replace("’", "'").replace("‘", "'")
-
-
-def _device_label_key(value: str) -> str:
-    return _DEVICE_DUPLICATE_SUFFIX.sub("", _normalize_device_label(value)).strip()
-
-
-def _ambiguous_iphone_error(devices: list[tuple[int, str]]) -> MirrorError:
-    names = "、".join(name for _, name in devices[:6]) or "未知"
-    return MirrorError(
-        "检测到多台 iPhone，无法按设备标识唯一选择投屏通道，"
-        "请断开其他 iPhone 后重试。当前可用视频设备：" + names
-    )
-
-
-def _unconfirmed_iphone_error(devices: list[tuple[int, str]]) -> MirrorError:
-    names = "、".join(name for _, name in devices[:6]) or "未知"
-    return MirrorError(
-        "无法确认目标 iPhone 的 AVFoundation 通道：当前视频设备名称与所选设备的"
-        "标识或名称不一致，无法安全选择投屏通道。请确认 iPhone 已通过 USB 连接并"
-        "解锁，在手机上点「信任」后重试。当前可用视频设备：" + names
-    )
-
-
-def _ios_screen_error(devices: list[dict[str, str]], ambiguous: bool) -> MirrorError:
-    names = "、".join(device["name"] for device in devices[:6]) or "未知"
-    if ambiguous:
-        return MirrorError(
-            "检测到多台 iPhone 的屏幕采集设备，无法按设备名称唯一选择投屏通道，"
-            "请断开其他 iPhone 后重试。当前可用屏幕采集设备：" + names
-        )
-    return MirrorError(
-        "无法确认目标 iPhone 的屏幕采集设备：当前屏幕采集设备名称与所选设备的"
-        "名称不一致，无法安全选择投屏通道。请确认 iPhone 已通过 USB 连接并解锁，"
-        "在手机上点「信任」后重试。当前可用屏幕采集设备：" + names
-    )
-
-
-def select_iphone_capture_device(
-    devices: list[tuple[int, str]],
-    identifier: str,
-    device_name: str,
-) -> tuple[int, str] | None:
-    """选择与当前 iPhone 对应的 AVFoundation 采集通道。
-
-    ffmpeg 的 avfoundation 设备列表只提供 index 与 localizedName，不暴露
-    AVFoundation uniqueID/UDID，因此不能把 identifier 当成采集索引。这里只
-    接受确定性映射：identifier 出现在设备名中，或应用侧 DeviceName 能唯一
-    对应到一台设备。即使只有一台 iPhone，也必须能通过这两种方式之一确认；
-    无法确认时抛 MirrorError，绝不按列表顺序猜第一台。
-    """
-    candidates = _iphone_devices(devices)
-    if not candidates:
-        return None
-
-    # 多台 iPhone 必须先有当前设备标识，否则无法排除按列表顺序猜测的风险。
-    if len(candidates) > 1 and not str(identifier or "").strip():
-        raise _ambiguous_iphone_error(candidates)
-
-    wanted_identifier = _normalize_device_label(identifier)
-    if wanted_identifier:
-        id_matches = [
-            candidate
-            for candidate in candidates
-            if wanted_identifier in _normalize_device_label(candidate[1])
-        ]
-        if len(id_matches) == 1:
-            return id_matches[0]
-        if len(id_matches) > 1:
-            raise _ambiguous_iphone_error(candidates)
-
-    wanted_name = _device_label_key(device_name)
-    if wanted_name:
-        keyed = [
-            (candidate, _device_label_key(candidate[1]))
-            for candidate in candidates
-        ]
-        exact = [candidate for candidate, key in keyed if key == wanted_name]
-        if len(exact) == 1:
-            return exact[0]
-        if len(exact) > 1:
-            # 同名或仅差 ffmpeg 序号后缀的两台 iPhone 无法分辨，必须拒绝。
-            raise _ambiguous_iphone_error(candidates)
-        # ffmpeg 可能给设备名加 “ Camera” 等展示后缀；只在唯一命中时采用。
-        contained = [candidate for candidate, key in keyed if wanted_name in key]
-        if len(contained) == 1:
-            return contained[0]
-
-    if len(candidates) == 1:
-        raise _unconfirmed_iphone_error(candidates)
-    raise _ambiguous_iphone_error(candidates)
-
-
-def iphone_mirror_supported() -> bool:
-    """旧 AVFoundation/MJPEG 通道门禁；Windows 使用独立 QuickTime 会话。"""
-    return sys.platform == "darwin"
-
-
 # iPhone 屏幕在 CoreMediaIO 里是 muxed external 设备，ffmpeg avfoundation
 # 只枚举 video 设备，拿不到它；由原生 helper 设置屏幕采集开关并输出连续 JPEG。
 IOS_CAPTURE_HELPER_NAME = "pmd-ios-capture"
-IOS_CAPTURE_JPEG_QUALITY = {"native": 0.72, "1080p": 0.6, "720p": 0.5}
 
 
 def ios_capture_helper_path() -> str | None:
@@ -662,96 +509,6 @@ def ios_capture_helper_path() -> str | None:
         if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
     return None
-
-
-def ios_capture_devices(helper: str) -> list[dict[str, str]]:
-    """返回屏幕设备；权限/组件错误抛错，成功且无设备才返回空列表。"""
-    try:
-        result = subprocess.run(
-            [helper, "--list"],
-            capture_output=True,
-            text=True,
-            timeout=IPHONE_CAPTURE_LIST_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise MirrorError(
-            "等待 iPhone 采集组件超时。首次使用请在 Mac 上允许 Phone Media 访问摄像头后重试。"
-        ) from exc
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise MirrorError("无法启动 iPhone 采集组件，请重新安装应用后重试。") from exc
-    if result.returncode == 10:
-        raise MirrorError(
-            "Mac 未允许 Phone Media 访问摄像头。请在 Mac 系统设置 → 隐私与安全性 → "
-            "摄像头中打开 Phone Media 后重试；此授权不在 iPhone 上显示。"
-        )
-    if result.returncode == 11:
-        raise MirrorError("等待 Mac 摄像头授权超时，请在 Mac 上允许 Phone Media 后重试。")
-    if result.returncode != 0:
-        # helper 的任意 stderr 可能包含设备名称/标识，不直接交给界面。
-        raise MirrorError("iPhone 采集组件枚举失败，请重新连接 iPhone 后重试。")
-    try:
-        payload = json.loads(result.stdout or "[]")
-    except (TypeError, ValueError) as exc:
-        raise MirrorError("iPhone 采集组件返回了无效的设备信息，请重新安装应用后重试。") from exc
-    if not isinstance(payload, list):
-        raise MirrorError("iPhone 采集组件返回了无效的设备信息，请重新安装应用后重试。")
-    devices: list[dict[str, str]] = []
-    for item in payload:
-        if not isinstance(item, dict):
-            continue
-        unique_id = str(item.get("uniqueId") or "").strip()
-        name = str(item.get("name") or "").strip()
-        if unique_id and name:
-            devices.append(
-                {
-                    "name": name,
-                    "uniqueId": unique_id,
-                    "model": str(item.get("model") or ""),
-                }
-            )
-    return devices
-
-
-def select_ios_capture_device(
-    devices: list[dict[str, str]],
-    device_name: str,
-) -> dict[str, str]:
-    """按应用侧 DeviceName 唯一选择 iPhone 屏幕采集设备。
-
-    AVFoundation 暴露的是 iPhone 的本地名称与自家 uniqueID，不含 idevice 的
-    UDID；因此只接受名称唯一匹配。没有名称、名称不匹配或同名多台都拒绝，
-    绝不按列表顺序猜第一台。
-    """
-    wanted = _device_label_key(device_name)
-    if not wanted:
-        raise _ios_screen_error(devices, ambiguous=True)
-    exact = [device for device in devices if _device_label_key(device["name"]) == wanted]
-    if len(exact) == 1:
-        return exact[0]
-    if len(exact) > 1:
-        raise _ios_screen_error(exact, ambiguous=True)
-    raise _ios_screen_error(devices, ambiguous=False)
-
-
-def iphone_capture_command(
-    helper: str,
-    device_name: str,
-    quality: str | None = "native",
-) -> list[str]:
-    profile = quality_profile(quality)
-    if not isinstance(device_name, str) or not device_name.strip():
-        raise MirrorError("无法读取所选 iPhone 的设备名称，请刷新设备列表后重试。")
-    command = [helper, "--device-name", device_name]
-    if profile.height is not None:
-        command += ["--max-height", str(profile.height)]
-    command += [
-        "--fps",
-        str(profile.fps or 30),
-        "--jpeg-quality",
-        str(IOS_CAPTURE_JPEG_QUALITY[profile.name]),
-    ]
-    return command
 
 
 def android_encoder_command(ffmpeg: str, quality: str | None = "native") -> list[str]:
@@ -811,36 +568,6 @@ def png_to_jpeg_command(ffmpeg: str, quality: str | None = "native") -> list[str
         "-frames:v",
         "1",
         # 兜底首帧与真实流使用同一档位，避免静态画面和动态画面尺寸/清晰度跳变。
-        *_quality_output_args(profile),
-        "-f",
-        "mjpeg",
-        "-q:v",
-        str(profile.jpeg_quality),
-        "pipe:1",
-    ]
-
-
-def iphone_encoder_command(
-    ffmpeg: str, device_index: int, quality: str | None = "native"
-) -> list[str]:
-    profile = quality_profile(quality)
-    return [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-f",
-        "avfoundation",
-        "-framerate",
-        "30",
-        "-capture_cursor",
-        "0",
-        "-i",
-        f"{device_index}:none",
-        "-an",
-        # 采集率仍由上面的 -framerate 30 决定；native 不再额外缩放/限帧，
-        # 1080p/720p 才按档位追加输出参数（iPhone 投屏路径尚未真机验证）。
         *_quality_output_args(profile),
         "-f",
         "mjpeg",
@@ -1154,32 +881,7 @@ class MirrorSession:
                 raise MirrorError("没有找到 ffmpeg，无法启动 Android 投屏。")
             encoder_cmd = android_encoder_command(ffmpeg, self.quality)
             return adb, producer_cmd, encoder_cmd
-        if self.device_kind == "iphone":
-            helper = ios_capture_helper_path()
-            if helper is not None:
-                # native helper 自己按名称唯一选择，再在同一进程内绑定 uniqueID。
-                # --list 探测会关闭并释放 CMIO 屏幕通道，禁止在采集前做第二次启动。
-                return None, None, iphone_capture_command(
-                    helper, self.device_name, self.quality
-                )
-            # 旧构建或未打包 helper 时保留 ffmpeg 探测，至少给出可诊断的通道列表；
-            # ffmpeg 只能看到 iPhone 相机，看不到屏幕，真实投屏仍需要原生 helper。
-            ffmpeg = self._resolve_tool("ffmpeg", self._ffmpeg_path)
-            if ffmpeg is None:
-                raise MirrorError("没有找到 iPhone 投屏组件，无法启动 iPhone 投屏。")
-            devices = avfoundation_video_devices(ffmpeg)
-            selected = select_iphone_capture_device(
-                devices, self.identifier, self.device_name
-            )
-            if selected is None:
-                names = "、".join(name for _, name in devices[:6]) or "无"
-                raise MirrorError(
-                    "没有找到 iPhone 投屏通道。请用 USB 连接并解锁 iPhone，"
-                    "在手机上点「信任」后重试；当前可用视频设备：" + names
-                )
-            encoder_cmd = iphone_encoder_command(ffmpeg, selected[0], self.quality)
-            return None, None, encoder_cmd
-        raise MirrorError("当前设备不支持投屏：仅支持 Android 与 iPhone 的 USB 有线投屏。")
+        raise MirrorError("MirrorSession 仅支持 Android MJPEG 兼容兜底通道。")
 
     def _launch_capture(self, producer_cmd: list[str] | None, encoder_cmd: list[str]) -> None:
         """启动一组 adb/ffmpeg 采集进程并接到当前 generation。"""
@@ -1277,15 +979,6 @@ class MirrorSession:
             "session start kind=%s quality=%s transport=mjpeg%s"
             % (self.device_kind, self.quality, self._target_fields())
         )
-        # 平台门禁放在最前面：Windows 上根本不应该去查 avfoundation 设备或
-        # 启动 ffmpeg，否则用户会看到一个与平台无关的“找不到设备”错误。
-        if self.device_kind == "iphone" and not iphone_mirror_supported():
-            error = MirrorError(
-                "Windows 版暂不支持 iPhone 投屏（iPhone 采集依赖 macOS AVFoundation），"
-                "请改用 Android 设备。"
-            )
-            self._log_failure("platform", error)
-            raise error
         phase_started = time.perf_counter()
         try:
             adb, producer_cmd, encoder_cmd = self._capture_commands()
@@ -1316,11 +1009,7 @@ class MirrorSession:
             raise
         self._phase("spawn", phase_started)
 
-        first_frame_timeout = (
-            IPHONE_FIRST_FRAME_TIMEOUT_SECONDS
-            if self.device_kind == "iphone"
-            else FIRST_FRAME_TIMEOUT_SECONDS
-        )
+        first_frame_timeout = FIRST_FRAME_TIMEOUT_SECONDS
         deadline = time.monotonic() + first_frame_timeout
         bootstrap_published = False
         if self.device_kind == "android" and not self._first_frame.wait(
@@ -1392,7 +1081,7 @@ class MirrorSession:
     def _session_payload(self, url: str) -> dict:
         """start() 返回给主进程的会话信息；保留在方法里便于单测字段。"""
         # MJPEG 兼容通道由 Python 节流器按 60Hz 发送（源帧率高于 60 时丢多余帧，
-        # 低于 60 时重复最新帧），所以这里返回实际发送上限；iPhone 采集固定 30 fps。
+        # 低于 60 时重复最新帧），所以这里返回实际发送上限。
         if self._profile.fps is not None:
             fps = self._profile.fps
         else:
@@ -1705,7 +1394,7 @@ class MirrorSession:
         ]
 
     def _target_fps(self) -> int:
-        """客户端发送节奏：native Android 60Hz，其余按档位或 iPhone 30Hz。"""
+        """客户端发送节奏：native Android 60Hz，其余按档位 30Hz。"""
         if self._profile.fps is not None:
             return self._profile.fps
         return NATIVE_ANDROID_FPS if self.device_kind == "android" else 30
@@ -2014,7 +1703,6 @@ class MirrorManager:
         quality: str | None = "native",
         audio: bool = False,
         prefer_h264: bool = False,
-        prefer_ios_h264: bool = False,
         prepare_image: bool = False,
         on_ios_capture_started: Callable[[str], None] | None = None,
     ) -> dict:
@@ -2067,7 +1755,7 @@ class MirrorManager:
                     session_type = AndroidScreenrecordH264Session
                     android_tier = "screenrecord-h264"
                     allow_android_fallback = not no_fallback
-            if device_kind == "iphone" and prefer_ios_h264 and sys.platform == "darwin":
+            if device_kind == "iphone" and sys.platform == "darwin":
                 from ios_video import IOSVideoSession
 
                 session_type = IOSVideoSession
@@ -2118,7 +1806,7 @@ class MirrorManager:
             # 控制 helper 必须等视频采集真正启动后再连接：先起控制会让它抢占
             # DisplayService 会话，视频 helper 启动时把它顶掉，随后控制侧只能
             # 看到 media_session_in_use。预连只作为启动加速，失败不影响画面。
-            if device_kind == "iphone" and prefer_ios_h264 and sys.platform == "darwin" and on_ios_capture_started:
+            if device_kind == "iphone" and sys.platform == "darwin" and on_ios_capture_started:
                 try:
                     on_ios_capture_started(session.token)
                 except Exception as callback_exc:  # noqa: BLE001 - 控制预连不阻断画面

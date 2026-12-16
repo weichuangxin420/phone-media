@@ -181,7 +181,7 @@ class IOSVideoTests(unittest.TestCase):
     def test_manager_switches_only_explicit_mac_iphone_sessions(self):
         with patch("mirror.sys.platform", "darwin"), patch.object(IOSVideoSession, "start", return_value={"transport": "h264"}), patch.object(IOSVideoSession, "stop"):
             manager = MirrorManager()
-            result = manager.start(device_key="iphone:test", device_kind="iphone", device_name="测试手机", identifier="test", prefer_ios_h264=True)
+            result = manager.start(device_key="iphone:test", device_kind="iphone", device_name="测试手机", identifier="test")
             self.assertIsInstance(manager._session, IOSVideoSession)
             self.assertEqual(result["transport"], "h264")
             manager.stop()
@@ -193,7 +193,7 @@ class IOSVideoTests(unittest.TestCase):
             manager = MirrorManager()
             manager.start(
                 device_key="iphone:test", device_kind="iphone", device_name="测试手机",
-                identifier="test", prefer_ios_h264=True, audio=True,
+                identifier="test", audio=True,
             )
             self.assertTrue(manager._session._audio_enabled)
             manager.stop()
@@ -213,7 +213,7 @@ class IOSVideoTests(unittest.TestCase):
                 patch.object(IOSVideoSession, "stop"):
             manager = MirrorManager()
             manager.start(device_key="iphone:test", device_kind="iphone", device_name="测试手机",
-                          identifier="test", prefer_ios_h264=True,
+                          identifier="test",
                           on_ios_capture_started=start_control)
             self.assertEqual(order, ["video", "control"])
             manager.stop()

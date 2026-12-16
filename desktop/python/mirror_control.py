@@ -278,8 +278,6 @@ STATUS_BAR_ACTIONS: dict[str, tuple[str, str, str]] = {
     "quick_settings": ("cmd", "statusbar", "expand-settings"),
 }
 
-SUPPORTED_KEY_NAMES = frozenset(SUPPORTED_KEYS)
-
 _KNOWN_EVENT_TYPES = frozenset(
     {"tap", "long_press", "swipe", "scroll", "key", "text", "rotate"}
 )

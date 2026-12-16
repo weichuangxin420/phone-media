@@ -74,7 +74,7 @@ iPhone 的 VideoToolbox 编码器输出 H.264 时没有在 SPS VUI 里声明 `ma
 - 旧版安装包的 Mac 摄像头开关已打开；在应用自身授权上下文中探针读到 `authorizationStatus == 3`，不能继续将失败归结为“用户没允许”。
 - 在本机 macOS 27，仅用 external/muxed `DiscoverySession` 等待没有发现屏幕；仅把 sleep 换成 RunLoop 也未解决。
 - 显式 muxed 枚举配合 RunLoop，约 0.92 秒发现 1 台；同样的 muxed 枚举使用阻塞 sleep 时仍是 0 台。当前显式枚举并与 modern 结果按 uniqueID 去重，通过 RunLoop 处理连接事件。
-- 原生采集改成同进程选择、绑定和持续输出。`iphone_capture_command` 传所选 DeviceName，不再依赖前一个短命进程的采集 ID。
+- 原生采集改成同进程选择、绑定和持续输出。传给 helper 的是所选 DeviceName（`--device-name`），不再依赖前一个短命进程的采集 ID。
 - 原生授权失败/超时使用明确退出码，Python 诊断接口不再一概变成空设备列表，不将任意 stderr/设备标识写进用户错误。实际采集错误通过既有有界错误通道返回。
 - 首次授权最多等待 60 秒；同进程采集首帧预算 90 秒，外层 `mirror.start` RPC 100 秒，避免默认 30 秒先结束界面等待。
 

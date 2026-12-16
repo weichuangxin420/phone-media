@@ -43,7 +43,6 @@ _SUBPROCESS_CREATION_FLAGS = (
 )
 
 # 与 native/windows/WpdHelper.cs 的退出码约定一一对应。
-EXIT_OK = 0
 EXIT_NO_DEVICE = 2
 EXIT_NO_MEDIA = 3
 EXIT_ACCESS_DENIED = 4

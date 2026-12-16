@@ -1,14 +1,12 @@
 /**
- * 投屏窗口的纯逻辑：底部连接信息、画质菜单、APK 拖放判定与 F3 截屏快捷键。
+ * 投屏窗口的纯逻辑：APK 拖放判定、F3 截屏快捷键与会话状态判定。
  *
  * 这里只放不依赖 DOM 的函数，node --test 可直接覆盖；输入框聚焦、按键事件
  * 形状等 DOM 判断由 MirrorWindow 组装后作为布尔值传进来。
  */
 import {
-  MIRROR_QUALITY_LABELS,
   type DeviceKind,
   type DevicesSnapshot,
-  type MirrorQuality,
   type MirrorRecordingAutoStopReason,
   type MirrorRecordingSummary,
   type MirrorSessionInfo,
@@ -51,89 +49,13 @@ export function mirrorEscapeAction(deviceKind: DeviceKind | null): MirrorEscapeA
   return "close";
 }
 
-/** 画质菜单顺序：默认的原生画质排在最前面。 */
-export const MIRROR_QUALITY_CHOICES: readonly MirrorQuality[] = ["native", "1080p", "720p"];
-
-/**
- * 画质展开按钮与浮层的 DOM id。浮层放在 Dock 外层（Dock 纵向滚动会裁剪
- * 绝对定位的子元素），两边靠 id 关联 aria-controls 并做「点击外部关闭」。
- */
-export const MIRROR_QUALITY_TRIGGER_ID = "mirror-quality-trigger";
-export const MIRROR_QUALITY_MENU_ID = "mirror-quality-menu";
-
-/** 画质中文名与设置页共用同一份契约文案。 */
-export function mirrorQualityLabel(quality: MirrorQuality): string {
-  return MIRROR_QUALITY_LABELS[quality];
-}
-
 export type MirrorPhase = "idle" | "starting" | "connecting" | "streaming" | "error";
-
-export type MirrorConnectionTone = "ok" | "busy" | "error" | "idle";
-
-export interface MirrorConnectionInput {
-  phase: MirrorPhase;
-  deviceName: string | null;
-  width: number | null;
-  height: number | null;
-  fps: number | null;
-  quality: MirrorQuality;
-}
-
-export interface MirrorConnectionSummary {
-  tone: MirrorConnectionTone;
-  /** 连接状态文案，如「已连接」。 */
-  state: string;
-  /** 设备名；未知时回落到「当前设备」。 */
-  device: string;
-  /** 宽×高；缺少有效尺寸时为 null。 */
-  resolution: string | null;
-  /** 「30 fps」；缺少有效帧率时为 null。 */
-  fps: string | null;
-  quality: string;
-  /** 用「 · 」拼好的一行，供 title 兜底与窄窗口使用。 */
-  text: string;
-}
-
-const PHASE_STATE: Record<MirrorPhase, string> = {
-  idle: "未连接",
-  starting: "正在启动",
-  connecting: "正在连接",
-  streaming: "已连接",
-  error: "连接失败",
-};
-
-const PHASE_TONE: Record<MirrorPhase, MirrorConnectionTone> = {
-  idle: "idle",
-  starting: "busy",
-  connecting: "busy",
-  streaming: "ok",
-  error: "error",
-};
 
 function positiveInt(value: number | null): number | null {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
     return null;
   }
   return Math.round(value);
-}
-
-/**
- * 底部信息栏文案：连接状态 + 设备名 + 分辨率 + 帧率 + 画质。
- * 只做取整与过滤，不做任何设备判断，避免和主进程状态互相猜测。
- */
-export function mirrorConnectionSummary(input: MirrorConnectionInput): MirrorConnectionSummary {
-  const state = PHASE_STATE[input.phase];
-  const device = input.deviceName?.trim() || "当前设备";
-  const width = positiveInt(input.width);
-  const height = positiveInt(input.height);
-  const resolution = width !== null && height !== null ? `${width}×${height}` : null;
-  const fpsValue = positiveInt(input.fps);
-  const fps = fpsValue !== null ? `${fpsValue} fps` : null;
-  const quality = mirrorQualityLabel(input.quality);
-  const text = [state, device, resolution, fps, quality]
-    .filter((part): part is string => typeof part === "string" && part.length > 0)
-    .join(" · ");
-  return { tone: PHASE_TONE[input.phase], state, device, resolution, fps, quality, text };
 }
 
 /** 只看扩展名：单个 .apk 才接受，大小写不敏感。 */

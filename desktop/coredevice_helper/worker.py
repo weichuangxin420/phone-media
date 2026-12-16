@@ -31,7 +31,6 @@ from pymobiledevice3.remote.core_device.pasteboard_service import (
     PasteboardService, POLICY_ALL_PROMISED, POLICY_PROMISE_SECONDARY, snapshot_text, text_item,
 )
 from pymobiledevice3.remote.core_device.screen_capture_service import ScreenCaptureService
-from pymobiledevice3.remote.rsd_tunnel import PreferredRsdTunnel
 from pymobiledevice3.services.power_assertion import PowerAssertionService
 
 import native_scroll
@@ -532,7 +531,6 @@ class AuxiliaryMedia:
                 self.rtp_packets_received += 1
                 self.last_packet = time.monotonic()
                 self.first_packet.set()
-            return
 
         await self._drain_video()
 

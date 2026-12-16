@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import io
-import json
 import os
 import queue
 import struct
@@ -123,17 +122,14 @@ class EncoderCommandTests(unittest.TestCase):
         self.assertEqual(command[command.index("-flush_packets") + 1], "1")
         self.assertEqual(command[-1], "pipe:1")
 
-    def test_encoders_keep_native_resolution_and_source_timing(self) -> None:
+    def test_android_encoder_keeps_native_resolution_and_source_timing(self) -> None:
         self.assertEqual(mirror.MIRROR_JPEG_QUALITY, 3)
-        for command in (
-            mirror.android_encoder_command("/usr/bin/ffmpeg"),
-            mirror.iphone_encoder_command("/usr/bin/ffmpeg", 3),
-        ):
-            # 原生分辨率：既不能缩放，也不能用 -r 复制帧凑帧率；Android 还会
-            # 关掉 ffmpeg 的 CFR25 默认（passthrough），避免丢源帧。
-            self.assertNotIn("-vf", command)
-            self.assertNotIn("-r", command)
-            self.assertEqual(command[command.index("-q:v") + 1], "3")
+        command = mirror.android_encoder_command("/usr/bin/ffmpeg")
+        # 原生分辨率：既不能缩放，也不能用 -r 复制帧凑帧率；Android 还会
+        # 关掉 ffmpeg 的 CFR25 默认（passthrough），避免丢源帧。
+        self.assertNotIn("-vf", command)
+        self.assertNotIn("-r", command)
+        self.assertEqual(command[command.index("-q:v") + 1], "3")
 
     def test_android_capture_requests_high_bitrate(self) -> None:
         command = mirror.android_capture_command("/opt/homebrew/bin/adb", "SERIAL-1234")
@@ -141,13 +137,6 @@ class EncoderCommandTests(unittest.TestCase):
         self.assertEqual(command[command.index("--bit-rate") + 1], "50000000")
         self.assertEqual(command[command.index("--time-limit") + 1], "0")
         self.assertIn("h264", command)
-
-    def test_iphone_encoder_uses_avfoundation_index(self) -> None:
-        command = mirror.iphone_encoder_command("/usr/bin/ffmpeg", 3)
-        self.assertIn("avfoundation", command)
-        self.assertIn("3:none", command)
-        self.assertIn("mjpeg", command)
-        self.assertEqual(command[command.index("-framerate") + 1], "30")
 
 
 class QualityProfileTests(unittest.TestCase):
@@ -238,23 +227,6 @@ class QualityCommandTests(unittest.TestCase):
             self.assertEqual(encoder[encoder.index("-flush_packets") + 1], "1")
             self.assertEqual(encoder[-1], "pipe:1")
 
-    def test_iphone_encoder_follows_quality_tier(self) -> None:
-        for quality, (height, fps, jpeg_quality, _bitrate) in self.EXPECTED.items():
-            command = mirror.iphone_encoder_command(self.FFMPEG, 4, quality)
-            self.assertIn("4:none", command)
-            self.assertEqual(command[command.index("-framerate") + 1], "30")
-            self.assertEqual(command[command.index("-q:v") + 1], str(jpeg_quality))
-            if height is None:
-                self.assertNotIn("-vf", command)
-            else:
-                self.assertEqual(command[command.index("-vf") + 1], f"scale=-2:{height}")
-            if fps is None:
-                self.assertNotIn("-r", command)
-            else:
-                # 只限制输出帧率，不能把 -r 放到 -i 前面变成输入选项。
-                self.assertGreater(command.index("-r"), command.index("-i"))
-                self.assertEqual(command[command.index("-r") + 1], str(fps))
-
     def test_bootstrap_jpeg_uses_same_quality_tier(self) -> None:
         for quality, (height, fps, jpeg_quality, _bitrate) in self.EXPECTED.items():
             command = mirror.png_to_jpeg_command(self.FFMPEG, quality)
@@ -271,10 +243,9 @@ class QualityCommandTests(unittest.TestCase):
 
     def test_defaults_remain_native(self) -> None:
         android = mirror.android_encoder_command(self.FFMPEG)
-        iphone = mirror.iphone_encoder_command(self.FFMPEG, 0)
         bootstrap = mirror.png_to_jpeg_command(self.FFMPEG)
         capture = mirror.android_capture_command(self.ADB, "SERIAL-1234")
-        for command in (android, iphone, bootstrap):
+        for command in (android, bootstrap):
             self.assertNotIn("-vf", command)
             self.assertNotIn("-r", command)
             self.assertEqual(command[command.index("-q:v") + 1], "3")
@@ -284,7 +255,6 @@ class QualityCommandTests(unittest.TestCase):
         builders = (
             lambda: mirror.android_encoder_command(self.FFMPEG, "4k"),
             lambda: mirror.android_capture_command(self.ADB, "SERIAL-1234", "4k"),
-            lambda: mirror.iphone_encoder_command(self.FFMPEG, 0, "4k"),
             lambda: mirror.png_to_jpeg_command(self.FFMPEG, "4k"),
         )
         for build in builders:
@@ -292,171 +262,8 @@ class QualityCommandTests(unittest.TestCase):
                 build()
 
 
-class AvfoundationDeviceTests(unittest.TestCase):
-    def test_parses_video_devices_and_stops_at_audio(self) -> None:
-        stderr = (
-            "AVFoundation video devices:\n"
-            "[0] FaceTime HD Camera\n"
-            "[2] iPhone Camera\n"
-            "AVFoundation audio devices:\n"
-            "[1] Built-in Microphone\n"
-        )
-        result = SimpleNamespace(stderr=stderr, stdout="", returncode=0)
-        with mock.patch.object(mirror.subprocess, "run", return_value=result) as run:
-            devices = mirror.avfoundation_video_devices("/usr/bin/ffmpeg")
-        self.assertEqual(devices, [(0, "FaceTime HD Camera"), (2, "iPhone Camera")])
-        self.assertEqual(run.call_args.args[0][:4], ["/usr/bin/ffmpeg", "-hide_banner", "-f", "avfoundation"])
-
-    def test_returns_empty_when_ffmpeg_fails(self) -> None:
-        with mock.patch.object(mirror.subprocess, "run", side_effect=OSError("missing")):
-            self.assertEqual(mirror.avfoundation_video_devices("/nope/ffmpeg"), [])
-
-
-class IphoneCaptureSelectionTests(unittest.TestCase):
-    """多台 iPhone 时必须按设备标识唯一选择，不能退回列表第一台。"""
-
-    def make_iphone_session(self, identifier: str, device_name: str) -> mirror.MirrorSession:
-        return mirror.MirrorSession(
-            device_key="iphone:test",
-            device_kind="iphone",
-            device_name=device_name,
-            identifier=identifier,
-            log=lambda _message: None,
-        )
-
-    def test_selects_iphone_by_identifier_embedded_in_device_name(self) -> None:
-        devices = [(0, "Bob's iPhone"), (2, "UDID-ALICE's iPhone")]
-        self.assertEqual(
-            mirror.select_iphone_capture_device(devices, "udid-alice", "手机"),
-            (2, "UDID-ALICE's iPhone"),
-        )
-
-    def test_selects_matching_iphone_name_case_and_quote_insensitively(self) -> None:
-        devices = [(0, "Bob's iPhone"), (2, "Alice's iPhone")]
-        self.assertEqual(
-            mirror.select_iphone_capture_device(devices, "UDID-ALICE", "alice’s  IPHONE"),
-            (2, "Alice's iPhone"),
-        )
-
-    def test_refuses_two_iphones_that_cannot_be_distinguished(self) -> None:
-        devices = [(0, "iPhone"), (1, "iPhone")]
-        with self.assertRaises(mirror.MirrorError) as raised:
-            mirror.select_iphone_capture_device(devices, "UDID-ALICE", "iPhone")
-        message = str(raised.exception)
-        self.assertIn("检测到多台 iPhone", message)
-        self.assertIn("无法按设备标识唯一选择投屏通道", message)
-        self.assertIn("请断开其他 iPhone 后重试", message)
-
-    def test_refuses_two_iphones_with_same_name_and_ffmpeg_suffix(self) -> None:
-        devices = [(0, "Alice's iPhone"), (1, "Alice's iPhone (2)")]
-        with self.assertRaises(mirror.MirrorError):
-            mirror.select_iphone_capture_device(devices, "UDID-ALICE", "Alice's iPhone")
-
-    def test_empty_identifier_does_not_fall_back_to_first_iphone(self) -> None:
-        devices = [(0, "Alice's iPhone"), (1, "Bob's iPhone")]
-        with self.assertRaises(mirror.MirrorError):
-            mirror.select_iphone_capture_device(devices, "", "Alice's iPhone")
-
-    def test_single_iphone_rejects_when_identifier_and_name_do_not_match(self) -> None:
-        devices = [(0, "FaceTime HD Camera"), (3, "Alice's iPhone")]
-        with self.assertRaises(mirror.MirrorError) as raised:
-            mirror.select_iphone_capture_device(devices, "UDID-BOB", "Bob's iPhone")
-        message = str(raised.exception)
-        self.assertIn("无法确认目标 iPhone 的 AVFoundation 通道", message)
-        self.assertIn("当前可用视频设备", message)
-
-    def test_single_iphone_matches_by_identifier_even_when_name_differs(self) -> None:
-        devices = [(0, "FaceTime HD Camera"), (3, "UDID-ALICE's iPhone")]
-        self.assertEqual(
-            mirror.select_iphone_capture_device(devices, "udid-alice", "完全不同的名字"),
-            (3, "UDID-ALICE's iPhone"),
-        )
-
-    def test_single_iphone_matches_by_name_without_identifier(self) -> None:
-        devices = [(0, "FaceTime HD Camera"), (3, "Alice's iPhone")]
-        self.assertEqual(
-            mirror.select_iphone_capture_device(devices, "", "Alice’s iPhone"),
-            (3, "Alice's iPhone"),
-        )
-
-    def test_matches_ffmpeg_display_suffix_for_unique_device(self) -> None:
-        devices = [(0, "Alice's iPhone (2)"), (1, "Bob's iPhone")]
-        self.assertEqual(
-            mirror.select_iphone_capture_device(devices, "UDID-ALICE", "Alice's iPhone"),
-            (0, "Alice's iPhone (2)"),
-        )
-
-    def test_matches_unique_containment_such_as_camera_suffix(self) -> None:
-        devices = [(0, "Alice's iPhone Camera"), (1, "Bob's iPhone")]
-        self.assertEqual(
-            mirror.select_iphone_capture_device(devices, "UDID-ALICE", "Alice's iPhone"),
-            (0, "Alice's iPhone Camera"),
-        )
-
-    def test_returns_none_when_no_iphone_channel_exists(self) -> None:
-        self.assertIsNone(
-            mirror.select_iphone_capture_device([(0, "FaceTime HD Camera")], "UDID", "iPhone")
-        )
-
-    def test_capture_commands_uses_selected_channel(self) -> None:
-        session = self.make_iphone_session("UDID-ALICE", "Alice's iPhone")
-        devices = [(0, "Bob's iPhone"), (3, "Alice's iPhone")]
-        with mock.patch.object(mirror, "_which", return_value="/usr/bin/ffmpeg"), mock.patch.object(
-            mirror, "avfoundation_video_devices", return_value=devices
-        ):
-            adb, producer, encoder = session._capture_commands()
-        self.assertIsNone(adb)
-        self.assertIsNone(producer)
-        self.assertIsNotNone(encoder)
-        assert encoder is not None
-        self.assertIn("3:none", encoder)
-
-    def test_capture_commands_refuses_ambiguous_iphone_before_spawning(self) -> None:
-        session = self.make_iphone_session("UDID-ALICE", "iPhone")
-        devices = [(0, "iPhone"), (1, "iPhone")]
-        with mock.patch.object(mirror, "_which", return_value="/usr/bin/ffmpeg"), mock.patch.object(
-            mirror, "avfoundation_video_devices", return_value=devices
-        ), mock.patch.object(mirror.subprocess, "Popen") as popen:
-            with self.assertRaises(mirror.MirrorError):
-                session._capture_commands()
-        popen.assert_not_called()
-
-    def test_capture_commands_prefers_injected_ffmpeg_path(self) -> None:
-        session = mirror.MirrorSession(
-            device_key="iphone:test",
-            device_kind="iphone",
-            device_name="Alice's iPhone",
-            identifier="UDID-ALICE",
-            ffmpeg_path="/opt/custom/bin/ffmpeg",
-            log=lambda _message: None,
-        )
-        with mock.patch.object(
-            mirror,
-            "_which",
-            side_effect=AssertionError("显式 ffmpeg 路径不应再查 PATH"),
-        ) as which, mock.patch.object(
-            mirror, "avfoundation_video_devices", return_value=[(3, "Alice's iPhone")]
-        ) as list_devices:
-            adb, producer, encoder = session._capture_commands()
-        self.assertIsNone(adb)
-        self.assertIsNone(producer)
-        self.assertIsNotNone(encoder)
-        assert encoder is not None
-        self.assertEqual(encoder[0], "/opt/custom/bin/ffmpeg")
-        list_devices.assert_called_once_with("/opt/custom/bin/ffmpeg")
-        which.assert_not_called()
-
-
-
 class IosCaptureHelperTests(unittest.TestCase):
-    """原生 helper 的发现、设备唯一选择与命令形状。"""
-
-    HELPER = "/opt/pmd/bin/pmd-ios-capture"
-    DEVICE = {
-        "name": "Alice's iPhone",
-        "uniqueId": "E28306A4-F6C1-4841-A464-86CAC3E7F2ED",
-        "model": "iOS Device",
-    }
+    """原生 helper 路径查找。"""
 
     def test_helper_path_honours_env_override(self) -> None:
         with tempfile.NamedTemporaryFile(prefix="pmd-ios-", delete=False) as handle:
@@ -471,142 +278,6 @@ class IosCaptureHelperTests(unittest.TestCase):
     def test_helper_path_returns_none_for_missing_override(self) -> None:
         with mock.patch.dict(os.environ, {"PMD_IOS_CAPTURE": "/nope/pmd-ios-capture"}):
             self.assertIsNone(mirror.ios_capture_helper_path())
-
-    def test_ios_capture_devices_parses_json(self) -> None:
-        completed = SimpleNamespace(returncode=0, stdout=json.dumps([self.DEVICE]))
-        with mock.patch.object(
-            mirror.subprocess, "run", return_value=completed
-        ) as run:
-            self.assertEqual(mirror.ios_capture_devices(self.HELPER), [self.DEVICE])
-        # 首次调用会在 helper 内等待用户点“允许”，不能按 8 秒杀掉。
-        self.assertEqual(
-            run.call_args.kwargs["timeout"],
-            mirror.IPHONE_CAPTURE_LIST_TIMEOUT_SECONDS,
-        )
-        self.assertGreaterEqual(
-            mirror.IPHONE_CAPTURE_LIST_TIMEOUT_SECONDS,
-            mirror.IPHONE_CAPTURE_PERMISSION_WAIT_SECONDS,
-        )
-
-    def test_ios_capture_devices_rejects_component_failures(self) -> None:
-        for completed in (
-            SimpleNamespace(returncode=1, stdout=json.dumps([self.DEVICE])),
-            SimpleNamespace(returncode=0, stdout="not json"),
-            SimpleNamespace(returncode=0, stdout=json.dumps({"name": "x"})),
-        ):
-            with mock.patch.object(mirror.subprocess, "run", return_value=completed):
-                with self.assertRaises(mirror.MirrorError):
-                    mirror.ios_capture_devices(self.HELPER)
-
-    def test_ios_capture_devices_accepts_successful_empty_list(self) -> None:
-        for payload in ([], [{"name": "no id"}]):
-            with mock.patch.object(
-                mirror.subprocess, "run",
-                return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload)),
-            ):
-                self.assertEqual(mirror.ios_capture_devices(self.HELPER), [])
-
-    def test_ios_capture_devices_distinguishes_mac_permission_errors(self) -> None:
-        for code, message in ((10, "Mac 未允许"), (11, "授权超时")):
-            completed = SimpleNamespace(returncode=code, stdout="", stderr="PRIVATE-DEVICE-ID")
-            with mock.patch.object(mirror.subprocess, "run", return_value=completed):
-                with self.assertRaisesRegex(mirror.MirrorError, message) as raised:
-                    mirror.ios_capture_devices(self.HELPER)
-            self.assertNotIn("PRIVATE-DEVICE-ID", str(raised.exception))
-
-    def test_ios_capture_devices_handles_subprocess_failure(self) -> None:
-        with mock.patch.object(
-            mirror.subprocess,
-            "run",
-            side_effect=mirror.subprocess.TimeoutExpired(self.HELPER, 8),
-        ):
-            with self.assertRaisesRegex(mirror.MirrorError, "超时"):
-                mirror.ios_capture_devices(self.HELPER)
-        with mock.patch.object(mirror.subprocess, "run", side_effect=OSError("PRIVATE-PATH")):
-            with self.assertRaisesRegex(mirror.MirrorError, "无法启动") as raised:
-                mirror.ios_capture_devices(self.HELPER)
-        self.assertNotIn("PRIVATE-PATH", str(raised.exception))
-
-    def test_selects_single_device_by_normalized_name(self) -> None:
-        devices = [
-            {"name": "Bob's iPhone", "uniqueId": "bob", "model": "iOS Device"},
-            self.DEVICE,
-        ]
-        self.assertEqual(
-            mirror.select_ios_capture_device(devices, "alice’s  IPHONE"),
-            self.DEVICE,
-        )
-
-    def test_refuses_name_mismatch(self) -> None:
-        with self.assertRaises(mirror.MirrorError) as raised:
-            mirror.select_ios_capture_device([self.DEVICE], "Bob's iPhone")
-        self.assertIn("无法确认目标 iPhone 的屏幕采集设备", str(raised.exception))
-
-    def test_refuses_ambiguous_names(self) -> None:
-        devices = [
-            self.DEVICE,
-            {"name": "Alice's iPhone (2)", "uniqueId": "other", "model": "iOS Device"},
-        ]
-        with self.assertRaises(mirror.MirrorError) as raised:
-            mirror.select_ios_capture_device(devices, "Alice's iPhone")
-        self.assertIn("检测到多台 iPhone", str(raised.exception))
-
-    def test_refuses_empty_device_name(self) -> None:
-        with self.assertRaises(mirror.MirrorError):
-            mirror.select_ios_capture_device([self.DEVICE], "")
-
-    def test_capture_command_maps_quality_profile(self) -> None:
-        native = mirror.iphone_capture_command(self.HELPER, "Alice's iPhone")
-        self.assertEqual(
-            native,
-            [self.HELPER, "--device-name", "Alice's iPhone", "--fps", "30", "--jpeg-quality", "0.72"],
-        )
-        low = mirror.iphone_capture_command(self.HELPER, "Alice's iPhone", "720p")
-        self.assertEqual(low[low.index("--max-height") + 1], "720")
-        self.assertEqual(low[low.index("--jpeg-quality") + 1], "0.5")
-
-    def test_capture_commands_prefers_native_helper(self) -> None:
-        session = mirror.MirrorSession(
-            device_key="iphone:test",
-            device_kind="iphone",
-            device_name="Alice's iPhone",
-            identifier="UDID-ALICE",
-            log=lambda _message: None,
-        )
-        with mock.patch.object(
-            mirror, "ios_capture_helper_path", return_value=self.HELPER
-        ), mock.patch.object(
-            mirror, "ios_capture_devices", side_effect=AssertionError("采集前不能启动独立 --list 进程")
-        ), mock.patch.object(
-            mirror,
-            "avfoundation_video_devices",
-            side_effect=AssertionError("有原生 helper 时不应回退 ffmpeg"),
-        ), mock.patch.object(
-            mirror, "_which", side_effect=AssertionError("不应查 ffmpeg")
-        ):
-            adb, producer, encoder = session._capture_commands()
-        self.assertIsNone(adb)
-        self.assertIsNone(producer)
-        assert encoder is not None
-        self.assertEqual(encoder[0], self.HELPER)
-        self.assertIn("--device-name", encoder)
-        self.assertIn("Alice's iPhone", encoder)
-        self.assertNotIn("--unique-id", encoder)
-
-    def test_capture_commands_rejects_missing_target_name(self) -> None:
-        session = mirror.MirrorSession(
-            device_key="iphone:test",
-            device_kind="iphone",
-            device_name="",
-            identifier="UDID-ALICE",
-            log=lambda _message: None,
-        )
-        with mock.patch.object(
-            mirror, "ios_capture_helper_path", return_value=self.HELPER
-        ), mock.patch.object(mirror, "ios_capture_devices", return_value=[]):
-            with self.assertRaises(mirror.MirrorError) as raised:
-                session._capture_commands()
-        self.assertIn("设备名称", str(raised.exception))
 
 
 class SessionTests(unittest.TestCase):
@@ -873,59 +544,6 @@ class SessionTests(unittest.TestCase):
         session._started = True
         session._stop.set()
         self.assertFalse(session.restart_capture())
-
-    def test_iphone_mirror_supported_only_on_macos(self) -> None:
-        with mock.patch.object(mirror.sys, "platform", "darwin"):
-            self.assertTrue(mirror.iphone_mirror_supported())
-        for host in ("win32", "linux", "cygwin"):
-            with mock.patch.object(mirror.sys, "platform", host):
-                self.assertFalse(mirror.iphone_mirror_supported())
-
-    def test_iphone_start_rejected_on_windows_before_spawning_processes(self) -> None:
-        session = self.make_session(
-            device_key="iphone:test",
-            device_kind="iphone",
-            identifier="UDID-1234",
-        )
-        with mock.patch.object(mirror.sys, "platform", "win32"), mock.patch.object(
-            mirror.MirrorSession,
-            "_capture_commands",
-            side_effect=AssertionError("平台门禁之后才允许解析采集命令"),
-        ) as capture, mock.patch.object(mirror.subprocess, "run") as run, mock.patch.object(
-            mirror.subprocess, "Popen"
-        ) as popen:
-            with self.assertRaises(mirror.MirrorError) as raised:
-                session.start()
-
-        message = str(raised.exception)
-        self.assertIn("Windows", message)
-        self.assertIn("iPhone", message)
-        self.assertIn("AVFoundation", message)
-        self.assertIn("Android", message)
-        capture.assert_not_called()
-        run.assert_not_called()
-        popen.assert_not_called()
-        self.assertIsNone(session._server)
-        self.assertEqual(session._procs, [])
-        self.assertFalse(session.active)
-
-    def test_iphone_start_passes_platform_gate_on_macos(self) -> None:
-        session = self.make_session(
-            device_key="iphone:test",
-            device_kind="iphone",
-            identifier="UDID-1234",
-        )
-        reached_capture = RuntimeError("采集命令已解析")
-        with mock.patch.object(mirror.sys, "platform", "darwin"), mock.patch.object(
-            mirror.MirrorSession,
-            "_capture_commands",
-            side_effect=reached_capture,
-        ) as capture:
-            with self.assertRaises(RuntimeError) as raised:
-                session.start()
-
-        self.assertIs(raised.exception, reached_capture)
-        capture.assert_called_once_with()
 
 
 class _FakeHandler:

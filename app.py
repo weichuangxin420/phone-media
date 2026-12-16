@@ -82,7 +82,6 @@ MUTED = "#6B7280"
 SUBTLE = "#9CA3AF"
 BORDER = "#E5E7EB"
 PRIMARY = "#2563EB"
-PRIMARY_DARK = "#1D4ED8"
 PRIMARY_SOFT = "#EFF6FF"
 SUCCESS = "#16A34A"
 VIDEO = "#7C3AED"
@@ -433,9 +432,6 @@ class MediaProvider:
         raise NotImplementedError
 
     def thumbnail(self, item: MediaItem, size: tuple[int, int]) -> Image.Image:
-        raise NotImplementedError
-
-    def download(self, items: list[MediaItem], destination: Path) -> tuple[int, list[str]]:
         raise NotImplementedError
 
     def ensure_thumbnails(self, items: list[MediaItem]) -> set[str]:
@@ -1135,24 +1131,6 @@ class AfcMediaProvider(BoundedDiskCacheMediaProvider):
         if result.returncode != 0:
             thumbnail_path.unlink(missing_ok=True)
 
-    def download(self, items: list[MediaItem], destination: Path) -> tuple[int, list[str]]:
-        destination.mkdir(parents=True, exist_ok=True)
-        copied = 0
-        errors: list[str] = []
-        with self._afc_session() as client:
-            for item in items:
-                remote_path = self._remote_path(item)
-                if not remote_path.startswith("DCIM/") or ".." in PurePosixPath(remote_path).parts:
-                    errors.append(f"{item.filename}: 非法的设备路径")
-                    continue
-                target = self._available_target(destination, item.filename)
-                try:
-                    client.copy_file(remote_path, target)
-                    copied += 1
-                except (AfcError, OSError) as exc:
-                    errors.append(f"{item.filename}: {exc}")
-        return copied, errors
-
     def preview_file(self, item: MediaItem) -> Path:
         self.preview_directory.mkdir(parents=True, exist_ok=True)
         destination = self._preview_cache_path(item)
@@ -1222,16 +1200,6 @@ class AfcMediaProvider(BoundedDiskCacheMediaProvider):
         if not self.device_name_loaded:
             self.name = "iPhone"
         self.detail = "请通过 USB 连接并解锁手机"
-
-    @staticmethod
-    def _available_target(destination: Path, filename: str) -> Path:
-        safe_name = Path(filename).name or "iphone-media"
-        candidate = destination / safe_name
-        counter = 1
-        while candidate.exists():
-            candidate = destination / f"{Path(safe_name).stem} ({counter}){Path(safe_name).suffix}"
-            counter += 1
-        return candidate
 
 
 class WpdMediaProvider(BoundedDiskCacheMediaProvider):
@@ -1743,24 +1711,6 @@ class WpdMediaProvider(BoundedDiskCacheMediaProvider):
         except Exception:
             self.release_preview_file(destination)
             raise
-
-    def download(self, items: list[MediaItem], destination: Path) -> tuple[int, list[str]]:
-        destination.mkdir(parents=True, exist_ok=True)
-        copied = 0
-        errors: list[str] = []
-        for item in items:
-            target = AfcMediaProvider._available_target(destination, item.filename)
-            try:
-                self._read_object(item, target)
-                if item.size and target.stat().st_size != item.size:
-                    target.unlink(missing_ok=True)
-                    errors.append(f"{item.filename}: 设备返回的大小与预期不符")
-                    continue
-                copied += 1
-            except (WpdError, OSError, RuntimeError) as exc:
-                target.unlink(missing_ok=True)
-                errors.append(f"{item.filename}: {exc}")
-        return copied, errors
 
     # ---- 生命周期 ---------------------------------------------------------
 
@@ -2762,19 +2712,6 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
         )
         return loaded
 
-    def download(self, items: list[MediaItem], destination: Path) -> tuple[int, list[str]]:
-        destination.mkdir(parents=True, exist_ok=True)
-        copied = 0
-        errors: list[str] = []
-        with self.adb_lock:
-            for item in items:
-                target = AfcMediaProvider._available_target(destination, item.filename)
-                try:
-                    self._pull_to(item, target)
-                    copied += 1
-                except Exception as exc:
-                    errors.append(f"{item.filename}: {exc}")
-        return copied, errors
 
 
 @dataclass(frozen=True)
@@ -3884,20 +3821,6 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             self.release_preview_file(destination)
             raise
 
-    def download(self, items: list[MediaItem], destination: Path) -> tuple[int, list[str]]:
-        destination.mkdir(parents=True, exist_ok=True)
-        copied = 0
-        errors: list[str] = []
-        with self.hdc_lock:
-            for item in items:
-                target = AfcMediaProvider._available_target(destination, item.filename)
-                try:
-                    self._pull_to(item, target)
-                    copied += 1
-                except Exception as exc:
-                    errors.append(f"{item.filename}: {exc}")
-        return copied, errors
-
     def _pull_to(
         self,
         item: MediaItem,
@@ -4639,11 +4562,6 @@ class AutoMediaProvider(MediaProvider):
         for provider in self.providers.values():
             provider.release_preview_file(path)
 
-    def download(self, items: list[MediaItem], destination: Path) -> tuple[int, list[str]]:
-        if not items:
-            return 0, []
-        return self._provider_for_item(items[0]).download(items, destination)
-
     def supports_screen_capture(self) -> bool:
         return (
             isinstance(self.active, AndroidMediaProvider)
@@ -4716,8 +4634,6 @@ class UnsupportedProvider(MediaProvider):
     def thumbnail(self, item: MediaItem, size: tuple[int, int]) -> Image.Image:
         return make_fallback_thumbnail(item, size)
 
-    def download(self, items: list[MediaItem], destination: Path) -> tuple[int, list[str]]:
-        return 0, ["当前平台暂不支持真机下载。"]
 
 
 def make_fallback_thumbnail(item: MediaItem, size: tuple[int, int]) -> Image.Image:
@@ -4914,7 +4830,6 @@ class ImagePreviewWindow:
         self.rendered_photo: ImageTk.PhotoImage | None = None
         self.render_cache_key: tuple[int, int, int] | None = None
         self.image_id: int | None = None
-        self.loading_id: int | None = None
         self.zoom = 1.0
         self.fit_scale = 1.0
         self.current_scale = 1.0
@@ -5263,7 +5178,7 @@ class ImagePreviewWindow:
         self.offset_x = 0.0
         self.offset_y = 0.0
         self.canvas.delete("all")
-        self.loading_id = self.canvas.create_text(
+        self.canvas.create_text(
             max(1, self.canvas.winfo_width()) / 2,
             max(1, self.canvas.winfo_height()) / 2,
             text="正在读取高清媒体…",
@@ -5385,7 +5300,6 @@ class ImagePreviewWindow:
         if self.closed or generation != self.generation:
             return
         self.canvas.delete("all")
-        self.loading_id = None
         if error or path is None:
             self.canvas.create_text(
                 max(1, self.canvas.winfo_width()) / 2,
@@ -6317,11 +6231,6 @@ class ImagePreviewWindow:
             shutil.copy2(source_path, clipboard_file)
             cls._copy_file_to_system_clipboard_unlocked(clipboard_file)
 
-    @classmethod
-    def _copy_file_to_system_clipboard(cls, path: Path) -> None:
-        with cls.CLIPBOARD_LOCK:
-            cls._copy_file_to_system_clipboard_unlocked(path)
-
     @staticmethod
     def _copy_file_to_system_clipboard_unlocked(path: Path) -> None:
         system = platform.system()
@@ -6996,7 +6905,6 @@ class IPhoneMediaApp:
             self._on_message_text_changed,
         )
         self.message_request_running = False
-        self.message_request_target_key: str | None = None
         self.installing_apk = False
         self.apk_install_target_key: str | None = None
         self.apk_drop_available = False
@@ -7705,7 +7613,6 @@ class IPhoneMediaApp:
             return
         target_key, device_id, device_name = target
         self.message_request_running = True
-        self.message_request_target_key = target_key
         self._save_current_device_view()
         self._update_message_controls()
         action_label = "发送" if action == "send" else "获取"
@@ -7736,7 +7643,6 @@ class IPhoneMediaApp:
                 )
             ):
                 self.message_request_running = False
-                self.message_request_target_key = None
 
         threading.Thread(
             target=worker,
@@ -7753,7 +7659,6 @@ class IPhoneMediaApp:
         error: str | None,
     ) -> None:
         self.message_request_running = False
-        self.message_request_target_key = None
         if self.closed:
             return
         self._update_message_controls()
@@ -9204,35 +9109,6 @@ class IPhoneMediaApp:
         self.toast_job = None
         if self.toast_label is not None and self.toast_label.winfo_exists():
             self.toast_label.place_forget()
-
-    def download_selected(self) -> None:
-        selected_items = [item for item in self.items if item.id == self.selected_id]
-        if not selected_items:
-            return
-
-        destination = filedialog.askdirectory(title="选择导入位置")
-        if not destination:
-            return
-        destination_path = Path(destination)
-        self.set_status(f"正在从手机导入 {len(selected_items)} 个文件，请勿拔出数据线…")
-
-        def worker() -> None:
-            try:
-                copied, errors = self.provider.download(selected_items, destination_path)
-            except Exception as exc:
-                copied, errors = 0, [str(exc)]
-            self._post_to_ui(
-                lambda: self._finish_download(copied, errors, destination_path)
-            )
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _finish_download(self, copied: int, errors: list[str], destination: Path) -> None:
-        self.set_status(f"已导入 {copied} 个文件到 {destination}")
-        if errors:
-            messagebox.showwarning("部分文件导入失败", "\n".join(errors[:8]))
-        else:
-            messagebox.showinfo("导入完成", f"已导入 {copied} 个文件到：\n{destination}")
 
     def set_status(self, text: str) -> None:
         self.status.configure(text=text)

@@ -1,6 +1,6 @@
 # Phone Media 桌面端更新服务 —— 发布与运维 Runbook
 
-版本：1.8（2026-12-12）
+版本：1.9（2026-12-16）
 接口契约：同目录 update-api.md
 服务实现：desktop/update-service/
 当前部署：http://hanshousang-hss.test.net/update/desktop/latest
@@ -514,3 +514,13 @@ WPD 后备通道需要真实的 Windows helper，不能在 macOS 伪造。已有
 - 线上验收：两平台 `currentVersion=0.1.48` 均返回 200、latestVersion 0.1.49 且 size/sha256 与产物一致；`currentVersion=0.1.49` 均返回 200 且 `asset=null`；`platform=linux` 400、`macos&arch=x64` 404、POST 405；两个 asset HEAD 200，Content-Length 224,321,029 / 157,191,531，`Cache-Control: public, max-age=31536000, immutable`；macOS 资产完整下载后大小与 SHA-256 与清单逐字节一致且 `hdiutil verify` VALID；Windows 安装器已由目标机从线上完整下载并复算一致。
 - 限制：原始自然空 `AdbError` 未稳定复现（安装版两轮 `auto` 均推送成功，重试分支仅由注入失败验证）；未重复 Windows 全新 VM 安装/卸载测试；未验证 iPhone；更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
 - 证据：`desktop/artifacts/manual-test/publish-0149-20261214/`（online/verify.log、run-1.json、run-1.log、run-2.json、run-2.log、run-0-screen-asleep.json、android-state-before-wake.png、report.md）。
+
+## 32. 2026-12-16 0.1.50 发布记录（已执行）
+
+- 内容：新增顶栏二维码解析小工具（从剪贴板图片离线识别、复制文本或经用户确认后用默认浏览器打开链接）；Windows 增加 iPhone 截图筛选、WPD 投屏设备识别与控制状态提示；Windows 安装器集成默认不勾选的 iPhone USB 替代驱动栈可选实验组件（`/EnableIosUsbStack`，需管理员），并完成深度 CR 加固（静默安装/卸载退出码传播、无手机/端口冲突早退、卸载 fail-closed 与恢复入口、ProgramData 目录/ACL 检查；未修 P1-1：UAC 前脚本位于用户可写安装目录）；清理审计 H1–H4 旧冗余代码（fc06adf，净删约 1,014 行）。sidecar 协议 21；Windows 安装器未签名，macOS 仅 ad-hoc 签名。
+- 发布前验证：`npm run typecheck` rc=0、`npm run test:renderer` **330/330**、`npm run test:mcp` **24/24**、`desktop/tests` **Ran 816 tests，OK (skipped=12)**、根 `tests` **Ran 229 tests，OK (skipped=17)**、`npm run build` 成功。QR 小工具发布前 Electron 冒烟 18/18、真实 Chrome 打开默认浏览器 6/6；macOS 发布构建安装后首个干净实例正常启动，连接真实 iPhone（`00008150-000648420EC0401C`）读取 100 项媒体。Windows 发布安装器在本机交叉构建并校验 staging 与当前源码逐文件一致、`.pyc` 0；Windows 实现沿用 CR 修复后的脚本（同一 install/uninstall 哈希），CR 后只做过 Windows 无手机实测，未在发布构建上重新用真实 iPhone 安装/绑定/投屏复测。
+- 产物：macOS `desktop/build/Phone-Media-0.1.50-arm64.dmg`，**157,234,628 B**，sha256 `43938d9508c839a54b70f41af9487ffedc222a8a9c72302749033cb6ce76e304`（`hdiutil verify` VALID、dmg 内版本 0.1.50、`codesign --verify --deep --strict` 通过、`.pyc` 0）；Windows `desktop/artifacts/windows-release-0150-20261216/Phone Media Setup 0.1.50.exe`，**229,199,802 B**，sha256 `852fac3dee3d453ffc4c5587f8c7a33e6700ec0058598175ee6f211f488e1618`（NSIS 0.1.50.0，构建 285 秒，staging 790M/809,356 KiB、`.pyc` 0；staging 的 renderer/main/mirror.py/sidecar.py/app.py 与仓库逐字节一致，install/uninstall 脚本 sha256 `d8059e35…` / `d3b1c433…`）。
+- 上传与发布：上传到服务器 `/Users/anduyin/charles_goods_data/tmp/pmd-0150/`，服务器复算大小与 SHA-256 与本地一致；使用 `/Users/anduyin/charles_goods_data/runtime/node/node publish.mjs`，Windows 优先、macOS 其次，`--operator hanshousang`，`--root /Users/anduyin/charles_goods_data/app/update-service-data`；release notes 为 360 B（sha256 `43fb8858778638412af7764cc96ec1a19280b45f0f5dc365d54c9739309bbb62`）；`publishedAt` windows/x64 **2026-12-16T06:27:50Z**、macos/arm64 **2026-12-16T06:27:59Z**；`publish verify` 两平台 OK、`publish list` asset=ok。发布后删除服务器 tmp 副本。
+- 线上验收：两平台 `currentVersion=0.1.49` 均返回 200、latestVersion 0.1.50，asset 的 platform/arch/kind/size/sha256/url/releaseNotes/publishedAt 与本地一致，`Cache-Control: no-store`；`currentVersion=0.1.50` 均返回 200 且 `asset=null`；`platform=linux` 400、`macos&arch=x64` 404、POST 405（`Allow: GET`）；两个 asset HEAD 200，Content-Length 229,199,802 / 157,234,628，`Cache-Control: public, max-age=31536000, immutable`；两平台完整下载后大小与 SHA-256 与清单一致（约 205 秒），下载的 dmg 再次 `hdiutil verify` VALID、版本 0.1.50、codesign 通过、`.pyc` 0。
+- 限制：Windows 发布构建未在 Windows 真机安装/运行（final3 真机证据属于 CR 前构建，CR 修复版只做过无手机实测；CR 后未再真机复测）；P1-1 风险仍在；QR 小工具 Windows 真机 UI 未手验；未做客户端「检查更新/下载并安装」E2E。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
+- 证据：`desktop/artifacts/manual-test/publish-0150-20261216/`（`report.md`、`results/api-*.json`、`headers-*.txt`、`api-errors.txt`、`api-validation.txt`、`asset-heads.txt`、`download-verify.txt`、`local-artifacts.txt`、`server-verify.txt`、`server-audit.txt`、`publish-windows.txt`、`publish-macos.txt`、`publish-verify.txt`、`macos-artifact.txt`、`windows-artifact.txt`、`logs/`、`installer/`、`macos/`、`upload/`）。

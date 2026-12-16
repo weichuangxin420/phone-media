@@ -4,7 +4,7 @@
 
 通过 USB 读取真实 iPhone、Android、HarmonyOS 设备中的最近照片和视频，并可在本机对当前 Android 或 iPhone 进行投屏、控制与本地自动化。所有媒体处理都在电脑本地完成，不使用 mock 或演示数据，也不会上传媒体与文件名。
 
-> 已发布 Electron 桌面端 **0.1.49**（协议 20），当前源码协议 **21**。Python/Tk 桌面端 **0.7.0**。两套前端共用同一套真实设备 Provider，可安装在同一台机器上，但不要同时启动两个实例争抢同一台手机连接。
+> 已发布 Electron 桌面端 **0.1.50**（协议 21，2026-12-16）。Python/Tk 桌面端 **0.7.0**。两套前端共用同一套真实设备 Provider，可安装在同一台机器上，但不要同时启动两个实例争抢同一台手机连接。
 
 ## 主要能力
 
@@ -12,7 +12,7 @@
 
 - 自动识别同时连接的 iPhone、Android、HarmonyOS 设备，左侧切换当前设备；每台设备独立保留列表、选中项、滚动位置、草稿与缓存。
 - 读取最近媒体并显示真实文件名、时间、大小、图片尺寸和视频时长；缩略图按需加载、有界缓存，列表无变化时不重建界面。
-- Windows 桌面端开发版选中 iPhone 后，在最近媒体旁点击「仅看截图」，可浏览、预览和复制手机已保存的系统截图。默认 WPD 分批识别最近最多 300 项，AFC 最多 100 项；Windows WPD 设备发现也会包含 Apple iPad，同样显示该入口（共用 EXIF 筛选路径，未在 iPad 真机验证）。缺少系统截图标记的图片可能被漏掉，详见 [Windows 截图筛选](desktop/README.md#windows-读取-iphone-已保存的截图)。
+- Windows 桌面端选中 iPhone 后，在最近媒体旁点击「仅看截图」，可浏览、预览和复制手机已保存的系统截图。默认 WPD 分批识别最近最多 300 项，AFC 最多 100 项；Windows WPD 设备发现也会包含 Apple iPad，同样显示该入口（共用 EXIF 筛选路径，未在 iPad 真机验证）。缺少系统截图标记的图片可能被漏掉，详见 [Windows 截图筛选](desktop/README.md#windows-读取-iphone-已保存的截图)。
 - 高清预览支持图片缩放/拖动、视频播放与倍速、左右切换、`⌘C` / `Ctrl+C` 复制；图片预览支持箭头/画框标注并直接导出到剪贴板。
 - Android 未选中媒体时，复制快捷键会获取当前手机屏幕截图；视频复制完整原文件（超过 150 MB 拒绝）。
 - 当前选中 Android 时，可把单个 `.apk` 拖入窗口，经 ADB 安装到该设备。
@@ -21,7 +21,7 @@
 
 - Android：通过 USB/ADB 使用 MediaCodec → H.264，目标上限 60 fps，支持原生分辨率、1080p、720p 三档；投屏窗口可点击、滑动、滚动、输入中文、使用手机按键与剪贴板。
 - macOS iPhone 使用 AVFoundation/VideoToolbox 原生 USB 采集，首帧后连接 CoreDevice 控制。首次麦克风授权不阻塞画面。
-- Windows 桌面端可以从默认 WPD 或 AFC 所选的 iPhone 启动 CoreDevice USB 投屏与控制。使用 iOS 27 或更高版本，先在 Windows 的「Apple 设备」中[连接并信任手机](https://support.apple.com/zh-cn/108643)，再手动开启开发者模式。投屏窗口显示「USB 可控制」后可用鼠标、滚轮、键盘和纯文本剪贴板。QuickTime 后备仅供查看。2026-12-15 经用户授权，在手工 libusb-win32 + 用户态 usbmuxd 驱动栈上验证了真实 Windows 11 + iPhone（iOS 27.2.1）的 H.264 画面（1216×2656，约 56–60 fps）和锁屏滑动；该栈需管理员且会停用 Apple Devices 正常通道。0.1.50 开发版的 Windows 安装器已将其做成默认不勾选的可选实验组件（`/EnableIosUsbStack`）；final2 安装器已在 Windows 11 + 真实 iPhone 上验证任务迁移、UDID 与 H.264 画面/控制就绪，并完成卸载恢复 usbccgp；真机暴露的日志膨胀、UDID 校验过早和 `usb_driver\` 残留修复后，**final3 已于 2026-12-16 真机复测通过：fresh bind usbccgp→libusb0、UDID SUCCESS、日志量正常、卸载恢复 usbccgp + WUDFWpdMtp**，详见 [Windows iPhone USB 替代驱动栈](desktop/docs/windows-usbmuxd-libusb.md)。随后深度 CR 修复了 P1-2、P2-1～P2-4（P2-4 为明确部分状态 + 非零退出，非自动回滚）、P3-1～P3-4，P3-5 按含 iPad 的 Apple WPD 文档化；重新构建的 CR 版安装器（229,184,630 B，SHA-256 `79a00dee…`）仅完成 Windows 11 无手机实测（`/S` exit 0、无手机 `/EnableIosUsbStack` exit 2 且不创建 ProgramData 栈目录或任务、`/S` 卸载 exit 0 清干净），**尚未在 CR 后再用真实 iPhone 复测**。P1-1 仍未修：UAC 前脚本位于用户可写安装目录，需签名 helper/可信入口，当前仅限受控环境。[使用步骤和验证范围](desktop/README.md#windows-控制-iphone)
+- Windows 桌面端可以从默认 WPD 或 AFC 所选的 iPhone 启动 CoreDevice USB 投屏与控制。使用 iOS 27 或更高版本，先在 Windows 的「Apple 设备」中[连接并信任手机](https://support.apple.com/zh-cn/108643)，再手动开启开发者模式。投屏窗口显示「USB 可控制」后可用鼠标、滚轮、键盘和纯文本剪贴板。QuickTime 后备仅供查看。2026-12-15 经用户授权，在手工 libusb-win32 + 用户态 usbmuxd 驱动栈上验证了真实 Windows 11 + iPhone（iOS 27.2.1）的 H.264 画面（1216×2656，约 56–60 fps）和锁屏滑动；该栈需管理员且会停用 Apple Devices 正常通道。0.1.50 的 Windows 安装器已将其做成默认不勾选的可选实验组件（`/EnableIosUsbStack`）；final2 安装器已在 Windows 11 + 真实 iPhone 上验证任务迁移、UDID 与 H.264 画面/控制就绪，并完成卸载恢复 usbccgp；真机暴露的日志膨胀、UDID 校验过早和 `usb_driver\` 残留修复后，**final3 已于 2026-12-16 真机复测通过：fresh bind usbccgp→libusb0、UDID SUCCESS、日志量正常、卸载恢复 usbccgp + WUDFWpdMtp**，详见 [Windows iPhone USB 替代驱动栈](desktop/docs/windows-usbmuxd-libusb.md)。随后深度 CR 修复了 P1-2、P2-1～P2-4（P2-4 为明确部分状态 + 非零退出，非自动回滚）、P3-1～P3-4，P3-5 按含 iPad 的 Apple WPD 文档化；重新构建的 CR 版安装器（229,184,630 B，SHA-256 `79a00dee…`）仅完成 Windows 11 无手机实测（`/S` exit 0、无手机 `/EnableIosUsbStack` exit 2 且不创建 ProgramData 栈目录或任务、`/S` 卸载 exit 0 清干净），**尚未在 CR 后再用真实 iPhone 复测**。P1-1 仍未修：UAC 前脚本位于用户可写安装目录，需签名 helper/可信入口，当前仅限受控环境。2026-12-16 最终 0.1.50 发布安装器（229,199,802 B，SHA-256 `852fac3d…`）在清理后源码上重新交叉构建并已发布线上；CR 后未再真机复测。[使用步骤和验证范围](desktop/README.md#windows-控制-iphone)
 - Android 和 macOS iPhone 投屏可播放手机声音，支持在投屏窗口静音和恢复。Windows iPhone 已接入 CoreDevice 音频，音频、文字输入、剪贴板和滚轮/多指未真机验证；CoreDevice 画面与一次真实锁屏滑动已在上述手工驱动栈上验证。
 - 窗口按画面比例自适应，支持全屏、置顶、截屏与 MP4 录屏。
 - 可选的本机 MCP 服务：显式开启后，本机 MCP 客户端可对正在投屏的设备截图、点击、滑动与 OCR；默认关闭，不接入业务后端。macOS 已真机验证；Windows 仅完成代码/静态回归，未在 Windows 真机验证。
@@ -152,10 +152,10 @@ phone-media/
 
 ## 已知限制
 
-- Windows 开发版已通过 USB 连接真实 iPhone，验证默认 WPD 读取原图、筛选截图和预览。远程会话使用软件渲染时连续两轮通过，默认渲染下曾出现界面没有刷新的情况。Windows AFC 截图筛选、MCP、OCR、iOS 应用安装、QuickTime 后备，以及 CoreDevice 音频/文字/剪贴板仍未真机验证；Windows CoreDevice 的 H.264 画面与一次锁屏滑动仅在手工 libusb-win32 + 用户态 usbmuxd 驱动栈上通过（见上）。
+- Windows 版已通过 USB 连接真实 iPhone，验证默认 WPD 读取原图、筛选截图和预览。远程会话使用软件渲染时连续两轮通过，默认渲染下曾出现界面没有刷新的情况。Windows AFC 截图筛选、MCP、OCR、iOS 应用安装、QuickTime 后备，以及 CoreDevice 音频/文字/剪贴板仍未真机验证；Windows CoreDevice 的 H.264 画面与一次锁屏滑动仅在手工 libusb-win32 + 用户态 usbmuxd 驱动栈上通过（见上）。
 - 主要验证环境是 macOS + 真实 iPhone/Android。Windows 安装器已在 Windows 11 Arm64 虚拟机完成静默安装、启动与卸载。Windows 尚未完成真机全功能回归。
 - HarmonyOS 仅支持媒体读取，不支持投屏或控制；iPhone 高级控制依赖 iOS 27+、开发者模式与开发者镜像，Windows 的 iPhone 默认 Apple 服务端到端链路仍未完成验证（2026-12-15 仅手工驱动栈通过画面与一次滑动）。
-- Windows iPhone 已在真机上从 WPD 接口找到对应的 USB 设备。在 Apple 移动设备服务不可用的目标机上，2026-12-15 经用户授权使用手工 libusb-win32 + qvh 用户态 usbmuxd 驱动栈，验证了 0.1.49 安装版的 CoreDevice H.264 画面与真实锁屏滑动（详见 [Windows iPhone USB 替代驱动栈](desktop/docs/windows-usbmuxd-libusb.md)）；0.1.50 开发版安装器把该驱动栈集成为默认不勾选的可选组件（final2 已验证安装/投屏/卸载恢复，final3 于 2026-12-16 通过 fresh bind、UDID、日志量与卸载复测）。之后深度 CR 修复了静默退出码传播、无手机早退与卸载 fail-closed 等问题并重建安装器（229,184,630 B，SHA-256 `79a00dee…`），CR 版只完成 Windows 无手机实测（`/S` exit 0、`/EnableIosUsbStack` 无手机 exit 2 且不创建栈目录、`/S` 卸载 exit 0），**未再真机复测**。默认 Apple 服务路径、音频/文字/剪贴板/长稳仍待验证。该替代栈安装器在 UAC 提权前仍会执行用户可写安装目录里的脚本（已知 P1-1 本地提权风险，需签名 helper/可信执行入口），只应在受控环境使用。CoreDevice 还需系统 HEVC 视频扩展，Windows 用户态 TUN 需管理员权限创建 Wintun 网卡；QuickTime 仅查看画面且需现成可信的 libusb0 过滤驱动（安装包不提供）。默认 WPD 通道安装 iOS 应用前需切到 AFC。
+- Windows iPhone 已在真机上从 WPD 接口找到对应的 USB 设备。在 Apple 移动设备服务不可用的目标机上，2026-12-15 经用户授权使用手工 libusb-win32 + qvh 用户态 usbmuxd 驱动栈，验证了 0.1.49 安装版的 CoreDevice H.264 画面与真实锁屏滑动（详见 [Windows iPhone USB 替代驱动栈](desktop/docs/windows-usbmuxd-libusb.md)）；0.1.50 安装器把该驱动栈集成为默认不勾选的可选组件（final2 已验证安装/投屏/卸载恢复，final3 于 2026-12-16 通过 fresh bind、UDID、日志量与卸载复测）。之后深度 CR 修复了静默退出码传播、无手机早退与卸载 fail-closed 等问题并重建安装器（229,184,630 B，SHA-256 `79a00dee…`），CR 版只完成 Windows 无手机实测（`/S` exit 0、`/EnableIosUsbStack` 无手机 exit 2 且不创建栈目录、`/S` 卸载 exit 0），**未再真机复测**。最终 0.1.50 发布安装器（229,199,802 B，SHA-256 `852fac3d…`）在清理后源码上重建，脚本与 CR 修复版一致，同样未在 CR 后真机复测。默认 Apple 服务路径、音频/文字/剪贴板/长稳仍待验证。该替代栈安装器在 UAC 提权前仍会执行用户可写安装目录里的脚本（已知 P1-1 本地提权风险，需签名 helper/可信执行入口），只应在受控环境使用。CoreDevice 还需系统 HEVC 视频扩展，Windows 用户态 TUN 需管理员权限创建 Wintun 网卡；QuickTime 仅查看画面且需现成可信的 libusb0 过滤驱动（安装包不提供）。默认 WPD 通道安装 iOS 应用前需切到 AFC。
 - 中文输入在部分 Android 输入法/浏览器中仍存在兼容性问题；不同机型、系统版本与 USB 驱动的行为可能不同。
 - macOS 应用为 ad-hoc 签名，Windows 安装器未签名，更新清单也未签名；当前仅适合本机或受控环境使用。
 - Tk 桌面端与 Electron 桌面端的部分功能并不对等，详见 [desktop/README.md](desktop/README.md)。

@@ -134,6 +134,8 @@ cp "$project_dir/automation_backend.py" "$package_dir/automation_backend.py"
 cp "$project_dir/wpd_backend.py" "$package_dir/wpd_backend.py"
 cp "$project_dir/memory_diagnostics.py" "$package_dir/memory_diagnostics.py"
 cp "$project_dir/requirements.txt" "$package_dir/requirements.txt"
+mkdir -p "$package_dir/native"
+cp "$project_dir/desktop/native/android-media-helper.jar" "$package_dir/native/android-media-helper.jar"
 cp -R "$project_dir/assets" "$package_dir/assets"
 cp -R "$wpd_bin_dir" "$package_dir/bin/wpd"
 for filename in \

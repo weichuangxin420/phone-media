@@ -212,6 +212,7 @@ class WpdProgressiveTests(unittest.TestCase):
             for name in (
                 "automation_backend.py",
                 "wpd_backend.py",
+                "native/android-media-helper.jar",
                 "bin/wpd/wpd-helper.exe",
                 "bin/wpd/wpd-bridge.exe",
                 "bin/wpd/Interop.PortableDeviceApiLib.dll",
@@ -231,6 +232,7 @@ class WpdProgressiveTests(unittest.TestCase):
                 source = (project / relative).read_text(encoding="utf-8-sig")
                 self.assertIn("wpd_backend.py", source)
                 self.assertIn("automation_backend.py", source)
+                self.assertIn("android-media-helper.jar", source)
                 self.assertIn("verify-layout", source)
 
 

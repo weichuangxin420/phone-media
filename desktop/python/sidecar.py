@@ -66,6 +66,12 @@ THUMBNAIL_MIN_SIZE = (96, 64)
 THUMBNAIL_MAX_SIZE = (640, 480)
 MAX_PREVIEWS = 4
 PREVIEW_DIR = Path(tempfile.gettempdir()) / "phone-media-desktop" / "desktop-preview"
+PREVIEW_ENCODED_DIR = (
+    Path(tempfile.gettempdir()) / "phone-media-desktop" / "preview-encoded"
+)
+MAX_ENCODED_PREVIEWS = 64
+MAX_ENCODED_PREVIEW_BYTES = 128 * 1024 * 1024
+MAX_ENCODED_PREVIEW_AGE_SECONDS = 24 * 60 * 60
 MAX_RECORDINGS = 2
 RECORDING_DIR = Path(tempfile.gettempdir()) / "phone-media-desktop" / "mirror-recordings"
 # 媒体列表缓存：桌面端每 3 秒调用一次 media.list，Android 的完整 MediaStore
@@ -152,6 +158,8 @@ _MEDIA_RECONCILE_RETRY_SECONDS = 5.0
 _MEDIA_RECONCILE_FAILED_AT = 0.0
 _PREVIEWS: dict[str, dict] = {}
 _PREVIEWS_LOCK = threading.Lock()
+_PREVIEW_ENCODED_META: dict[str, tuple[int, int]] = {}
+_PREVIEW_ENCODED_LOCK = threading.Lock()
 _RECORDINGS: dict[str, dict] = {}
 _RECORDINGS_LOCK = threading.Lock()
 _WRITE_LOCK = threading.Lock()
@@ -1307,18 +1315,160 @@ def _clear_all_recordings() -> None:
         pass
 
 
+def _preview_source_key(source: Path) -> str | None:
+    try:
+        stat = source.stat()
+        resolved = str(source.resolve())
+    except OSError:
+        return None
+    # 路径 + 大小 + 设备/inode：Harmony 等固定路径重新拉取后通过 os.replace
+    # 换入新文件，inode 会变化；仅用路径+大小会把同大小新内容误命中旧缓存。
+    value = (
+        f"v2\0{resolved}\0{stat.st_size}\0"
+        f"{getattr(stat, 'st_dev', 0)}\0{getattr(stat, 'st_ino', 0)}"
+    ).encode("utf-8")
+    return hashlib.sha256(value).hexdigest()[:32]
+
+
+def _prune_encoded_previews() -> None:
+    now = time.time()
+    try:
+        for stale_part in PREVIEW_ENCODED_DIR.glob("*.part"):
+            try:
+                if now - stale_part.stat().st_mtime > 60:
+                    stale_part.unlink(missing_ok=True)
+            except OSError:
+                pass
+        files = [path for path in PREVIEW_ENCODED_DIR.glob("*.jpg") if path.is_file()]
+    except OSError:
+        return
+    entries: list[tuple[int, int, Path]] = []
+    for path in files:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if now - stat.st_mtime > MAX_ENCODED_PREVIEW_AGE_SECONDS:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _PREVIEW_ENCODED_META.pop(path.stem, None)
+            continue
+        entries.append((stat.st_mtime_ns, stat.st_size, path))
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    kept = 0
+    kept_bytes = 0
+    for _mtime, size, path in entries:
+        if kept < MAX_ENCODED_PREVIEWS and kept_bytes + size <= MAX_ENCODED_PREVIEW_BYTES:
+            kept += 1
+            kept_bytes += size
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _PREVIEW_ENCODED_META.pop(path.stem, None)
+
+
+def _link_cached_preview(cached: Path, target: Path) -> tuple[int, int] | None:
+    if not cached.is_file():
+        return None
+    key = cached.stem
+    try:
+        with cached.open("rb") as source:
+            header = source.read(3)
+    except OSError:
+        return None
+    if header != b"\xff\xd8\xff":
+        try:
+            cached.unlink(missing_ok=True)
+        except OSError:
+            pass
+        _PREVIEW_ENCODED_META.pop(key, None)
+        return None
+    dimensions = _PREVIEW_ENCODED_META.get(key)
+    if dimensions is None:
+        from PIL import Image  # noqa: PLC0415
+
+        try:
+            with Image.open(cached) as image:
+                dimensions = image.size
+        except Exception:  # noqa: BLE001 - 损坏缓存回退重新编码
+            try:
+                cached.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        _PREVIEW_ENCODED_META[key] = dimensions
+    try:
+        target.unlink(missing_ok=True)
+        try:
+            os.link(cached, target)
+        except OSError:
+            target.write_bytes(cached.read_bytes())
+        os.utime(cached, None)
+    except OSError:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    return dimensions
+
+
+def _cache_encoded_preview(target: Path, cached: Path, key: str, dimensions: tuple[int, int]) -> None:
+    try:
+        PREVIEW_ENCODED_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name != "nt":
+            try:
+                os.chmod(PREVIEW_ENCODED_DIR, 0o700)
+            except OSError:
+                pass
+        temporary = cached.with_name(f"{key}.{secrets.token_hex(4)}.part")
+        try:
+            try:
+                os.link(target, temporary)
+            except OSError:
+                shutil.copyfile(target, temporary)
+            os.replace(temporary, cached)
+            if os.name != "nt":
+                try:
+                    os.chmod(cached, 0o600)
+                except OSError:
+                    pass
+        finally:
+            temporary.unlink(missing_ok=True)
+        _PREVIEW_ENCODED_META[key] = dimensions
+        _prune_encoded_previews()
+    except OSError:
+        pass
+
+
 def _write_preview_jpeg(source: Path, token: str) -> tuple[Path, int, int]:
     from PIL import Image, ImageOps  # noqa: PLC0415
 
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
     target = PREVIEW_DIR / (token + ".jpg")
+    cache_key = _preview_source_key(source)
+    if cache_key is not None:
+        cached = PREVIEW_ENCODED_DIR / f"{cache_key}.jpg"
+        with _PREVIEW_ENCODED_LOCK:
+            hit = _link_cached_preview(cached, target)
+        if hit is not None:
+            return target, hit[0], hit[1]
     with Image.open(source) as image:
         oriented = ImageOps.exif_transpose(image)
         oriented.thumbnail((PREVIEW_MAX_SIDE, PREVIEW_MAX_SIDE), Image.Resampling.LANCZOS)
         if oriented.mode not in {"RGB", "L"}:
             oriented = oriented.convert("RGB")
         oriented.save(target, "JPEG", quality=PREVIEW_JPEG_QUALITY, optimize=True)
-        return target, oriented.width, oriented.height
+        width, height = oriented.width, oriented.height
+    if cache_key is not None:
+        cached = PREVIEW_ENCODED_DIR / f"{cache_key}.jpg"
+        with _PREVIEW_ENCODED_LOCK:
+            _cache_encoded_preview(target, cached, cache_key, (width, height))
+    return target, width, height
 
 
 def _video_mime(source: Path) -> str:
@@ -4727,6 +4877,12 @@ def handle_shutdown(params: dict) -> dict:
             for pattern in ("*.jpg", "*.png"):
                 for leftover in PREVIEW_DIR.glob(pattern):
                     leftover.unlink(missing_ok=True)
+        if PREVIEW_ENCODED_DIR.is_dir():
+            for pattern in ("*.jpg", "*.part"):
+                for leftover in PREVIEW_ENCODED_DIR.glob(pattern):
+                    leftover.unlink(missing_ok=True)
+        with _PREVIEW_ENCODED_LOCK:
+            _PREVIEW_ENCODED_META.clear()
     except OSError:
         pass
     _connection_log("sidecar shutdown done")

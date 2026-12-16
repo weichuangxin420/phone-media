@@ -182,6 +182,9 @@ foreach ($filename in @('app.py', 'launch_app.py', 'afc_backend.py', 'automation
     Copy-Item -LiteralPath (Join-Path $projectDir $filename) -Destination (Join-Path $packageDir $filename)
 }
 Copy-DirectoryContents (Join-Path $projectDir 'assets') (Join-Path $packageDir 'assets')
+$nativeDir = Join-Path $packageDir 'native'
+New-Item -ItemType Directory -Path $nativeDir -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $projectDir 'desktop\native\android-media-helper.jar') -Destination (Join-Path $nativeDir 'android-media-helper.jar')
 foreach ($filename in @('启动应用.cmd', '诊断启动.cmd', '检查依赖.cmd', '首次使用.cmd', '使用说明.txt', 'launch_windows.ps1', 'setup_windows.ps1', 'check_windows.py')) {
     Copy-Item -LiteralPath (Join-Path $projectDir "packaging\windows\$filename") -Destination (Join-Path $packageDir $filename)
 }

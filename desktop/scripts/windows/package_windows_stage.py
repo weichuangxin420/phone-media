@@ -95,6 +95,7 @@ REQUIRED_STAGING_FILES = (
     "resources/app/vendor/ios-quicktime/usb/core.py",
     "resources/app/vendor/ios-quicktime/usb/backend/libusb0.py",
     "resources/app/native/scrcpy-server.jar",
+    "resources/app/native/android-media-helper.jar",
     "resources/app/native/scrcpy-LICENSE.txt",
     "resources/app/native/scrcpy-NOTICE.txt",
     "resources/app/native/pmd_ocr.ps1",

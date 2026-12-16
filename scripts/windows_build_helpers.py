@@ -152,6 +152,7 @@ def verify_package_layout(package: Path) -> None:
         "app.py",
         "automation_backend.py",
         "wpd_backend.py",
+        "native/android-media-helper.jar",
         "bin/wpd/wpd-helper.exe",
         "bin/wpd/wpd-bridge.exe",
         "bin/wpd/Interop.PortableDeviceApiLib.dll",

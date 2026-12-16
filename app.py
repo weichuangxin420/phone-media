@@ -4,6 +4,7 @@ import argparse
 import csv
 import gc
 import hashlib
+import http.client
 import io
 import json
 import logging
@@ -12,6 +13,7 @@ import os
 import platform
 import queue
 import re
+import secrets
 import shlex
 import signal
 import shutil
@@ -1744,6 +1746,746 @@ class AndroidMediaRecord:
     remote_path: str
 
 
+_ANDROID_HELPER_JAR_SHA256 = "ab15272ed075db8aa24c75249a2a2eb253d70ab019a980010788a033085e6368"
+_ANDROID_HELPER_REMOTE_JAR = "/data/local/tmp/pmd-media-helper.jar"
+_ANDROID_HELPER_START_TIMEOUT = 6.0
+_ANDROID_HELPER_MAX_RESPONSE = 5 * 1024 * 1024
+_ANDROID_HELPER_MAX_THUMBNAIL_BYTES = 512 * 1024
+_ANDROID_HELPER_MAX_THUMBNAIL_SIDE = 4096
+
+
+class _AndroidHelperStartCancelled(Exception):
+    """helper 启动被 close() 或调用截止时间取消。"""
+
+
+class _AndroidMediaHelper:
+    """常驻 Android shell-UID helper：加速 MediaStore 列表、缩略图和变更指纹。
+
+    所有请求走 adb forward 的本地回环 + 随机 token；helper 进程随 adb shell
+    存活，stdin 关闭时退出。任何失败都由 AndroidMediaProvider 回退原 ADB 路径，
+    不影响原有功能、协议或界面。
+    """
+
+    def __init__(self, provider: "AndroidMediaProvider") -> None:
+        self.provider = provider
+        self._cond = threading.Condition(threading.RLock())
+        self._process: subprocess.Popen[str] | None = None
+        self._local_port: int | None = None
+        self._serial: str | None = None
+        self._token: str | None = None
+        self._generation = 0
+        self._starting = False
+        self._closed = False
+        self._retry_after = 0.0
+        self._failure_count = 0
+        self._jar_path: Path | None = None
+        self._jar_checked = False
+        self._device_info: dict[str, str] | None = None
+        self._connections: queue.LifoQueue[tuple[int, int, http.client.HTTPConnection]] = queue.LifoQueue()
+        self._warm_thread: threading.Thread | None = None
+        self._cancel_event: threading.Event | None = None
+        self._launch_proc: subprocess.Popen[str] | None = None
+        self._launch_port: int | None = None
+        self._launch_serial: str | None = None
+
+    @staticmethod
+    def _find_jar() -> Path | None:
+        explicit = os.environ.get("PMD_ANDROID_HELPER_JAR")
+        here = Path(__file__).resolve().parent
+        candidates: list[Path] = []
+        if explicit:
+            candidates.append(Path(explicit).expanduser())
+        candidates.extend(
+            [
+                here / "desktop" / "native" / "android-media-helper.jar",
+                here / "app" / "native" / "android-media-helper.jar",
+                here / "native" / "android-media-helper.jar",
+                Path(sys.executable).resolve().parent / "native" / "android-media-helper.jar",
+            ]
+        )
+        for candidate in candidates:
+            try:
+                if not candidate.is_file() or candidate.stat().st_size > 2 * 1024 * 1024:
+                    continue
+                if hashlib.sha256(candidate.read_bytes()).hexdigest() == _ANDROID_HELPER_JAR_SHA256:
+                    return candidate
+            except OSError:
+                continue
+        return None
+
+    def warm(self, serial: str | None) -> None:
+        if not serial:
+            return
+        with self._cond:
+            if self._closed or self._starting:
+                return
+            proc = self._process
+            if proc is not None and proc.poll() is None and self._serial == serial:
+                return
+            if self._warm_thread is not None and self._warm_thread.is_alive():
+                return
+            if time.monotonic() < self._retry_after:
+                return
+            thread = threading.Thread(
+                target=self._warm_worker,
+                args=(serial,),
+                name="pmd-android-helper-warm",
+                daemon=True,
+            )
+            self._warm_thread = thread
+        thread.start()
+
+    def _warm_worker(self, serial: str) -> None:
+        try:
+            self._ensure_ready(serial, _ANDROID_HELPER_START_TIMEOUT)
+        except Exception:  # noqa: BLE001 - 预热失败由调用方自动回退原路径
+            pass
+
+    def _snapshot_locked(self, serial: str | None) -> tuple[int, int, str, dict[str, str] | None] | None:
+        proc = self._process
+        if (
+            self._closed
+            or proc is None
+            or proc.poll() is not None
+            or not self._local_port
+            or not self._token
+            or (serial is not None and self._serial != serial)
+        ):
+            return None
+        return self._generation, self._local_port, self._token, self._device_info
+
+    def _record_start_failure_locked(self) -> None:
+        self._failure_count = min(self._failure_count + 1, 6)
+        delay = min(30.0, 1.5 * (2 ** (self._failure_count - 1)))
+        self._retry_after = time.monotonic() + delay
+
+    def _ensure_ready(
+        self,
+        serial: str | None,
+        timeout: float = 2.0,
+        *,
+        allow_start: bool = True,
+    ) -> tuple[int, int, str] | None:
+        if not serial:
+            return None
+        deadline = time.monotonic() + max(0.0, timeout)
+        old: tuple[subprocess.Popen[str] | None, int | None, str | None] | None = None
+        cancel_event: threading.Event
+        with self._cond:
+            while True:
+                snapshot = self._snapshot_locked(serial)
+                if snapshot is not None:
+                    return snapshot[0], snapshot[1], snapshot[2]
+                if self._closed:
+                    return None
+                if self._starting:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not allow_start:
+                        return None
+                    self._cond.wait(min(remaining, 0.2))
+                    continue
+                if not allow_start:
+                    return None
+                if time.monotonic() < self._retry_after:
+                    return None
+                if self._process is not None or self._local_port is not None:
+                    old = (self._process, self._local_port, self._serial)
+                    self._process = None
+                    self._local_port = None
+                    self._serial = None
+                    self._token = None
+                    self._device_info = None
+                    self._generation += 1
+                self._starting = True
+                cancel_event = threading.Event()
+                self._cancel_event = cancel_event
+                self._launch_serial = serial
+                self._launch_proc = None
+                self._launch_port = None
+                break
+        if old is not None:
+            try:
+                self._stop_process(*old)
+            except Exception:  # noqa: BLE001 - 旧进程清理失败不能卡住启动状态
+                pass
+        with self._cond:
+            if self._closed or cancel_event.is_set():
+                self._starting = False
+                if self._cancel_event is cancel_event:
+                    self._cancel_event = None
+                    self._launch_proc = None
+                    self._launch_port = None
+                    self._launch_serial = None
+                self._cond.notify_all()
+                return None
+            if time.monotonic() >= deadline:
+                self._starting = False
+                if self._cancel_event is cancel_event:
+                    self._cancel_event = None
+                    self._launch_proc = None
+                    self._launch_port = None
+                    self._launch_serial = None
+                self._record_start_failure_locked()
+                self._cond.notify_all()
+                return None
+        started: tuple[subprocess.Popen[str], int, str, dict[str, str]] | None = None
+        cancelled = False
+        try:
+            started = self._launch(serial, deadline, cancel_event)
+        except _AndroidHelperStartCancelled:
+            cancelled = True
+        except Exception:  # noqa: BLE001 - 失败后回退原 ADB 路径
+            started = None
+        cleanup: tuple[subprocess.Popen[str], int, str, dict[str, str]] | None = None
+        with self._cond:
+            self._starting = False
+            if self._cancel_event is cancel_event:
+                self._cancel_event = None
+                self._launch_proc = None
+                self._launch_port = None
+                self._launch_serial = None
+            if started is not None and not self._closed and not cancel_event.is_set():
+                proc, local_port, token, device_info = started
+                self._process = proc
+                self._local_port = local_port
+                self._serial = serial
+                self._token = token
+                self._device_info = device_info
+                self._generation += 1
+                self._retry_after = 0.0
+                self._failure_count = 0
+                self._cond.notify_all()
+                return self._generation, local_port, token
+            cleanup = started
+            if not self._closed and not cancelled:
+                self._record_start_failure_locked()
+            self._cond.notify_all()
+        if cleanup is not None:
+            proc, local_port, _token, _info = cleanup
+            try:
+                self._stop_process(proc, local_port, serial)
+            except Exception:  # noqa: BLE001 - 已关闭/超时后清理尽力而为
+                pass
+        return None
+
+    @staticmethod
+    def _check_start(deadline: float, cancel_event: threading.Event) -> float:
+        if cancel_event.is_set():
+            raise _AndroidHelperStartCancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("helper launch timeout")
+        return remaining
+
+    def _run_command(
+        self,
+        command: list[str],
+        *,
+        timeout: float,
+        deadline: float,
+        cancel_event: threading.Event,
+        capture_stdout: bool = False,
+    ) -> subprocess.CompletedProcess[bytes]:
+        remaining = min(timeout, self._check_start(deadline, cancel_event))
+        stdout = subprocess.PIPE if capture_stdout else subprocess.DEVNULL
+        proc = subprocess.Popen(
+            command,
+            stdout=stdout,
+            stderr=subprocess.DEVNULL,
+            creationflags=_SUBPROCESS_CREATION_FLAGS,
+        )
+        try:
+            end = time.monotonic() + remaining
+            while proc.poll() is None:
+                if cancel_event.is_set():
+                    raise _AndroidHelperStartCancelled()
+                if time.monotonic() >= end:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                time.sleep(0.02)
+            output = b""
+            if capture_stdout and proc.stdout is not None:
+                output = proc.stdout.read()
+            return subprocess.CompletedProcess(command, proc.returncode, output, b"")
+        except BaseException:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+            raise
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+
+    def _launch(
+        self,
+        serial: str,
+        deadline: float,
+        cancel_event: threading.Event,
+    ) -> tuple[subprocess.Popen[str], int, str, dict[str, str]]:
+        adb = self.provider.adb_path
+        if adb is None:
+            raise RuntimeError("adb unavailable")
+        with self._cond:
+            if self._closed or cancel_event.is_set():
+                raise _AndroidHelperStartCancelled()
+            if not self._jar_checked:
+                self._jar_path = self._find_jar()
+                self._jar_checked = True
+            jar = self._jar_path
+        if jar is None:
+            raise RuntimeError("helper jar unavailable")
+        pushed = self._run_command(
+            [str(adb), "-s", serial, "push", str(jar), _ANDROID_HELPER_REMOTE_JAR],
+            timeout=10.0,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+        if pushed.returncode != 0:
+            raise RuntimeError("helper push failed")
+        self._check_start(deadline, cancel_event)
+        token = secrets.token_urlsafe(24)
+        command = [
+            str(adb),
+            "-s",
+            serial,
+            "shell",
+            f"CLASSPATH={_ANDROID_HELPER_REMOTE_JAR} app_process /system/bin com.pmd.media.MediaHelper",
+        ]
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=_SUBPROCESS_CREATION_FLAGS,
+        )
+        output: queue.Queue[str | None] = queue.Queue(maxsize=64)
+        ready_event = threading.Event()
+
+        def read_output() -> None:
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        if ready_event.is_set():
+                            continue
+                        try:
+                            output.put_nowait(line.rstrip("\r\n"))
+                        except queue.Full:
+                            pass
+            except Exception:  # noqa: BLE001 - 管道关闭
+                pass
+            finally:
+                if not ready_event.is_set():
+                    try:
+                        output.put_nowait(None)
+                    except queue.Full:
+                        pass
+
+        threading.Thread(
+            target=read_output,
+            name="pmd-android-helper-read",
+            daemon=True,
+        ).start()
+        local_port: int | None = None
+        try:
+            with self._cond:
+                if self._closed or cancel_event.is_set():
+                    raise _AndroidHelperStartCancelled()
+                self._launch_proc = proc
+                self._launch_serial = serial
+            if proc.stdin is None:
+                raise RuntimeError("helper stdin unavailable")
+            try:
+                proc.stdin.write(token + "\n")
+                proc.stdin.flush()
+            except OSError as exc:
+                raise RuntimeError("helper stdin unavailable") from exc
+            ready_deadline = min(deadline, time.monotonic() + 5.0)
+            device_port: int | None = None
+            while True:
+                self._check_start(ready_deadline, cancel_event)
+                remaining = max(0.01, min(0.1, ready_deadline - time.monotonic()))
+                try:
+                    line = output.get(timeout=remaining)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    raise RuntimeError("helper exited during startup")
+                match = re.search(r"PMD_MEDIA_HELPER_READY\s+pid=\d+\s+port=(\d+)", line)
+                if match:
+                    device_port = int(match.group(1))
+                    break
+            ready_event.set()
+            if device_port is None:
+                raise RuntimeError("helper ready timeout")
+            forwarded = self._run_command(
+                [str(adb), "-s", serial, "forward", "tcp:0", f"tcp:{device_port}"],
+                timeout=5.0,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                capture_stdout=True,
+            )
+            if forwarded.returncode != 0:
+                raise RuntimeError("helper forward failed")
+            port_text = (forwarded.stdout or b"").decode("utf-8", "replace")
+            port_lines = [line.strip() for line in port_text.splitlines() if line.strip()]
+            if not port_lines or not port_lines[-1].isdigit():
+                raise RuntimeError("helper forward bad port")
+            local_port = int(port_lines[-1])
+            with self._cond:
+                if self._closed or cancel_event.is_set():
+                    raise _AndroidHelperStartCancelled()
+                self._launch_port = local_port
+                self._launch_serial = serial
+            info = self._fetch_device_info(local_port, token, deadline, cancel_event)
+            self._check_start(deadline, cancel_event)
+            return proc, local_port, token, info
+        except BaseException:
+            ready_event.set()
+            if local_port is not None:
+                self._remove_forward(adb, serial, local_port)
+            self._stop_process(proc, None, serial)
+            with self._cond:
+                if self._launch_proc is proc:
+                    self._launch_proc = None
+                if self._launch_port == local_port:
+                    self._launch_port = None
+                if self._launch_serial == serial:
+                    self._launch_serial = None
+            raise
+
+    @staticmethod
+    def _fetch_device_info(
+        local_port: int,
+        token: str,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, str]:
+        if cancel_event is not None and cancel_event.is_set():
+            return {}
+        timeout = 2.0
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {}
+            timeout = min(timeout, remaining)
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", local_port, timeout=timeout)
+            conn.request("GET", "/device", headers={"X-Pmd-Token": token, "Connection": "close"})
+            response = conn.getresponse()
+            body = response.read(65536)
+            if cancel_event is not None and cancel_event.is_set():
+                return {}
+            if response.status != 200:
+                return {}
+            result: dict[str, str] = {}
+            for line in body.decode("utf-8", "replace").splitlines():
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    result[key] = value
+            return result
+        except Exception:  # noqa: BLE001 - 设备属性另有 getprop 回退
+            return {}
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _acquire_connection(
+        self, generation: int, port: int, timeout: float, *, allow_pool: bool
+    ) -> tuple[int, int, http.client.HTTPConnection]:
+        if allow_pool:
+            while True:
+                try:
+                    item = self._connections.get_nowait()
+                except queue.Empty:
+                    break
+                gen, conn_port, conn = item
+                if gen != generation or conn_port != port:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except Exception:
+                        pass
+                conn.timeout = timeout
+                return gen, conn_port, conn
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        return generation, port, conn
+
+    def _http_fetch(
+        self,
+        generation: int,
+        port: int,
+        token: str,
+        path: str,
+        timeout: float,
+        *,
+        allow_pool: bool,
+    ) -> tuple[bytes | None, bool]:
+        """Return (body, transport_failed). Non-200 responses are not retried."""
+        gen, conn_port, conn = self._acquire_connection(
+            generation, port, timeout, allow_pool=allow_pool
+        )
+        try:
+            conn.request(
+                "GET",
+                path,
+                headers={"X-Pmd-Token": token, "Connection": "keep-alive"},
+            )
+            response = conn.getresponse()
+            body = response.read(_ANDROID_HELPER_MAX_RESPONSE + 1)
+            status = response.status
+            close = (response.getheader("Connection", "") or "").lower() == "close"
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return None, True
+        if status != 200 or len(body) > _ANDROID_HELPER_MAX_RESPONSE:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return None, False
+        if close:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        else:
+            with self._cond:
+                keep = (
+                    not self._closed
+                    and gen == self._generation
+                    and conn_port == port
+                    and self._local_port == port
+                )
+            if keep:
+                self._connections.put((gen, conn_port, conn))
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return body, False
+
+    def request(
+        self,
+        path: str,
+        *,
+        serial: str | None,
+        timeout: float = 5.0,
+        start_timeout: float = 2.0,
+        allow_start: bool = True,
+    ) -> bytes | None:
+        snapshot = self._ensure_ready(
+            serial, start_timeout, allow_start=allow_start
+        )
+        if snapshot is None:
+            return None
+        generation, port, token = snapshot
+        for attempt in range(2):
+            body, transport_failed = self._http_fetch(
+                generation,
+                port,
+                token,
+                path,
+                timeout,
+                allow_pool=attempt == 0,
+            )
+            if body is not None:
+                return body
+            if not transport_failed:
+                return None
+            if attempt == 1:
+                if not self._helper_alive(generation, port, token):
+                    self._invalidate(generation)
+                return None
+        return None
+
+    def _helper_alive(self, generation: int, port: int, token: str) -> bool:
+        with self._cond:
+            if self._closed or generation != self._generation or self._local_port != port:
+                return False
+        body, transport_failed = self._http_fetch(
+            generation,
+            port,
+            token,
+            "/ping",
+            0.75,
+            allow_pool=False,
+        )
+        return not transport_failed and body == b"ok"
+
+    def ensure(self, serial: str | None, timeout: float = 1.5) -> bool:
+        return self._ensure_ready(serial, timeout, allow_start=True) is not None
+
+    def device_info(self, serial: str | None) -> dict[str, str] | None:
+        with self._cond:
+            if self._snapshot_locked(serial) is None:
+                return None
+            return dict(self._device_info) if self._device_info is not None else None
+
+    def _invalidate(self, generation: int) -> None:
+        state: tuple[subprocess.Popen[str] | None, int | None, str | None] | None = None
+        with self._cond:
+            if generation != self._generation:
+                return
+            if self._process is None and self._local_port is None:
+                return
+            state = (self._process, self._local_port, self._serial)
+            self._process = None
+            self._local_port = None
+            self._serial = None
+            self._token = None
+            self._device_info = None
+            self._generation += 1
+            self._retry_after = 0.0
+            self._cond.notify_all()
+        self._close_connections()
+        if state is not None:
+            self._stop_process(*state)
+
+    def _close_connections(self) -> None:
+        while True:
+            try:
+                _gen, _port, conn = self._connections.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _remove_forward(self, adb: Path, serial: str | None, local_port: int) -> None:
+        commands = []
+        if serial:
+            commands.append([str(adb), "-s", serial, "forward", "--remove", f"tcp:{local_port}"])
+        commands.append([str(adb), "forward", "--remove", f"tcp:{local_port}"])
+        for command in commands:
+            try:
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    timeout=1.0,
+                    check=False,
+                    creationflags=_SUBPROCESS_CREATION_FLAGS,
+                )
+                if result.returncode == 0:
+                    return
+            except Exception:  # noqa: BLE001 - 清理尽力而为
+                continue
+
+    def _stop_process(
+        self,
+        proc: subprocess.Popen[str] | None,
+        local_port: int | None,
+        serial: str | None,
+    ) -> None:
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=0.4)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=0.4)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=0.4)
+                        except Exception:
+                            pass
+            except Exception:  # noqa: BLE001 - 清理尽力而为
+                pass
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+        if local_port is not None and serial:
+            adb = self.provider.adb_path
+            if adb is not None:
+                self._remove_forward(adb, serial, local_port)
+
+    def close(self) -> None:
+        state: tuple[subprocess.Popen[str] | None, int | None, str | None] | None = None
+        pending: tuple[subprocess.Popen[str] | None, int | None, str | None] | None = None
+        already_closed = False
+        with self._cond:
+            if self._closed:
+                already_closed = True
+            else:
+                self._closed = True
+                if self._cancel_event is not None:
+                    self._cancel_event.set()
+                state = (self._process, self._local_port, self._serial)
+                pending = (self._launch_proc, self._launch_port, self._launch_serial)
+                self._process = None
+                self._local_port = None
+                self._serial = None
+                self._token = None
+                self._device_info = None
+                self._launch_proc = None
+                self._launch_port = None
+                self._launch_serial = None
+                self._generation += 1
+                self._cond.notify_all()
+        self._close_connections()
+        if state is not None:
+            try:
+                self._stop_process(*state)
+            except Exception:  # noqa: BLE001 - 关闭时清理尽力而为
+                pass
+        if (
+            not already_closed
+            and pending is not None
+            and (pending[0] is not None or pending[1] is not None)
+        ):
+            try:
+                self._stop_process(*pending)
+            except Exception:  # noqa: BLE001
+                pass
+        if not already_closed:
+            wait_deadline = time.monotonic() + 4.0
+            with self._cond:
+                while self._starting:
+                    remaining = wait_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._cond.wait(min(0.1, remaining))
+
+
 class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
     MEDIA_LIMIT = 100
     VIDEO_THUMBNAIL_LIMIT = 60 * 1024 * 1024
@@ -1828,6 +2570,132 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
         self.detail = "USB 调试已连接" if target_serial else "请连接手机并允许 USB 调试"
         self.apk_install_process: subprocess.Popen | None = None
         self.apk_install_process_lock = threading.Lock()
+        self.media_helper = _AndroidMediaHelper(self)
+
+    def warm_media_helper(self) -> None:
+        """在当前选中的 Android 设备上后台启动常驻 helper，隐藏启动耗时。"""
+        serial = self._helper_serial()
+        if not serial:
+            return
+        helper = getattr(self, "media_helper", None)
+        if helper is None:
+            helper = _AndroidMediaHelper(self)
+            self.media_helper = helper
+        helper.warm(serial)
+
+    def stop_media_helper(self) -> None:
+        """设备切走或离线时停止 helper，避免未选中设备持续后台访问。"""
+        helper = getattr(self, "media_helper", None)
+        if helper is None:
+            return
+        try:
+            helper.close()
+        except Exception:  # noqa: BLE001 - 停止失败不能阻塞设备切换
+            pass
+        self.media_helper = None
+
+    def _helper_serial(self) -> str | None:
+        serial = getattr(self, "target_serial", None)
+        if serial:
+            return serial
+        last_device = getattr(self, "last_device", None)
+        return last_device.serial if last_device is not None else None
+
+    def _helper_device_properties(self, device: AndroidDevice) -> bool:
+        helper = getattr(self, "media_helper", None)
+        if helper is None:
+            return False
+        if helper.device_info(device.serial) is None:
+            helper.ensure(device.serial, 1.5)
+        info = helper.device_info(device.serial)
+        if info is None:
+            return False
+        release = info.get("release", "").strip()
+        market_name = info.get("marketname", "").strip()
+        if market_name == "NULL":
+            market_name = ""
+        if release == "NULL":
+            release = ""
+        # 两项属性必须完整才跳过原 getprop 回退；否则交回 0.1.50 原路径补齐。
+        if not release or not market_name:
+            return False
+        self.name = market_name or device.model or "Android 手机"
+        self.android_version = release
+        self.device_properties_loaded = True
+        return True
+
+    def _helper_media_list(self, device: AndroidDevice) -> str | None:
+        helper = getattr(self, "media_helper", None)
+        if helper is None:
+            return None
+        try:
+            body = helper.request(
+                f"/list?limit={self.MEDIA_LIMIT}",
+                serial=device.serial,
+                timeout=15.0,
+                start_timeout=2.0,
+            )
+            if body is None:
+                return None
+            return body.decode("utf-8")
+        except Exception:  # noqa: BLE001 - helper 任何异常都回退原 ADB 查询
+            return None
+
+    def _parse_media_rows(
+        self, device: AndroidDevice, lines: list[str]
+    ) -> tuple[list[MediaItem], dict[str, AndroidMediaRecord]]:
+        items: list[MediaItem] = []
+        active_records: dict[str, AndroidMediaRecord] = {}
+        for line in lines:
+            match = self.MEDIA_ROW_PATTERN.match(line.strip())
+            if not match:
+                continue
+            values = match.groupdict()
+            media_type = self._integer(values["media_type"])
+            if media_type not in {1, 3}:
+                continue
+            remote_path = values["remote_path"]
+            if not remote_path.startswith("/") or "\n" in remote_path:
+                continue
+            size = self._integer(values["size"])
+            date_added = self._integer(values["date_added"])
+            date_modified = self._integer(values["date_modified"])
+            timestamp = self._timestamp(date_added or date_modified)
+            modified_at = self._timestamp(date_modified) if date_modified else timestamp
+            media_id = values["media_id"]
+            item_id = f"android:{device.serial}:{media_id}"
+            thumbnail_path = self._thumbnail_cache_path_values(
+                item_id,
+                size,
+                modified_at,
+            )
+            item = MediaItem(
+                id=item_id,
+                filename=values["filename"] or PurePosixPath(remote_path).name,
+                kind="video" if media_type == 3 else "image",
+                created_at=(
+                    datetime.fromtimestamp(timestamp)
+                    if timestamp > 0
+                    else datetime.fromtimestamp(0)
+                ),
+                size=size,
+                width=self._integer(values["width"]) or None,
+                height=self._integer(values["height"]) or None,
+                duration=(
+                    round(self._integer(values["duration"]) / 1000)
+                    if media_type == 3 and self._integer(values["duration"])
+                    else None
+                ),
+                thumbnail_path=thumbnail_path if thumbnail_path.exists() else None,
+                modified_at=modified_at,
+            )
+            items.append(item)
+            active_records[item_id] = AndroidMediaRecord(
+                serial=device.serial,
+                media_id=media_id,
+                remote_path=remote_path,
+            )
+        return items, active_records
 
     def _prune_caches(
         self,
@@ -2207,95 +3075,53 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
                 self.android_version = ""
 
             if not self.device_properties_loaded:
-                market_name_result = self._run_adb(
-                    ["shell", "getprop", "ro.product.marketname"],
-                    serial=device.serial,
-                    timeout=8,
-                )
-                self.name = (
-                    market_name_result.stdout.strip()
-                    or device.model
-                    or "Android 手机"
-                )
-                version_result = self._run_adb(
-                    ["shell", "getprop", "ro.build.version.release"],
-                    serial=device.serial,
-                    timeout=8,
-                )
-                self.android_version = version_result.stdout.strip()
-                self.device_properties_loaded = True
+                if not self._helper_device_properties(device):
+                    market_name_result = self._run_adb(
+                        ["shell", "getprop", "ro.product.marketname"],
+                        serial=device.serial,
+                        timeout=8,
+                    )
+                    self.name = (
+                        market_name_result.stdout.strip()
+                        or device.model
+                        or "Android 手机"
+                    )
+                    version_result = self._run_adb(
+                        ["shell", "getprop", "ro.build.version.release"],
+                        serial=device.serial,
+                        timeout=8,
+                    )
+                    self.android_version = version_result.stdout.strip()
+                    self.device_properties_loaded = True
             self.detail = (
                 f"Android {self.android_version} · USB 调试 · MediaStore"
                 if self.android_version
                 else "USB 调试 · MediaStore"
             )
 
-            query = (
-                "content query --uri content://media/external/file "
-                "--projection _id:_data:_display_name:date_added:date_modified:_size:"
-                "media_type:mime_type:width:height:duration "
-                "--where \"media_type=1 OR media_type=3\" "
-                "--sort \"date_added DESC\" "
-                f"| head -n {self.MEDIA_LIMIT}"
-            )
-            result = self._run_adb(
-                ["shell", query],
-                serial=device.serial,
-                timeout=30,
-            )
-            if result.returncode != 0 and not result.stdout.strip():
-                raise RuntimeError(result.stderr.strip() or "Android MediaStore 查询失败。")
-
-            items: list[MediaItem] = []
-            active_records: dict[str, AndroidMediaRecord] = {}
-            for line in result.stdout.splitlines():
-                match = self.MEDIA_ROW_PATTERN.match(line.strip())
-                if not match:
-                    continue
-                values = match.groupdict()
-                media_type = self._integer(values["media_type"])
-                if media_type not in {1, 3}:
-                    continue
-                remote_path = values["remote_path"]
-                if not remote_path.startswith("/") or "\n" in remote_path:
-                    continue
-                size = self._integer(values["size"])
-                date_added = self._integer(values["date_added"])
-                date_modified = self._integer(values["date_modified"])
-                timestamp = self._timestamp(date_added or date_modified)
-                modified_at = self._timestamp(date_modified) if date_modified else timestamp
-                media_id = values["media_id"]
-                item_id = f"android:{device.serial}:{media_id}"
-                thumbnail_path = self._thumbnail_cache_path_values(
-                    item_id,
-                    size,
-                    modified_at,
+            helper_text = self._helper_media_list(device)
+            if helper_text is not None:
+                items, active_records = self._parse_media_rows(
+                    device, helper_text.splitlines()
                 )
-                item = MediaItem(
-                    id=item_id,
-                    filename=values["filename"] or PurePosixPath(remote_path).name,
-                    kind="video" if media_type == 3 else "image",
-                    created_at=(
-                        datetime.fromtimestamp(timestamp)
-                        if timestamp > 0
-                        else datetime.fromtimestamp(0)
-                    ),
-                    size=size,
-                    width=self._integer(values["width"]) or None,
-                    height=self._integer(values["height"]) or None,
-                    duration=(
-                        round(self._integer(values["duration"]) / 1000)
-                        if media_type == 3 and self._integer(values["duration"])
-                        else None
-                    ),
-                    thumbnail_path=thumbnail_path if thumbnail_path.exists() else None,
-                    modified_at=modified_at,
+            else:
+                query = (
+                    "content query --uri content://media/external/file "
+                    "--projection _id:_data:_display_name:date_added:date_modified:_size:"
+                    "media_type:mime_type:width:height:duration "
+                    "--where \"media_type=1 OR media_type=3\" "
+                    "--sort \"date_added DESC\" "
+                    f"| head -n {self.MEDIA_LIMIT}"
                 )
-                items.append(item)
-                active_records[item_id] = AndroidMediaRecord(
+                result = self._run_adb(
+                    ["shell", query],
                     serial=device.serial,
-                    media_id=media_id,
-                    remote_path=remote_path,
+                    timeout=30,
+                )
+                if result.returncode != 0 and not result.stdout.strip():
+                    raise RuntimeError(result.stderr.strip() or "Android MediaStore 查询失败。")
+                items, active_records = self._parse_media_rows(
+                    device, result.stdout.splitlines()
                 )
             self.records = active_records
             self.thumbnail_attempted_ids.intersection_update(active_records)
@@ -2341,6 +3167,23 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
         return path
 
     def media_revision(self) -> str | None:
+        serial = self._helper_serial()
+        helper = getattr(self, "media_helper", None)
+        if serial and helper is not None:
+            try:
+                body = helper.request(
+                    "/revision",
+                    serial=serial,
+                    timeout=5.0,
+                    start_timeout=0.0,
+                    allow_start=False,
+                )
+                if body is not None:
+                    revision = body.decode("utf-8", "replace").strip()
+                    if revision:
+                        return revision
+            except Exception:  # noqa: BLE001 - helper 失败走原 ADB 指纹
+                pass
         try:
             with self.adb_lock:
                 device = self._authorized_device(allow_cached=True)
@@ -2631,10 +3474,14 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
 
     def close(self) -> None:
         self._stop_apk_install()
+        helper = getattr(self, "media_helper", None)
+        if helper is not None:
+            helper.close()
         self._prune_caches()
 
     def reset_device_state(self) -> None:
         self._stop_apk_install()
+        self.stop_media_helper()
         self.records.clear()
         self.thumbnail_attempted_ids.clear()
         self.pull_size_overrides.clear()
@@ -2651,7 +3498,81 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
             else "请连接手机并允许 USB 调试"
         )
 
-    def ensure_thumbnails(self, items: list[MediaItem]) -> set[str]:
+    @staticmethod
+    def _valid_helper_thumbnail(body: bytes) -> bool:
+        if not body or len(body) > _ANDROID_HELPER_MAX_THUMBNAIL_BYTES:
+            return False
+        if not body.startswith(b"\xff\xd8\xff"):
+            return False
+        try:
+            with Image.open(io.BytesIO(body)) as image:
+                width, height = image.size
+                if (
+                    width <= 0
+                    or height <= 0
+                    or width > _ANDROID_HELPER_MAX_THUMBNAIL_SIDE
+                    or height > _ANDROID_HELPER_MAX_THUMBNAIL_SIDE
+                ):
+                    return False
+                image.verify()
+            return True
+        except Exception:  # noqa: BLE001 - 损坏/非 JPEG 响应必须回退原 ADB 路径
+            return False
+
+    def _ensure_thumbnails_from_helper(
+        self, items: list[MediaItem]
+    ) -> tuple[set[str], list[MediaItem]]:
+        loaded: set[str] = set()
+        fallback: list[MediaItem] = []
+        helper = getattr(self, "media_helper", None)
+        serial = self._helper_serial()
+        if not serial or helper is None:
+            return loaded, list(items[:12])
+        for item in items[:12]:
+            thumbnail_path = self._thumbnail_cache_path(item)
+            if thumbnail_path.exists():
+                loaded.add(item.id)
+                continue
+            if item.id in self.thumbnail_attempted_ids:
+                continue
+            record = self.records.get(item.id)
+            if record is None:
+                fallback.append(item)
+                continue
+            self.thumbnail_attempted_ids.add(item.id)
+            kind = "video" if item.kind == "video" else "image"
+            try:
+                body = helper.request(
+                    f"/thumbnail?kind={kind}&id={record.media_id}",
+                    serial=serial,
+                    timeout=20.0,
+                    start_timeout=1.0,
+                )
+            except Exception:  # noqa: BLE001 - 单项失败回退原路径
+                body = None
+            if body is not None and not self._valid_helper_thumbnail(body):
+                body = None
+            if body is not None:
+                try:
+                    self.thumbnail_directory.mkdir(parents=True, exist_ok=True)
+                    temporary = thumbnail_path.with_name(
+                        f"{thumbnail_path.name}.{secrets.token_hex(4)}.part"
+                    )
+                    try:
+                        temporary.write_bytes(body)
+                        os.replace(temporary, thumbnail_path)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                except OSError:
+                    thumbnail_path.unlink(missing_ok=True)
+                if thumbnail_path.exists():
+                    loaded.add(item.id)
+                    continue
+            self.thumbnail_attempted_ids.discard(item.id)
+            fallback.append(item)
+        return loaded, fallback
+
+    def _ensure_thumbnails_via_adb(self, items: list[MediaItem]) -> set[str]:
         loaded: set[str] = set()
         remaining_bytes = 96 * 1024 * 1024
         self.thumbnail_directory.mkdir(parents=True, exist_ok=True)
@@ -2698,6 +3619,14 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
                     remaining_bytes -= item.size
                 else:
                     self.thumbnail_attempted_ids.discard(item.id)
+        return loaded
+
+    def ensure_thumbnails(self, items: list[MediaItem]) -> set[str]:
+        if not items:
+            return set()
+        loaded, fallback = self._ensure_thumbnails_from_helper(items)
+        if fallback:
+            loaded.update(self._ensure_thumbnails_via_adb(fallback))
         self._prune_caches(
             protected_thumbnails={
                 self._thumbnail_cache_path(item)
@@ -4369,6 +5298,18 @@ class AutoMediaProvider(MediaProvider):
                 self.active = self.providers[self._active_key]
             elif self._active_key in connected_keys:
                 self.active = self.providers.get(self._active_key)
+            # 只对当前选中且在线的 Android 设备保留 helper；切走、离线或未选中的
+            # 设备不应继续在手机侧常驻进程/轮询。
+            for key, provider in self.providers.items():
+                if isinstance(provider, AndroidMediaProvider) and (
+                    key != self._active_key or key in unavailable_keys
+                ):
+                    provider.stop_media_helper()
+            if (
+                isinstance(self.active, AndroidMediaProvider)
+                and self._active_key not in unavailable_keys
+            ):
+                self.active.warm_media_helper()
             return list(descriptors)
 
     def _discover_wpd_devices(self) -> list[ConnectedDevice]:
@@ -4456,10 +5397,15 @@ class AutoMediaProvider(MediaProvider):
             provider = self.providers.get(device_key)
             if provider is None:
                 return False
+            previous = self.active
             self._active_key = device_key
             self.active = provider
             # 用户手动选中的设备从头计数：刚点掉线设备时不立刻被切走。
             self._active_unavailable_rounds = 0
+            if isinstance(previous, AndroidMediaProvider) and previous is not provider:
+                previous.stop_media_helper()
+            if isinstance(provider, AndroidMediaProvider):
+                provider.warm_media_helper()
             return True
 
     def device_connected(self) -> bool:

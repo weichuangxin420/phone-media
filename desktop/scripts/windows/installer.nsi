@@ -363,17 +363,22 @@ Section "安装" SecInstall
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
     ; ---- 可选的 iPhone USB 替代驱动栈（需要管理员） ----
     ${If} $IosUsbStackState == ${BST_CHECKED}
-      DetailPrint "安装 iPhone USB 替代驱动栈（将请求管理员权限）..."
-      nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\app\native\ios-usb-stack\install-ios-usb-stack.ps1" -InstallDir "$INSTDIR"'
+      DetailPrint "安装 iPhone USB 替代驱动栈（交互安装会请求管理员权限；静默安装要求当前已是管理员）..."
+      ${If} ${Silent}
+        nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\app\native\ios-usb-stack\install-ios-usb-stack.ps1" -InstallDir "$INSTDIR" -NoElevate'
+      ${Else}
+        nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\app\native\ios-usb-stack\install-ios-usb-stack.ps1" -InstallDir "$INSTDIR"'
+      ${EndIf}
       Pop $0
       ${If} $0 == "0"
         DetailPrint "iPhone USB 替代驱动栈已安装。"
       ${Else}
-        DetailPrint "iPhone USB 替代驱动栈未安装成功（退出代码 $0）；Phone Media 本身已安装。"
+        DetailPrint "iPhone USB 替代驱动栈未安装成功（退出代码 $0）；Phone Media 本身已安装，安装器以非 0 退出。"
         ${IfNot} ${Silent}
           ReadEnvStr $R3 "ProgramData"
-          MessageBox MB_ICONEXCLAMATION|MB_OK "iPhone USB 替代驱动栈没有安装成功（退出代码 $0）。$\r$\n$\r$\nPhone Media 已安装，但 iPhone 的 USB 投屏可能仍不可用。请确认 iPhone 已连接并解锁，在 UAC 提示中允许，然后重新运行安装器并再次勾选该项；也可先卸载 Phone Media 以清理已做的栈改动。$\r$\n$\r$\n日志：$R3\Phone Media\ios-usb-stack\logs"
+          MessageBox MB_ICONEXCLAMATION|MB_OK "iPhone USB 替代驱动栈没有安装成功（退出代码 $0）。$\r$\n$\r$\nPhone Media 已安装，但 iPhone 的 USB 投屏可能仍不可用。交互安装请确认 iPhone 已连接并解锁、在 UAC 提示中允许；静默安装需以管理员身份运行安装器。修正后重新运行安装器并再次勾选该项；已做的部分栈改动也可通过卸载 Phone Media 让卸载器清理。$\r$\n$\r$\n日志：$R3\Phone Media\ios-usb-stack\logs"
         ${EndIf}
+        SetErrorLevel $0
       ${EndIf}
     ${EndIf}
     Goto install_done
@@ -452,32 +457,53 @@ Section "Uninstall"
     ReadEnvStr $R1 "ProgramData"
     IfFileExists "$R1\Phone Media\ios-usb-stack\installed.json" 0 uninstall_ios_stack_done
     IfFileExists "$INSTDIR\resources\app\native\ios-usb-stack\uninstall-ios-usb-stack.ps1" 0 uninstall_ios_stack_missing
-    DetailPrint "移除 iPhone USB 替代驱动栈（将请求管理员权限）..."
-    nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\app\native\ios-usb-stack\uninstall-ios-usb-stack.ps1"'
+    ${If} ${Silent}
+      DetailPrint "移除 iPhone USB 替代驱动栈（静默卸载要求管理员上下文，不弹 UAC）..."
+      nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\app\native\ios-usb-stack\uninstall-ios-usb-stack.ps1" -NoElevate'
+    ${Else}
+      DetailPrint "移除 iPhone USB 替代驱动栈（将请求管理员权限）..."
+      nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\app\native\ios-usb-stack\uninstall-ios-usb-stack.ps1"'
+    ${EndIf}
     Pop $0
     ${If} $0 == "0"
-      DetailPrint "iPhone USB 替代驱动栈已移除，Apple USB 驱动绑定已恢复或原本未使用替代栈。"
+      DetailPrint "iPhone USB 替代驱动栈已移除，Apple USB 驱动绑定已确认恢复或未使用替代栈。"
     ${ElseIf} $0 == "7"
-      DetailPrint "iPhone USB 替代驱动栈服务已移除，但 Apple 驱动恢复待完成（退出代码 7）。"
+      DetailPrint "iPhone USB 替代驱动栈清理未完成或 Apple 驱动恢复未确认（退出代码 7）。"
       ${IfNot} ${Silent}
-        MessageBox MB_ICONEXCLAMATION|MB_OK "iPhone USB 替代驱动栈的计划任务和端口转发已移除，但 Apple USB 驱动绑定尚未恢复（通常是因为 iPhone 没有连接）。$\r$\n$\r$\n连接并解锁 iPhone 后，用管理员 PowerShell 运行：$\r$\n$R1\Phone Media\ios-usb-stack\remove-stack.ps1$\r$\n$\r$\n然后重新打开 Apple 设备。"
+        MessageBox MB_ICONEXCLAMATION|MB_OK "iPhone USB 替代驱动栈未完全移除或 Apple USB 驱动绑定尚未恢复（退出代码 7）。$\r$\n$\r$\n请查看 $R1\Phone Media\ios-usb-stack\logs；连接并解锁 iPhone 后，用管理员 PowerShell 重新运行：$\r$\n$R1\Phone Media\ios-usb-stack\remove-stack.ps1$\r$\n$\r$\n完成后重新打开 Apple 设备。"
       ${EndIf}
+      SetErrorLevel 7
+    ${ElseIf} $0 == "12"
+      DetailPrint "iPhone USB 替代驱动栈清理需要管理员权限（退出代码 12）；Phone Media 应用文件仍会移除。"
+      ${IfNot} ${Silent}
+        MessageBox MB_ICONEXCLAMATION|MB_OK "未获得管理员权限（退出代码 12），iPhone USB 替代驱动栈未清理。$\r$\n$\r$\n请用管理员身份重新运行卸载器，或在管理员 PowerShell 中运行 $R1\Phone Media\ios-usb-stack\remove-stack.ps1。"
+      ${EndIf}
+      SetErrorLevel 12
     ${Else}
       DetailPrint "移除 iPhone USB 替代驱动栈未完成（退出代码 $0）。"
       ${IfNot} ${Silent}
         MessageBox MB_ICONEXCLAMATION|MB_OK "移除 iPhone USB 替代驱动栈没有完成（退出代码 $0）。$\r$\n$\r$\n请查看 $R1\Phone Media\ios-usb-stack\logs，或用管理员 PowerShell 运行 $R1\Phone Media\ios-usb-stack\remove-stack.ps1。"
       ${EndIf}
+      SetErrorLevel $0
     ${EndIf}
     Goto uninstall_ios_stack_done
   uninstall_ios_stack_missing:
     IfFileExists "$R1\Phone Media\ios-usb-stack\remove-stack.ps1" 0 uninstall_ios_stack_missing_done
     DetailPrint "安装目录缺少卸载脚本，尝试使用 ProgramData 中的 remove-stack.ps1。"
-    nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$R1\Phone Media\ios-usb-stack\remove-stack.ps1"'
+    ${If} ${Silent}
+      nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$R1\Phone Media\ios-usb-stack\remove-stack.ps1" -NoElevate'
+    ${Else}
+      nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$R1\Phone Media\ios-usb-stack\remove-stack.ps1"'
+    ${EndIf}
     Pop $0
     DetailPrint "ProgramData 卸载脚本退出代码：$0"
+    ${If} $0 != "0"
+      SetErrorLevel $0
+    ${EndIf}
     Goto uninstall_ios_stack_done
   uninstall_ios_stack_missing_done:
     DetailPrint "安装目录与 ProgramData 都缺少 iPhone USB 替代驱动栈卸载脚本，跳过清理。"
+    SetErrorLevel 7
   uninstall_ios_stack_done:
     Goto uninstall_delete_files
 

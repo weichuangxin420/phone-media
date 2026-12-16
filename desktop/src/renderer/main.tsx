@@ -6,6 +6,7 @@ import "./styles/tokens.css";
 import "./styles/app.css";
 import "./styles/automation.css";
 import "./styles/mirror.css";
+import "./styles/qr-tool.css";
 
 const container = document.getElementById("root");
 

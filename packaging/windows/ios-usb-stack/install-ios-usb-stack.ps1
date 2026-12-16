@@ -121,19 +121,9 @@ try {
         $candidate = Join-Path $PSScriptRoot '..\..\..\..'
         $InstallDir = (Resolve-Path -LiteralPath $candidate).Path
     }
-    $stackBase = Join-Path $env:ProgramData 'Phone Media'
-    Assert-AdminOwnedDirectory $stackBase
-    Assert-AdminOwnedDirectory $StackRoot
-    if (-not (Test-Path -LiteralPath $stackBase)) { New-Item -ItemType Directory -Force -Path $stackBase | Out-Null }
-    if (-not (Test-Path -LiteralPath $StackRoot)) { New-Item -ItemType Directory -Force -Path $StackRoot | Out-Null }
-    Assert-AdminOwnedDirectory $stackBase
-    Assert-AdminOwnedDirectory $StackRoot
-    $aclOut = @(& icacls $StackRoot /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /T /C 2>&1)
-    if ($LASTEXITCODE -ne 0) { throw ('could not lock stack directory ACL: ' + ($aclOut -join ' ')) }
-    New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
-    $script:LogFile = Join-Path $LogDir ('install-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
-    Write-Log ('install start; toolDir=' + $PSScriptRoot + '; installDir=' + $InstallDir + '; admin=True; ps64=' + [Environment]::Is64BitProcess)
-
+    # Validate the bundled tools and the connected iPhone before creating or tightening
+    # any ProgramData directory. A no-iPhone/multiple-iPhone early exit must not leave a
+    # locked-down directory behind without installed.json (which the uninstaller keys on).
     $wdi = Join-Path $PSScriptRoot 'wdi-simple.exe'
     $usbmuxd = Join-Path $PSScriptRoot 'usbmuxd.exe'
     foreach ($pair in @(@($wdi, $WdiHash), @($usbmuxd, $UsbmuxdHash))) {
@@ -154,6 +144,33 @@ try {
     }
     $device = $devices[0]
     $instanceId = [string]$device.InstanceId
+
+    # Reject a foreign listener before creating ProgramData directories, stopping Apple processes, or changing the driver.
+    # A svchost listener is accepted only when a 27015 portproxy rule already exists.
+    $proxyRulesBefore = Invoke-Netsh @('interface', 'portproxy', 'show', 'v4tov4')
+    $hasProxyRule = [bool]($proxyRulesBefore -match '127\.0\.0\.1\s+27015\s+127\.0\.0\.1\s+37015')
+    $earlyOwners = @(Get-NetTCPConnection -LocalPort $ProxyPort -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
+    foreach ($ownerPid in $earlyOwners) {
+        $owner = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+        if ($owner -and ($owner.ProcessName -like 'Apple*')) { continue }
+        if ($owner -and ($owner.ProcessName -ieq 'svchost') -and $hasProxyRule) { continue }
+        $ownerName = 'unknown'
+        if ($owner) { $ownerName = $owner.ProcessName }
+        Write-Log ('PORT_CONFLICT: 127.0.0.1:27015 is held by pid=' + $ownerPid + ' name=' + $ownerName)
+        exit 3
+    }
+    $stackBase = Join-Path $env:ProgramData 'Phone Media'
+    Assert-AdminOwnedDirectory $stackBase
+    Assert-AdminOwnedDirectory $StackRoot
+    if (-not (Test-Path -LiteralPath $stackBase)) { New-Item -ItemType Directory -Force -Path $stackBase | Out-Null }
+    if (-not (Test-Path -LiteralPath $StackRoot)) { New-Item -ItemType Directory -Force -Path $StackRoot | Out-Null }
+    Assert-AdminOwnedDirectory $stackBase
+    Assert-AdminOwnedDirectory $StackRoot
+    $aclOut = @(& icacls $StackRoot /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /T /C 2>&1)
+    if ($LASTEXITCODE -ne 0) { throw ('could not lock stack directory ACL: ' + ($aclOut -join ' ')) }
+    New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+    $script:LogFile = Join-Path $LogDir ('install-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
+    Write-Log ('install start; toolDir=' + $PSScriptRoot + '; installDir=' + $InstallDir + '; admin=True; ps64=' + [Environment]::Is64BitProcess)
     Write-Log ('found iPhone composite device: ' + $instanceId + '; class=' + $device.Class + '; status=' + $device.Status)
 
     $stateDir = Join-Path $StackRoot 'state'
@@ -173,20 +190,6 @@ try {
         } catch { Write-Log ('snapshot warning: ' + $_.Exception.Message) }
     }
 
-    # Reject a foreign listener before stopping Apple processes or changing the driver.
-    # A svchost listener is accepted only when a 27015 portproxy rule already exists.
-    $proxyRulesBefore = Invoke-Netsh @('interface', 'portproxy', 'show', 'v4tov4')
-    $hasProxyRule = [bool]($proxyRulesBefore -match '127\.0\.0\.1\s+27015\s+127\.0\.0\.1\s+37015')
-    $earlyOwners = @(Get-NetTCPConnection -LocalPort $ProxyPort -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
-    foreach ($ownerPid in $earlyOwners) {
-        $owner = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-        if ($owner -and ($owner.ProcessName -like 'Apple*')) { continue }
-        if ($owner -and ($owner.ProcessName -ieq 'svchost') -and $hasProxyRule) { continue }
-        $ownerName = 'unknown'
-        if ($owner) { $ownerName = $owner.ProcessName }
-        Write-Log ('PORT_CONFLICT: 127.0.0.1:27015 is held by pid=' + $ownerPid + ' name=' + $ownerName)
-        exit 3
-    }
 
     # Record that the stack installer started making system changes before stopping
     # Apple processes or binding the driver. The uninstaller keys off installed.json,
@@ -351,11 +354,6 @@ try {
         exit 5
     }
 
-    $state['installedAt'] = (Get-Date -Format o)
-    $state['usbmuxdExe'] = $targetExe
-    $state['complete'] = $true
-    $state | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $StackRoot 'installed.json') -Encoding UTF8
-    try { Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'uninstall-ios-usb-stack.ps1') -Destination (Join-Path $StackRoot 'remove-stack.ps1') -Force -ErrorAction Stop } catch { Write-Log ('warning: could not persist remove-stack.ps1: ' + $_.Exception.Message) }
     Write-Log 'stack files and services configured; verifying iPhone visibility through the app idevice_id'
 
     $ideviceId = Join-Path $InstallDir 'resources\bin\idevice_id.exe'
@@ -383,6 +381,14 @@ try {
         Write-Log ('IDEVICE_ID_EMPTY: rc=' + $ideviceRc + ' output=' + $udidText + ' after 20s; the stack is configured. Unlock and trust the iPhone (or replug it), then rerun the installer with the option checked.')
         exit 6
     }
+    # Only mark the stack complete after the UDID was actually read back through
+    # 27015 -> 37015. If this check fails, installed.json intentionally stays
+    # complete=false so the uninstaller still sees the partial installation.
+    $state['installedAt'] = (Get-Date -Format o)
+    $state['usbmuxdExe'] = $targetExe
+    $state['complete'] = $true
+    $state | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $StackRoot 'installed.json') -Encoding UTF8
+    try { Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'uninstall-ios-usb-stack.ps1') -Destination (Join-Path $StackRoot 'remove-stack.ps1') -Force -ErrorAction Stop } catch { Write-Log ('warning: could not persist remove-stack.ps1: ' + $_.Exception.Message) }
     Write-Log ('SUCCESS: iPhone UDID visible through 27015 -> 37015 (' + $udidText + ')')
     Write-Output 'PMD_IOS_USB_STACK_OK'
     exit 0

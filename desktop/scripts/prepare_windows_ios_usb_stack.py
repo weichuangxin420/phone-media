@@ -84,14 +84,23 @@ def verify_packaging_docs(packaging_dir: Path = PACKAGING_DIR) -> None:
             raise SystemExit("Windows iPhone USB stack packaging file is missing or empty: %s" % path)
 
 
-def verify_destination(dest_dir: Path, manifest: list[dict[str, object]] | None = None) -> None:
+def verify_destination(
+    dest_dir: Path,
+    manifest: list[dict[str, object]] | None = None,
+    packaging_dir: Path = PACKAGING_DIR,
+) -> None:
     entries = manifest if manifest is not None else load_manifest()
     for entry in entries:
         verify_tool(dest_dir, entry)
     for name in COPY_FILES:
         path = dest_dir / name
+        source = packaging_dir / name
         if not path.is_file() or path.stat().st_size == 0:
             raise SystemExit("staged Windows iPhone USB stack file is missing or empty: %s" % path)
+        if not source.is_file():
+            raise SystemExit("Windows iPhone USB stack source file is missing: %s" % source)
+        if sha256_file(path) != sha256_file(source):
+            raise SystemExit("staged Windows iPhone USB stack file differs from source: %s" % path)
 
 
 def stage(source_dir: Path, dest_dir: Path, packaging_dir: Path = PACKAGING_DIR) -> list[dict[str, object]]:
@@ -108,7 +117,7 @@ def stage(source_dir: Path, dest_dir: Path, packaging_dir: Path = PACKAGING_DIR)
         shutil.copy2(source_dir / name, dest_dir / name)
     for name in COPY_FILES:
         shutil.copy2(packaging_dir / name, dest_dir / name)
-    verify_destination(dest_dir, entries)
+    verify_destination(dest_dir, entries, packaging_dir)
     return entries
 
 

@@ -42,7 +42,7 @@ class WindowsIosUsbStackTests(unittest.TestCase):
             packaging, source, dest = self._fake_tree(Path(tmp))
             entries = stack.stage(source, dest, packaging_dir=packaging)
             self.assertEqual(len(entries), 2)
-            stack.verify_destination(dest, stack.load_manifest(packaging / "binaries.json"))
+            stack.verify_destination(dest, stack.load_manifest(packaging / "binaries.json"), packaging)
             for name in stack.COPY_FILES:
                 self.assertEqual((dest / name).read_text(encoding="utf-8"), "fake-" + name)
 
@@ -53,13 +53,25 @@ class WindowsIosUsbStackTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 stack.stage(source, dest, packaging_dir=packaging)
 
+    def test_stage_and_verify_rejects_changed_copy_script(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            packaging, source, dest = self._fake_tree(Path(tmp))
+            entries = stack.stage(source, dest, packaging_dir=packaging)
+            (dest / "install-ios-usb-stack.ps1").write_text("tampered", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                stack.verify_destination(dest, entries, packaging)
+            (packaging / "install-ios-usb-stack.ps1").write_text("changed-source", encoding="utf-8")
+            (dest / "install-ios-usb-stack.ps1").write_text("changed-source", encoding="utf-8")
+            stack.stage(source, dest, packaging_dir=packaging)
+            stack.verify_destination(dest, entries, packaging)
+
     def test_verify_rejects_missing_script(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             packaging, source, dest = self._fake_tree(Path(tmp))
             entries = stack.stage(source, dest, packaging_dir=packaging)
             (dest / "install-ios-usb-stack.ps1").unlink()
             with self.assertRaises(SystemExit):
-                stack.verify_destination(dest, entries)
+                stack.verify_destination(dest, entries, packaging)
 
     def test_manifest_and_scripts_hash_constants_agree(self) -> None:
         entries = json.loads((STACK_SRC / "binaries.json").read_text(encoding="utf-8"))["files"]
@@ -168,6 +180,48 @@ class WindowsIosUsbStackTests(unittest.TestCase):
         self.assertIn("device restore not confirmed", uninstall)
         self.assertNotIn("if ($before -match '27015')", uninstall)
         self.assertEqual(uninstall.count("127\\.0\\.0\\.1\\s+27015\\s+127\\.0\\.0\\.1\\s+37015"), 2)
+
+    def test_install_checks_device_before_acl_and_marks_complete_after_udid(self) -> None:
+        install = (STACK_SRC / "install-ios-usb-stack.ps1").read_text(encoding="utf-8")
+        self.assertLess(install.index("$devices = @(Get-IphoneParents)"), install.index("icacls $StackRoot /inheritance:r"))
+        self.assertLess(install.index("$earlyOwners = @(Get-NetTCPConnection"), install.index("$stackBase = Join-Path $env:ProgramData 'Phone Media'"))
+        self.assertLess(install.index("exit 3"), install.index("$stackBase = Join-Path $env:ProgramData 'Phone Media'"))
+        udid_gate = "if ($ideviceRc -ne 0 -or $udidLines.Count -eq 0)"
+        complete_pos = install.index("$state['complete'] = $true")
+        self.assertLess(install.index("IDEVICE_ID_EMPTY"), complete_pos)
+        self.assertLess(install.index(udid_gate), complete_pos)
+        self.assertIn("NO_IPHONE", install)
+        self.assertIn("complete=false", install)
+
+    def test_silent_install_and_uninstall_paths_propagate_errors(self) -> None:
+        nsi = (REPO_ROOT / "desktop" / "scripts" / "windows" / "installer.nsi").read_text(encoding="utf-8")
+        self.assertIn('-InstallDir "$INSTDIR" -NoElevate', nsi)
+        self.assertIn('uninstall-ios-usb-stack.ps1" -NoElevate', nsi)
+        self.assertIn('remove-stack.ps1" -NoElevate', nsi)
+        self.assertGreaterEqual(nsi.count("SetErrorLevel $0"), 3)
+        self.assertIn("SetErrorLevel 7", nsi)
+        self.assertIn("SetErrorLevel 12", nsi)
+        # 静默路径传 -NoElevate；交互路径仍由脚本请求 UAC。
+        self.assertIn("${If} ${Silent}", nsi)
+        self.assertGreaterEqual(nsi.count("-NoElevate"), 3)
+
+    def test_uninstall_fails_closed_for_invalid_service_or_record(self) -> None:
+        uninstall = (STACK_SRC / "uninstall-ios-usb-stack.ps1").read_text(encoding="utf-8")
+        self.assertIn("function Get-DeviceService", uninstall)
+        self.assertIn("$recordValid = ($recordedInstance -match", uninstall)
+        self.assertIn("installed.json is missing or has no valid instanceId; refusing automatic driver restore", uninstall)
+        self.assertIn("elseif ($svc -ne 'libusb0')", uninstall)
+        self.assertIn("DRIVER_SERVICE_UNKNOWN", uninstall)
+        self.assertIn("$cleanupProblems", uninstall)
+        self.assertIn("cleanup-pending.txt", uninstall)
+        self.assertIn("Save-RecoveryScript", uninstall)
+        self.assertIn("UNINSTALL_PARTIAL", uninstall)
+        # 记录无效/服务未知都进入 pending 并 exit 7，不能删除恢复脚本后报成功。
+        self.assertGreaterEqual(uninstall.count("$pending = $true"), 4)
+        self.assertGreaterEqual(uninstall.count("exit 7"), 3)
+        self.assertIn("if ($cleanupProblems.Count -gt 0 -or (Test-Path -LiteralPath $StackRoot))", uninstall)
+        self.assertIn("$cleanupProblems += ('could not remove stack directory: ' + $_.Exception.Message)", uninstall)
+        self.assertNotIn("no driver restore needed\n        } else", uninstall)
 
     def test_cmd_launchers_use_crlf(self) -> None:
         for name in ("install-ios-usb-stack.cmd", "uninstall-ios-usb-stack.cmd"):

@@ -25,6 +25,10 @@ class CoreDeviceRuntimeProfileTests(unittest.TestCase):
         self.assertEqual(mac.get("pytun-pmd3"), "3.0.3")
         self.assertEqual(mac.get("ioregistry"), "0.0.6")
 
+    def test_copyleft_sources_include_pytun_pmd3(self) -> None:
+        self.assertIn("pytun-pmd3", runtime.COPYLEFT)
+        self.assertIn("pytun-pmd3", runtime.profile_for_platform("win32"))
+
 
 if __name__ == "__main__":
     unittest.main()

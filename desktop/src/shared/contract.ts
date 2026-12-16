@@ -14,6 +14,7 @@ import type {
   UpdateDownloadResult,
 } from "./update";
 import type { McpState } from "./mcp";
+import type { QrClipboardReadResult } from "./qr-tool";
 
 export const DESKTOP_PROTOCOL_VERSION = 21;
 export const PREVIEW_SCHEME = "media-preview";
@@ -33,6 +34,10 @@ export const IPC = {
   copyImage: "pmd:copy-image",
   /** 复制带标注的合成图：渲染层用 canvas 合成 PNG data URL，主进程只做校验与写剪贴板。 */
   copyAnnotatedImage: "pmd:copy-annotated-image",
+  /** 小工具：主进程读剪贴板图片，返回有界 PNG data URL（带尺寸/字节数，不含路径）。 */
+  qrReadClipboardImage: "pmd:qr-read-clipboard-image",
+  /** 小工具：默认浏览器打开已校验的 http/https 二维码链接。 */
+  qrOpenExternal: "pmd:qr-open-external",
   reportReady: "pmd:report-ready",
   automationOpenConsole: "pmd:automation-open-console",
   automationSelectScript: "pmd:automation-select-script",
@@ -846,6 +851,10 @@ export interface DesktopBridge {
   copyImage(token: string): Promise<CopyResult>;
   /** 复制预览层合成好的标注图（PNG data URL）；失败时 resolve {ok:false} 或 reject 中文错误。 */
   copyAnnotatedImage(request: CopyAnnotatedImageRequest): Promise<CopyResult>;
+  /** 小工具：读系统剪贴板图片（有界 PNG data URL，带宽高/字节数；不含本地路径）。 */
+  readQrClipboardImage(): Promise<QrClipboardReadResult>;
+  /** 小工具：用系统默认浏览器打开已校验的 http/https 二维码链接；主进程再次校验后才打开。 */
+  openQrExternalUrl(url: string): Promise<void>;
   reportReady(): Promise<void>;
   /** 打开（或聚焦）自动化脚本控制台窗口。 */
   openAutomationConsole(): Promise<void>;

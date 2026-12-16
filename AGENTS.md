@@ -25,12 +25,14 @@
 - 远程仓库：`weichuangxin420/phone-media`（`origin`），默认分支 `main`
 - Tk 版本：`0.7.0`，定义在 `app.py` 的 `APP_VERSION`
 - 桌面端版本：`0.1.50`（开发中，尚未发布）；线上 0.1.49 协议：`20`；开发中源码 sidecar 协议：`21`
-- 当前 macOS 安装版：`/Applications/Phone Media.app` `0.1.49`
-- 当前 Windows 目标机：2026-12-16 用 0.1.50 final3 安装器完成真机复测（fresh bind usbccgp→libusb0、UDID SUCCESS、ProgramData 任务 `-f -t -p -l`、日志量、卸载 `/S` 恢复 usbccgp）；final2 已覆盖应用投屏 UI。当前目标机已卸载 0.1.50、恢复 usbccgp + WUDFWpdMtp、替代栈已清理；final3 安装器仍在 `C:\Windows\Temp\pmd-ios-usb-installer-0150-final3.exe`。0.1.50 未发布线上。
+- 当前 macOS 安装版：`/Applications/Phone Media.app` `0.1.50`（开发版，2026-12-16 重建安装；线上仍为 0.1.49）
+- 当前 Windows 目标机：2026-12-16 用 0.1.50 final3 安装器完成真机复测（fresh bind usbccgp→libusb0、UDID SUCCESS、ProgramData 任务 `-f -t -p -l`、日志量、卸载 `/S` 恢复 usbccgp）；final2 已覆盖应用投屏 UI。当前目标机为干净卸载态（无 Phone Media 进程/计划任务/27015·37015 监听/替代栈目录），恢复 usbccgp + WUDFWpdMtp；`C:\Windows\Temp` 留 final3 与 CR 修复版安装器。CR 修复版仅完成无手机 Windows 实测，未再做真机复测。0.1.50 未发布线上。
 
 ## 3. 当前状态（2026-12-16）
 
 - 两平台线上发布版均为 `0.1.49`，已发布到线上更新服务（Windows/x64、macOS/arm64 `publishedAt=2026-12-14T06:38:34Z`）。开发中的 0.1.50 已在 Windows 测试机完成真机验证（已卸载）；开发中的 Windows iPhone 截图筛选、WPD 投屏设备识别和控制状态提示尚未发布。
+- **0.1.50 开发版 macOS 安装版（2026-12-16）**：新增顶栏二维码小工具，并重建安装 `/Applications/Phone Media.app` 0.1.50；renderer `index-B9a-SK82.js` 443,366 B `76b40682…`、`jsQR-R1_eQblN.js` 129,975 B `bf1332ad…`、CSS `index-D7n4lUXS.css` 83,196 B `dbcc7d63…`、main `b6459b55…` 251,680 B、preload `f90b1855…` 13,982 B；codesign 通过、`.pyc` 0；未创建 dmg、未发布。QR UI 冒烟 18/18、Chrome 6/6；最终 typecheck rc0、renderer 335/335、MCP 24/24、desktop 849 OK (skipped 12)、root 229 OK (skipped 17)；证据 `desktop/artifacts/manual-test/qr-tool-20261216/report.md`、`final-0150-20261216/`。
+- **0.1.50 Windows 深度 CR 修复与构建（2026-12-16）**：CR 报告 `desktop/artifacts/windows-deep-cr-20261216/report.md`（P0=0、P1=2、P2=4、P3=5）；已修 P1-2、P2-1–P2-4（P2-4 采用允许的“明确部分状态 + 非零退出”，未自动回滚）、P3-1–P3-4，P3-5 按 Apple WPD 含 iPad 文档化（iPad 未真机验证）；P1-1（UAC 前脚本位于用户可写目录）未修，仅限受控环境。CR 修复版安装器 **229,184,630 B sha256 `79a00deeb1f58b85c4b828dfe169a8517fb7f8865ae2158aaf65dad1d30dfd34`**（构建 202 秒，NSIS 0.1.50.0，staging 790M 809,372 KiB、`.pyc` 0；install ps1 `d8059e35…`、uninstall ps1 `d3b1c433…`）。Windows 无手机实测通过：`/S` exit0 35,758ms 安装成功且不建栈目录/任务/监听；`/S /EnableIosUsbStack` 无 iPhone exit2（34,313ms），未创建 ProgramData 栈目录或 installed.json，应用保留 0.1.50；`/S` 卸载 exit0 5,103ms 清理干净。CR 后未真机复测，真机结果仍属于 final3 安装器。
 - 已发布的 0.1.49 Windows 安装器：224,321,029 B，SHA-256 `86f95baca3e24d80c1fc975838351549a27bcca18e1dc1c49f1b31adff8c82b6`。
 - 已发布的 0.1.49 macOS dmg：157,191,531 B，SHA-256 `9daf10adebeb14feb14eba4b02c8d572d071fdd5484e102d0bfc05c25e945e83`。
 - 0.1.49 的 Windows 修复：Android 投屏的 adbutils 推送在 Windows 上改用 `check=False`；遇到空 `AdbError` 时重启 ADB、等待设备回到 `device` 状态后重试一次；明确 `WinError 590`、offline、unauthorized 不重试。
@@ -48,7 +50,7 @@
 - iPhone：`libimobiledevice` 的 AFC/DCIM，只读媒体，不要求手机装 App。
 - Android：ADB 查询 MediaStore、拉取媒体、获取截图、安装 APK，不要求手机装 App。
 - HarmonyOS：官方 HDC + Media Library/`mediatool` 读取媒体；不提供投屏或控制。
-- Windows 的 iPhone 默认 WPD，设置页可切换 AFC。桌面端「仅看截图」只在 Windows 选中 iPhone 时提供，筛选最近媒体中的 EXIF 截图标记，范围为 WPD 最多 300 项、AFC 最多 100 项。未开启筛选时不额外读取原图。
+- Windows 的 iPhone 默认 WPD，设置页可切换 AFC。桌面端「仅看截图」只在 Windows 选中 Apple WPD 设备（含 WPD 枚举到的 Apple iPad，未在 iPad 真机验证）或 AFC iPhone 时提供，筛选最近媒体中的 EXIF 截图标记，范围为 WPD 最多 300 项、AFC 最多 100 项。未开启筛选时不额外读取原图。
 - 所有媒体处理在本机完成，不上传媒体或文件名。只有用户主动触发的“传输文字”、日志上传和更新请求会联网。
 - 所有前端都只刷新当前选中设备；切换设备时使媒体缓存、列表请求和异步响应失效，不能把旧设备的结果写进新设备。
 - 不要同时启动 Tk 主应用和桌面端，也不要开两个桌面端实例争抢同一台手机。
@@ -109,6 +111,14 @@
 - 下载安装包 ≤1 GiB、15 分钟、单飞；校验精确字节数与 SHA-256 后覆盖安装。macOS 替换当前应用并重启；Windows 由隐藏 cmd 脚本在退出后静默覆盖，握手失败时回退打开向导。
 - Windows 安装器未签名，macOS 只有 ad-hoc 签名，更新通道为明文 HTTP；不得宣称已签名/公证或加密传输。
 - 旧版（<0.1.26）Windows 自动更新器的 VBScript 存在引号 bug，可能报 `800A0409`；处理方式是手动安装一次 0.1.49，之后更新链路正常。
+
+### 4.9 小工具：二维码解析（2026-12-16）
+
+- 顶栏「投屏」左侧 icon-only 按钮（title/aria-label「打开小工具（二维码解析）」）打开「小工具」弹窗；不受实验功能开关影响。当前只有「二维码解析」一个模块，不依赖手机连接。
+- 只通过主进程 IPC 读取系统剪贴板图片：Electron 45 的 `clipboard.read()` 取 image/* Blob → `nativeImage` → PNG data URL；限制原图 ≤8192 边、≤16MP、PNG ≤24MiB，超限返回 too_large 且不编码。IPC 只接受主窗口 sender；响应只含 dataUrl/宽高/字节数，不含本地路径，不写日志、不联网。渲染层重新校验字节/尺寸，再把图缩到 ≤1600 边、≤2MP 的 canvas，交给动态 import 的 jsQR 1.4.0（Apache-2.0）离线解码。
+- 仅 trim 后完整 http/https URL（长度 ≤4096、无控制字符/凭据、主机名非空）才显示「用默认浏览器打开」；用户必须点击按钮，主进程 `shell.openExternal` 前再次调用 `safeQrExternalUrl`。`javascript:/file:/data:/mailto:/smb` 和其他文本只显示/可复制，不自动打开。二维码内容只在必要时复制或交给默认浏览器，不写日志/业务后端。
+- 弹窗 `role="dialog"` + `aria-modal`；打开聚焦面板，Tab/Shift+Tab 焦点圈、Esc/遮罩/关闭按钮关闭并归还焦点；弹窗内 `Cmd/Ctrl+V` 捕获后读剪贴板图片；打开期间 App 全局方向键/复制快捷键让路。复制文本优先 `execCommand("copy")`、失败回退 `navigator.clipboard.writeText`。
+- 真实验证（2026-12-16，macOS 开发版 Electron 0.1.50）：CDP 18/18（真实系统剪贴板 PNG URL 二维码 410×410、Cmd+V 普通文本、javascript: 仅文本、空剪贴板、无二维码图片、焦点/快捷键/复制），另 6/6（点击「用默认浏览器打开」后在默认 Google Chrome 新开测试 URL 标签并切前台，随后仅关闭该标签）；未捕获异常与 console.error 均为 0。Windows 真机 UI 未手工点验。详见 `desktop/artifacts/manual-test/qr-tool-20261216/`。
 
 ## 5. 产品与性能硬约束
 
@@ -194,9 +204,11 @@ hdc list targets -v
 - 更新通道为明文 HTTP；Windows 安装器未签名，macOS 仅 ad-hoc 签名。旧版（<0.1.26）Windows 自动更新器有 VBS 引号 bug，需手动安装一次 0.1.49。
 - 0.1.49 的自然空 `AdbError` 未复现。重试分支只通过注入失败验证。该次发布未重复覆盖 Windows 全新 VM 安装/卸载或 iPhone 真机。
 - Windows 开发版的截图筛选已在 WPD 真机读取原图。远程会话默认渲染下曾出现预览没有刷新的情况，软件渲染连续两轮通过。Windows AFC 截图筛选未真机验证。
+- 0.1.50 Windows 安装器可选的 iPhone USB 替代栈仍有未修 P1-1：自提权脚本在 UAC 前位于用户可写安装目录，同用户低权限进程可在 UAC 前替换脚本；须改用签名 helper 或可信管理员执行入口，在修复前仅限受信任用户和受控机器。CR 修复版安装器只做 Windows 无手机实测，未再真机复测；真机结果属于 final3。QR 小工具只在 macOS 开发版 Electron 实测，Windows 真机 UI 未手验。
 
 ## 9. 当前验证结果（2026-12-16）
 
+- **0.1.50 开发版最终源码/构建（2026-12-16，未发布）**：macOS 安装版 0.1.50 安装完成，QR 小工具 18/18 UI + 6/6 Chrome，最终 typecheck rc0、renderer 335/335、MCP 24/24、desktop **Ran 849 OK (skipped=12)**、root 229 OK (skipped=17)；Windows CR 修复版安装器 **229,184,630 B sha256 `79a00deeb1f58b85c4b828dfe169a8517fb7f8865ae2158aaf65dad1d30dfd34`**，无手机 Windows 实测 `/S` exit0、`/S /EnableIosUsbStack` exit2 且无 ProgramData 栈目录/任务/监听、`/S` 卸载 exit0 且清干净；CR 后未再真机复测（真机证据见下条 final3）。详细证据 `desktop/artifacts/manual-test/final-0150-20261216/` 与 `qr-tool-20261216/`。
 - 0.1.50 开发版 Windows 安装器（未发布）：**final3 修复版安装器 228,386,444 B sha256 `bf3c93b1f454398ad7f491657a716f3dc5c4df2f3afb1ce5260aa507aec00241`**，NSIS 0.1.50.0，构建 246 秒，staging 790M（808,448 KiB）、`.pyc` 0；`install-ios-usb-stack.ps1` sha256 `93b19b67d541e996e48d9926eac903b349083240d433b2ed704cc6ed0f065b07`。final2 安装器（228,370,924 B，sha256 `fde390a6…`）真机：`/S /EnableIosUsbStack` exit 0，任务迁到 `C:\ProgramData\Phone Media\ios-usb-stack\usbmuxd.exe` 并由 SYSTEM 运行（AtStartup、失败重试 3 次），37015/27015 监听和精确 portproxy，`idevice_id` 校验 SUCCESS，`installed.json complete=true`；应用显示 iPhone、100 项媒体，投屏 UI 5/5（1216×2656 H.264，控制 connected）；真实输入命令 8/8 ok（视频播放中，触控生效未单独证实）；投屏后续出现 `stream_stalled`/`TimeoutError`（原因未查清）。卸载 `/S` exit 0，设备恢复 `usbccgp` + `WUDFWpdMtp`，任务/端口/stack 目录移除。真机复测还发现并已修复：verbose 导致 `usbmuxd.log` 数分钟 >1 GB；UDID 单次校验过早约 2 秒；wdi-simple 在安装目录遗留 `usb_driver\`。测试：typecheck rc=0、renderer 323/323、MCP 24/24、desktop/tests **Ran 831 OK (skipped=13)**、根 `tests` 229 OK (skipped=17)、`test_windows_ios_usb_stack.py` **12/12**、`git diff --check` 通过。**final3 真机复测通过（2026-12-16）**：fresh bind usbccgp→libusb0 成功、UDID SUCCESS、`usbmuxd.log` 1,649–1,689 B（55 秒采样不增长）、卸载 `/S` exit 0 并恢复 `usbccgp` + `WUDFWpdMtp`；证据：`desktop/artifacts/manual-test/windows-ios-usb-installer-20261215/report.md`、独立复核 `desktop/artifacts/static-review/ios-usb-stack-installer-20261215/report.md`。
 - Windows 11 + 真实 iPhone（iOS 27.2.1，**手工** libusb-win32 + qvh 用户态 usbmuxd + 手工补入 `pytun-pmd3`/Wintun 驱动栈）验证 0.1.49 安装版：`media.list` 100 项；H.264 1216×2656、约 56–60 fps（3 秒 157–173 帧）、控制就绪；真实锁屏竖向滑动后截图改变。修复 `prepare_coredevice_runtime.py` 误排除 `pytun-pmd3`（新增 win32 Wintun 文件检查）和 `h264_transport.py` 的 `status()` 首帧同时间戳除零，各新增 2 项单测。`npm run typecheck` rc=0、`test:renderer` 323/323、`test:mcp` 24/24、`desktop/tests` 832 OK (skipped=10)、根 `tests` 229 OK (skipped=17)、`git diff --check` 通过。证据与截图：`desktop/artifacts/manual-test/windows-ios-mirror-20261215/`。未重打安装包、未发布；默认 Apple 服务路径及音频、文字输入、剪贴板、滚轮/多指、MCP、OCR、QuickTime、长稳未真机验证。
 

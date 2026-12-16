@@ -1987,7 +1987,7 @@ def handle_media_list(params: dict) -> dict:
             or not screenshot_key.startswith(("iphone:", "wpd:"))
             or screenshot_key != provider.active_device_key()
         ):
-            raise RuntimeError("请先选择已连接的 iPhone。")
+            raise RuntimeError("请先选择已连接的 iPhone 或 iPad。")
     source: list[str] = []
     try:
         result = _media_list_impl(provider, source)

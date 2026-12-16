@@ -31,6 +31,7 @@ import { TerminalGlyph } from "./automation/components/AutomationGlyphs";
 import { ApkDropLayer } from "./apk/ApkDropLayer";
 import { useApkDelivery } from "./apk/useApkDelivery";
 import { IosInstallDialog } from "./ios/IosInstallDialog";
+import { QrToolDialog, QrToolGlyph } from "./tools/QrToolDialog";
 import { canInstallIosApp, iosInstallNeedsAfc } from "./ios/install-event";
 import { SettingsPage } from "./settings/SettingsPage";
 import { resolveMediaPollInterval } from "./mediaPolling";
@@ -1276,6 +1277,8 @@ export function App() {
   const [clock, setClock] = useState(() => Date.now());
   const [preferences, setPreferences] = useState<AppPreferences>(() => loadPreferences());
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [qrToolOpen, setQrToolOpen] = useState(false);
+  const qrToolTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [iosInstallTarget, setIosInstallTarget] = useState<DeviceInfo | null>(null);
   /* 设备已枚举但 activeKey 为空超过阈值时，骨架屏切换为可重试提示。 */
   const [devicePendingTimedOut, setDevicePendingTimedOut] = useState(false);
@@ -1457,6 +1460,20 @@ export function App() {
   }, [environment?.platform, preferences.iphoneChannel, pushToast]);
 
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
+
+  const closeQrTool = useCallback(() => {
+    setQrToolOpen(false);
+    /* 点击按钮在部分平台不会聚焦按钮；关闭后显式把焦点还给顶栏触发按钮。 */
+    window.requestAnimationFrame(() => {
+      qrToolTriggerRef.current?.focus({ preventScroll: true });
+    });
+  }, []);
+
+  const openQrTool = useCallback(() => {
+    /* 与设置页一样：打开小工具前关掉落着的预览，避免两个模态共用方向键。 */
+    if (previewRef.current !== null) closePreview();
+    setQrToolOpen(true);
+  }, [closePreview]);
 
   const updatePreferences = useCallback((patch: Partial<AppPreferences>) => {
     setPreferences((current) => {
@@ -2068,8 +2085,8 @@ export function App() {
       if (event.defaultPrevented) {
         return;
       }
-      /* 设置页自己处理 Escape 与 Tab 焦点循环，其余按键不再操作背后的界面。 */
-      if (settingsOpen) {
+      /* 设置页与小工具弹窗自己处理 Escape 与 Tab 焦点循环，其余按键不再操作背后的界面。 */
+      if (settingsOpen || qrToolOpen) {
         return;
       }
       const modifier = event.metaKey || event.ctrlKey;
@@ -2159,6 +2176,7 @@ export function App() {
     navigatePreview,
     openSelected,
     settingsOpen,
+    qrToolOpen,
   ]);
 
   /* 供 --self-check 与外部只读观测：不包含文件名或设备 ID。 */
@@ -2264,6 +2282,18 @@ export function App() {
           <span className="brand-title">Phone Media</span>
         </div>
         <div className="topbar-spacer" />
+        <button
+          type="button"
+          ref={qrToolTriggerRef}
+          className="topbar-action qr-tool-trigger"
+          onClick={openQrTool}
+          title="打开小工具（二维码解析）"
+          aria-label="打开小工具（二维码解析）"
+          aria-haspopup="dialog"
+          aria-expanded={qrToolOpen}
+        >
+          <QrToolGlyph />
+        </button>
         {mirrorEntryVisible ? (
           <button
             type="button"
@@ -2601,6 +2631,8 @@ export function App() {
           </div>
         ) : null}
       </div>
+
+      {qrToolOpen ? <QrToolDialog onClose={closeQrTool} /> : null}
 
       {settingsOpen ? (
         <SettingsPage

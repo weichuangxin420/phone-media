@@ -31,7 +31,7 @@ import zipfile
 DESKTOP = Path(__file__).resolve().parents[1]
 PROFILE = DESKTOP / "coredevice_helper/runtime-profile.json"
 COPYLEFT = frozenset({"pymobiledevice3", "pmd-pytcp", "pmd-net-addr", "pmd-net-proto", "ioregistry",
-                      "ipsw-parser", "opack2", "pylzss", "certifi"})
+                      "ipsw-parser", "opack2", "pylzss", "certifi", "pytun-pmd3"})
 MACOS_ONLY_PACKAGES = frozenset({"ioregistry"})
 WIN32_EXTRA_PACKAGES = {
     "colorama": "0.4.6",

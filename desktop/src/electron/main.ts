@@ -111,6 +111,13 @@ import {
 } from "../shared/contract";
 import { buildDiagnosticPayload, type DiagnosticLogFile } from "../shared/diagnostics";
 import { clipboardWatchTarget } from "../shared/clipboard-watch";
+import {
+  QR_CLIPBOARD_MAX_BYTES,
+  QR_CLIPBOARD_PNG_PREFIX,
+  isQrClipboardSizeAllowed,
+  safeQrExternalUrl,
+  type QrClipboardReadResult,
+} from "../shared/qr-tool";
 import { MirrorClipboard, checkedClipboardText, type ClipboardContext } from "./mirror-clipboard";
 import { MacosTrackpadFilter, normalizeTrackpadBounds } from "./macos-trackpad";
 import { findApkPathInArgv } from "./apk-open-args";
@@ -4070,7 +4077,7 @@ async function handleListMedia(request?: unknown): Promise<MediaSnapshot> {
     const key = expectNonEmptyString(record.iosScreenshotsFor, "截图筛选参数不正确。", MAX_ID_LENGTH);
     const device = lastDevicesSnapshot?.devices.find((entry) => entry.key === key);
     if (lastDevicesSnapshot?.activeKey !== key || !canFilterIosScreenshots(process.platform, device?.kind)) {
-      throw new Error("请先选择已连接的 iPhone。");
+      throw new Error("请先选择已连接的 iPhone 或 iPad。");
     }
     params.iosScreenshotsFor = key;
   }
@@ -4749,6 +4756,78 @@ function waitForRendererReady(timeoutMs: number): Promise<void> {
         };
     });
 }
+
+// ---------- 小工具：二维码解析 ----------
+
+/**
+ * 读取系统剪贴板图片并以 PNG data URL 返回。尺寸/像素/字节数均有上限，超限时
+ * 返回 too_large（不编码 PNG）；响应只含图片字节与尺寸，不含本地路径。
+ */
+async function handleQrReadClipboardImage(): Promise<QrClipboardReadResult> {
+  /* Electron 45 的 clipboard 是 W3C ClipboardItem 异步 API（没有 readImage）。先按 MIME
+     找到 image 条目，再取 Blob；不经过渲染层 navigator.clipboard。 */
+  const items = await clipboard.read();
+  if (!Array.isArray(items) || items.length === 0) return { kind: "empty" };
+
+  let payload: Blob | null = null;
+  for (const item of items) {
+    const type =
+      item.types.find((candidate) => candidate === "image/png") ??
+      item.types.find((candidate) => candidate.startsWith("image/"));
+    if (type === undefined) continue;
+    const value = await item.getType(type);
+    if (value instanceof Blob) {
+      payload = value;
+      break;
+    }
+  }
+  if (payload === null) return { kind: "empty" };
+
+  /* 原始图片字节已经超过上限：不再 arrayBuffer()/createFromBuffer()，避免大图分配。 */
+  if (payload.size > QR_CLIPBOARD_MAX_BYTES) {
+    return { kind: "too_large", width: null, height: null };
+  }
+  const decoded = nativeImage.createFromBuffer(Buffer.from(await payload.arrayBuffer()));
+  if (decoded.isEmpty()) return { kind: "empty" };
+  const { width, height } = decoded.getSize();
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    return { kind: "empty" };
+  }
+  if (!isQrClipboardSizeAllowed(width, height)) {
+    return { kind: "too_large", width, height };
+  }
+  const png = decoded.toPNG();
+  if (png.byteLength === 0) {
+    throw new Error("剪贴板图片无法读取，请重新复制后重试。");
+  }
+  if (png.byteLength > QR_CLIPBOARD_MAX_BYTES) {
+    return { kind: "too_large", width, height };
+  }
+  return {
+    kind: "image",
+    image: {
+      dataUrl: QR_CLIPBOARD_PNG_PREFIX + png.toString("base64"),
+      width,
+      height,
+      bytes: png.byteLength,
+    },
+  };
+}
+
+/** 渲染层传来的 URL 只是待校验文本：再次确认 http/https、长度与主机名后才交给默认浏览器。 */
+function handleQrOpenExternal(rawUrl: unknown): Promise<void> {
+  if (typeof rawUrl !== "string") {
+    throw new Error("链接格式不正确，只能打开 http 或 https 链接。");
+  }
+  const url = safeQrExternalUrl(rawUrl);
+  if (url === null) {
+    throw new Error("只能打开 http 或 https 链接。");
+  }
+  return shell.openExternal(url).catch(() => {
+    throw new Error("无法用默认浏览器打开链接，请检查系统默认浏览器设置。");
+  });
+}
+
 function registerIpcHandlers() {
     if (ipcRegistered)
         return;
@@ -4782,6 +4861,14 @@ function registerIpcHandlers() {
     handleIpc(IPC.copyImage, (_event, token) => invokeWithChineseError("复制图片失败，请稍后重试。", () => handleCopyImage(token)));
     handleIpc(IPC.copyAnnotatedImage, (_event, request) =>
         invokeWithChineseError("复制标注图片失败，请稍后重试。", () => handleCopyAnnotatedImage(request)));
+    handleIpc(IPC.qrReadClipboardImage, (event) => {
+        assertMainWindowSender(event);
+        return invokeWithChineseError("读取剪贴板图片失败，请稍后重试。", handleQrReadClipboardImage);
+    });
+    handleIpc(IPC.qrOpenExternal, (event, url) => {
+        assertMainWindowSender(event);
+        return invokeWithChineseError("打开链接失败，请稍后重试。", () => handleQrOpenExternal(url));
+    });
     handleIpc(IPC.reportReady, (event) => {
         // 只认主窗口的 ready；自动化控制台共用同一份渲染层构建，不能提前触发就绪。
         if (mainWindow !== null && event.sender === mainWindow.webContents)

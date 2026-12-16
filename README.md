@@ -159,7 +159,7 @@ phone-media/
 - 中文输入在部分 Android 输入法/浏览器中仍存在兼容性问题；不同机型、系统版本与 USB 驱动的行为可能不同。
 - macOS 应用为 ad-hoc 签名，Windows 安装器未签名，更新清单也未签名；当前仅适合本机或受控环境使用。
 - Tk 桌面端与 Electron 桌面端的部分功能并不对等，详见 [desktop/README.md](desktop/README.md)。
-- Android 常驻 MediaHelper 与 sidecar 预览编码缓存（2026-12-16）只有静态/离线验证：真实 Xiaomi 14（`d490e50d`）自 2026-12-16 22:17:51 从主机 USB 掉线且截至交接未恢复，未取得优化后的真机基准、真实录屏或安装版回归，不能宣称 100×、真机通过或已发布。helper 仅支持 Android 12+（API 31+），低版本自动回退原 ADB 路径；详见 [desktop/README.md](desktop/README.md)。
+- Android 常驻 MediaHelper 与 sidecar 预览编码缓存（2026-12-16）只有静态/离线验证：真实 Xiaomi 14（`d490e50d`）自 2026-12-16 22:17:51 从主机 USB 掉线且截至交接未恢复，未取得优化后的真机基准、真实录屏或安装版回归，不能宣称 100×、真机通过或已发布。helper 仅支持 Android 12+（API 31+，宿主侧先查询 SDK，低于 31 不 push/启动），低版本自动回退原 ADB 路径；详见 [desktop/README.md](desktop/README.md)。
 
 ## 文档
 

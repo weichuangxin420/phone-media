@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.server
 import socket
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -55,6 +56,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.paths.append(self.path)
+        if self.path == '/slow':
+            time.sleep(0.25)
+            return self._respond(200, b'slow')
         if self.path == '/fail' or getattr(self.server, 'health_fail', False):
             self.close_connection = True
             try:
@@ -173,9 +177,28 @@ class AndroidMediaHelperClientTests(unittest.TestCase):
             server.health_fail = False
         self.assertEqual(old_proc.returncode, 0)
         self.assertTrue(old_proc.stdin.closed)
+        self.assertGreater(helper._retry_after, time.monotonic())
+        # 失效后进入退避，不会在崩溃循环中立刻重新 push/启动。
+        self.assertIsNone(helper.request('/ping', serial='SERIAL'))
+        self.assertEqual(len(server.launch_procs), 1)
+        helper._retry_after = 0.0
         self.assertEqual(helper.request('/ping', serial='SERIAL'), b'ok')
         self.assertEqual(len(server.launch_procs), 2)
         self.assertIsNone(server.launch_procs[1].returncode)
+
+    def test_timeout_does_not_replay_full_timeout_and_cools_down(self) -> None:
+        server = self._server()
+        helper = self._helper(server)
+        self.assertTrue(helper.ensure('SERIAL', 1.0))
+        started = time.monotonic()
+        self.assertIsNone(helper.request('/slow', serial='SERIAL', timeout=0.05))
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(server.paths.count('/slow'), 1)
+        self.assertEqual(server.paths.count('/ping'), 1)
+        self.assertGreater(helper._retry_after, time.monotonic())
+        paths_before = list(server.paths)
+        self.assertIsNone(helper.request('/ping', serial='SERIAL'))
+        self.assertEqual(server.paths, paths_before)
 
     def test_failed_start_uses_backoff_and_recovers(self) -> None:
         helper = app._AndroidMediaHelper(_FakeProvider())

@@ -158,7 +158,7 @@ _MEDIA_RECONCILE_RETRY_SECONDS = 5.0
 _MEDIA_RECONCILE_FAILED_AT = 0.0
 _PREVIEWS: dict[str, dict] = {}
 _PREVIEWS_LOCK = threading.Lock()
-_PREVIEW_ENCODED_META: dict[str, tuple[int, int]] = {}
+_PREVIEW_ENCODED_META: dict[str, tuple[int, int, int]] = {}
 _PREVIEW_ENCODED_LOCK = threading.Lock()
 _RECORDINGS: dict[str, dict] = {}
 _RECORDINGS_LOCK = threading.Lock()
@@ -1371,42 +1371,68 @@ def _prune_encoded_previews() -> None:
         _PREVIEW_ENCODED_META.pop(path.stem, None)
 
 
+def _restrict_preview_mode(path: Path, mode: int) -> None:
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def _link_cached_preview(cached: Path, target: Path) -> tuple[int, int] | None:
     if not cached.is_file():
+        _PREVIEW_ENCODED_META.pop(cached.stem, None)
         return None
     key = cached.stem
+    dimensions: tuple[int, int] | None = None
     try:
+        stat = cached.stat()
+        if stat.st_size < 4:
+            raise OSError("truncated preview cache")
         with cached.open("rb") as source:
             header = source.read(3)
-    except OSError:
-        return None
-    if header != b"\xff\xd8\xff":
+            source.seek(stat.st_size - 2)
+            trailer = source.read(2)
+        if header != b"\xff\xd8\xff" or trailer != b"\xff\xd9":
+            raise OSError("invalid preview cache")
+        meta = _PREVIEW_ENCODED_META.get(key)
+        if meta is not None and len(meta) == 3:
+            width, height, expected_size = meta
+            if expected_size != stat.st_size:
+                raise OSError("preview cache size mismatch")
+            dimensions = (int(width), int(height))
+            if dimensions[0] <= 0 or dimensions[1] <= 0:
+                raise OSError("invalid preview dimensions")
+        else:
+            from PIL import Image  # noqa: PLC0415
+
+            with Image.open(cached) as image:
+                if image.format != "JPEG":
+                    raise OSError("not a JPEG preview")
+                image.load()
+                dimensions = image.size
+            if dimensions[0] <= 0 or dimensions[1] <= 0:
+                raise OSError("invalid preview dimensions")
+            _PREVIEW_ENCODED_META[key] = (
+                dimensions[0],
+                dimensions[1],
+                stat.st_size,
+            )
+    except Exception:  # noqa: BLE001 - 损坏/截断缓存删除后重新编码
         try:
             cached.unlink(missing_ok=True)
         except OSError:
             pass
         _PREVIEW_ENCODED_META.pop(key, None)
         return None
-    dimensions = _PREVIEW_ENCODED_META.get(key)
-    if dimensions is None:
-        from PIL import Image  # noqa: PLC0415
-
-        try:
-            with Image.open(cached) as image:
-                dimensions = image.size
-        except Exception:  # noqa: BLE001 - 损坏缓存回退重新编码
-            try:
-                cached.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return None
-        _PREVIEW_ENCODED_META[key] = dimensions
     try:
         target.unlink(missing_ok=True)
         try:
             os.link(cached, target)
         except OSError:
             target.write_bytes(cached.read_bytes())
+        _restrict_preview_mode(target, 0o600)
         os.utime(cached, None)
     except OSError:
         try:
@@ -1431,15 +1457,13 @@ def _cache_encoded_preview(target: Path, cached: Path, key: str, dimensions: tup
                 os.link(target, temporary)
             except OSError:
                 shutil.copyfile(target, temporary)
+            _restrict_preview_mode(temporary, 0o600)
             os.replace(temporary, cached)
-            if os.name != "nt":
-                try:
-                    os.chmod(cached, 0o600)
-                except OSError:
-                    pass
+            _restrict_preview_mode(cached, 0o600)
+            cached_size = cached.stat().st_size
         finally:
             temporary.unlink(missing_ok=True)
-        _PREVIEW_ENCODED_META[key] = dimensions
+        _PREVIEW_ENCODED_META[key] = (dimensions[0], dimensions[1], cached_size)
         _prune_encoded_previews()
     except OSError:
         pass
@@ -1449,6 +1473,7 @@ def _write_preview_jpeg(source: Path, token: str) -> tuple[Path, int, int]:
     from PIL import Image, ImageOps  # noqa: PLC0415
 
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    _restrict_preview_mode(PREVIEW_DIR, 0o700)
     target = PREVIEW_DIR / (token + ".jpg")
     cache_key = _preview_source_key(source)
     if cache_key is not None:
@@ -1457,13 +1482,28 @@ def _write_preview_jpeg(source: Path, token: str) -> tuple[Path, int, int]:
             hit = _link_cached_preview(cached, target)
         if hit is not None:
             return target, hit[0], hit[1]
-    with Image.open(source) as image:
-        oriented = ImageOps.exif_transpose(image)
-        oriented.thumbnail((PREVIEW_MAX_SIDE, PREVIEW_MAX_SIDE), Image.Resampling.LANCZOS)
-        if oriented.mode not in {"RGB", "L"}:
-            oriented = oriented.convert("RGB")
-        oriented.save(target, "JPEG", quality=PREVIEW_JPEG_QUALITY, optimize=True)
-        width, height = oriented.width, oriented.height
+    try:
+        with Image.open(source) as image:
+            oriented = ImageOps.exif_transpose(image)
+            oriented.thumbnail(
+                (PREVIEW_MAX_SIDE, PREVIEW_MAX_SIDE), Image.Resampling.LANCZOS
+            )
+            if oriented.mode not in {"RGB", "L"}:
+                oriented = oriented.convert("RGB")
+            oriented.save(
+                target, "JPEG", quality=PREVIEW_JPEG_QUALITY, optimize=True
+            )
+            width, height = oriented.width, oriented.height
+        _restrict_preview_mode(target, 0o600)
+    except Exception:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if cache_key is not None:
+            with _PREVIEW_ENCODED_LOCK:
+                _PREVIEW_ENCODED_META.pop(cache_key, None)
+        raise
     if cache_key is not None:
         cached = PREVIEW_ENCODED_DIR / f"{cache_key}.jpg"
         with _PREVIEW_ENCODED_LOCK:

@@ -182,11 +182,13 @@ class AndroidHelperIntegrationTests(unittest.TestCase):
     def test_invalid_helper_thumbnail_falls_back_without_writing_cache(self) -> None:
         provider, item = self._provider_with_item()
         provider.media_helper = Mock()
+        truncated_jpeg = self._jpeg_bytes()[:-10]
         for bad_body in (
             b"not-a-jpeg",
             b"\xff\xd8\xff\xd9",
             self._bad_png_bytes(),
             self._jpeg_bytes((5000, 10)),
+            truncated_jpeg,
         ):
             provider.thumbnail_attempted_ids.clear()
             provider.media_helper.request.return_value = bad_body

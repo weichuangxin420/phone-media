@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -127,6 +128,40 @@ class PreviewEncodedCacheTests(unittest.TestCase):
         self.assertTrue(second.exists())
         self.assertEqual((width, height), (800, 600))
         self.assertEqual(cached.read_bytes()[:3], b'\xff\xd8\xff')
+
+    def test_truncated_cached_jpeg_is_rebuilt_with_and_without_metadata(self) -> None:
+        source = self._image('source.jpg', (1600, 900), (80, 40, 200))
+        sidecar._write_preview_jpeg(source, 'token-one')
+        cached = next(sidecar.PREVIEW_ENCODED_DIR.glob('*.jpg'))
+        original = cached.read_bytes()
+        self.assertGreater(len(original), 100)
+        cached.write_bytes(original[:10])
+        second, width, height = sidecar._write_preview_jpeg(source, 'token-two')
+        self.assertTrue(second.exists())
+        with Image.open(second) as image:
+            image.load()
+            self.assertEqual(image.size, (width, height))
+        self.assertEqual((width, height), (1600, 900))
+        self.assertGreater(cached.stat().st_size, 10)
+        # 即使清空内存元数据，截断的缓存（保留合法 SOI、无 EOI）也必须重建。
+        sidecar._PREVIEW_ENCODED_META.clear()
+        complete = cached.read_bytes()
+        cached.write_bytes(complete[: max(100, len(complete) // 2)])
+        third, width3, height3 = sidecar._write_preview_jpeg(source, 'token-three')
+        with Image.open(third) as image:
+            image.load()
+        self.assertEqual((width3, height3), (1600, 900))
+        self.assertTrue(third.exists())
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX 权限位断言')
+    def test_preview_and_cache_files_are_private(self) -> None:
+        source = self._image('source.jpg', (800, 600), (30, 120, 200))
+        target, _, _ = sidecar._write_preview_jpeg(source, 'token-one')
+        cached = next(sidecar.PREVIEW_ENCODED_DIR.glob('*.jpg'))
+        self.assertEqual(stat.S_IMODE(sidecar.PREVIEW_DIR.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(sidecar.PREVIEW_ENCODED_DIR.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(cached.stat().st_mode), 0o600)
 
     def test_stale_part_files_are_pruned(self) -> None:
         sidecar.PREVIEW_ENCODED_DIR.mkdir(parents=True, exist_ok=True)

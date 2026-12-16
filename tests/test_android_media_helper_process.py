@@ -28,11 +28,18 @@ import time
 
 args = sys.argv[1:]
 mode = os.environ.get("PMD_FAKE_ADB_MODE", "")
+log_path = os.environ.get("PMD_FAKE_ADB_LOG", "")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as log_file:
+        log_file.write(" ".join(args) + "\n")
 if "push" in args:
     if mode == "slow_push":
         time.sleep(5)
     sys.exit(0)
 if "shell" in args:
+    if "getprop" in args:
+        sys.stdout.write(os.environ.get("PMD_FAKE_SDK", "34") + "\n")
+        sys.exit(0)
     if mode == "slow_ready":
         sys.stdin.readline()
         time.sleep(5)
@@ -154,6 +161,22 @@ class AndroidMediaHelperProcessTests(unittest.TestCase):
         helper.close()
         self.assertIsNone(helper._process)
         self.assertIsNotNone(proc.wait(timeout=2.0))
+
+    def test_low_sdk_skips_push_and_helper_launch(self) -> None:
+        log = self.root / "adb.log"
+        with mock.patch.dict(
+            os.environ,
+            {"PMD_FAKE_SDK": "30", "PMD_FAKE_ADB_LOG": str(log)},
+        ):
+            helper = self._helper()
+            self.assertFalse(helper.ensure("SERIAL", 5.0))
+            self.assertFalse(helper.ensure("SERIAL", 5.0))
+        self.assertEqual(helper._unsupported_serial, "SERIAL")
+        self.assertIsNone(helper._process)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("shell getprop ro.build.version.sdk", lines[0])
+        self.assertNotIn("push", lines[0])
 
     def test_launch_is_bounded_by_start_timeout(self) -> None:
         os.environ["PMD_FAKE_ADB_MODE"] = "slow_push"

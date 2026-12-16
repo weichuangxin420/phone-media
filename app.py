@@ -17,6 +17,7 @@ import secrets
 import shlex
 import signal
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1749,6 +1750,7 @@ class AndroidMediaRecord:
 _ANDROID_HELPER_JAR_SHA256 = "ab15272ed075db8aa24c75249a2a2eb253d70ab019a980010788a033085e6368"
 _ANDROID_HELPER_REMOTE_JAR = "/data/local/tmp/pmd-media-helper.jar"
 _ANDROID_HELPER_START_TIMEOUT = 6.0
+_ANDROID_HELPER_MIN_SDK = 31
 _ANDROID_HELPER_MAX_RESPONSE = 5 * 1024 * 1024
 _ANDROID_HELPER_MAX_THUMBNAIL_BYTES = 512 * 1024
 _ANDROID_HELPER_MAX_THUMBNAIL_SIDE = 4096
@@ -1756,6 +1758,10 @@ _ANDROID_HELPER_MAX_THUMBNAIL_SIDE = 4096
 
 class _AndroidHelperStartCancelled(Exception):
     """helper 启动被 close() 或调用截止时间取消。"""
+
+
+class _AndroidHelperUnsupported(Exception):
+    """设备 Android API 低于 helper 支持的最低版本（API 31）。"""
 
 
 class _AndroidMediaHelper:
@@ -1787,6 +1793,9 @@ class _AndroidMediaHelper:
         self._launch_proc: subprocess.Popen[str] | None = None
         self._launch_port: int | None = None
         self._launch_serial: str | None = None
+        self._pending_cleanup = 0
+        self._sdk_by_serial: dict[str, int] = {}
+        self._unsupported_serial: str | None = None
 
     @staticmethod
     def _find_jar() -> Path | None:
@@ -1817,7 +1826,7 @@ class _AndroidMediaHelper:
         if not serial:
             return
         with self._cond:
-            if self._closed or self._starting:
+            if self._closed or self._starting or serial == self._unsupported_serial:
                 return
             proc = self._process
             if proc is not None and proc.poll() is None and self._serial == serial:
@@ -1873,11 +1882,13 @@ class _AndroidMediaHelper:
         cancel_event: threading.Event
         with self._cond:
             while True:
+                if self._closed or serial == self._unsupported_serial:
+                    return None
+                if time.monotonic() < self._retry_after:
+                    return None
                 snapshot = self._snapshot_locked(serial)
                 if snapshot is not None:
                     return snapshot[0], snapshot[1], snapshot[2]
-                if self._closed:
-                    return None
                 if self._starting:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or not allow_start:
@@ -1885,8 +1896,6 @@ class _AndroidMediaHelper:
                     self._cond.wait(min(remaining, 0.2))
                     continue
                 if not allow_start:
-                    return None
-                if time.monotonic() < self._retry_after:
                     return None
                 if self._process is not None or self._local_port is not None:
                     old = (self._process, self._local_port, self._serial)
@@ -1929,9 +1938,12 @@ class _AndroidMediaHelper:
                 self._cond.notify_all()
                 return None
         started: tuple[subprocess.Popen[str], int, str, dict[str, str]] | None = None
+        unsupported = False
         cancelled = False
         try:
             started = self._launch(serial, deadline, cancel_event)
+        except _AndroidHelperUnsupported:
+            unsupported = True
         except _AndroidHelperStartCancelled:
             cancelled = True
         except Exception:  # noqa: BLE001 - 失败后回退原 ADB 路径
@@ -1956,9 +1968,14 @@ class _AndroidMediaHelper:
                 self._failure_count = 0
                 self._cond.notify_all()
                 return self._generation, local_port, token
-            cleanup = started
-            if not self._closed and not cancelled:
-                self._record_start_failure_locked()
+            if unsupported:
+                self._unsupported_serial = serial
+            else:
+                cleanup = started
+                if cleanup is not None:
+                    self._pending_cleanup += 1
+                if not self._closed and not cancelled:
+                    self._record_start_failure_locked()
             self._cond.notify_all()
         if cleanup is not None:
             proc, local_port, _token, _info = cleanup
@@ -1966,6 +1983,10 @@ class _AndroidMediaHelper:
                 self._stop_process(proc, local_port, serial)
             except Exception:  # noqa: BLE001 - 已关闭/超时后清理尽力而为
                 pass
+            finally:
+                with self._cond:
+                    self._pending_cleanup -= 1
+                    self._cond.notify_all()
         return None
 
     @staticmethod
@@ -2039,8 +2060,36 @@ class _AndroidMediaHelper:
                 self._jar_path = self._find_jar()
                 self._jar_checked = True
             jar = self._jar_path
+            sdk = self._sdk_by_serial.get(serial)
         if jar is None:
             raise RuntimeError("helper jar unavailable")
+        # host 侧先核对 API 级别：D8 在 --min-api 31 下会折叠 jar 内的
+        # Build.VERSION.SDK_INT 判断，低版本不能靠 dex 门禁。
+        if sdk is None:
+            sdk_result = self._run_command(
+                [
+                    str(adb),
+                    "-s",
+                    serial,
+                    "shell",
+                    "getprop",
+                    "ro.build.version.sdk",
+                ],
+                timeout=4.0,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                capture_stdout=True,
+            )
+            if sdk_result.returncode != 0:
+                raise RuntimeError("helper sdk probe failed")
+            sdk_text = (sdk_result.stdout or b"").decode("utf-8", "replace").strip()
+            if not sdk_text.isdigit():
+                raise RuntimeError("helper sdk unknown")
+            sdk = int(sdk_text)
+            with self._cond:
+                self._sdk_by_serial[serial] = sdk
+        if sdk < _ANDROID_HELPER_MIN_SDK:
+            raise _AndroidHelperUnsupported()
         pushed = self._run_command(
             [str(adb), "-s", serial, "push", str(jar), _ANDROID_HELPER_REMOTE_JAR],
             timeout=10.0,
@@ -2239,8 +2288,12 @@ class _AndroidMediaHelper:
         timeout: float,
         *,
         allow_pool: bool,
-    ) -> tuple[bytes | None, bool]:
-        """Return (body, transport_failed). Non-200 responses are not retried."""
+    ) -> tuple[bytes | None, str | None]:
+        """Return (body, failure). failure is "timeout"/"transport"/None.
+
+        Non-200 responses are not retried. A timeout is not a generic transport
+        failure: callers must not replay the full timeout synchronously.
+        """
         gen, conn_port, conn = self._acquire_connection(
             generation, port, timeout, allow_pool=allow_pool
         )
@@ -2254,18 +2307,24 @@ class _AndroidMediaHelper:
             body = response.read(_ANDROID_HELPER_MAX_RESPONSE + 1)
             status = response.status
             close = (response.getheader("Connection", "") or "").lower() == "close"
+        except (TimeoutError, socket.timeout):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return None, "timeout"
         except Exception:
             try:
                 conn.close()
             except Exception:
                 pass
-            return None, True
+            return None, "transport"
         if status != 200 or len(body) > _ANDROID_HELPER_MAX_RESPONSE:
             try:
                 conn.close()
             except Exception:
                 pass
-            return None, False
+            return None, None
         if close:
             try:
                 conn.close()
@@ -2286,7 +2345,7 @@ class _AndroidMediaHelper:
                     conn.close()
                 except Exception:
                     pass
-        return body, False
+        return body, None
 
     def request(
         self,
@@ -2304,7 +2363,7 @@ class _AndroidMediaHelper:
             return None
         generation, port, token = snapshot
         for attempt in range(2):
-            body, transport_failed = self._http_fetch(
+            body, failure = self._http_fetch(
                 generation,
                 port,
                 token,
@@ -2314,7 +2373,19 @@ class _AndroidMediaHelper:
             )
             if body is not None:
                 return body
-            if not transport_failed:
+            if failure is None:
+                return None
+            if failure == "timeout":
+                # 超时不重复等待第二个完整超时；先短 ping 判断是否仍健康，
+                # 健康则短暂冷却后下一次走原 ADB 回退，不误杀正在工作的 helper。
+                if not self._helper_alive(generation, port, token):
+                    self._invalidate(generation)
+                else:
+                    with self._cond:
+                        if generation == self._generation:
+                            self._retry_after = max(
+                                self._retry_after, time.monotonic() + 1.5
+                            )
                 return None
             if attempt == 1:
                 if not self._helper_alive(generation, port, token):
@@ -2326,7 +2397,7 @@ class _AndroidMediaHelper:
         with self._cond:
             if self._closed or generation != self._generation or self._local_port != port:
                 return False
-        body, transport_failed = self._http_fetch(
+        body, failure = self._http_fetch(
             generation,
             port,
             token,
@@ -2334,7 +2405,7 @@ class _AndroidMediaHelper:
             0.75,
             allow_pool=False,
         )
-        return not transport_failed and body == b"ok"
+        return failure is None and body == b"ok"
 
     def ensure(self, serial: str | None, timeout: float = 1.5) -> bool:
         return self._ensure_ready(serial, timeout, allow_start=True) is not None
@@ -2359,7 +2430,7 @@ class _AndroidMediaHelper:
             self._token = None
             self._device_info = None
             self._generation += 1
-            self._retry_after = 0.0
+            self._record_start_failure_locked()
             self._cond.notify_all()
         self._close_connections()
         if state is not None:
@@ -2479,7 +2550,7 @@ class _AndroidMediaHelper:
         if not already_closed:
             wait_deadline = time.monotonic() + 4.0
             with self._cond:
-                while self._starting:
+                while self._starting or self._pending_cleanup > 0:
                     remaining = wait_deadline - time.monotonic()
                     if remaining <= 0:
                         break
@@ -3506,6 +3577,8 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
             return False
         try:
             with Image.open(io.BytesIO(body)) as image:
+                if image.format != "JPEG":
+                    return False
                 width, height = image.size
                 if (
                     width <= 0
@@ -3514,7 +3587,9 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
                     or height > _ANDROID_HELPER_MAX_THUMBNAIL_SIDE
                 ):
                     return False
-                image.verify()
+                # Image.verify() 不保证能真正解码；load() 负责发现截断/损坏
+                # 的 JPEG，避免把坏缩略图写入缓存后永久丢失重试机会。
+                image.load()
             return True
         except Exception:  # noqa: BLE001 - 损坏/非 JPEG 响应必须回退原 ADB 路径
             return False

@@ -1,6 +1,6 @@
 # Phone Media 桌面端更新服务 —— 发布与运维 Runbook
 
-版本：1.9（2026-12-16）
+版本：2.0（2026-12-17）
 接口契约：同目录 update-api.md
 服务实现：desktop/update-service/
 当前部署：http://hanshousang-hss.test.net/update/desktop/latest
@@ -524,3 +524,13 @@ WPD 后备通道需要真实的 Windows helper，不能在 macOS 伪造。已有
 - 线上验收：两平台 `currentVersion=0.1.49` 均返回 200、latestVersion 0.1.50，asset 的 platform/arch/kind/size/sha256/url/releaseNotes/publishedAt 与本地一致，`Cache-Control: no-store`；`currentVersion=0.1.50` 均返回 200 且 `asset=null`；`platform=linux` 400、`macos&arch=x64` 404、POST 405（`Allow: GET`）；两个 asset HEAD 200，Content-Length 229,199,802 / 157,234,628，`Cache-Control: public, max-age=31536000, immutable`；两平台完整下载后大小与 SHA-256 与清单一致（约 205 秒），下载的 dmg 再次 `hdiutil verify` VALID、版本 0.1.50、codesign 通过、`.pyc` 0。
 - 限制：Windows 发布构建未在 Windows 真机安装/运行（final3 真机证据属于 CR 前构建，CR 修复版只做过无手机实测；CR 后未再真机复测）；P1-1 风险仍在；QR 小工具 Windows 真机 UI 未手验；未做客户端「检查更新/下载并安装」E2E。更新通道仍为明文 HTTP、清单未独立签名；Windows 安装器未签名、macOS 仅 ad-hoc 签名。
 - 证据：`desktop/artifacts/manual-test/publish-0150-20261216/`（`report.md`、`results/api-*.json`、`headers-*.txt`、`api-errors.txt`、`api-validation.txt`、`asset-heads.txt`、`download-verify.txt`、`local-artifacts.txt`、`server-verify.txt`、`server-audit.txt`、`publish-windows.txt`、`publish-macos.txt`、`publish-verify.txt`、`macos-artifact.txt`、`windows-artifact.txt`、`logs/`、`installer/`、`macos/`、`upload/`）。
+
+## 33. 2026-12-17 0.1.52 发布记录（已执行）
+
+- 内容：Android 12+ 常驻 MediaHelper 与 sidecar 预览编码缓存（真实 Xiaomi 14 验证，整体未达 100×，数据见 `desktop/artifacts/perf-100x-20261216/report.md`）；项目与安装包瘦身（项目目录约 12G→4.1G，Windows staging 809,416→577,536 KiB、Windows 安装器 229,220,071→176,911,445 B，macOS DMG 157,326,098→133,995,702 B）；桌面端版本 0.1.50→0.1.52，sidecar 协议仍为 21。
+- 发布前验证：`npm run typecheck` rc=0、`npm run test:renderer` **330/330**、`npm run test:mcp` **24/24**、根 `tests` **251 OK (skipped=17)**、`desktop/tests` **829 项（Ran 816 tests，OK (skipped=13)）**、`npm run build` 成功；构建校验见 `desktop/artifacts/release-0152-20261217/report.md`。共享 Windows runtime/toolchains/coredevice 资产与 Tk 便携包未改；精简后的 Windows 桌面包未在 Windows 真机运行验证，0.1.52 未覆盖本机 `/Applications/Phone Media.app`（0.1.50 本地性能优化构建）也未单独启动。
+- 产物：macOS `desktop/build/Phone-Media-0.1.52-arm64.dmg`，**133,995,702 B**，sha256 `ec2a004602257c14a681aedaed769360e5363c3aed8cba075f710ccfc38bced4`（UDBZ；`hdiutil verify` VALID、dmg 内版本 0.1.52、`codesign --verify --deep --strict` 通过、`.pyc` 0）；Windows `desktop/artifacts/windows-release-0152-20261217/Phone Media Setup 0.1.52.exe`，**176,911,445 B**，sha256 `f72dadccd05b96c924c51a715c3325c3d267f74b8dfdba02904a61dde04c259c`（NSIS 0.1.52.0，构建 195 秒，staging 564M/577,536 KiB、`.pyc` 0，adbutils 2.12.0 / Apple USB / iPhone USB 替代栈 / HDC 校验通过）。
+- 上传与发布：上传到服务器 `/Users/anduyin/charles_goods_data/tmp/pmd-0152/`，服务器复算大小与 SHA-256 与本地一致；release notes 为 485 B（sha256 `aecc4d3402ef361546d20eaa422a5039fbdc62dacff1b8826630ab424a946d16`）；使用 `/Users/anduyin/charles_goods_data/runtime/node/node publish.mjs`，Windows 优先、macOS 其次，`--operator hanshousang`、`--root /Users/anduyin/charles_goods_data/app/update-service-data`、`--notes-file /Users/anduyin/charles_goods_data/tmp/pmd-0152/release-notes.txt`；`publishedAt` windows/x64 **2026-12-17T13:21:12Z**、macos/arm64 **2026-12-17T13:21:35Z**；`publish verify` 两平台 OK、`publish list` 两条 asset=ok，audit 已追加；发布后删除服务器 tmp/ 副本（目录已移除）。
+- 线上验收：两平台 `currentVersion=0.1.50` 均返回 200，`Content-Type: application/json; charset=utf-8`、`Cache-Control: no-store`、`schema=1`、`channel=stable`、`latestVersion=0.1.52`，asset 的 platform/arch/kind/size/sha256/url/releaseNotes/publishedAt 与本地一致；`currentVersion=0.1.52` 均返回 200 且 `asset=null`；`platform=linux` 400、`platform=macos&arch=x64` 404、POST 405（`Allow: GET`）；两个 asset HEAD 200，Content-Length 176,911,445 / 133,995,702，`Cache-Control: public, max-age=31536000, immutable`；两平台完整下载（约 238 秒）后大小与 SHA-256 与清单一致，exe `MZ` 头正常，dmg 再次 `hdiutil verify` VALID、版本 0.1.52、codesign 通过、`.pyc` 0、dmg 内 `app.py`/`sidecar.py`/helper JAR 哈希与仓库一致；临时下载已清理。
+- 限制：Windows 发布安装包未在 Windows 真机安装/运行（final3 真机证据属于 0.1.50 CR 前构建）；Windows 安装器沿用含未修 P1-1 的 iPhone USB 替代栈脚本（UAC 前脚本位于用户可写安装目录），仅限受信任用户和受控环境；macOS 仅 ad-hoc 签名，Windows 安装器未签名，更新通道为明文 HTTP、清单未独立签名；未做客户端「检查更新/下载并安装」E2E。
+- 证据：`desktop/artifacts/manual-test/publish-0152-20261217/`（`results/` 下 API/HEAD/下载验收、publish/verify/list 输出、audit、清理记录，`report.md`）。

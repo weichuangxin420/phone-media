@@ -487,6 +487,10 @@ echo "    已内置 Apple USB 驱动包：$RESOURCES_DIR/apple-usb-driver（共 
 find "$STAGING_DIR" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
 find "$STAGING_DIR" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
 
+# 只精简桌面端 staging（共享 Windows runtime 资产不变）：移除未使用的 OpenCV/numpy、
+# pip/开发组件、55 个多语言包和多余 platform-tools，保留 adbutils/Apple USB/CoreDevice 等。
+python3 "$SCRIPT_DIR/windows/prune_windows_desktop_staging.py" "$STAGING_DIR" || fail "桌面端 staging 精简失败"
+
 echo "[5/6] 编译 NSIS 安装器（LZMA 压缩，可能需要几分钟）..."
 if ! makensis -V2 -INPUTCHARSET UTF8 -DAPP_VERSION="$VERSION" -DRESIDENT_PS="$SCRIPT_DIR/windows/pmd-stop-resident.ps1" -DSTAGING_DIR="$STAGING_DIR" -DOUT_FILE="$INSTALLER_PATH" -DICON_FILE="$BUILD_DIR/installer.ico" "$SCRIPT_DIR/windows/installer.nsi" > "$MAKENSIS_LOG" 2>&1; then
   tail -n 50 "$MAKENSIS_LOG" >&2 || true
@@ -592,6 +596,9 @@ check_required "resources/app/runtime/Lib/site-packages/deprecation.py"
 check_required "resources/app/runtime/Lib/site-packages/retry/__init__.py"
 check_required "resources/app/ffmpeg/bin/ffmpeg.exe"
 check_required "resources/app/platform-tools/adb.exe"
+check_required "resources/app/platform-tools/AdbWinApi.dll"
+check_required "resources/app/platform-tools/AdbWinUsbApi.dll"
+check_required "resources/app/platform-tools/NOTICE.txt"
 check_required "resources/hdc/hdc.exe"
 # 内置 Apple USB 驱动包：设置页会把这个目录原样展示给用户手动安装。
 check_required "resources/apple-usb-driver/driver/appleusb.inf"
@@ -618,6 +625,9 @@ check_required "resources/app/native/ios-usb-stack/usbmuxd-LICENSE.txt"
 if [ "$BUNDLED_WIN_COREDEVICE" -eq 1 ]; then
   check_required "resources/app/native/coredevice-runtime/site-packages/pytun_pmd3/wintun.py"
   check_required "resources/app/native/coredevice-runtime/site-packages/pytun_pmd3/wintun/bin/amd64/wintun.dll"
+fi
+if ! python3 "$SCRIPT_DIR/windows/prune_windows_desktop_staging.py" --verify-only "$STAGING_DIR"; then
+  fail "桌面端 staging 精简校验失败"
 fi
 [ -d "$APP_DIR/dist/assets" ] || fail "staging 缺少渲染层 assets 目录"
 [ ! -f "$STAGING_DIR/electron.exe" ] || fail "staging 仍包含未改名的 electron.exe"

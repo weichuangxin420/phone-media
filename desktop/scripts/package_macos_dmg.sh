@@ -29,7 +29,7 @@ ln -s /Applications "$STAGE_DIR/Applications"
 hdiutil create \
   -volname "Phone Media" \
   -srcfolder "$STAGE_DIR" \
-  -ov -format UDZO -fs HFS+ \
+  -ov -format UDBZ -fs HFS+ \
   "$DMG" >/dev/null
 
 hdiutil verify "$DMG" >/dev/null

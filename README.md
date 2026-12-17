@@ -4,7 +4,7 @@
 
 通过 USB 读取真实 iPhone、Android、HarmonyOS 设备中的最近照片和视频，并可在本机对当前 Android 或 iPhone 进行投屏、控制与本地自动化。所有媒体处理都在电脑本地完成，不使用 mock 或演示数据，也不会上传媒体与文件名。
 
-> 已发布 Electron 桌面端 **0.1.50**（协议 21，2026-12-16）；当前源码 **0.1.51** 已于 2026-12-17 完成本地打包（macOS DMG 与 Windows 安装器，均未发布线上、未在 Windows 真机安装），线上仍为 0.1.50。Python/Tk 桌面端 **0.7.0**。两套前端共用同一套真实设备 Provider，可安装在同一台机器上，但不要同时启动两个实例争抢同一台手机连接。
+> 已发布 Electron 桌面端 **0.1.50**（协议 21，2026-12-16）；当前源码 **0.1.52** 已于 2026-12-17 完成本地打包（macOS DMG 与 Windows 安装器，均未发布线上、未在 Windows 真机安装），线上仍为 0.1.50。Python/Tk 桌面端 **0.7.0**。两套前端共用同一套真实设备 Provider，可安装在同一台机器上，但不要同时启动两个实例争抢同一台手机连接。2026-12-17 完成保留全部用户功能与运行环境的瘦身：项目目录 `du -sh` 约 12G→4.1G（-66%，其中 `desktop/artifacts` 11G→3.3G）；Windows 安装器 229,220,071→176,911,445 B（-22.8%），macOS DMG 157,326,098→133,995,702 B（-14.8%）；保留 adbutils、Apple USB 驱动包、iPhone USB 替代栈、CoreDevice、FFmpeg、HDC 与全部用户可见功能及必需运行环境，详见 [desktop/README.md](desktop/README.md) 与 `desktop/artifacts/release-0152-20261217/report.md`。
 
 ## 主要能力
 
@@ -159,7 +159,7 @@ phone-media/
 - 中文输入在部分 Android 输入法/浏览器中仍存在兼容性问题；不同机型、系统版本与 USB 驱动的行为可能不同。
 - macOS 应用为 ad-hoc 签名，Windows 安装器未签名，更新清单也未签名；当前仅适合本机或受控环境使用。
 - Tk 桌面端与 Electron 桌面端的部分功能并不对等，详见 [desktop/README.md](desktop/README.md)。
-- Android 常驻 MediaHelper 与 sidecar 预览编码缓存（2026-12-17 真机验证，未发布）：真实 Xiaomi 14（Android 17）上 helper 可启动并返回 100 项媒体列表、revision 与合法缩略图；真机验证使用的优化后安装版为 0.1.50 本地构建（未替换线上发布包；源码随后升级到 0.1.51 并本地打包，见上）实测冷媒体列表 400.2 ms（基线 1474.3 ms，3.68×）、冷启动首屏 28 张 2.89 s（10.81 s，3.74×）、冷缩略图 image/video 18.0/51.8 ms（5.48×/4.66×；设备侧 MediaStore 已热；最早 helper 冷请求 83.4/137.5 ms 约 1.18×/1.76×，首轮侧车 77.4/53.4 ms 约 1.28×/4.52×）、100 张缩略图顺序/并发 3 4.92/1.61 s（2.18×/6.28×）、同会话热图片预览 0.7 ms（44.9 ms，64.14×，最高单项）；冷预览约 1.0×，设备刷新与热缩略图无提升，整体与冷路径**未达到 100×**。真实安装版 UI 录屏（Xiaomi 14，13 s，21/21 步，无 mock、无回退）在 `desktop/artifacts/perf-100x-20261216/recording/real/android-demo.mp4`，测试报告在 `desktop/artifacts/perf-100x-20261216/report.md`。helper 被杀后可自动重启恢复，关闭清理无残留；纯 ADB 回退（永久不可用/超时/坏图）、Android 12 以下真机、Windows 真机、长稳与空闲 CPU 未验证。helper 仅支持 Android 12+（API 31+，宿主侧先查询 SDK，低于 31 不 push/启动），其余回退原 ADB 路径；详见 [desktop/README.md](desktop/README.md)。当前源码 0.1.51 已本地打包（未发布线上）：macOS `desktop/build/Phone-Media-0.1.51-arm64.dmg`、Windows `desktop/artifacts/windows-release-0151-20261217/Phone Media Setup 0.1.51.exe`，校验值与限制见 [AGENTS.md](AGENTS.md)。
+- Android 常驻 MediaHelper 与 sidecar 预览编码缓存（2026-12-17 真机验证，未发布）：真实 Xiaomi 14（Android 17）上 helper 可启动并返回 100 项媒体列表、revision 与合法缩略图；真机验证使用的优化后安装版为 0.1.50 本地构建（未替换线上发布包；源码随后升级到 0.1.51 并本地打包，见上）实测冷媒体列表 400.2 ms（基线 1474.3 ms，3.68×）、冷启动首屏 28 张 2.89 s（10.81 s，3.74×）、冷缩略图 image/video 18.0/51.8 ms（5.48×/4.66×；设备侧 MediaStore 已热；最早 helper 冷请求 83.4/137.5 ms 约 1.18×/1.76×，首轮侧车 77.4/53.4 ms 约 1.28×/4.52×）、100 张缩略图顺序/并发 3 4.92/1.61 s（2.18×/6.28×）、同会话热图片预览 0.7 ms（44.9 ms，64.14×，最高单项）；冷预览约 1.0×，设备刷新与热缩略图无提升，整体与冷路径**未达到 100×**。真实安装版 UI 录屏（Xiaomi 14，13 s，21/21 步，无 mock、无回退）在 `desktop/artifacts/perf-100x-20261216/recording/real/android-demo.mp4`，测试报告在 `desktop/artifacts/perf-100x-20261216/report.md`。helper 被杀后可自动重启恢复，关闭清理无残留；纯 ADB 回退（永久不可用/超时/坏图）、Android 12 以下真机、Windows 真机、长稳与空闲 CPU 未验证。helper 仅支持 Android 12+（API 31+，宿主侧先查询 SDK，低于 31 不 push/启动），其余回退原 ADB 路径；详见 [desktop/README.md](desktop/README.md)。当前源码 0.1.52 已本地打包（未发布线上）：macOS `desktop/build/Phone-Media-0.1.52-arm64.dmg`（133,995,702 B，sha256 `ec2a0046…`）、Windows `desktop/artifacts/windows-release-0152-20261217/Phone Media Setup 0.1.52.exe`（176,911,445 B，sha256 `f72dadcc…`），校验值、瘦身明细与限制见 [AGENTS.md](AGENTS.md) 及 `desktop/artifacts/release-0152-20261217/report.md`。
 
 ## 文档
 

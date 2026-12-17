@@ -110,6 +110,9 @@ REQUIRED_STAGING_FILES = (
     "resources/app/runtime/Lib/site-packages/retry/__init__.py",
     "resources/app/ffmpeg/bin/ffmpeg.exe",
     "resources/app/platform-tools/adb.exe",
+    "resources/app/platform-tools/AdbWinApi.dll",
+    "resources/app/platform-tools/AdbWinUsbApi.dll",
+    "resources/app/platform-tools/NOTICE.txt",
     "resources/hdc/hdc.exe",
     "resources/apple-usb-driver/driver/appleusb.inf",
     "resources/apple-usb-driver/driver/AppleUSB.cat",
@@ -511,6 +514,10 @@ def cmd_stage(args: argparse.Namespace) -> None:
     print(f"    已内置 Apple USB 驱动包：{drv_dst}（共 {len(drv_files)} 个文件）")
 
     clean_pycache(staging_dir)
+    run_python_script(
+        desktop_dir / "scripts" / "windows" / "prune_windows_desktop_staging.py",
+        str(staging_dir),
+    )
 
 
 def cmd_verify(args: argparse.Namespace) -> None:
@@ -526,6 +533,12 @@ def cmd_verify(args: argparse.Namespace) -> None:
         target = staging_dir / rel
         if not target.is_file() or target.stat().st_size == 0:
             fail(f"staging 缺少必需文件或文件为空：{rel}")
+
+    run_python_script(
+        desktop_dir / "scripts" / "windows" / "prune_windows_desktop_staging.py",
+        "--verify-only",
+        str(staging_dir),
+    )
 
     if not args.allow_no_coredevice:
         for rel in (

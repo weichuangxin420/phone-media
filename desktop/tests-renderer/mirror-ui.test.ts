@@ -25,6 +25,9 @@ import {
   shouldRetryIosAutoControl,
   iosAutoControlRetryDelayMs,
   IOS_AUTO_CONTROL_MAX_ATTEMPTS,
+  shouldShowIosPrepareRecovery,
+  iosAutoControlFailureToast,
+  IOS_PREPARE_SUCCESS_TOAST,
   isApkFileName,
   isCaptureShortcut,
   mirrorAudioUrl,
@@ -272,6 +275,50 @@ test("iPhone 自动控制重试：仅 error 时退避重试，有上限且不抢
   assert.equal(IOS_AUTO_CONTROL_MAX_ATTEMPTS, 6);
 });
 
+test("缺开发者镜像的控制失败显示恢复卡片，稍后只隐藏当前会话", () => {
+  const base = {
+    deviceKind: "iphone" as const,
+    phase: "streaming" as const,
+    controlNeedsPreparation: true,
+    sessionId: "session-1",
+    dismissedSessionId: null,
+  };
+  assert.equal(shouldShowIosPrepareRecovery(base), true);
+  assert.equal(shouldShowIosPrepareRecovery({ ...base, dismissedSessionId: "session-1" }), false);
+  assert.equal(shouldShowIosPrepareRecovery({ ...base, dismissedSessionId: "session-0" }), true);
+  assert.equal(shouldShowIosPrepareRecovery({ ...base, controlNeedsPreparation: false }), false);
+  assert.equal(shouldShowIosPrepareRecovery({ ...base, controlNeedsPreparation: undefined }), false);
+  assert.equal(shouldShowIosPrepareRecovery({ ...base, deviceKind: "android" }), false);
+  assert.equal(shouldShowIosPrepareRecovery({ ...base, deviceKind: null }), false);
+  assert.equal(shouldShowIosPrepareRecovery({ ...base, phase: "connecting" }), false);
+  assert.equal(shouldShowIosPrepareRecovery({ ...base, sessionId: null }), false);
+
+  const prepareToast = iosAutoControlFailureToast(true);
+  assert.match(prepareToast, /准备并连接控制/);
+  assert.match(prepareToast, /不会生效/);
+  assert.ok(!prepareToast.includes("可在右侧 Dock 点「重新连接」"));
+  const retryToast = iosAutoControlFailureToast(false);
+  assert.match(retryToast, /重新连接/);
+  assert.match(retryToast, /准备 USB 控制/);
+  const devModeToast = iosAutoControlFailureToast(
+    false,
+    "请先在 iPhone 设置中开启开发者模式，再重新连接。应用不会代为开启或重启手机。",
+    true,
+  );
+  assert.match(devModeToast, /开启开发者模式/);
+  assert.ok(!devModeToast.includes("准备 USB 控制"));
+  const installedToast = iosAutoControlFailureToast(
+    false,
+    "开发者镜像已存在，但服务尚未就绪；请保持手机解锁后重新连接。",
+    false,
+  );
+  assert.match(installedToast, /开发者镜像已存在/);
+  assert.match(installedToast, /重新连接/);
+  assert.ok(!installedToast.includes("准备 USB 控制"));
+  assert.match(IOS_PREPARE_SUCCESS_TOAST, /临时镜像/);
+  assert.match(IOS_PREPARE_SUCCESS_TOAST, /重启/);
+});
+
 test("会话结束需要连续两轮确认才退出投屏", () => {
   assert.equal(SESSION_LOSS_CLOSE_ROUNDS, 2);
   assert.equal(nextSessionLossRounds(0, false), 1);
@@ -406,6 +453,22 @@ test("mirrorControlsHint 区分 Windows CoreDevice 控制与不支持控制的�
   );
   assert.equal(canPrepareIosMirrorOnError("手机正在使用相机或麦克风", "win32"), false);
   assert.equal(canPrepareIosMirrorOnError("未发现 iPhone 开发投屏与控制服务", "linux"), false);
+  // 缺少开发者镜像（已开启开发者模式）应直接提供准备入口；镜像已存在但服务未就绪则只需解锁重连。
+  assert.equal(
+    canPrepareIosMirrorOnError(
+      "这台 iPhone 已开启开发者模式，但还没有准备好开发者镜像。请点击“准备并连接控制”；临时镜像在手机重启后失效。",
+      "darwin",
+    ),
+    true,
+  );
+  assert.equal(
+    canPrepareIosMirrorOnError("本机缺少 Xcode 开发者镜像，请先通过 Xcode 安装设备支持。", "darwin"),
+    true,
+  );
+  assert.equal(
+    canPrepareIosMirrorOnError("开发者镜像已存在，但服务尚未就绪；请保持手机解锁后重新连接。", "darwin"),
+    false,
+  );
 });
 
 test("投屏录屏时长、体积、摘要与自动收尾提示格式化", () => {

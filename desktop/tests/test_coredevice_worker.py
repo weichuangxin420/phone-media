@@ -682,6 +682,65 @@ class VideoWorkerTests(unittest.IsolatedAsyncioTestCase):
                 tunnel.assert_not_called()
                 prepare_ddi.assert_not_called()
 
+    async def test_connect_classifies_missing_services_without_extra_tunnel(self):
+        class Tunnel:
+            async def __aenter__(self):
+                return SimpleNamespace(
+                    product_version="27.3",
+                    peer_info={"Services": {"com.apple.internal.devicecompute.CoreDeviceProxy": {}}},
+                )
+
+            async def __aexit__(self, *exc_info):
+                return False
+
+        cases = (
+            (False, False, "developer_mode_required", "devmode=false", "ddi_installed=unknown"),
+            (True, False, "developer_image_required", "devmode=true", "ddi_installed=false"),
+            (True, True, "ddi_installed_services_unavailable", "devmode=true", "ddi_installed=true"),
+            (None, None, "developer_image_required", "devmode=unknown", "ddi_installed=unknown"),
+        )
+        for dev_mode, ddi_installed, expected, dev_log, ddi_log in cases:
+            logs: list[str] = []
+            errors = [RuntimeError("probe_unavailable")] if dev_mode is None else None
+            with self.subTest(expected=expected, dev_mode=dev_mode), \
+                    mock.patch.object(worker.sys, "platform", "darwin"), \
+                    mock.patch.object(prepare, "check_usb_lockdown", new=mock.AsyncMock(return_value=("selected", "27.3"))), \
+                    mock.patch.object(prepare, "open_usb_rsd_tunnel", return_value=Tunnel()), \
+                    mock.patch.object(prepare, "read_developer_mode",
+                                      new=(mock.AsyncMock(side_effect=errors) if errors is not None
+                                           else mock.AsyncMock(return_value=dev_mode))), \
+                    mock.patch.object(prepare, "has_installed_ddi_cryptex",
+                                      new=mock.AsyncMock(return_value=ddi_installed)) as probe_ddi:
+                controller = worker.Controller("selected", log_cb=logs.append)
+                with self.assertRaisesRegex(ValueError, expected):
+                    await controller.connect()
+                await controller.close()
+                self.assertTrue(any("services_missing=display,hid " + dev_log + " " + ddi_log in line for line in logs), logs)
+                self.assertNotIn("selected", "\n".join(logs))
+                if dev_mode is False:
+                    probe_ddi.assert_not_awaited()
+                else:
+                    probe_ddi.assert_awaited_once()
+
+    async def test_developer_mode_and_ddi_probes(self):
+        from pymobiledevice3.services import cryptexd
+        lockdown = SimpleNamespace(get_developer_mode_status=mock.AsyncMock(return_value=True),
+                                   close=mock.AsyncMock())
+        with mock.patch("pymobiledevice3.lockdown.create_using_usbmux", new=mock.AsyncMock(return_value=lockdown)) as create:
+            self.assertTrue(await prepare.read_developer_mode("selected"))
+        create.assert_awaited_once_with(serial="selected", connection_type="USB", autopair=False)
+        lockdown.close.assert_awaited_once()
+
+        with mock.patch.object(cryptexd, "CryptexdService") as service:
+            service.return_value.copy_installed = mock.AsyncMock(
+                return_value=[SimpleNamespace(identifier=cryptexd.DDI_CRYPTEX_IDENTIFIER)]
+            )
+            self.assertTrue(await prepare.has_installed_ddi_cryptex(object()))
+            service.return_value.copy_installed = mock.AsyncMock(return_value=[])
+            self.assertFalse(await prepare.has_installed_ddi_cryptex(object()))
+            service.return_value.copy_installed = mock.AsyncMock(side_effect=RuntimeError("unavailable"))
+            self.assertIsNone(await prepare.has_installed_ddi_cryptex(object()))
+
     async def test_resolve_usb_serial_waits_for_transient_usb_reenumeration(self):
         # 投屏采集启动时 iOS 会短暂重枚举 USB；helper 首次查不到不能直接失败。
         usb = mock.AsyncMock(side_effect=[

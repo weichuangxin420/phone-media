@@ -39,7 +39,8 @@ def _screenshot_mode_ok(mode: int, *, platform: str | None = None) -> bool:
 
 
 ERRORS = {
-    "services_unavailable": "未发现 iPhone 开发控制服务。请先开启开发者模式，再点击“准备 USB 控制”。",
+    "developer_image_required": "这台 iPhone 已开启开发者模式，但还没有准备好开发者镜像。点击「准备并连接控制」并确认：应用会向 Apple 申请临时开发者镜像，请保持解锁并联网；重启后需重新准备。",
+    "services_unavailable": "未发现 iPhone 开发控制服务。请保持手机解锁，点击“准备并连接控制”或右侧 Dock 的“准备 USB 控制（开发者镜像）”后重连。",
     "developer_mode_required": "请先在 iPhone 设置中开启开发者模式，再重新连接。应用不会代为开启或重启手机。",
     "local_xcode_ddi_missing": "本机缺少 Xcode 开发者镜像，请先通过 Xcode 安装设备支持。",
     "ddi_download_failed": "下载 Apple 开发者镜像组件失败，请检查网络连接后重试。",
@@ -80,7 +81,12 @@ STAGE_MESSAGES = {
     "apple_authorization": "正在向 Apple 请求临时开发者镜像授权…",
     "installing_temporary_image": "正在向 iPhone 挂载临时开发者镜像，请保持手机解锁…",
 }
-PREPARATION_CODES = frozenset({"services_unavailable", "local_xcode_ddi_missing", "ddi_download_failed"})
+PREPARATION_CODES = frozenset({
+    "developer_image_required",
+    "services_unavailable",
+    "local_xcode_ddi_missing",
+    "ddi_download_failed",
+})
 
 
 class CoreDeviceMcpError(MirrorControlError):
@@ -119,8 +125,16 @@ def error_message_for_code(
         return "这台 iPhone 尚未信任电脑。请打开“Apple 设备”，解锁手机并点按“信任此电脑”后重试。"
     if plat == "win32" and code == "developer_mode_required":
         return "请在 iPhone 的“设置 → 隐私与安全性 → 开发者模式”中手动开启，按手机提示完成后重新连接。"
+    if code == "developer_image_required" and plat == "win32":
+        return (
+            "这台 iPhone 已开启开发者模式，但还没有准备好开发者镜像。请保持手机解锁，"
+            "点击“准备 USB 投屏与控制”完成准备；临时镜像在手机重启后失效。"
+        )
     if code == "services_unavailable" and plat == "win32":
-        return "未发现 iPhone 开发投屏与控制服务。请先在手机设置中开启开发者模式，再点击“准备 USB 投屏与控制”。"
+        return (
+            "未发现 iPhone 开发投屏与控制服务。请确认手机已解锁、开发者模式已开启，"
+            "并点击“准备 USB 投屏与控制”后重试。"
+        )
     if code == "unsupported_ios":
         if plat == "darwin":
             return ver_prefix + "当前 USB 高级控制需要 iOS 27 或更新；仍可使用原有投屏与蓝牙后备控制。"

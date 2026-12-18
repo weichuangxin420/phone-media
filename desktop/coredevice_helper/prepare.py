@@ -268,6 +268,29 @@ async def check_usb_lockdown(
     return exact_serial, safe_ver
 
 
+async def read_developer_mode(exact_serial: str) -> bool:
+    """Read developer-mode status on an already-resolved wired USB serial."""
+    from pymobiledevice3.lockdown import create_using_usbmux
+
+    lockdown = await create_using_usbmux(serial=exact_serial, connection_type="USB", autopair=False)
+    try:
+        return bool(await lockdown.get_developer_mode_status())
+    finally:
+        await lockdown.close()
+
+
+async def has_installed_ddi_cryptex(rsd, *, timeout: float = 4.0) -> bool | None:
+    """Whether the RSD device already has the DDI cryptex; None when the probe fails."""
+    from pymobiledevice3.services.cryptexd import CryptexdService, DDI_CRYPTEX_IDENTIFIER
+
+    try:
+        async with asyncio.timeout(timeout):
+            installed = await CryptexdService(rsd).copy_installed()
+    except Exception:
+        return None
+    return any(getattr(item, "identifier", None) == DDI_CRYPTEX_IDENTIFIER for item in installed)
+
+
 @asynccontextmanager
 async def open_usb_rsd_tunnel(exact_serial: str):
     """Open a strictly wired-USB RSD tunnel (remotepairing Bonjour fallback disabled)."""

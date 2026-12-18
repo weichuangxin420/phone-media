@@ -20,12 +20,14 @@
 
 1. CoreDevice 主通道要求 macOS 或 Windows x64、iOS 27 或更新、受信任的 USB 有线连接（Windows 需安装 Apple Mobile Device / Apple Devices 自带的 `usbmux` 服务）及手机开发者模式；Windows 的 iOS 26 及以下会回退 QuickTime 只读画面。若本机 Apple 服务不提供设备，只能在用户知情授权下使用 [libusb-win32 + 用户态 usbmuxd 替代驱动栈](windows-usbmuxd-libusb.md)（0.1.50 安装器提供默认不勾选的实验组件，需管理员/UAC，且会让 Apple Devices 不可用）。Windows 用户态 TUN 所需 Wintun 驱动来自 `pytun-pmd3`，同样需要管理员权限。
 2. 打开实验功能与投屏：
-   - **macOS**：原生采集先启动；视频首帧成功后才预连独立 CoreDevice 控制 helper（2026-12-09 起，避免控制辅助媒体会话被视频流顶掉），控制就绪和画面可用后才接受输入，失败时自动重试最多 6 次并可在投屏窗口手动重试。设置页关闭「iPhone 投屏控制」后只查看画面。
+   - **macOS**：原生采集先启动；视频首帧成功后才预连独立 CoreDevice 控制 helper（2026-12-09 起，避免控制辅助媒体会话被视频流顶掉），控制就绪和画面可用后才接受输入。失败时自动重试最多 6 次；确定性错误不重试，并在投屏窗口顶栏下方显示针对性的恢复条（仅缺开发者镜像时提供准备按钮）。
    - **Windows** 先按照 [Apple 连接说明](https://support.apple.com/zh-cn/108643) 在「Apple 设备」的侧栏中确认手机。保持默认渲染，打开设置里的「iPhone 投屏控制」，选中手机并点击「投屏」。顶栏会显示「正在连接控制…」「USB 可控制」「控制未连接」或「仅查看」。服务不可用、未信任或开发者模式关闭时，先按相应提示操作并重试。
    - 普通启动、设备发现和日常导图绝不会自动挂载镜像或启动 CoreDevice 通道。
-3. 提示缺少开发服务时：
-   - **macOS**：点击右侧 Dock 的「准备 USB 控制（开发者镜像）」，使用本机 Xcode 的 `/Library/Developer/DeveloperDiskImages/iOS_DDI/Restore`。
-   - **Windows**：直接在投屏连接失败卡片点击「准备 USB 投屏与控制」。主进程会弹出原生确认框：若本机应用缓存目录（`%LOCALAPPDATA%\Phone Media\Cache\ios-ddi-cryptex\Restore`）尚未缓存 Cryptex1 开发者镜像组件，先通过系统证书校验的 HTTPS 下载并原子缓存；随后向 Apple 的 HTTPS 授权端点（`gs.apple.com`）发送 ECID / 芯片参数 / nonce，挂载重启手机后自动失效的临时开发者镜像，完成后自动建连进入投屏与控制。
+3. 提示缺少开发服务时，先分辨原因（2026-12-18 起，应用只读查询，不自动改动设备）：
+   - **开发者模式未开** → 提示到 iPhone“设置 → 隐私与安全性 → 开发者模式”手动开启，不提供准备镜像入口。
+   - **开发者模式已开、缺少开发者镜像** → 常见于手机重启或系统升级后，画面仍可用但控制失败。投屏窗口顶栏下方会出现恢复条「画面正常，操作手机还需要开发者镜像」，主按钮「准备并连接控制」，也可通过右侧 Dock 的「准备 USB 控制（开发者镜像）」进入。自动重试不会空转，toast 也不会再建议“重新连接”。
+   - **开发者镜像已存在但控制服务未就绪** → 只提示保持手机解锁后重新连接，不重复安装；自动重试仍可覆盖解锁所需时间。
+   - 点击「准备并连接控制」后，主进程先弹出原生确认框，写明会向 Apple 的 HTTPS 授权端点发送 ECID、芯片参数和 nonce；取消确认不会发起任何 Apple 请求，恢复条保留。同意后：**macOS** 使用本机 Xcode 的 `/Library/Developer/DeveloperDiskImages/iOS_DDI/Restore`（缺失或版本不匹配时提示通过 Xcode 安装/更新设备支持）；**Windows** 若应用缓存目录（`%LOCALAPPDATA%\Phone Media\Cache\ios-ddi-cryptex\Restore`）缺失，先经系统证书校验的 HTTPS 下载并原子缓存，再准备镜像。准备成功后自动连接控制并提示镜像的临时性；进行中恢复条会显示当前阶段。镜像挂载为 `persistence=0 / nonce_persistence=0`，重启或系统升级后会失效。点「稍后」只隐藏当前投屏会话的恢复条，Dock 条件入口仍在。
 4. 连接后可连续点击/拖动/长按/滚轮滚动，使用主页、音量、电源、回车、退格、全选与复制。键盘输入支持中文、表情和特殊字符，通过 USB 纯文本剪贴板与分阶段修饰键粘贴，不拼 shell 命令。
 5. Dock 提供手动复制/粘贴，以及默认关闭的「剪贴板互通」。互通仅在投屏窗口前台执行，启用与重新回到前台时只建立基线，不补发旧内容；显式开启后新复制的文字会覆盖另一端文字。仅纯文本、最多 64 KiB，不拉取图片、文件或富文本的次级载荷。`F3` 截屏会把当前投屏画面写入系统剪贴板：iPhone 直接复制投屏 canvas 帧（画质与当前投屏一致），Android 走 adb 截图；其他设备类型提示不支持。
 
@@ -37,7 +39,7 @@
 
 - **主进程（`main`）**：记录开发者镜像确认弹窗结果（`mirror.prepare dialog=confirmed|cancelled`）、会话启停耗时（`mirror-start` / `mirror-first-frame` / `mirror-stop` / `mirror-summary`）。
 - **渲染层（`renderer`）**：记录 WebCodecs 流类型与硬件解码协商结果（`mirror.decoder stream=hevc|h264`、`mirror.decoder configured codec=hev1... mode=hvcc|annexb hw=prefer-hardware`、`mirror.decoder unsupported|decode_error`）以及每 5 秒帧率/解码延迟窗口；画质缩放首次生效或尺寸变化时记录 `mirror.display quality=... decoded=...x... display=...x... displayScale=...`。
-- **Python 桥与隔离 Worker（`sidecar` / `[mirror]`）**：worker 仅允许通过严格 ASCII 正则白名单（`^[A-Za-z0-9_.:=,/+-]{1,240}$`）上报阶段耗时与计数器（如 `prepare stage=... ms=...`、`connect tunnel_ready ios=... ms=...`、`video first_keyframe codec=...`、每 5 秒 `video rtp pkts=... aus=... keys=... gaps=... droppedAus=... plis=...`、`close inputs=... clipGets=... clipSets=...`）。
+- **Python 桥与隔离 Worker（`sidecar` / `[mirror]`）**：worker 仅允许通过严格 ASCII 正则白名单（`^[A-Za-z0-9_.:=,/+-]{1,240}$`）上报阶段耗时与计数器（如 `prepare stage=... ms=...`、`connect tunnel_ready ios=... ms=...`、`connect services_missing=display,hid devmode=true|false|unknown ddi_installed=true|false|unknown`、`video first_keyframe codec=...`、每 5 秒 `video rtp pkts=... aus=... keys=... gaps=... droppedAus=... plis=...`、`close inputs=... clipGets=... clipSets=...`）。`services_missing` 只记录固定服务名 `display`/`hid`，`devmode` 与 `ddi_installed` 只记录布尔值或 `unknown`，用于区分开发者模式、缺镜像与镜像已装但服务未就绪。
 - **严格隐私红线**：任何设备 UDID/序列号、ECID、芯片参数、nonce、TSS 票据、手机名称、输入坐标、按键内容及剪贴板正文均**绝不写入日志**。
 
 ## 安全与清理
@@ -51,7 +53,7 @@
 
 ## 连接失败与重试（2026-12-09）
 
-macOS 的控制 helper 会在 `mirror.control coredevice connect ready` 后依赖一条 AuxiliaryMedia 媒体会话完成 HID 认证。若控制先于视频采集建立，视频 helper 启动时会接管 DisplayService，控制侧 `check_alive` 报 `stream_stalled`；之后在新的控制 helper 中又会看到已有媒体会话，重试返回 `media_session_in_use`。因此预连回调必须在视频首帧之后触发；渲染层自动重试为 6 次（首次立即，之后 1.5 / 3 / 6 / 6 / 6 秒，约 22.5 秒），覆盖手机侧约 20 秒的会话释放窗口。确定性错误（开发者模式、信任、iOS 版本、缺少开发控制服务）仍不自动重试。
+macOS 的控制 helper 会在 `mirror.control coredevice connect ready` 后依赖一条 AuxiliaryMedia 媒体会话完成 HID 认证。若控制先于视频采集建立，视频 helper 启动时会接管 DisplayService，控制侧 `check_alive` 报 `stream_stalled`；之后在新的控制 helper 中又会看到已有媒体会话，重试返回 `media_session_in_use`。因此预连回调必须在视频首帧之后触发；渲染层自动重试为 6 次（首次立即，之后 1.5 / 3 / 6 / 6 / 6 秒，约 22.5 秒），覆盖手机侧约 20 秒的会话释放窗口。确定性错误（开发者模式未开、未信任、iOS 版本过低、缺少开发者镜像或其准备组件）仍不自动重试；缺开发者镜像时由恢复条引导用户确认后准备（2026-12-18 起，与“开发者模式未开”和“镜像已装但服务未就绪”分开提示，不再统称 `services_unavailable`）。
 
 ## 构建独立运行时
 

@@ -175,6 +175,56 @@ body[data-platform="win32"] .mirror-topbar {
   opacity: 0.4;
 }
 
+/* ---------- iPhone 缺开发者镜像时的控制恢复条 ---------- */
+
+/* 只在这台 iPhone 缺少开发者镜像、控制暂时不可用时出现；不遮画面，铺在顶栏下方。
+   主按钮经原生确认框同意后准备临时镜像并自动重连，重启手机后失效。 */
+.mirror-prepare-banner {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-1);
+}
+
+.mirror-prepare-copy {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.mirror-prepare-title {
+  margin: 0;
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.mirror-prepare-text {
+  margin: 2px 0 0;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.mirror-prepare-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.mirror-shell[data-fullscreen="true"] .mirror-prepare-banner {
+  padding-top: 44px;
+  padding-right: 120px;
+}
+
 /* ---------- 画面 + 右侧 Dock ---------- */
 
 .mirror-body {

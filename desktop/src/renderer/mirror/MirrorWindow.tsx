@@ -71,6 +71,9 @@ import {
   apkDropDecision,
   canPrepareIosMirrorOnError,
   DEVICE_LOSS_CLOSE_ROUNDS,
+  IOS_PREPARE_SUCCESS_TOAST,
+  iosAutoControlFailureToast,
+  shouldShowIosPrepareRecovery,
   formatMirrorRecordingDuration,
   mirrorRecordingAutoStopMessage,
   mirrorRecordingSummaryMeta,
@@ -328,6 +331,13 @@ export function MirrorWindow() {
   const [apkInstalling, setApkInstalling] = useState(false);
   const [controlBusy, setControlBusy] = useState(false);
   const controlBusyRef = useRef(false);
+  const [iosPrepareInProgress, setIosPrepareInProgress] = useState(false);
+  const [iosPrepareDismissedSession, setIosPrepareDismissedSession] = useState<string | null>(null);
+  const iosPrepareTrackerRef = useRef<{
+    pending: boolean;
+    armed: boolean;
+    baselineMessage: string;
+  }>({ pending: false, armed: false, baselineMessage: "" });
   const [clipboardBusy, setClipboardBusy] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // 收起右侧操作栏：只影响本窗口的本次显示，不写偏好；收起后在右边缘留展开把手。
@@ -980,6 +990,16 @@ export function MirrorWindow() {
   }, []);
   useEffect(() => clearAutoControlTimer, [clearAutoControlTimer]);
 
+  const clearIosPrepareTracking = useCallback(() => {
+    iosPrepareTrackerRef.current = { pending: false, armed: false, baselineMessage: "" };
+    setIosPrepareInProgress(false);
+  }, []);
+
+  useEffect(() => {
+    // 投屏会话切换或重新连接时，上一次的准备进度/错误基线不再适用。
+    clearIosPrepareTracking();
+  }, [clearIosPrepareTracking, session?.sessionId]);
+
   const toggleIOSControl = useCallback(async (transport: "coredevice" | "bluetooth_hid" = "coredevice", prepareImage = false, silent = false) => {
     const current = sessionRef.current;
     if (!current || current.deviceKind !== "iphone" || controlBusyRef.current || clipboardBusy) return;
@@ -988,6 +1008,16 @@ export function MirrorWindow() {
     setControlBusy(true);
     const control = latestStatusRef.current?.control;
     const disconnect = !prepareImage && control?.transport === transport && ["starting", "pairing", "connecting", "connected"].includes(control.phase);
+    if (prepareImage) {
+      // 准备期间状态会从 error 进入 starting（needsPreparation 暂时为 false），
+      // 恢复条必须继续显示进度；结果由下面的 outcome effect 在 ready/error 时收尾。
+      iosPrepareTrackerRef.current = {
+        pending: true,
+        armed: false,
+        baselineMessage: control?.message ?? "",
+      };
+      setIosPrepareInProgress(true);
+    }
     if (transport === "coredevice") {
       // 用户主动断开后自动重连不能把控制权抢回；手动点连接会清掉这个标记。
       autoControlStateRef.current.userStopped = disconnect;
@@ -995,12 +1025,43 @@ export function MirrorWindow() {
     }
     try {
       await iosDrainRef.current;
-      if (sessionRef.current?.sessionId !== current.sessionId) return;
+      if (sessionRef.current?.sessionId !== current.sessionId) {
+        if (prepareImage) clearIosPrepareTracking();
+        return;
+      }
       const request = { deviceKey: current.deviceKey, sessionId: current.sessionId, transport, prepareImage };
-      if (disconnect) await window.desktop.stopMirrorControl(request);
-      else await window.desktop.startMirrorControl(request);
-      await refreshStatus();
+      if (disconnect) {
+        await window.desktop.stopMirrorControl(request);
+      } else {
+        const state = await window.desktop.startMirrorControl(request);
+        if (prepareImage && iosPrepareTrackerRef.current.pending) {
+          if (state.ready === true && state.phase === "connected") {
+            clearIosPrepareTracking();
+            showToast(IOS_PREPARE_SUCCESS_TOAST);
+          } else if (state.phase === "error") {
+            clearIosPrepareTracking();
+            showToast(
+              state.message?.trim() || "准备开发者镜像失败；请保持 iPhone 解锁并联网后重试。",
+              "error",
+            );
+          }
+        }
+      }
+      const nextStatus = await refreshStatus();
+      if (
+        prepareImage &&
+        iosPrepareTrackerRef.current.pending &&
+        nextStatus?.control?.phase === "error"
+      ) {
+        // 确认后侧车若在首次状态刷新时就已经失败，不依赖后续轮询再收尾。
+        clearIosPrepareTracking();
+        showToast(
+          nextStatus.control.message?.trim() || "准备开发者镜像失败；请保持 iPhone 解锁并联网后重试。",
+          "error",
+        );
+      }
     } catch (failure) {
+      if (prepareImage) clearIosPrepareTracking();
       // 自动连接失败不打扰只想看画面的用户；手动点按钮时才提示。
       if (!silent) showToast(errorMessage(failure, "连接 iPhone 控制失败。"), "error");
       // start 请求本身失败时侧车状态可能还停在 idle；刷新后重试 effect 才能
@@ -1011,7 +1072,7 @@ export function MirrorWindow() {
         // 状态刷新失败会由下一轮轮询恢复，不在本次失败路径上再抛。
       }
     } finally { controlBusyRef.current = false; setControlBusy(false); }
-  }, [cancelGesture, clearAutoControlTimer, clipboardBusy, refreshStatus, showToast]);
+  }, [cancelGesture, clearAutoControlTimer, clearIosPrepareTracking, clipboardBusy, refreshStatus, showToast]);
 
   /*
    * iPhone 投屏默认自动连接 USB 控制通道，并让控制连接和画面连接保持同步：
@@ -1100,7 +1161,11 @@ export function MirrorWindow() {
       ) {
         auto.noticeShown = true;
         showToast(
-          "USB 控制自动连接未成功，可在右侧 Dock 点「重新连接」或「准备 USB 控制（开发者镜像）」重试。",
+          iosAutoControlFailureToast(
+            status?.control?.needsPreparation === true,
+            status?.control?.message,
+            terminalError,
+          ),
           "error",
         );
       }
@@ -1129,6 +1194,40 @@ export function MirrorWindow() {
     status?.control?.needsPreparation,
     status?.control?.supported,
     toggleIOSControl,
+  ]);
+
+  /*
+   * 用户确认准备开发者镜像后，startMirrorControl 会先返回 starting，真正的
+   * 成功/失败要等后续状态轮询。这里负责收尾：成功后提示镜像的临时性，失败后
+   * 把侧车给出的原因展示出来；请求前的旧 error 状态不能误报成准备失败。
+   */
+  useEffect(() => {
+    const tracker = iosPrepareTrackerRef.current;
+    if (!tracker.pending) return;
+    const control = status?.control;
+    if (!control) return;
+    if (control.ready === true && control.phase === "connected") {
+      clearIosPrepareTracking();
+      showToast(IOS_PREPARE_SUCCESS_TOAST);
+      return;
+    }
+    if (control.phase === "error") {
+      const message = control.message?.trim() ?? "";
+      if (tracker.armed || (message && message !== tracker.baselineMessage)) {
+        clearIosPrepareTracking();
+        showToast(message || "准备开发者镜像失败；请保持 iPhone 解锁并联网后重试。", "error");
+      }
+      return;
+    }
+    if (control.phase === "starting" || control.phase === "pairing" || control.phase === "connecting") {
+      tracker.armed = true;
+    }
+  }, [
+    clearIosPrepareTracking,
+    showToast,
+    status?.control?.message,
+    status?.control?.phase,
+    status?.control?.ready,
   ]);
 
   /*
@@ -2892,6 +2991,23 @@ export function MirrorWindow() {
   const completedAutoStopNote = completedRecording
     ? mirrorRecordingAutoStopMessage(completedRecording.autoStopReason)
     : null;
+  const iosPrepareNeeded =
+    session?.deviceKind === "iphone" && phase === "streaming" && status?.control?.needsPreparation === true;
+  const iosPrepareDismissed =
+    session?.sessionId !== undefined && iosPrepareDismissedSession === session.sessionId;
+  const iosPrepareRecovery = shouldShowIosPrepareRecovery({
+    deviceKind: session?.deviceKind ?? null,
+    phase,
+    controlNeedsPreparation: status?.control?.needsPreparation,
+    sessionId: session?.sessionId ?? null,
+    dismissedSessionId: iosPrepareDismissedSession,
+  });
+  const showIosPrepareBanner =
+    session !== null && !iosPrepareDismissed && (iosPrepareInProgress || iosPrepareRecovery);
+  const iosPrepareStage =
+    iosPrepareInProgress && status?.control?.phase !== "error"
+      ? (status?.control?.message?.trim() ?? "")
+      : "";
 
   return (
     <div
@@ -2965,6 +3081,46 @@ export function MirrorWindow() {
           </button>
         </div>
       </header>
+
+      {showIosPrepareBanner ? (
+        <section
+          className="mirror-prepare-banner"
+          role="region"
+          aria-label="iPhone 控制需要开发者镜像"
+        >
+          <div className="mirror-prepare-copy">
+            <p className="mirror-prepare-title">
+              {iosPrepareInProgress ? "正在准备开发者镜像…" : "画面正常，操作手机还需要开发者镜像"}
+            </p>
+            <p className="mirror-prepare-text">
+              {iosPrepareInProgress
+                ? (iosPrepareStage ? iosPrepareStage + " " : "") +
+                  "请保持 iPhone 解锁并联网；临时镜像在手机重启后失效。"
+                : (status?.control?.message?.trim() ||
+                  "USB 控制暂时不可用。点击后请在确认框同意，并保持手机解锁、联网；临时镜像在手机重启后失效。")}
+            </p>
+          </div>
+          <div className="mirror-prepare-actions">
+            <button
+              type="button"
+              className="mirror-button is-primary"
+              disabled={controlBusy || iosPrepareInProgress}
+              onClick={() => {
+                void toggleIOSControl("coredevice", true);
+              }}
+            >
+              {iosPrepareInProgress ? "正在准备…" : "准备并连接控制"}
+            </button>
+            <button
+              type="button"
+              className="mirror-button"
+              onClick={() => setIosPrepareDismissedSession(session?.sessionId ?? null)}
+            >
+              稍后
+            </button>
+          </div>
+        </section>
+      ) : null}
 
       <div className="mirror-body">
         <main className="mirror-stage" aria-label="手机画面">
@@ -3196,8 +3352,8 @@ export function MirrorWindow() {
           onToggleRecord={() => {
             void toggleRecording();
           }}
-          iosPrepareNeeded={session?.deviceKind === "iphone" && phase === "streaming" && status?.control?.needsPreparation === true}
-          iosPrepareBusy={controlBusy}
+          iosPrepareNeeded={iosPrepareNeeded}
+          iosPrepareBusy={controlBusy || iosPrepareInProgress}
           onIosPrepare={() => { void toggleIOSControl("coredevice", true); }}
           clipboardSupported={isAndroidScrcpySession(session, status?.control) || status?.control?.clipboard === true}
           clipboardEnabled={status?.clipboard?.enabled ?? false}

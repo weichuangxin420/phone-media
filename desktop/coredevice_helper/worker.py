@@ -1046,7 +1046,15 @@ class Controller:
             f"connect start prepare={int(bool(prepare_image))} "
             f"ddiDownload={int(bool(allow_ddi_download))} video={int(video_sink is not None)}"
         )
-        from prepare import DEFAULT_RESTORE, UnsupportedIOSVersionError, check_usb_lockdown, open_usb_rsd_tunnel, prepare
+        from prepare import (
+            DEFAULT_RESTORE,
+            UnsupportedIOSVersionError,
+            check_usb_lockdown,
+            has_installed_ddi_cryptex,
+            open_usb_rsd_tunnel,
+            prepare,
+            read_developer_mode,
+        )
 
         exact_serial, pre_ios = await check_usb_lockdown(
             self.identifier,
@@ -1078,8 +1086,33 @@ class Controller:
         if Version(rsd.product_version) < Version("27.0"):
             raise UnsupportedIOSVersionError(ios_ver)
         services = (rsd.peer_info or {}).get("Services", {})
-        if not all(name in services for name in SERVICES):
-            raise ValueError("services_unavailable")
+        missing_services = [name for name in SERVICES if name not in services]
+        if missing_services:
+            # 画面采集不依赖开发者镜像；控制服务缺失时进一步分辨是开发者模式没开、
+            # 镜像根本不在，还是镜像已在但服务尚未就绪，避免把三种情况都说成同一错误。
+            dev_mode: bool | None = True if (prepare_image or sys.platform == "win32") else None
+            if dev_mode is None:
+                try:
+                    dev_mode = await read_developer_mode(exact_serial)
+                except Exception:
+                    dev_mode = None
+            ddi_installed: bool | None = None
+            if dev_mode is not False:
+                ddi_installed = await has_installed_ddi_cryptex(rsd)
+            missing_label = ",".join("display" if name == SERVICES[0] else "hid" for name in missing_services)
+            self.log(
+                "connect services_missing=%s devmode=%s ddi_installed=%s"
+                % (
+                    missing_label,
+                    "true" if dev_mode is True else "false" if dev_mode is False else "unknown",
+                    "true" if ddi_installed is True else "false" if ddi_installed is False else "unknown",
+                )
+            )
+            if dev_mode is False:
+                raise ValueError("developer_mode_required")
+            if ddi_installed is True:
+                raise ValueError("ddi_installed_services_unavailable")
+            raise ValueError("developer_image_required")
         async with DeviceInfoService(rsd) as info:
             display = choose_display(await info.get_display_info())
         self.mcp_display_identity = (display["displayId"], display.get("uniqueId"))

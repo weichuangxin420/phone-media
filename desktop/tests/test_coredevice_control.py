@@ -97,7 +97,24 @@ class BridgeTests(unittest.TestCase):
         self.assertNotIn("secret", c.status()["message"])
         c._consume({"event": "state", "phase": "error", "code": "services_unavailable"})
         self.assertTrue(c.status()["needsPreparation"])
+        self.assertNotIn("先开启开发者模式", c.status()["message"])
         self.assertFalse(c.status()["ready"])
+
+    def test_missing_developer_image_has_distinct_message_and_needs_preparation(self):
+        self.assertIn("developer_image_required", bridge.PREPARATION_CODES)
+        for platform, label in (("darwin", "准备并连接控制"), ("win32", "准备 USB 投屏与控制")):
+            with self.subTest(platform=platform):
+                message = bridge.error_message_for_code("developer_image_required", platform_name=platform)
+                self.assertIn("已开启开发者模式", message)
+                self.assertIn("还没有准备好开发者镜像", message)
+                self.assertIn(label, message)
+                self.assertNotIn("先开启开发者模式", message)
+                c = self.controller()
+                with mock.patch.object(bridge.sys, "platform", platform):
+                    c._consume({"event": "state", "phase": "error", "code": "developer_image_required"})
+                    self.assertTrue(c.status()["needsPreparation"])
+                    self.assertIn("还没有准备好开发者镜像", c.status()["message"])
+                    self.assertNotIn("先开启开发者模式", c.status()["message"])
 
     def test_windows_setup_errors_do_not_request_a_developer_image(self):
         for code, hint in (

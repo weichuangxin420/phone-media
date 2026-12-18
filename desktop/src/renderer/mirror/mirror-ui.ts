@@ -369,6 +369,57 @@ export function isIosAutoControlTerminalError(
   return IOS_AUTO_CONTROL_TERMINAL_MARKERS.some((marker) => message.includes(marker));
 }
 
+export interface IosPrepareRecoveryInput {
+  deviceKind: DeviceKind | null;
+  phase: MirrorPhase;
+  controlNeedsPreparation?: boolean | null;
+  sessionId?: string | null;
+  /** 用户点过「稍后」的投屏会话；同一会话内不再自动显示恢复卡片。 */
+  dismissedSessionId?: string | null;
+}
+
+/**
+ * 缺开发者镜像导致控制失败时，是否在投屏窗口显示恢复卡片。
+ *
+ * 只在画面已经出来后显示；按钮必须经主进程确认框同意后才会准备镜像。
+ * 用户点「稍后」只隐藏当前会话的卡片，不影响右侧 Dock 的准备入口。
+ */
+export function shouldShowIosPrepareRecovery(input: IosPrepareRecoveryInput): boolean {
+  return (
+    input.deviceKind === "iphone" &&
+    input.phase === "streaming" &&
+    input.controlNeedsPreparation === true &&
+    typeof input.sessionId === "string" &&
+    input.sessionId.length > 0 &&
+    input.dismissedSessionId !== input.sessionId
+  );
+}
+
+/**
+ * 自动控制连接失败后的 toast。
+ *
+ * 缺镜像时不能把无效的「重新连接」当成主要建议；开发者模式/信任/系统版本等
+ * 确定性错误直接展示真正原因；其他失败在原因后补充手动重连入口。
+ */
+export function iosAutoControlFailureToast(
+  needsPreparation: boolean,
+  controlMessage?: string | null,
+  terminal = false,
+): string {
+  if (needsPreparation) {
+    return "iPhone 控制需要先准备开发者镜像。请点击「准备并连接控制」；仅点「重新连接」不会生效。";
+  }
+  const message = controlMessage?.trim() ?? "";
+  if (message) {
+    return terminal ? message : message + " 可在右侧 Dock 点「重新连接」重试。";
+  }
+  return "USB 控制自动连接未成功，可在右侧 Dock 点「重新连接」或「准备 USB 控制（开发者镜像）」重试。";
+}
+
+/** 准备开发者镜像并连上控制后的提示，说明镜像的临时性。 */
+export const IOS_PREPARE_SUCCESS_TOAST =
+  "开发者镜像已准备并连接控制；临时镜像在手机重启后失效。";
+
 /**
  * 自动连接失败或连接中途断开后，是否要在投屏会话仍存活时自动重试。
  *
@@ -449,7 +500,9 @@ export function canPrepareIosMirrorOnError(
   return (
     error.includes("未发现 iPhone 开发") ||
     error.includes("准备 USB") ||
-    error.includes("下载 Apple 开发者镜像")
+    error.includes("下载 Apple 开发者镜像") ||
+    error.includes("还没有准备好开发者镜像") ||
+    error.includes("Xcode 开发者镜像")
   );
 }
 

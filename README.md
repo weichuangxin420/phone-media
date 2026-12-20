@@ -4,7 +4,7 @@
 
 通过 USB 读取真实 iPhone、Android、HarmonyOS 设备中的最近照片和视频，并可在本机对当前 Android 或 iPhone 进行投屏、控制与本地自动化。所有媒体处理都在电脑本地完成，不使用 mock 或演示数据，也不会上传媒体与文件名。
 
-> 已发布 Electron 桌面端 **0.1.52**（协议 21，2026-12-17）；线上发布源码为 0.1.52，Windows/x64 与 macOS/arm64 均已发布并通过线上验收；精简后的 Windows 桌面安装包未在 Windows 真机安装，本机 `/Applications/Phone Media.app` 仍为 0.1.50 本地性能优化构建。2026-12-18 工作区新增 iPhone 缺失开发者镜像的错误分类与恢复条（离线/构建验证通过，未打包发布、未真机复测；本机安装版尚不包含）。Python/Tk 桌面端 **0.7.0**。两套前端共用同一套真实设备 Provider，可安装在同一台机器上，但不要同时启动两个实例争抢同一台手机连接。2026-12-17 完成保留全部用户功能与运行环境的瘦身：项目目录 `du -sh` 约 12G→4.1G（-66%，其中 `desktop/artifacts` 11G→3.3G）；Windows 安装器 229,220,071→176,911,445 B（-22.8%），macOS DMG 157,326,098→133,995,702 B（-14.8%）；保留 adbutils、Apple USB 驱动包、iPhone USB 替代栈、CoreDevice、FFmpeg、HDC 与全部用户可见功能及必需运行环境，详见 [desktop/README.md](desktop/README.md) 与 `desktop/artifacts/release-0152-20261217/report.md`。
+> 已发布 Electron 桌面端 **0.1.52**（协议 21，2026-12-17）；线上发布源码为 0.1.52，Windows/x64 与 macOS/arm64 均已发布并通过线上验收；精简后的 Windows 桌面安装包未在 Windows 真机安装。本机 `/Applications/Phone Media.app` 已于 2026-12-20 替换为用当前工作区源码打包的 **0.1.52 本地构建**，包含 2026-12-18 iPhone 缺失开发者镜像的错误分类与恢复条、2026-12-20 图片放大模式顶部拖动窗口修复；这两项修复未发布线上，也未做真机复测（恢复条未点击、拖动未用真实鼠标验收）。Python/Tk 桌面端 **0.7.0**。两套前端共用同一套真实设备 Provider，可安装在同一台机器上，但不要同时启动两个实例争抢同一台手机连接。2026-12-17 完成保留全部用户功能与运行环境的瘦身：项目目录 `du -sh` 约 12G→4.1G（-66%，其中 `desktop/artifacts` 11G→3.3G）；Windows 安装器 229,220,071→176,911,445 B（-22.8%），macOS DMG 157,326,098→133,995,702 B（-14.8%）；保留 adbutils、Apple USB 驱动包、iPhone USB 替代栈、CoreDevice、FFmpeg、HDC 与全部用户可见功能及必需运行环境，详见 [desktop/README.md](desktop/README.md) 与 `desktop/artifacts/release-0152-20261217/report.md`。
 
 ## 主要能力
 

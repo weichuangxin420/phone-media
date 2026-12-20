@@ -31,6 +31,7 @@ import {
   type MirrorWindowState,
 } from "../../shared/contract";
 import type { EnvironmentInfo } from "../../shared/contract";
+import { isClipboardAttentionMessage } from "../../shared/clipboard-messages";
 import { MirrorDock } from "./MirrorDock";
 import {
   CastIcon,
@@ -93,6 +94,7 @@ import {
   IOS_AUTO_CONTROL_MAX_ATTEMPTS,
   isCaptureShortcut,
   mirrorEscapeAction,
+  canStartMirrorWindowDrag,
 } from "./mirror-ui";
 
 const STATUS_POLL_MS = 2000;
@@ -455,6 +457,10 @@ export function MirrorWindow() {
   const cancelTrackpadRef = useRef<(() => void) | null>(null);
   const iosScrollRef = useRef<IOSScrollDrag | NativeIOSScroll | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const lastClipboardMessageRef = useRef<string | null>(null);
+  /** macOS 顶栏拖动：按住的是顶栏（非按钮），由主进程按系统光标移窗。 */
+  const mirrorTopbarRef = useRef<HTMLElement | null>(null);
+  const mirrorTopbarDragRef = useRef<{ pointerId: number } | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
   const rotateWatchRef = useRef<number | null>(null);
   const windowSyncTimersRef = useRef<number[]>([]);
@@ -2447,6 +2453,70 @@ export function MirrorWindow() {
     };
   }, [refreshStatus, waitingForIosControl]);
 
+  // 剪贴板阻断（电脑剪贴板是图片/文件、超过 64 KB，或手机文字超过 64 KB）只在状态说明变化时
+  // 提示一次：状态轮询每 2 秒拿到同一文案时不再重复弹；正常同步文案不打扰。
+  const clipboardMessage = status?.clipboard?.message;
+  useEffect(() => {
+    if (typeof clipboardMessage !== "string" || clipboardMessage === lastClipboardMessageRef.current) return;
+    lastClipboardMessageRef.current = clipboardMessage;
+    if (isClipboardAttentionMessage(clipboardMessage)) showToast(clipboardMessage);
+  }, [clipboardMessage, showToast]);
+
+  const finishMirrorTopbarDrag = useCallback((pointerId?: number) => {
+    const drag = mirrorTopbarDragRef.current;
+    if (drag === null) return;
+    if (pointerId !== undefined && pointerId !== drag.pointerId) return;
+    mirrorTopbarDragRef.current = null;
+    try {
+      const bar = mirrorTopbarRef.current;
+      if (bar !== null && bar.hasPointerCapture(drag.pointerId)) bar.releasePointerCapture(drag.pointerId);
+    } catch {
+      // 窗口失焦/关闭时指针捕获已由系统释放，无需再处理。
+    }
+    void window.desktop.endMirrorWindowDrag().catch(() => undefined);
+  }, []);
+
+  // 指针可能在窗口外抬起（系统把 mouseUp 发给按下的窗口）：window 级捕获监听 + 顶栏
+  // setPointerCapture 双保险，确保抬笔、取消、失焦都立即结束拖动，不会拖尾。
+  useEffect(() => {
+    const onPointerEnd = (event: PointerEvent): void => finishMirrorTopbarDrag(event.pointerId);
+    const onBlur = (): void => finishMirrorTopbarDrag();
+    window.addEventListener("pointerup", onPointerEnd, true);
+    window.addEventListener("pointercancel", onPointerEnd, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("pointerup", onPointerEnd, true);
+      window.removeEventListener("pointercancel", onPointerEnd, true);
+      window.removeEventListener("blur", onBlur);
+      finishMirrorTopbarDrag();
+    };
+  }, [finishMirrorTopbarDrag]);
+
+  const handleMirrorTopbarPointerDown = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    if (mirrorTopbarDragRef.current !== null) return;
+    const platform = environment?.platform ?? document.body.dataset.platform;
+    const target = event.target instanceof Element ? event.target : null;
+    const interactive = target !== null
+      && target.closest("button, a, input, select, textarea, [role='button'], [contenteditable]") !== null;
+    if (!canStartMirrorWindowDrag({
+      platform,
+      fullscreen: windowStateRef.current.fullscreen,
+      button: event.button,
+      isPrimary: event.isPrimary,
+      interactive,
+    })) return;
+    event.preventDefault();
+    mirrorTopbarDragRef.current = { pointerId: event.pointerId };
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // 捕获失败仍由 window 级监听收尾，拖动本身不受影响。
+    }
+    void window.desktop.startMirrorWindowDrag()
+      .then((started) => { if (!started) finishMirrorTopbarDrag(event.pointerId); })
+      .catch(() => finishMirrorTopbarDrag(event.pointerId));
+  }, [environment?.platform, finishMirrorTopbarDrag]);
+
   useEffect(() => {
     let disposed = false;
     const tick = async () => {
@@ -3018,7 +3088,12 @@ export function MirrorWindow() {
       onDragLeave={handleApkDragLeave}
       onDrop={handleApkDrop}
     >
-      <header className="mirror-topbar">
+      <header
+        className="mirror-topbar"
+        ref={mirrorTopbarRef}
+        onPointerDown={handleMirrorTopbarPointerDown}
+        onLostPointerCapture={() => finishMirrorTopbarDrag()}
+      >
         <div className="mirror-brand">
           <span className="mirror-brand-mark" aria-hidden="true">
             <CastIcon />
@@ -3358,6 +3433,7 @@ export function MirrorWindow() {
           clipboardSupported={isAndroidScrcpySession(session, status?.control) || status?.control?.clipboard === true}
           clipboardEnabled={status?.clipboard?.enabled ?? false}
           clipboardBusy={clipboardBusy}
+          clipboardMessage={clipboardMessage}
           onClipboard={(action) => { void actClipboard(action); }}
           onTogglePin={() => {
             void togglePin();

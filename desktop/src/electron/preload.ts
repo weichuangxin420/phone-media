@@ -74,6 +74,7 @@ import type {
 } from "../shared/update";
 import type { McpState } from "../shared/mcp";
 import type { QrClipboardReadResult } from "../shared/qr-tool";
+import type { MonitorHttpOutcome, MonitorRecentVisitsQueryRequest } from "../shared/tools-monitor";
 
 const bridge: DesktopBridge = {
   getMcpState: (): Promise<McpState> => ipcRenderer.invoke(IPC.mcpGetState) as Promise<McpState>,
@@ -110,6 +111,12 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.qrReadClipboardImage) as Promise<QrClipboardReadResult>,
   openQrExternalUrl: (url: string): Promise<void> =>
     ipcRenderer.invoke(IPC.qrOpenExternal, url) as Promise<void>,
+  checkMonitorAuthStatus: (): Promise<MonitorHttpOutcome> =>
+    ipcRenderer.invoke(IPC.monitorAuthStatus) as Promise<MonitorHttpOutcome>,
+  startMonitorLogin: (): Promise<MonitorHttpOutcome> =>
+    ipcRenderer.invoke(IPC.monitorLoginOpen) as Promise<MonitorHttpOutcome>,
+  queryMonitorRecentVisits: (request: MonitorRecentVisitsQueryRequest): Promise<MonitorHttpOutcome> =>
+    ipcRenderer.invoke(IPC.monitorRecentVisits, request) as Promise<MonitorHttpOutcome>,
   reportReady: (): Promise<void> => ipcRenderer.invoke(IPC.reportReady) as Promise<void>,
   openAutomationConsole: (): Promise<void> =>
     ipcRenderer.invoke(IPC.automationOpenConsole) as Promise<void>,
@@ -236,6 +243,10 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.mirrorWindowState) as Promise<MirrorWindowState>,
   setMirrorChrome: (state: MirrorChromeState): Promise<void> =>
     ipcRenderer.invoke(IPC.mirrorChrome, state) as Promise<void>,
+  startMirrorWindowDrag: (): Promise<boolean> =>
+    ipcRenderer.invoke(IPC.mirrorDragStart) as Promise<boolean>,
+  endMirrorWindowDrag: (): Promise<void> =>
+    ipcRenderer.invoke(IPC.mirrorDragEnd) as Promise<void>,
   setMirrorTrackpad: (request: MirrorTrackpadRequest): Promise<boolean> =>
     ipcRenderer.invoke(IPC.mirrorTrackpad, request) as Promise<boolean>,
   onMirrorTrackpadSample: (listener: (sample: NativeTrackpadSample) => void): (() => void) => {

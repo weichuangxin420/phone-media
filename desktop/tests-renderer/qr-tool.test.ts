@@ -213,8 +213,9 @@ test("顶栏小工具按钮位于 topbar-spacer 与投屏开关之间，且不�
   assert.ok(spacer >= 0 && trigger > spacer && mirror > trigger, "顺序应为 spacer → 小工具 → 投屏");
   const snippet = appSource.slice(trigger - 120, trigger + 420);
   assert.doesNotMatch(snippet, /experimentalFeatures/);
-  assert.match(snippet, /title="打开小工具（二维码解析）"/);
-  assert.match(snippet, /aria-label="打开小工具（二维码解析）"/);
+  assert.match(snippet, /title="打开小工具"/);
+  assert.match(snippet, /aria-label="打开小工具"/);
+  assert.match(snippet, /<ToolsGlyph \/>/);
   assert.match(snippet, /aria-haspopup="dialog"/);
   // 弹窗自己处理 Esc/焦点时，App 的全局方向键/复制快捷键必须让路。
   assert.match(appSource, /if \(settingsOpen \|\| qrToolOpen\) \{/);

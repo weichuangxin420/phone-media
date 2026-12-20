@@ -6,6 +6,7 @@
  */
 import type { ReactNode } from "react";
 import type { DeviceKind, MirrorKey, MirrorClipboardRequest } from "../../shared/contract";
+import { isClipboardManualCopyHint } from "../../shared/clipboard-messages";
 import {
   BackIcon,
   BellIcon,
@@ -35,6 +36,8 @@ interface DockButtonProps {
   label: string;
   pressed?: boolean;
   tone?: "danger";
+  /** 阻断状态下的轻提示（例如电脑剪贴板不是文本）：只改边框与颜色，不改变按钮语义。 */
+  attention?: boolean;
   disabled?: boolean;
   disabledHint?: string;
   onClick: () => void;
@@ -45,6 +48,7 @@ function DockButton({
   label,
   pressed,
   tone,
+  attention = false,
   disabled = false,
   disabledHint,
   onClick,
@@ -60,6 +64,7 @@ function DockButton({
         title={title}
         aria-pressed={pressed}
         data-tone={tone}
+        data-attention={attention ? "true" : undefined}
         disabled={disabled}
         onClick={onClick}
       >
@@ -107,6 +112,8 @@ export interface MirrorDockProps {
   clipboardSupported: boolean;
   clipboardEnabled: boolean;
   clipboardBusy: boolean;
+  /** 主进程剪贴板状态说明：仅用于阻断时的按钮提示，不把内部状态直接铺在界面上。 */
+  clipboardMessage?: string;
   settingsOpen: boolean;
   onOpenSettings: () => void;
   onClipboard: (action: MirrorClipboardRequest["action"]) => void;
@@ -143,6 +150,7 @@ export function MirrorDock({
   clipboardSupported,
   clipboardEnabled,
   clipboardBusy,
+  clipboardMessage,
   settingsOpen,
   onOpenSettings,
   onClipboard,
@@ -178,6 +186,7 @@ export function MirrorDock({
     : recordingActive
       ? "停止录屏"
       : "开始录屏";
+  const clipboardManualCopyHint = clipboardMessage !== undefined && isClipboardManualCopyHint(clipboardMessage);
   const recordHint = captureDeviceMissing
     ? "没有活动的投屏设备，请先连接手机。"
     : !recordingStreamReady
@@ -315,8 +324,15 @@ export function MirrorDock({
 
       {clipboardSupported ? <>
         <span className="mirror-dock-separator" aria-hidden="true" />
-        <DockButton label="立即复制手机文字到电脑（投屏期间会自动同步）" disabled={disabled || clipboardBusy}
-          disabledHint="请先连接手机持续控制。" onClick={() => onClipboard("copy")}>
+        <DockButton
+          label={clipboardManualCopyHint
+            ? "立即复制手机文字到电脑（电脑剪贴板不是文本，点击取用手机文字）"
+            : "立即复制手机文字到电脑（投屏期间会自动同步）"}
+          attention={clipboardManualCopyHint}
+          disabled={disabled || clipboardBusy}
+          disabledHint="请先连接手机持续控制。"
+          onClick={() => onClipboard("copy")}
+        >
           <ClipboardCopyIcon />
         </DockButton>
         <DockButton label="粘贴电脑文字到手机" disabled={disabled || clipboardBusy}

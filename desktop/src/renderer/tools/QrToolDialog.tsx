@@ -1,24 +1,29 @@
 /**
- * 「小工具」弹窗：第一版只包含「二维码解析」模块。
+ * 「小工具」弹窗：包含「二维码解析」「Monitor 日志鉴权」「最近商详访问记录」三个模块。
  *
- * 图片只通过主进程 clipboard（W3C ClipboardItem 的 image/* Blob）读取；渲染层用 canvas + jsQR 离线解析。
- * 不读取本地文件路径、不发网络请求、不写日志。二维码文本只在用户明确点击
- * 「用默认浏览器打开」/ Enter 时，经主进程再次校验后交给系统默认浏览器。
+ * 二维码模块只通过主进程 clipboard（W3C ClipboardItem 的 image/* Blob）读取图片，
+ * 渲染层用 canvas + jsQR 离线解析，不读取本地文件路径、不写日志；二维码文本只在用户明确点击
+ * 「用默认浏览器打开」时，经主进程再次校验后交给系统默认浏览器。
+ * Monitor 模块通过主进程 IPC 请求本机 Charles Web/后端（见 MonitorTools.tsx），
+ * 请求只含固定查询条件或分钟数，不发送手机、媒体或设备信息，鉴权凭据留在后端。
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
   classifyQrContent,
   parseQrClipboardReadResult,
   type QrClipboardImage,
   type QrContentClassification,
 } from "../../shared/qr-tool";
+import { MonitorAuthModule, RecentVisitsModule } from "./MonitorTools";
 import { decodeQrFromDataUrl } from "./qr-decode";
+import { copyTextToClipboard, readableError } from "./tool-utils";
 
 interface QrToolDialogProps {
   onClose: () => void;
 }
 
 type QrStage = "idle" | "reading" | "decoding" | "success" | "error";
+type ToolTab = "monitor" | "qr";
 type QrStatusTone = "info" | "success" | "error";
 
 interface QrStatus {
@@ -34,14 +39,6 @@ interface QrResult {
 const IS_MAC_PLATFORM = /Mac/i.test(navigator.platform);
 const PASTE_SHORTCUT_LABEL = IS_MAC_PLATFORM ? "⌘V" : "Ctrl+V";
 
-function readableError(error: unknown, fallback: string): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  const cleaned = raw
-    .replace(/^Error invoking remote method '[^']*':\s*/u, "")
-    .replace(/^Error:\s*/u, "")
-    .trim();
-  return /[\u4e00-\u9fff]/u.test(cleaned) ? cleaned.slice(0, 240) : fallback;
-}
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -57,51 +54,19 @@ function focusableElements(root: HTMLElement): HTMLElement[] {
   return Array.from(nodes).filter((node) => node.getClientRects().length > 0);
 }
 
-/**
- * 复制文本：优先用 execCommand（主进程拒绝了 clipboard 权限，navigator.clipboard 不可靠），
- * 失败再尝试 navigator.clipboard.writeText。创建临时 textarea 时保留原焦点。
- */
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.setAttribute("readonly", "");
-  area.setAttribute("aria-hidden", "true");
-  area.tabIndex = -1;
-  area.style.position = "fixed";
-  area.style.top = "0";
-  area.style.left = "-9999px";
-  area.style.opacity = "0";
-  document.body.appendChild(area);
-  try {
-    area.focus();
-    area.select();
-    if (document.execCommand("copy")) return true;
-  } catch {
-    /* 继续尝试 navigator.clipboard。 */
-  } finally {
-    area.remove();
-    if (previous !== null && previous.isConnected) previous.focus({ preventScroll: true });
-  }
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
-/** 顶栏入口和弹窗标题共用的二维码图标（13px 线框，跟随 currentColor）。 */
-export function QrToolGlyph() {
+/** 顶栏小工具入口的工具（扳手）图标：14px 线框，跟随 currentColor。 */
+export function ToolsGlyph() {
   return (
-    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
-      <rect x="2.2" y="2.2" width="4.6" height="4.6" fill="none" stroke="currentColor" strokeWidth="1.2" />
-      <rect x="4" y="4" width="1" height="1" fill="currentColor" />
-      <rect x="9.2" y="2.2" width="4.6" height="4.6" fill="none" stroke="currentColor" strokeWidth="1.2" />
-      <rect x="11" y="4" width="1" height="1" fill="currentColor" />
-      <rect x="2.2" y="9.2" width="4.6" height="4.6" fill="none" stroke="currentColor" strokeWidth="1.2" />
-      <rect x="4" y="11" width="1" height="1" fill="currentColor" />
-      <path d="M9.4 9.4h1.4v1.4H9.4zM12 9.4h1.4v1.4H12zM9.4 12h1.4v1.4H9.4zM12 12h1.4v1.4H12z" fill="currentColor" />
+    <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">
+      <path
+        d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
     </svg>
   );
 }
@@ -111,6 +76,12 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
   const requestSeqRef = useRef(0);
   const busyRef = useRef(false);
   const pasteRef = useRef<() => void>(() => undefined);
+  const monitorTabRef = useRef<HTMLButtonElement | null>(null);
+  const qrTabRef = useRef<HTMLButtonElement | null>(null);
+  /* 与 Web 的常用工具页一致用页内 Tab 切换：默认展示最近商详，二维码解析保留在独立页签。 */
+  const [activeTab, setActiveTab] = useState<ToolTab>("monitor");
+  const activeTabRef = useRef<ToolTab>("monitor");
+  activeTabRef.current = activeTab;
   const [stage, setStage] = useState<QrStage>("idle");
   const [status, setStatus] = useState<QrStatus | null>(null);
   const [image, setImage] = useState<QrClipboardImage | null>(null);
@@ -224,7 +195,15 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
     }
   }, [result]);
 
-  /* Esc 关闭、Cmd/Ctrl+V 粘贴、Tab 焦点圈。捕获阶段停止传播，避免触发预览/投屏的全局快捷键。 */
+  const handleTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>): void => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const nextTab: ToolTab = activeTab === "monitor" ? "qr" : "monitor";
+    setActiveTab(nextTab);
+    (nextTab === "monitor" ? monitorTabRef : qrTabRef).current?.focus();
+  };
+
+  /* Esc 关闭、Cmd/Ctrl+V 仅在二维码解析页粘贴（输入框内不拦截）、Tab 焦点圈。捕获阶段停止传播，避免触发预览/投屏的全局快捷键。 */
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialogRef.current?.focus({ preventScroll: true });
@@ -241,6 +220,18 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
         !event.shiftKey &&
         event.key.toLowerCase() === "v"
       ) {
+        /* 仅在二维码解析页响应；Monitor 页及输入框内都保留系统粘贴。 */
+        if (activeTabRef.current !== "qr") return;
+        const target = event.target;
+        if (
+          target instanceof HTMLElement
+          && (target.tagName === "INPUT"
+            || target.tagName === "TEXTAREA"
+            || target.tagName === "SELECT"
+            || target.isContentEditable)
+        ) {
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         pasteRef.current();
@@ -307,7 +298,7 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
               小工具
             </h2>
             <p className="qr-tool-subtitle" id="qr-tool-subtitle">
-              本机离线处理，不读取本地文件路径，不上传图片或内容，也不写入日志。
+              二维码解析在本机离线处理；Monitor 鉴权与查询只请求本机 Charles Web/后端，不读取或上传手机媒体、文件名。
             </p>
           </div>
           <button type="button" className="qr-tool-close" onClick={onClose} aria-label="关闭小工具">
@@ -315,9 +306,56 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
           </button>
         </header>
 
+        <nav className="qr-tool-tabs" role="tablist" aria-label="小工具分类">
+          <button
+            type="button"
+            role="tab"
+            id="qr-tool-tab-monitor"
+            className="qr-tool-tab"
+            aria-selected={activeTab === "monitor"}
+            aria-controls="qr-tool-panel-monitor"
+            tabIndex={activeTab === "monitor" ? 0 : -1}
+            ref={monitorTabRef}
+            onClick={() => setActiveTab("monitor")}
+            onKeyDown={handleTabKeyDown}
+          >
+            最近商详
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="qr-tool-tab-qr"
+            className="qr-tool-tab"
+            aria-selected={activeTab === "qr"}
+            aria-controls="qr-tool-panel-qr"
+            tabIndex={activeTab === "qr" ? 0 : -1}
+            ref={qrTabRef}
+            onClick={() => setActiveTab("qr")}
+            onKeyDown={handleTabKeyDown}
+          >
+            二维码解析
+          </button>
+        </nav>
+
         <div className="qr-tool-body">
-          <div className="qr-tool-modules">
-            {/* 以后新增模块时，沿用同样的 qr-module section 结构依次放在这里。 */}
+          <div
+            className="qr-tool-panel-group"
+            role="tabpanel"
+            id="qr-tool-panel-monitor"
+            aria-labelledby="qr-tool-tab-monitor"
+            hidden={activeTab !== "monitor"}
+          >
+            <MonitorAuthModule />
+            <RecentVisitsModule />
+          </div>
+          <div
+            className="qr-tool-panel-group"
+            role="tabpanel"
+            id="qr-tool-panel-qr"
+            aria-labelledby="qr-tool-tab-qr"
+            hidden={activeTab !== "qr"}
+          >
+            {/* 新增模块沿用同样的 qr-module section 结构；页签只负责切换，模块保持挂载以保留状态。 */}
             <section
               className="qr-module"
               aria-labelledby="qr-module-decode-title"
@@ -325,7 +363,7 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
             >
               <header className="qr-module-header">
                 <div>
-                  <span className="qr-module-kicker">01 · 模块</span>
+                  <span className="qr-module-kicker">二维码 · 离线</span>
                   <h3 className="qr-module-title" id="qr-module-decode-title">二维码解析</h3>
                 </div>
                 <span className="qr-module-badge" aria-hidden="true">QR · 离线</span>
@@ -413,7 +451,7 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
         </div>
 
         <footer className="qr-tool-footer">
-          <span>本机离线处理 · 内容不写入日志</span>
+          <span>二维码离线处理 · Monitor 只请求本机服务，不附带手机信息</span>
           <span>Esc 关闭 · 点击遮罩关闭</span>
         </footer>
       </section>

@@ -1,15 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { MirrorClipboard, checkedClipboardText, type ClipboardDependencies } from "../src/electron/mirror-clipboard.ts";
+import {
+  CLIPBOARD_AUTO_MESSAGE,
+  CLIPBOARD_LOCAL_NON_TEXT_MESSAGE,
+  CLIPBOARD_LOCAL_TOO_LARGE_MESSAGE,
+  CLIPBOARD_LOCAL_UNREADABLE_MESSAGE,
+  CLIPBOARD_PHONE_TOO_LARGE_MESSAGE,
+  isClipboardAttentionMessage,
+  isClipboardManualCopyHint,
+} from "../src/shared/clipboard-messages.ts";
 
 const context = { deviceKey: "android:unit", sessionId: "unit-session" };
 function setup(t: test.TestContext) {
   const data = { local: "电脑原文" as string | null, remote: "手机原文" as string | null,
+    localError: null as Error | null, remoteError: null as Error | null,
     focused: true, current: true, visible: true, reads: 0, writes: [] as [string, boolean][], localWrites: [] as string[] };
   const deps: ClipboardDependencies = {
-    readLocal: () => data.local,
+    readLocal: () => { if (data.localError) throw data.localError; return data.local; },
     writeLocal: (text) => { data.local = text; data.localWrites.push(text); },
-    readRemote: async () => { data.reads++; return data.remote; },
+    readRemote: async () => { data.reads++; if (data.remoteError) throw data.remoteError; return data.remote; },
     writeRemote: async (_context, text, paste) => { data.remote = text; data.writes.push([text, paste]); },
     isCurrent: () => data.current,
     isFocused: () => data.focused,
@@ -218,6 +228,124 @@ test("设备切换后自动同步停止且不再读取", async (t) => {
   await clipboard.tick();
   assert.equal(data.reads, reads);
   assert.equal(clipboard.state().enabled, false);
+});
+
+test("启动时电脑剪贴板是图片：立即提示不会自动覆盖，手动取用后提示解除", async (t) => {
+  const { data, clipboard } = setup(t);
+  data.local = null;
+  assert.equal(await clipboard.startAuto(context), true);
+  assert.equal(clipboard.state().message, CLIPBOARD_LOCAL_NON_TEXT_MESSAGE);
+  data.remote = "手机新文字";
+  await clipboard.tick();
+  assert.deepEqual(data.localWrites, []);
+  assert.equal(clipboard.state().message, CLIPBOARD_LOCAL_NON_TEXT_MESSAGE);
+  assert.ok(data.reads > 0);
+  await clipboard.act(context, "copy");
+  assert.equal(data.local, "手机新文字");
+  assert.equal(clipboard.state().message, CLIPBOARD_AUTO_MESSAGE);
+  await clipboard.tick();
+  assert.deepEqual(data.localWrites, ["手机新文字"]);
+});
+test("电脑剪贴板超过 64 KB 不会中断自动同步，恢复为文字后继续", async (t) => {
+  const { data, clipboard } = setup(t);
+  data.localError = new Error("剪贴板文字不能超过 64 KB。");
+  assert.equal(await clipboard.startAuto(context), true);
+  assert.equal(clipboard.state().message, CLIPBOARD_LOCAL_TOO_LARGE_MESSAGE);
+  data.remote = "超限期间手机复制";
+  await clipboard.tick();
+  await clipboard.tick();
+  assert.deepEqual(data.localWrites, []);
+  assert.equal(clipboard.state().message, CLIPBOARD_LOCAL_TOO_LARGE_MESSAGE);
+  const reads = data.reads;
+  data.localError = null;
+  data.local = "电脑较短文字";
+  await clipboard.tick();
+  assert.ok(data.reads > reads);
+  assert.deepEqual(data.localWrites, []);
+  assert.equal(clipboard.state().message, CLIPBOARD_AUTO_MESSAGE);
+  data.remote = "恢复后的手机新复制";
+  await clipboard.tick();
+  assert.deepEqual(data.localWrites, ["恢复后的手机新复制"]);
+});
+test("手机剪贴板超过 64 KB 时自动同步仍能启动，短文本出现后按新增同步", async (t) => {
+  const { data, clipboard } = setup(t);
+  data.remoteError = new Error("剪贴板文字不能超过 64 KB。");
+  assert.equal(await clipboard.startAuto(context), true);
+  assert.equal(clipboard.state().message, CLIPBOARD_PHONE_TOO_LARGE_MESSAGE);
+  await clipboard.tick();
+  assert.deepEqual(data.localWrites, []);
+  assert.equal(clipboard.state().message, CLIPBOARD_PHONE_TOO_LARGE_MESSAGE);
+  data.remoteError = null;
+  data.remote = "手机短文本";
+  await clipboard.tick();
+  assert.deepEqual(data.localWrites, ["手机短文本"]);
+  assert.equal(clipboard.state().message, CLIPBOARD_AUTO_MESSAGE);
+});
+test("基线首读为空时二次确认，旧文本不会被当成新增覆盖电脑", async (t) => {
+  const { data, deps, clipboard } = setup(t);
+  data.remote = "会话前旧手机文本";
+  let calls = 0;
+  deps.readRemote = async () => { data.reads++; calls++; return calls === 1 ? null : data.remote; };
+  assert.equal(await clipboard.startAuto(context), true);
+  assert.equal(calls, 2);
+  assert.equal(data.local, "电脑原文");
+  await clipboard.tick();
+  assert.deepEqual(data.localWrites, []);
+  data.remote = "之后的新复制";
+  await clipboard.tick();
+  assert.deepEqual(data.localWrites, ["之后的新复制"]);
+});
+test("自动同步基线不覆盖电脑，基线建立后的手机新复制立即写入", async (t) => {
+  const { data, clipboard } = setup(t);
+  assert.equal(await clipboard.startAuto(context), true);
+  assert.equal(data.local, "电脑原文");
+  assert.deepEqual(data.localWrites, []);
+  data.remote = "基线后第一条新复制";
+  await clipboard.tick();
+  assert.deepEqual(data.localWrites, ["基线后第一条新复制"]);
+});
+test("电脑剪贴板读取失败不覆盖手机文字，恢复后继续自动同步", async (t) => {
+  const { data, clipboard } = setup(t);
+  await clipboard.startAuto(context);
+  data.localError = new Error("剪贴板暂时不可用");
+  data.remote = "读不到电脑时手机复制";
+  await clipboard.tick();
+  assert.deepEqual(data.localWrites, []);
+  assert.equal(clipboard.state().message, CLIPBOARD_LOCAL_UNREADABLE_MESSAGE);
+  data.localError = null;
+  data.local = "电脑恢复文字";
+  await clipboard.tick();
+  assert.equal(clipboard.state().message, CLIPBOARD_AUTO_MESSAGE);
+  data.remote = "恢复后的手机复制";
+  await clipboard.tick();
+  assert.deepEqual(data.localWrites, ["恢复后的手机复制"]);
+});
+test("停止投屏后手机新复制不再写入电脑", async (t) => {
+  const { data, clipboard } = setup(t);
+  assert.equal(await clipboard.startAuto(context), true);
+  clipboard.stop();
+  const reads = data.reads;
+  data.remote = "停止后的手机复制";
+  await clipboard.tick();
+  assert.equal(data.reads, reads);
+  assert.deepEqual(data.localWrites, []);
+  assert.equal(clipboard.state().enabled, false);
+});
+test("阻断文案仅在需要提醒/手动取用时可识别，常规同步文案不打扰", () => {
+  for (const message of [
+    CLIPBOARD_LOCAL_NON_TEXT_MESSAGE,
+    CLIPBOARD_LOCAL_TOO_LARGE_MESSAGE,
+    CLIPBOARD_LOCAL_UNREADABLE_MESSAGE,
+    CLIPBOARD_PHONE_TOO_LARGE_MESSAGE,
+  ]) {
+    assert.equal(isClipboardAttentionMessage(message), true);
+  }
+  assert.equal(isClipboardAttentionMessage(CLIPBOARD_AUTO_MESSAGE), false);
+  assert.equal(isClipboardManualCopyHint(CLIPBOARD_LOCAL_NON_TEXT_MESSAGE), true);
+  assert.equal(isClipboardManualCopyHint(CLIPBOARD_LOCAL_TOO_LARGE_MESSAGE), true);
+  assert.equal(isClipboardManualCopyHint(CLIPBOARD_LOCAL_UNREADABLE_MESSAGE), true);
+  assert.equal(isClipboardManualCopyHint(CLIPBOARD_PHONE_TOO_LARGE_MESSAGE), false);
+  assert.equal(isClipboardManualCopyHint(CLIPBOARD_AUTO_MESSAGE), false);
 });
 test("UTF-8 按字节限额，拒绝 NUL 和不成对代理字符", () => {
   assert.equal(checkedClipboardText("🙂中文"), "🙂中文");

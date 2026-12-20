@@ -23,7 +23,10 @@ body[data-panel="mirror"] {
 /* ---------- 顶栏 ---------- */
 
 /* 顶栏 36px 单行：只留品牌与窗口按钮，尽量把高度让给画面；
-   左右留白与主窗口一致（darwin 左侧让出红绿灯）。 */
+   左右留白与主窗口一致（darwin 左侧让出红绿灯）。
+   macOS 不用 -webkit-app-region: drag：原生拖区会吞掉 pointerdown，也难以用合成鼠标
+   事件验证拖动；改由 MirrorWindow 的指针处理器通过 IPC 让主进程按系统光标移动窗口。
+   Windows 原生标题栏与全屏仍保留 no-drag 作安全网。 */
 .mirror-topbar {
   position: relative;
   z-index: 20;
@@ -35,7 +38,6 @@ body[data-panel="mirror"] {
   padding: 0 8px 0 12px;
   border-bottom: 1px solid var(--line);
   background: var(--bg);
-  -webkit-app-region: drag;
   user-select: none;
 }
 
@@ -522,6 +524,14 @@ body[data-platform="win32"] .mirror-topbar {
 .mirror-dock-button:disabled {
   color: var(--text-3);
   opacity: 0.38;
+}
+
+/* 电脑剪贴板当前是图片/文件、超限文本或读不到：手机文字不会自动覆盖，
+   高亮「立即复制手机文字到电脑」作为手动取用入口。 */
+.mirror-dock-button[data-attention="true"],
+.mirror-dock-button[data-attention="true"]:hover:not(:disabled) {
+  border-color: var(--warning);
+  color: var(--warning);
 }
 
 .mirror-dock-button:disabled:hover {

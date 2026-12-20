@@ -15,6 +15,7 @@ import type {
 } from "./update";
 import type { McpState } from "./mcp";
 import type { QrClipboardReadResult } from "./qr-tool";
+import type { MonitorHttpOutcome, MonitorRecentVisitsQueryRequest } from "./tools-monitor";
 
 export const DESKTOP_PROTOCOL_VERSION = 21;
 export const PREVIEW_SCHEME = "media-preview";
@@ -38,6 +39,12 @@ export const IPC = {
   qrReadClipboardImage: "pmd:qr-read-clipboard-image",
   /** 小工具：默认浏览器打开已校验的 http/https 二维码链接。 */
   qrOpenExternal: "pmd:qr-open-external",
+  /** 小工具：检查 Charles Monitor 鉴权状态（GET，仅主进程请求本机 Web/后端）。 */
+  monitorAuthStatus: "pmd:monitor-auth-status",
+  /** 小工具：发起 Monitor 登录（POST，等待手机 Knock 确认）。 */
+  monitorLoginOpen: "pmd:monitor-login-open",
+  /** 小工具：按固定大号/小号条件查询最近商详（POST，主进程校验条件与分钟数）。 */
+  monitorRecentVisits: "pmd:monitor-recent-visits",
   reportReady: "pmd:report-ready",
   automationOpenConsole: "pmd:automation-open-console",
   automationSelectScript: "pmd:automation-select-script",
@@ -121,6 +128,10 @@ export const IPC = {
   /** 投屏：读取投屏窗口的置顶/全屏状态。 */
   mirrorWindowState: "pmd:mirror-window-state",
   mirrorChrome: "pmd:mirror-chrome",
+  /** 投屏（macOS）：自定义顶栏开始按住拖动，由主进程按系统光标移动窗口；仅投屏窗口可用。 */
+  mirrorDragStart: "pmd:mirror-drag-start",
+  /** 投屏（macOS）：结束顶栏拖动并停止跟随光标；仅投屏窗口可用，重复调用无副作用。 */
+  mirrorDragEnd: "pmd:mirror-drag-end",
   /** macOS：仅在本应用投屏画面内捕获精确滚动，并区分系统惯性。 */
   mirrorTrackpad: "pmd:mirror-trackpad",
   mirrorTrackpadSample: "pmd:mirror-trackpad-sample",
@@ -855,6 +866,12 @@ export interface DesktopBridge {
   readQrClipboardImage(): Promise<QrClipboardReadResult>;
   /** 小工具：用系统默认浏览器打开已校验的 http/https 二维码链接；主进程再次校验后才打开。 */
   openQrExternalUrl(url: string): Promise<void>;
+  /** 小工具：检查 Monitor 鉴权状态；主进程请求本机 Charles Web/后端并返回有界结果，网络失败放在 errorMsg。 */
+  checkMonitorAuthStatus(): Promise<MonitorHttpOutcome>;
+  /** 小工具：发起 Monitor 登录；主进程请求本机 Charles Web/后端，等待手机确认期间由渲染层轮询状态。 */
+  startMonitorLogin(): Promise<MonitorHttpOutcome>;
+  /** 小工具：查询最近商详访问；主进程只接受大号/小号固定条件与 1-60 分钟。 */
+  queryMonitorRecentVisits(request: MonitorRecentVisitsQueryRequest): Promise<MonitorHttpOutcome>;
   reportReady(): Promise<void>;
   /** 打开（或聚焦）自动化脚本控制台窗口。 */
   openAutomationConsole(): Promise<void>;
@@ -942,6 +959,10 @@ export interface DesktopBridge {
   getMirrorWindowState(): Promise<MirrorWindowState>;
   /** 同步投屏窗口的 Dock 收起与设置页状态，主进程据此调整窗口宽度、避免画面两侧黑边。 */
   setMirrorChrome(state: MirrorChromeState): Promise<void>;
+  /** macOS 投屏窗口顶栏：开始由主进程按系统光标移动窗口；全屏或投屏窗口不存在时返回 false。 */
+  startMirrorWindowDrag(): Promise<boolean>;
+  /** macOS 投屏窗口顶栏：结束主进程光标跟随（幂等）。 */
+  endMirrorWindowDrag(): Promise<void>;
   setMirrorTrackpad(request: MirrorTrackpadRequest): Promise<boolean>;
   onMirrorTrackpadSample(listener: (sample: NativeTrackpadSample) => void): () => void;
   /** 上报投屏窗口的渲染统计；主进程只写一行结构化日志，不改变投屏状态。 */

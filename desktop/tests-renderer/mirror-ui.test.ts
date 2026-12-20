@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
   SESSION_LOSS_CLOSE_ROUNDS,
   apkDragBanner,
   canPrepareIosMirrorOnError,
+  canStartMirrorWindowDrag,
   DEVICE_LOSS_CLOSE_ROUNDS,
   extractAppleUsbSerial,
   formatMirrorRecordingDuration,
@@ -507,4 +509,68 @@ test("投屏录屏时长、体积、摘要与自动收尾提示格式化", () =>
   assert.match(mirrorRecordingAutoStopMessage("rotation") ?? "", /屏幕方向/);
   assert.match(mirrorRecordingAutoStopMessage("size_limit") ?? "", /500 MB/);
   assert.match(mirrorRecordingAutoStopMessage("duration_limit") ?? "", /30 分钟/);
+});
+
+test("macOS 投屏窗顶栏只允许非全屏、左键主指针在非交互元素上起拖", () => {
+  const base = {
+    platform: "darwin",
+    fullscreen: false,
+    button: 0,
+    isPrimary: true,
+    interactive: false,
+  };
+  assert.equal(canStartMirrorWindowDrag(base), true);
+  for (const platform of ["win32", "linux", "", null, undefined]) {
+    assert.equal(canStartMirrorWindowDrag({ ...base, platform }), false);
+  }
+  assert.equal(canStartMirrorWindowDrag({ ...base, fullscreen: true }), false);
+  assert.equal(canStartMirrorWindowDrag({ ...base, button: 1 }), false);
+  assert.equal(canStartMirrorWindowDrag({ ...base, button: 2 }), false);
+  assert.equal(canStartMirrorWindowDrag({ ...base, isPrimary: false }), false);
+  assert.equal(canStartMirrorWindowDrag({ ...base, interactive: true }), false);
+});
+
+test("投屏窗顶栏拖动接线：撤掉原生 drag，改走仅投屏窗口可用的 IPC", () => {
+  const contract = readFileSync(new URL("../src/shared/contract.ts", import.meta.url), "utf8");
+  const preload = readFileSync(new URL("../src/electron/preload.ts", import.meta.url), "utf8");
+  const main = readFileSync(new URL("../src/electron/main.ts", import.meta.url), "utf8");
+  const windowSource = readFileSync(new URL("../src/renderer/mirror/MirrorWindow.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../src/renderer/styles/mirror.css", import.meta.url), "utf8");
+
+  assert.match(contract, /mirrorDragStart: "pmd:mirror-drag-start"/);
+  assert.match(contract, /mirrorDragEnd: "pmd:mirror-drag-end"/);
+  assert.match(contract, /startMirrorWindowDrag\(\): Promise<boolean>;/);
+  assert.match(contract, /endMirrorWindowDrag\(\): Promise<void>;/);
+  assert.match(preload, /ipcRenderer\.invoke\(IPC\.mirrorDragStart\)/);
+  assert.match(preload, /ipcRenderer\.invoke\(IPC\.mirrorDragEnd\)/);
+
+  // 两条 IPC 都先断言投屏窗口 sender；start 交给主进程拖动助手，end 幂等。
+  assert.match(main, /handleIpc\(IPC\.mirrorDragStart[\s\S]{0,220}assertMirrorWindowSender\(event\);\s*return handleStartMirrorWindowDrag\(\)/);
+  assert.match(main, /handleIpc\(IPC\.mirrorDragEnd[\s\S]{0,220}assertMirrorWindowSender\(event\);\s*endMirrorWindowDrag\("renderer"\)/);
+  assert.match(main, /screen\.getCursorScreenPoint\(\)/);
+  assert.match(main, /if \(target\.isDestroyed\(\)\) \{[\s\S]{0,80}endMirrorWindowDrag\("destroyed"\)/);
+  assert.match(main, /window\.on\("blur", \(\) => endMirrorWindowDrag\("blur"\)\)/);
+  assert.match(main, /window\.on\("hide", \(\) => endMirrorWindowDrag\("hide"\)\)/);
+  assert.match(main, /window\.on\("closed", \(\) => \{\s*endMirrorWindowDrag\("closed"\)/);
+  assert.match(main, /window\.on\("enter-full-screen", \(\) => endMirrorWindowDrag\("fullscreen"\)\)/);
+  assert.match(main, /if \(enabled\) endMirrorWindowDrag\("fullscreen"\)/);
+
+  // 顶栏自身不再是原生 drag；Windows/按钮/全屏的 no-drag 安全网保留。
+  const topbarBlock = css.match(/\.mirror-topbar\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.ok(topbarBlock.length > 0);
+  assert.doesNotMatch(topbarBlock, /-webkit-app-region:\s*drag/);
+  assert.match(css, /body\[data-platform="win32"\] \.mirror-topbar \{[^}]*-webkit-app-region: no-drag/);
+  assert.match(css, /\.mirror-topbar button \{\s*-webkit-app-region: no-drag;\s*\}/);
+  assert.match(css, /\.mirror-shell\[data-fullscreen="true"\] \.mirror-topbar \{[^}]*-webkit-app-region: no-drag/);
+
+  // 渲染层：pointerdown 入口、指针捕获、出窗/取消/失焦收尾与 IPC 调用。
+  assert.match(windowSource, /canStartMirrorWindowDrag/);
+  assert.match(windowSource, /onPointerDown=\{handleMirrorTopbarPointerDown\}/);
+  assert.match(windowSource, /setPointerCapture\(event\.pointerId\)/);
+  assert.match(windowSource, /onLostPointerCapture=/);
+  assert.match(windowSource, /addEventListener\("pointerup", onPointerEnd, true\)/);
+  assert.match(windowSource, /addEventListener\("pointercancel", onPointerEnd, true\)/);
+  assert.match(windowSource, /addEventListener\("blur", onBlur\)/);
+  assert.match(windowSource, /startMirrorWindowDrag\(\)/);
+  assert.match(windowSource, /endMirrorWindowDrag\(\)/);
 });

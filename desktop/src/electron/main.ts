@@ -123,6 +123,17 @@ import { MacosTrackpadFilter, normalizeTrackpadBounds } from "./macos-trackpad";
 import { findApkPathInArgv } from "./apk-open-args";
 import { normalizeTextApiOrigin, textApiLogsUrl, textApiMessageUrl } from "../shared/text-api";
 import {
+  MONITOR_RECENT_VISITS_MAX_MINUTES,
+  MONITOR_RECENT_VISITS_MIN_MINUTES,
+  MONITOR_RECENT_VISITS_MINUTES_ERROR,
+  MONITOR_TOOL_PATHS,
+  getMonitorRecentVisitsPreset,
+  parseMonitorApiEnvelope,
+  parseRetryAfterSeconds,
+  type MonitorHttpOutcome,
+  type MonitorRecentVisitsQueryRequest,
+} from "../shared/tools-monitor";
+import {
   UPDATE_ASSET_MAX_BYTES,
   UPDATE_CHECK_TIMEOUT_MS,
   UPDATE_DOWNLOAD_TIMEOUT_MS,
@@ -622,6 +633,15 @@ const mirrorClipboard = new MirrorClipboard({
 /** 已为哪段投屏会话启动「手机 → 电脑」自动剪贴板同步；启动失败时下一轮状态轮询会重试。 */
 let mirrorAutoClipboardSessionId: string | null = null;
 
+/** 启动手机 → 电脑自动剪贴板同步；同一会话幂等，失败由下一轮状态轮询重试。 */
+function startMirrorClipboardAuto(context: MirrorSessionInfo): void {
+  if (mirrorAutoClipboardSessionId === context.sessionId) return;
+  const clipboardContext: ClipboardContext = { deviceKey: context.deviceKey, sessionId: context.sessionId };
+  void mirrorClipboard.startAuto(clipboardContext).then((started) => {
+    if (started && activeMirrorContext?.sessionId === context.sessionId) mirrorAutoClipboardSessionId = context.sessionId;
+  }).catch(() => undefined);
+}
+
 /** 停掉剪贴板互通与自动同步，并允许下一段会话重新启动自动同步。 */
 function stopMirrorClipboard(): void {
   mirrorClipboard.stop();
@@ -759,6 +779,24 @@ function scheduleClipboardWatchCheck(): void {
 let mirrorWindowStreamKey: string | null = null;
 /** 投屏窗口的界面状态：Dock 是否收起、设置页是否打开；两者都会改变窗口内容宽度。 */
 let mirrorChromeState: MirrorChromeState = { dockCollapsed: false, settingsOpen: false };
+/**
+ * macOS 投屏窗口自定义顶栏拖动：投屏渲染层只通知开始/结束，主进程按系统光标
+ * 移动窗口（统计用 DIP，跨屏同一坐标系）。不再依赖 -webkit-app-region: drag。
+ */
+interface MirrorWindowDragState {
+  window: BrowserWindow;
+  startCursorX: number;
+  startCursorY: number;
+  startX: number;
+  startY: number;
+  width: number;
+  height: number;
+  timer: ReturnType<typeof setInterval>;
+}
+let mirrorWindowDrag: MirrorWindowDragState | null = null;
+const MIRROR_WINDOW_DRAG_INTERVAL_MS = 16;
+/** 横向至少保留可见的宽度：拖到屏幕边缘时仍能抓住顶栏左侧品牌区。 */
+const MIRROR_WINDOW_DRAG_KEEP_VISIBLE_WIDTH = 160;
 const mirrorTrackpad = new MacosTrackpadFilter(process.platform, () => {
   const packaged = path.join(DESKTOP_ROOT, "native", "pmd-trackpad-filter.node");
   const development = path.join(DESKTOP_ROOT, "build", "native", "pmd-trackpad-filter.node");
@@ -2254,7 +2292,13 @@ window.webContents.on("console-message", (details) => {
   window.on("page-title-updated", (event) => {
     event.preventDefault();
   });
+  // 自定义顶栏拖动只在按住期间跟随光标；失焦、隐藏、全屏、关闭都要立即停，
+  // 不能等渲染层的 pointerup（切到别的窗口/被系统接管时收不到）。
+  window.on("blur", () => endMirrorWindowDrag("blur"));
+  window.on("hide", () => endMirrorWindowDrag("hide"));
+  window.on("enter-full-screen", () => endMirrorWindowDrag("fullscreen"));
   window.on("closed", () => {
+    endMirrorWindowDrag("closed");
     // 关闭原因在清空会话前算好：quitting 优先，其余按触发来源记录。
     const closeReason = quitting ? "quit" : mirrorWindowCloseReason;
     const hadSession = activeMirrorContext !== null || mirrorStartedAt !== null;
@@ -2856,6 +2900,9 @@ async function handleStartMirror(requestValue: unknown): Promise<MirrorSessionIn
         " size=" + (session.width ?? "?") + "x" + (session.height ?? "?") +
         " fps=" + session.fps,
     );
+    // Android 控制通道由 mirror.start 一并建好：立即建剪贴板基线，避免等首次状态轮询
+    // 期间手机新复制的文案被当成基线丢掉；窗口不可见时 startAuto 会返回 false，由状态轮询重试。
+    if (isAndroidScrcpySession(session, activeMirrorControl)) startMirrorClipboardAuto(session);
     return session;
   } catch (error) {
     mirrorStartedAt = null;
@@ -2899,17 +2946,15 @@ async function handleMirrorStatus(): Promise<MirrorStatus> {
   } else {
     activeMirrorControl = status.control ?? null;
     if (status.deviceKind === "iphone" && !activeMirrorControl?.clipboard) stopMirrorClipboard();
-    // Android scrcpy 投屏期间自动把手机新复制的内容映射到电脑；窗口不可见时暂停，可见后自动恢复。
-    if (isAndroidScrcpySession(status, activeMirrorControl) && activeMirrorContext !== null) {
-      const clipboardContext: ClipboardContext = {
-        deviceKey: activeMirrorContext.deviceKey,
-        sessionId: activeMirrorContext.sessionId,
-      };
-      if (mirrorAutoClipboardSessionId !== clipboardContext.sessionId) {
-        void mirrorClipboard.startAuto(clipboardContext).then((started) => {
-          if (started) mirrorAutoClipboardSessionId = clipboardContext.sessionId;
-        }).catch(() => undefined);
-      }
+    // Android scrcpy 投屏期间、以及 iPhone CoreDevice 控制就绪（ready+clipboard）期间，
+    // 自动把手机新复制的内容映射到电脑；窗口不可见时暂停，可见后自动恢复。
+    // startMirrorClipboardAuto 对同一会话幂等，控制重连时先经 stopMirrorClipboard 复位再重新建立基线。
+    const iosClipboardReady = status.deviceKind === "iphone"
+      && activeMirrorControl?.transport === "coredevice"
+      && activeMirrorControl.ready === true
+      && activeMirrorControl.clipboard === true;
+    if (activeMirrorContext !== null && (isAndroidScrcpySession(status, activeMirrorControl) || iosClipboardReady)) {
+      startMirrorClipboardAuto(activeMirrorContext);
     }
   }
   // 手机旋转后 sidecar 会从新帧里读到新的宽高，窗口跟着换方向；同一尺寸只调整一次。
@@ -3123,6 +3168,7 @@ function handleSetMirrorFullscreen(enabled: unknown): MirrorWindowState {
   const window = mirrorWindow;
   if (window === null || window.isDestroyed()) throw new Error("投屏窗口尚未打开。");
   if (typeof enabled !== "boolean") throw new Error("投屏全屏参数不正确。");
+  if (enabled) endMirrorWindowDrag("fullscreen");
   window.setFullScreen(enabled);
   return mirrorWindowState(window);
 }
@@ -3131,6 +3177,73 @@ function handleGetMirrorWindowState(): MirrorWindowState {
   const window = mirrorWindow;
   if (window === null || window.isDestroyed()) throw new Error("投屏窗口尚未打开。");
   return mirrorWindowState(window);
+}
+
+function clampMirrorWindowDragCoordinate(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), Math.max(min, max));
+}
+
+/** 结束顶栏拖动（幂等）：渲染层抬手、窗口失焦/隐藏/关闭、进入全屏或销毁都走这里。 */
+function endMirrorWindowDrag(reason: "renderer" | "blur" | "hide" | "closed" | "fullscreen" | "destroyed"): void {
+  const drag = mirrorWindowDrag;
+  if (drag === null) return;
+  mirrorWindowDrag = null;
+  clearInterval(drag.timer);
+  logPerformance("mirror-drag", "end=" + reason);
+}
+
+/**
+ * 开始顶栏拖动：记录起点光标与窗口 bounds，16ms 后用系统光标位移量移动窗口。
+ * 横向保留至少 160px 可见、顶部不低于工作区上沿、顶栏不越过工作区底部；全屏或
+ * 投屏窗口不存在时返回 false。重复 start 幂等，避免多次指针事件叠加定时器。
+ */
+function handleStartMirrorWindowDrag(): boolean {
+  const window = mirrorWindow;
+  if (window === null || window.isDestroyed() || window.isFullScreen()) return false;
+  const current = mirrorWindowDrag;
+  if (current !== null) return current.window === window;
+  const cursor = screen.getCursorScreenPoint();
+  const bounds = window.getBounds();
+  const timer = setInterval(() => {
+    const drag = mirrorWindowDrag;
+    if (drag === null) return;
+    const target = drag.window;
+    if (target.isDestroyed()) {
+      endMirrorWindowDrag("destroyed");
+      return;
+    }
+    if (target.isFullScreen()) {
+      endMirrorWindowDrag("fullscreen");
+      return;
+    }
+    const pointer = screen.getCursorScreenPoint();
+    const area = screen.getDisplayNearestPoint(pointer).workArea;
+    const keepX = Math.min(MIRROR_WINDOW_DRAG_KEEP_VISIBLE_WIDTH, drag.width);
+    const nextX = Math.round(clampMirrorWindowDragCoordinate(
+      drag.startX + pointer.x - drag.startCursorX,
+      area.x - drag.width + keepX,
+      area.x + area.width - keepX,
+    ));
+    const nextY = Math.round(clampMirrorWindowDragCoordinate(
+      drag.startY + pointer.y - drag.startCursorY,
+      area.y,
+      area.y + area.height - MIRROR_WINDOW_TOPBAR_HEIGHT,
+    ));
+    const bounds = target.getBounds();
+    if (bounds.x !== nextX || bounds.y !== nextY) target.setPosition(nextX, nextY, false);
+  }, MIRROR_WINDOW_DRAG_INTERVAL_MS);
+  mirrorWindowDrag = {
+    window,
+    startCursorX: cursor.x,
+    startCursorY: cursor.y,
+    startX: bounds.x,
+    startY: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    timer,
+  };
+  logPerformance("mirror-drag", "start");
+  return true;
 }
 
 /** 渲染统计字段上限：任一项越界都整条丢弃，只留下限频 warn。 */
@@ -4828,6 +4941,163 @@ function handleQrOpenExternal(rawUrl: unknown): Promise<void> {
   });
 }
 
+// ---------- 小工具：Monitor 日志鉴权与最近商详（本机 Charles Web/后端） ----------
+
+/*
+ * 与 charles_goods_data 前端对齐：只请求本机 Web 前端/后端的 /charles/monitor-log/**；
+ * 默认先请求 Web 前端 http://127.0.0.1:3000（其把 /charles/** 转发到 9090），
+ * 连接失败再回退到后端 http://127.0.0.1:9090。部署在其它端口时可设置
+ * PMD_CHARLES_ORIGIN 为 http(s) origin。请求体只含固定查询条件/分钟数，
+ * 不发送手机、媒体或设备信息；响应不写日志，鉴权凭据留在后端。
+ */
+const MONITOR_SERVICE_DEFAULT_ORIGINS = ["http://127.0.0.1:3000", "http://127.0.0.1:9090"] as const;
+const MONITOR_RESPONSE_MAX_BYTES = 32 * 1024 * 1024;
+const MONITOR_AUTH_TIMEOUT_MS = 70_000;
+const MONITOR_LOGIN_TIMEOUT_MS = 70_000;
+const MONITOR_RECENT_VISITS_TIMEOUT_MS = 200_000;
+
+/** 仅接受 http/https origin；非法覆盖值回退到默认地址，避免请求任意路径。 */
+function monitorServiceOrigins(): string[] {
+  const configured = process.env.PMD_CHARLES_ORIGIN?.trim();
+  if (configured) {
+    try {
+      const url = new URL(configured);
+      if (
+        (url.protocol === "http:" || url.protocol === "https:")
+        && url.username === ""
+        && url.password === ""
+        && url.pathname === "/"
+        && url.search === ""
+        && url.hash === ""
+      ) {
+        return [url.origin];
+      }
+    } catch {
+      /* 非法地址回退默认值。 */
+    }
+  }
+  return [...MONITOR_SERVICE_DEFAULT_ORIGINS];
+}
+
+function parseRecentVisitsQueryRequest(raw: unknown): MonitorRecentVisitsQueryRequest {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("最近商详查询参数不正确。");
+  }
+  const record = raw as Record<string, unknown>;
+  const preset = typeof record.preset === "string" ? getMonitorRecentVisitsPreset(record.preset) : null;
+  if (preset === null) {
+    throw new Error("查询条件仅支持大号或小号。");
+  }
+  const minutes = record.minutes;
+  if (
+    typeof minutes !== "number"
+    || !Number.isInteger(minutes)
+    || minutes < MONITOR_RECENT_VISITS_MIN_MINUTES
+    || minutes > MONITOR_RECENT_VISITS_MAX_MINUTES
+  ) {
+    throw new Error(MONITOR_RECENT_VISITS_MINUTES_ERROR + "。");
+  }
+  return { preset: preset.key, minutes };
+}
+
+/**
+ * 发送一次请求并返回有界、无凭据的结果。HTTP 错误与业务错误保留给渲染层按 Web 逻辑
+ * 展示；网络错误先尝试下一个本机 origin，全部失败时返回 status=0 的中文说明。
+ */
+async function requestMonitorEndpoint(
+  path: string,
+  method: "GET" | "POST",
+  body: unknown,
+  timeoutMs: number,
+): Promise<MonitorHttpOutcome> {
+  const origins = monitorServiceOrigins();
+  let timedOut = false;
+  for (const origin of origins) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      let response: FetchResponse;
+      try {
+        response = await net.fetch(origin + path, {
+          method,
+          headers: body === undefined
+            ? { Accept: "application/json" }
+            : { Accept: "application/json", "Content-Type": "application/json; charset=utf-8" },
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: controller.signal,
+        });
+      } catch {
+        timedOut = controller.signal.aborted;
+        continue;
+      }
+      let bounded: BoundedBody;
+      try {
+        bounded = await readBoundedBody(response, MONITOR_RESPONSE_MAX_BYTES);
+      } catch {
+        timedOut = controller.signal.aborted;
+        continue;
+      }
+      if (bounded.overflowed) {
+        return {
+          status: response.status,
+          ok: false,
+          success: false,
+          errorMsg: "接口响应超过 32 MiB 上限，已停止读取。",
+          retryAfterSeconds: null,
+          result: null,
+        };
+      }
+      let parsedBody: unknown = null;
+      const text = bounded.bytes.toString("utf8").trim();
+      if (text.length > 0) {
+        try {
+          parsedBody = JSON.parse(text);
+        } catch {
+          parsedBody = null;
+        }
+      }
+      return parseMonitorApiEnvelope(
+        response.status,
+        response.ok,
+        parseRetryAfterSeconds(response.headers.get("retry-after")),
+        parsedBody,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return {
+    status: 0,
+    ok: false,
+    success: false,
+    errorMsg: timedOut
+      ? "请求本机 Monitor 服务超时，请确认 Web 前端或后端已启动后重试。"
+      : `无法连接本机 Monitor 服务（已尝试 ${origins.join("、")}）。请确认 Web 前端或后端已启动。`,
+    retryAfterSeconds: null,
+    result: null,
+  };
+}
+
+async function handleMonitorAuthStatus(): Promise<MonitorHttpOutcome> {
+  return requestMonitorEndpoint(MONITOR_TOOL_PATHS.authStatus, "GET", undefined, MONITOR_AUTH_TIMEOUT_MS);
+}
+
+async function handleMonitorLoginOpen(): Promise<MonitorHttpOutcome> {
+  return requestMonitorEndpoint(MONITOR_TOOL_PATHS.loginOpen, "POST", undefined, MONITOR_LOGIN_TIMEOUT_MS);
+}
+
+async function handleMonitorRecentVisits(rawRequest: unknown): Promise<MonitorHttpOutcome> {
+  const request = parseRecentVisitsQueryRequest(rawRequest);
+  const preset = getMonitorRecentVisitsPreset(request.preset);
+  if (preset === null) throw new Error("查询条件仅支持大号或小号。");
+  return requestMonitorEndpoint(
+    MONITOR_TOOL_PATHS.recentVisits,
+    "POST",
+    { query: preset.query, minutes: request.minutes },
+    MONITOR_RECENT_VISITS_TIMEOUT_MS,
+  );
+}
+
 function registerIpcHandlers() {
     if (ipcRegistered)
         return;
@@ -4868,6 +5138,18 @@ function registerIpcHandlers() {
     handleIpc(IPC.qrOpenExternal, (event, url) => {
         assertMainWindowSender(event);
         return invokeWithChineseError("打开链接失败，请稍后重试。", () => handleQrOpenExternal(url));
+    });
+    handleIpc(IPC.monitorAuthStatus, (event) => {
+        assertMainWindowSender(event);
+        return invokeWithChineseError("检查鉴权状态失败，请稍后重试。", handleMonitorAuthStatus);
+    });
+    handleIpc(IPC.monitorLoginOpen, (event) => {
+        assertMainWindowSender(event);
+        return invokeWithChineseError("发起登录失败，请稍后重试。", handleMonitorLoginOpen);
+    });
+    handleIpc(IPC.monitorRecentVisits, (event, request) => {
+        assertMainWindowSender(event);
+        return invokeWithChineseError("查询最近商详失败，请稍后重试。", () => handleMonitorRecentVisits(request));
     });
     handleIpc(IPC.reportReady, (event) => {
         // 只认主窗口的 ready；自动化控制台共用同一份渲染层构建，不能提前触发就绪。
@@ -5016,6 +5298,15 @@ function registerIpcHandlers() {
     handleIpc(IPC.mirrorChrome, (event, state) => invokeWithChineseError("调整投屏窗口失败。", async () => {
         assertMirrorWindowSender(event);
         handleMirrorChrome(state);
+    }));
+    // macOS 投屏窗顶栏拖动：仅投屏窗口可用；全屏/窗口不存在时 start 返回 false。
+    handleIpc(IPC.mirrorDragStart, (event) => invokeWithChineseError("开始拖动投屏窗口失败。", async () => {
+        assertMirrorWindowSender(event);
+        return handleStartMirrorWindowDrag();
+    }));
+    handleIpc(IPC.mirrorDragEnd, (event) => invokeWithChineseError("结束拖动投屏窗口失败。", async () => {
+        assertMirrorWindowSender(event);
+        endMirrorWindowDrag("renderer");
     }));
     handleIpc(IPC.mirrorTrackpad, (event, request) => invokeWithChineseError("设置触控板增强失败。", async () => {
         assertMirrorWindowSender(event);

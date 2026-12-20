@@ -31,7 +31,7 @@ import { TerminalGlyph } from "./automation/components/AutomationGlyphs";
 import { ApkDropLayer } from "./apk/ApkDropLayer";
 import { useApkDelivery } from "./apk/useApkDelivery";
 import { IosInstallDialog } from "./ios/IosInstallDialog";
-import { QrToolDialog, QrToolGlyph } from "./tools/QrToolDialog";
+import { QrToolDialog, ToolsGlyph } from "./tools/QrToolDialog";
 import { canInstallIosApp, iosInstallNeedsAfc } from "./ios/install-event";
 import { SettingsPage } from "./settings/SettingsPage";
 import { resolveMediaPollInterval } from "./mediaPolling";
@@ -2287,12 +2287,12 @@ export function App() {
           ref={qrToolTriggerRef}
           className="topbar-action qr-tool-trigger"
           onClick={openQrTool}
-          title="打开小工具（二维码解析）"
-          aria-label="打开小工具（二维码解析）"
+          title="打开小工具"
+          aria-label="打开小工具"
           aria-haspopup="dialog"
           aria-expanded={qrToolOpen}
         >
-          <QrToolGlyph />
+          <ToolsGlyph />
         </button>
         {mirrorEntryVisible ? (
           <button

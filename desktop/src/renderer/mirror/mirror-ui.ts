@@ -562,3 +562,23 @@ export function mirrorRecordingAutoStopMessage(
   }
   return null;
 }
+
+export interface MirrorWindowDragInput {
+  platform: string | null | undefined;
+  fullscreen: boolean;
+  button: number;
+  isPrimary: boolean;
+  interactive: boolean;
+}
+
+/**
+ * macOS 投屏窗顶栏拖动入口条件：仅 darwin、非全屏、左键主指针，且不落在可交互控件上。
+ * 按钮/链接/输入框必须保持可点，不能被顶栏拖动吞掉 pointerdown；全屏按设计不允许拖动。
+ */
+export function canStartMirrorWindowDrag(input: MirrorWindowDragInput): boolean {
+  return input.platform === "darwin"
+    && !input.fullscreen
+    && input.button === 0
+    && input.isPrimary
+    && !input.interactive;
+}

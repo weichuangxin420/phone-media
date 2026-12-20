@@ -874,10 +874,8 @@ body[data-platform="darwin"] .topbar {
   backdrop-filter: blur(18px);
   /* 模态层内滚动不把滚动链传给背后的媒体网格。 */
   overscroll-behavior: contain;
-  /* 预览层是整窗模态：必须显式 no-drag，否则本层顶部操作按钮（复制、关闭）
-     落在主顶栏 window drag 区里被吞掉点击——Electron 文档明确「拖拽区忽略
-     所有指针事件，只有用 app-region: no-drag 划出矩形区才能恢复」。 */
-  -webkit-app-region: no-drag;
+  /* 预览层盖住整个窗口，但不能整层禁拖：窗口拖动由顶部 .preview-top 单独负责，
+     按钮区再显式挖成 no-drag。否则放大模式会完全失去标题栏拖动区。 */
   animation: overlay-in 260ms var(--ease-expo) both;
 }
 
@@ -893,6 +891,20 @@ body[data-platform="darwin"] .topbar {
   align-items: center;
   gap: 16px;
   padding: 18px 24px;
+  /* 放大模式顶部就是窗口标题栏：按住整行（文件名、信息或空白处）都能拖动窗口。 */
+  -webkit-app-region: drag;
+}
+
+/* 拖动区会吞掉所有指针事件，顶部所有可点击控件必须显式 no-drag，
+   否则「标注」「复制」「关闭」以及以后新增的按钮会点不动。 */
+.preview-actions,
+.preview-top button,
+.preview-top a,
+.preview-top input,
+.preview-top select,
+.preview-top textarea,
+.preview-top [role="button"] {
+  -webkit-app-region: no-drag;
 }
 
 /* macOS hiddenInset 下预览层也顶到窗口顶部，左侧要给红绿灯留出与主顶栏一致的 96px。 */

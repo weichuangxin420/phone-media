@@ -76,7 +76,7 @@ desktop/
 - 左侧固定 296px 设备栏（真实设备类型图标 + 连接说明），右侧 52px 顶栏 + `❯ RECENT MEDIA` 标签开场的媒体墙（Hero 只保留标签与 Photos/Videos 统计，不显示媒体总数、设备名、排序方式与刷新间隔——2026-10-30 按用户要求删除重复文案）；
 - 媒体网格为 `repeat(auto-fill, minmax(124px, 1fr))` + gap 10px，默认 1280 宽窗口单行 7 张卡片（窄窗自动降列）；卡片是 4:3 缩略图 + 单行省略的文件名（完整名悬停提示）+ 相对时间/大小/时长，视频卡片有真实封面、时长徽标和播放角标；悬停只改边框与底色、无位移；
 - 预览图片保持真实宽高比（`width/height: auto` + `object-fit: contain`，不用 width/height 属性夹住宽高），竖版手机截图不会被拉成横图；浅色纸面遮罩（`rgba(250,249,245,.985)`）、2px 圆角、1px 实边；
-- 预览层支持滚轮缩放 1–4×、拖拽平移、双击复位、左右键切换、`Esc` 关闭、`⌘C`/`Ctrl+C` 复制；预览是整窗模态，整个覆盖层声明 `-webkit-app-region: no-drag`（否则顶部「复制 / 关闭」按钮会被主顶栏的 window drag 区吞掉点击），打开期间窗口不可拖动，关闭后恢复；
+- 预览层支持滚轮缩放 1–4×、拖拽平移、双击复位、左右键切换、`Esc` 关闭、`⌘C`/`Ctrl+C` 复制；2026-12-20 起放大模式顶部标题行（`.preview-top`，文件名、信息文字或空白处）可按住拖动窗口：预览层不再整层 `no-drag`，`.preview-top` 设为 `drag`，而「标注 / 复制 / 关闭」等可点击控件和 `.preview-actions` 显式保持 `no-drag`；图片区域、缩放条与底栏不参与拖窗，macOS 红绿灯左侧 96px 留白不变；
 - 预览图片支持**标注编辑**（2026-11-24）：图片预览顶部「标注」进入编辑态，工具为箭头与画框（拖拽绘制，画框可任一方向拖），颜色 6 个基础色（红 `#e5484d`、橙 `#f59e0b`、绿 `#16a34a`、蓝 `#2563eb`、黑 `#1d1c19`、白 `#ffffff`），支持撤销与清空；标注以归一化坐标保存并随图片缩放/平移一起变换，编辑态禁用滚轮缩放、拖动与左右切换；点「完成」退出编辑并**自动把当前结果复制到剪贴板**（有标注合成标注图，无标注为原图），编辑态不再单设「复制」按钮、顶栏「复制」也在编辑态隐藏（复制动作统一由「完成」触发），`Esc` 只退出编辑、不写剪贴板。标注编辑态按 `⌘C` / `Ctrl+C` 等同「完成」：**先复制当前结果（有标注合成标注图、无标注为原图）并退出编辑、回到放大模式**，不会停在标注画布；普通预览的 `⌘C` 仍只复制、不改变界面。普通预览仍可用顶栏「复制」或 `⌘C`：若有标注，用 canvas 按原图自然尺寸（最长边超过 8192 等比缩小）合成 PNG，经 `pmd:copy-annotated-image` 写入系统剪贴板；无标注或合成失败回退原来的高清图片复制。预览协议公共响应头增加 `Access-Control-Allow-Origin: *`，否则把令牌图片画进 canvas 会污染画布导致导出失败（令牌随机一次性、只走本地白名单）。纯函数在 `src/renderer/preview/annotate.ts`、绘制组件在 `src/renderer/preview/PreviewAnnotation.tsx`，新增 14 项单测（当前 `test:renderer` 共 274 项）。**2026-12-04 起**：退出标注（`Esc` / 「完成」/ `⌘C` 复制并退出）会同时清空标注画布、预览回到原图，重新进入标注从空白开始；标注编辑态支持 `⌘Z` / `Ctrl+Z` 撤销最近一条标注（纯函数 `undoLastShape` / `isAnnotationUndoShortcut`），普通预览不拦截 `⌘Z`，系统默认撤销不受影响。安装版 + 真实 Android 上标注撤销/退出回归 **34/34 PASS**，独立运行态复核（task-92）在同一最终构建上复跑 **34/34 PASS**，证据见 `artifacts/manual-test/annotation-undo-exit-20261204/report.md`（§8 独立复核）与 `artifacts/manual-test/mirror-background-independent-20261204/`。
 - 预览覆盖层在打开期间保持同一节点：切换图片只替换内容，不重建覆盖层、不重播入场动画；缩放按每张图复位到 100%（与 Tk 版一致），切换瞬间禁用图片 transform 过渡，避免放大态切换时闪动；
 - 尊重 `prefers-reduced-motion`，所有可交互控件（按钮、输入框、卡片、预览内控件）保留 `:focus-visible` 焦点环（1px accent）；媒体卡片例外：方向键移动单选时焦点跟随新卡片，选中卡片只显示 clay 边框 + 勾选角标、不再叠加焦点环，焦点落在未选中卡片时用中性灰虚线，避免出现第二个「选中态」。预览遮罩容器本身不显示 outline；预览层是 `role="dialog"` + `aria-modal`，打开时聚焦对话框、`Tab` 焦点圈限制在层内、关闭后焦点还给触发卡片。
@@ -585,6 +585,7 @@ env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron . --self-check --no-san
 ### 未验证（不要当成已完成）
 
 - APK 真实 Finder 拖放（CDP 无法投递原生文件 drop，已用合成 DragEvent 验证拒绝路径与无覆盖层；Android 安装仅单测/错误路径）与原生 `Cmd+Q`/Finder 拖拽的人工复核；
+- 放大模式顶部拖动修复（2026-12-20）只检查了生产构建 CSS 的计算样式（`.preview-overlay: none`、`.preview-top: drag`、`.preview-actions` 与按钮为 `no-drag`）、typecheck、build、renderer 331 项与隔离 Electron 测试窗的按钮点击；尚未用真实鼠标在安装版/开发版窗口确认原生拖动，也未在 Windows 上验证；
 - 安装版原生标题栏/红绿灯的屏幕截图：本会话 macOS TCC 屏幕录制权限被拒（`screencapture` 失败），视觉复核使用 Page 截图；红绿灯间距沿用 2026-10-23 早期全屏检查结论且相关 CSS 未改动；
 - Android 真机路径：截图复制、APK 安装/安装中断开、APK 事件时序；当前无 Android 设备，仅对错误路径与假 Provider 生命周期做了单测；
 - 缩略图两处修复只在 macOS + 真实 Android 上验证：iPhone / HarmonyOS / Windows WPD 的同路径未重新回归；本轮设备 100 项全为截图，真实视频缩略图未覆盖；sidecar fd 隔离未注入 `dup`/`dup2` 失败，`app.py` 侧子进程仍继承 Tk 自己的 stdin（Tk 不走 JSONL 管道，刻意未改）；

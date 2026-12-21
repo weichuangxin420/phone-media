@@ -83,6 +83,7 @@ import {
   iosControlInputEnabled,
   shouldReportIosMcpPolicy,
   mirrorAudioUrl,
+  mirrorQualityFallbackNotice,
   mirrorControlsHint,
   windowsIphoneControlLabel,
   mirrorLossAction,
@@ -1366,6 +1367,8 @@ export function MirrorWindow() {
         rememberInputSession(info.deviceKey, info.sessionId);
         setDeviceName(info.deviceName);
         changePhase("connecting");
+        const qualityNotice = mirrorQualityFallbackNotice(nextQuality, info.quality);
+        if (qualityNotice) showToast(qualityNotice);
       } catch (startError) {
         if (closingRef.current) {
           return;
@@ -1386,7 +1389,7 @@ export function MirrorWindow() {
         startInFlightRef.current = false;
       }
     },
-    [cancelGesture, changePhase, clearSession, closeKeyboard, rememberInputSession, resetInputContext],
+    [cancelGesture, changePhase, clearSession, closeKeyboard, rememberInputSession, resetInputContext, showToast],
   );
 
   const readWindowState = useCallback(async () => {

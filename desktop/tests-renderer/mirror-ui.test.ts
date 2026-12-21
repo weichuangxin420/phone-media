@@ -34,6 +34,7 @@ import {
   isCaptureShortcut,
   mirrorAudioUrl,
   mirrorEscapeAction,
+  mirrorQualityFallbackNotice,
 } from "../src/renderer/mirror/mirror-ui.ts";
 
 test("Esc 对 Android 发送返回键、iPhone 走左边缘返回手势", () => {
@@ -42,6 +43,25 @@ test("Esc 对 Android 发送返回键、iPhone 走左边缘返回手势", () => 
   assert.equal(mirrorEscapeAction(null), "close");
   assert.equal(mirrorEscapeAction("harmony"), "close");
   assert.equal(mirrorEscapeAction("wpd"), "close");
+});
+
+test("仅在实际画质被自动降低时提示编码器降级", () => {
+  assert.equal(
+    mirrorQualityFallbackNotice("native", "1080p"),
+    "设备编码器不支持当前画质，已自动降低画质（1080p）。",
+  );
+  assert.equal(
+    mirrorQualityFallbackNotice("native", "720p"),
+    "设备编码器不支持当前画质，已自动降低画质（720p）。",
+  );
+  assert.equal(
+    mirrorQualityFallbackNotice("1080p", "720p"),
+    "设备编码器不支持当前画质，已自动降低画质（720p）。",
+  );
+  assert.equal(mirrorQualityFallbackNotice("native", "native"), null);
+  assert.equal(mirrorQualityFallbackNotice("1080p", "1080p"), null);
+  assert.equal(mirrorQualityFallbackNotice("720p", "native"), null);
+  assert.equal(mirrorQualityFallbackNotice("1080p", "native"), null);
 });
 
 test("Windows 和 macOS 的 iPhone H.264 会话都上报 MCP 策略", () => {

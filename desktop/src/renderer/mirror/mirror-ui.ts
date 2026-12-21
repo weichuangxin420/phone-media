@@ -7,6 +7,7 @@
 import {
   type DeviceKind,
   type DevicesSnapshot,
+  type MirrorQuality,
   type MirrorRecordingAutoStopReason,
   type MirrorRecordingSummary,
   type MirrorSessionInfo,
@@ -47,6 +48,30 @@ export function mirrorEscapeAction(deviceKind: DeviceKind | null): MirrorEscapeA
   if (deviceKind === "android") return "android-back";
   if (deviceKind === "iphone") return "ios-back";
   return "close";
+}
+
+const MIRROR_QUALITY_RANK: Record<MirrorQuality, number> = {
+  native: 3,
+  "1080p": 2,
+  "720p": 1,
+};
+
+const MIRROR_QUALITY_NAMES: Record<MirrorQuality, string> = {
+  native: "原生画质",
+  "1080p": "1080p",
+  "720p": "720p",
+};
+
+/**
+ * 设备硬件编码器带不动所请求画质时，主进程会返回实际降低后的画质；
+ * 仅在实际画质低于请求时提示，避免重连或旧会话迟到状态误报。
+ */
+export function mirrorQualityFallbackNotice(
+  requested: MirrorQuality,
+  actual: MirrorQuality,
+): string | null {
+  if (MIRROR_QUALITY_RANK[actual] >= MIRROR_QUALITY_RANK[requested]) return null;
+  return `设备编码器不支持当前画质，已自动降低画质（${MIRROR_QUALITY_NAMES[actual]}）。`;
 }
 
 export type MirrorPhase = "idle" | "starting" | "connecting" | "streaming" | "error";

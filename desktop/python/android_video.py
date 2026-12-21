@@ -156,6 +156,30 @@ class AndroidPushBlockedError(MirrorError):
         self.winerror = winerror
 
 
+class AndroidEncoderError(MirrorError):
+    """设备硬件编码器无法按当前画质启动 scrcpy 视频流。
+
+    MirrorManager 会在原生画质失败时用 1080p 参数重试；仍失败则交给
+    screenrecord 兼容通道。不要把这类错误误判为 ADB 推送失败。
+    """
+
+
+def is_scrcpy_encoder_failure(text: str) -> bool:
+    """识别 scrcpy server 的编码器/采集启动失败，不匹配普通的编码器初始化日志。"""
+    if "Capture/encoding error:" not in text:
+        return False
+    return any(
+        marker in text
+        for marker in (
+            "MediaCodec",
+            "CodecException",
+            "IllegalArgumentException",
+            "ERROR_INSUFFICIENT_RESOURCE",
+            "0xfffffc0e",
+        )
+    )
+
+
 class AndroidVideoSession(H264StreamSession):
     """Forward timestamped H.264 access units without FFmpeg or JPEG encoding."""
 
@@ -170,6 +194,7 @@ class AndroidVideoSession(H264StreamSession):
         self._mcp_geometry_version = 0
         self._push_blocked = False
         self._push_blocked_winerror: int | None = None
+        self._encoder_start_failed = False
         # 音频与视频共用一次 scrcpy server 启动；没有音频时只影响声音，不影响画面。
         self._audio_socket: socket.socket | None = None
         self._audio_thread: threading.Thread | None = None
@@ -351,9 +376,16 @@ class AndroidVideoSession(H264StreamSession):
             error = self._error or "Android 高清投屏启动超时，请保持手机解锁后重试。"
             push_blocked = self._push_blocked
             push_winerror = self._push_blocked_winerror
+            encoder_failed = self._encoder_start_failed or (
+                not push_blocked and self._frames == 0 and self._encoder_error_in_output()
+            )
             self.stop()
             if push_blocked:
                 raise AndroidPushBlockedError(error, winerror=push_winerror)
+            if encoder_failed:
+                raise AndroidEncoderError(
+                    "设备视频编码器不支持当前画质，请切换到 1080p 或 720p 后重试。"
+                )
             raise MirrorError(error)
         result = self._session_payload(f"http://127.0.0.1:{self._port}/stream/{self.token}")
         result.update(transport="h264", controlTransport="scrcpy", fps=60)
@@ -522,6 +554,12 @@ class AndroidVideoSession(H264StreamSession):
             % (stage, result.returncode, self._sanitize(output.decode("utf-8", "replace")) or "-")
         )
 
+    def _encoder_error_in_output(self, exc: BaseException | None = None) -> bool:
+        """scrcpy server 是否报告了编码器/采集错误；只读已脱敏的尾部日志。"""
+        if any(is_scrcpy_encoder_failure(line) for line in self._stderr_tail):
+            return True
+        return exc is not None and is_scrcpy_encoder_failure(str(exc))
+
     def _capture_failed(
         self, stage: str, exc: Exception, process: subprocess.Popen | None
     ) -> None:
@@ -537,7 +575,12 @@ class AndroidVideoSession(H264StreamSession):
                 self._stderr_message() or "-",
             )
         )
-        message = str(exc) if isinstance(exc, MirrorError) else "Android 视频通道已断开，请重新连接。"
+        encoder_failure = self._frames == 0 and self._encoder_error_in_output(exc)
+        if encoder_failure:
+            self._encoder_start_failed = True
+            message = "设备视频编码器不支持当前画质，请切换到 1080p 或 720p 后重试。"
+        else:
+            message = str(exc) if isinstance(exc, MirrorError) else "Android 视频通道已断开，请重新连接。"
         self._fail(message, phase="android-" + stage, error_class=type(exc).__name__)
 
     def _restart_adb_server(self) -> None:

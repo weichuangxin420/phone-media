@@ -1813,11 +1813,12 @@ class MirrorManager:
                     self._log("mirror.control preconnect_callback_failed class=%s" % type(callback_exc).__name__)
         except Exception as start_exc:
             from android_screenrecord_h264 import AndroidScreenrecordH264Session
-            from android_video import AndroidPushBlockedError
+            from android_video import AndroidEncoderError, AndroidPushBlockedError, AndroidVideoSession
             from ios_coredevice_video import UnsupportedCoreDeviceIOSError
 
+            initial_encoder_error = isinstance(start_exc, AndroidEncoderError)
             if allow_android_fallback and (
-                (android_tier == "scrcpy-h264" and isinstance(start_exc, AndroidPushBlockedError))
+                (android_tier == "scrcpy-h264" and isinstance(start_exc, (AndroidPushBlockedError, AndroidEncoderError)))
                 or android_tier == "screenrecord-h264"
             ):
                 winerror = start_exc.winerror if isinstance(start_exc, AndroidPushBlockedError) else None
@@ -1832,13 +1833,22 @@ class MirrorManager:
                     else [("screenrecord-mjpeg", MirrorSession)]
                 )
                 prev_tier = android_tier
-                prev_reason = "adb_push_blocked" if android_tier == "scrcpy-h264" else "start_failed"
-                if device_kind == "android" and prev_reason == "adb_push_blocked" and adb_path:
-                    ready = wait_for_android_adb_device(adb_path, identifier)
-                    self._log("backend fallback adb ready=%d" % int(ready))
+                if isinstance(start_exc, AndroidPushBlockedError):
+                    prev_reason = "adb_push_blocked"
+                elif initial_encoder_error:
+                    prev_reason = "encoder_unavailable"
+                else:
+                    prev_reason = "start_failed"
                 last_exc: Exception = start_exc
                 result = None
-                for next_tier, next_cls in fallback_chain:
+                encoder_downgrade_attempted = False
+                if (
+                    android_tier == "scrcpy-h264"
+                    and initial_encoder_error
+                    and resolved_quality == "native"
+                ):
+                    # 老款设备的硬件编码器可能无法承受原生分辨率/50 Mbps。
+                    # 先保持 scrcpy 完整能力（控制/剪贴板/音频）降到 1080p 参数重试。
                     with self._lock:
                         if self._start_cancelled or self._session is not session:
                             self._starting = False
@@ -1846,53 +1856,103 @@ class MirrorManager:
                             if self._session is session:
                                 self._session = None
                             raise MirrorError("投屏已取消。") from None
-                        if prev_reason == "adb_push_blocked":
-                            self._log(
-                                "backend fallback from=%s to=%s reason=%s winerror=%s"
-                                % (prev_tier, next_tier, prev_reason, winerror if winerror is not None else "-")
-                            )
-                        else:
-                            self._log(
-                                "backend fallback from=%s to=%s reason=%s class=%s"
-                                % (prev_tier, next_tier, prev_reason, type(last_exc).__name__)
-                            )
-                        session = next_cls(
+                        self._log(
+                            "backend fallback from=scrcpy-h264 to=scrcpy-h264 reason=encoder_unavailable "
+                            "quality=native target=1080p class=%s" % type(start_exc).__name__
+                        )
+                        session = AndroidVideoSession(
                             device_key=device_key,
                             device_kind=device_kind,
                             device_name=device_name,
                             identifier=identifier,
                             adb_path=adb_path,
                             ffmpeg_path=ffmpeg_path,
-                            quality=resolved_quality,
-                            audio=False,
+                            quality="1080p",
+                            audio=bool(audio),
                             log=self._log,
                         )
                         self._session = session
+                    encoder_downgrade_attempted = True
                     try:
                         result = session.start()
-                        break
-                    except Exception as fb_exc:
-                        last_exc = fb_exc
+                    except Exception as downgrade_exc:
+                        last_exc = downgrade_exc
                         tag_stop_reason(session, "fallback")
                         session.stop()
-                        prev_tier = next_tier
-                        prev_reason = "start_failed"
-                if result is None:
-                    with self._lock:
-                        self._starting = False
-                        self._start_cancelled = False
-                        if self._session is session:
-                            self._session = None
-                    if android_tier == "scrcpy-h264":
-                        detail = (
-                            f"（WinError {winerror}，ERROR_DEBUG_ATTACH_FAILED）"
-                            if winerror == 590
-                            else (f"（WinError {winerror}）" if winerror is not None else "")
+                        prev_tier = "scrcpy-h264"
+                        prev_reason = (
+                            "encoder_unavailable"
+                            if isinstance(downgrade_exc, AndroidEncoderError)
+                            else "start_failed"
                         )
-                        raise MirrorError(
-                            f"ADB 文件推送失败{detail}，已依次尝试免推送 H.264 与 MJPEG 兼容投屏通道但均未成功：{last_exc}"
-                        ) from last_exc
-                    raise MirrorError(f"Android 兼容投屏通道启动失败：{last_exc}") from last_exc
+                    else:
+                        prev_tier = "scrcpy-h264"
+                if result is None:
+                    if device_kind == "android" and prev_reason == "adb_push_blocked" and adb_path:
+                        ready = wait_for_android_adb_device(adb_path, identifier)
+                        self._log("backend fallback adb ready=%d" % int(ready))
+                    for next_tier, next_cls in fallback_chain:
+                        with self._lock:
+                            if self._start_cancelled or self._session is not session:
+                                self._starting = False
+                                self._start_cancelled = False
+                                if self._session is session:
+                                    self._session = None
+                                raise MirrorError("投屏已取消。") from None
+                            if prev_reason == "adb_push_blocked":
+                                self._log(
+                                    "backend fallback from=%s to=%s reason=%s winerror=%s"
+                                    % (prev_tier, next_tier, prev_reason, winerror if winerror is not None else "-")
+                                )
+                            else:
+                                self._log(
+                                    "backend fallback from=%s to=%s reason=%s class=%s"
+                                    % (prev_tier, next_tier, prev_reason, type(last_exc).__name__)
+                                )
+                            session = next_cls(
+                                device_key=device_key,
+                                device_kind=device_kind,
+                                device_name=device_name,
+                                identifier=identifier,
+                                adb_path=adb_path,
+                                ffmpeg_path=ffmpeg_path,
+                                quality=resolved_quality,
+                                audio=False,
+                                log=self._log,
+                            )
+                            self._session = session
+                        try:
+                            result = session.start()
+                            break
+                        except Exception as fb_exc:
+                            last_exc = fb_exc
+                            tag_stop_reason(session, "fallback")
+                            session.stop()
+                            prev_tier = next_tier
+                            prev_reason = "start_failed"
+                    if result is None:
+                        with self._lock:
+                            self._starting = False
+                            self._start_cancelled = False
+                            if self._session is session:
+                                self._session = None
+                        if android_tier == "scrcpy-h264":
+                            if initial_encoder_error:
+                                prefix = "Android 视频编码器不支持当前画质"
+                                if encoder_downgrade_attempted:
+                                    prefix += "，自动降低到 1080p 后仍失败"
+                                raise MirrorError(
+                                    f"{prefix}，已尝试兼容投屏通道但均未成功：{last_exc}"
+                                ) from last_exc
+                            detail = (
+                                f"（WinError {winerror}，ERROR_DEBUG_ATTACH_FAILED）"
+                                if winerror == 590
+                                else (f"（WinError {winerror}）" if winerror is not None else "")
+                            )
+                            raise MirrorError(
+                                f"ADB 文件推送失败{detail}，已依次尝试免推送 H.264 与 MJPEG 兼容投屏通道但均未成功：{last_exc}"
+                            ) from last_exc
+                        raise MirrorError(f"Android 兼容投屏通道启动失败：{last_exc}") from last_exc
             elif allow_qt_fallback and isinstance(start_exc, UnsupportedCoreDeviceIOSError):
                 ios_ver = start_exc.ios_version
                 tag_stop_reason(session, "fallback")

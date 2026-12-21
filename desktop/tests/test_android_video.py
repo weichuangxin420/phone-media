@@ -10,9 +10,9 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from android_clipboard_watch import AndroidClipboardWatch  # noqa: E402
 from android_video import (  # noqa: E402
-    AndroidPushBlockedError, AndroidVideoSession, CONFIG_FLAG, KEY_FLAG,
+    AndroidEncoderError, AndroidPushBlockedError, AndroidVideoSession, CONFIG_FLAG, KEY_FLAG,
     CLIENT_PACKETS, MAX_GOP_BYTES, _Client, capture_max_size, h264_dimensions,
-    push_file_via_adbutils, scrcpy_server_path,
+    is_scrcpy_encoder_failure, push_file_via_adbutils, scrcpy_server_path,
 )
 from mirror import MirrorError, MirrorManager, MirrorSession, wait_for_android_adb_device
 
@@ -140,6 +140,60 @@ class AndroidVideoTests(unittest.TestCase):
             "serverRc=1 server=encoder initialization failed",
             logs,
         )
+
+    def test_encoder_failure_signature_is_specific(self):
+        self.assertTrue(is_scrcpy_encoder_failure(
+            "[server] ERROR: Capture/encoding error: android.media.MediaCodec$CodecException: Error 0xfffffc0e"
+        ))
+        self.assertTrue(is_scrcpy_encoder_failure(
+            "[server] ERROR: Capture/encoding error: java.lang.IllegalArgumentException: null"
+        ))
+        self.assertFalse(is_scrcpy_encoder_failure("encoder initialization failed"))
+        self.assertFalse(is_scrcpy_encoder_failure("MediaCodec error without capture prefix"))
+
+    def test_capture_encoder_failure_uses_actionable_message(self):
+        logs = []
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        session._stderr_tail.append(
+            "[server] ERROR: Capture/encoding error: android.media.MediaCodec$CodecException: Error 0xfffffc0e"
+        )
+        process = Mock()
+        process.poll.return_value = 1
+        with patch.object(session, "_fail") as fail:
+            session._capture_failed("frame-header", EOFError("video closed"), process)
+        fail.assert_called_once_with(
+            "设备视频编码器不支持当前画质，请切换到 1080p 或 720p 后重试。",
+            phase="android-frame-header",
+            error_class="EOFError",
+        )
+        self.assertTrue(session._encoder_start_failed)
+        self.assertNotIn("device-secret", "\n".join(logs))
+
+    def test_start_raises_encoder_error_when_scrcpy_encoder_fails(self):
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret",
+        )
+
+        def fake_capture(_server):
+            session._stderr_tail.append(
+                "[server] ERROR: Capture/encoding error: android.media.MediaCodec$CodecException: Error 0xfffffc0e"
+            )
+            session._capture_failed("frame-header", EOFError("video closed"), None)
+
+        with (
+            patch("android_video.scrcpy_server_path", return_value=Path("server.jar")),
+            patch.object(session, "_resolve_tool", return_value="adb.exe"),
+            patch.object(session, "_start_http_server"),
+            patch.object(session, "_capture_video", side_effect=fake_capture),
+            patch.object(session, "stop"),
+        ):
+            with self.assertRaises(AndroidEncoderError) as ctx:
+                session.start()
+        self.assertIn("设备视频编码器不支持当前画质", str(ctx.exception))
 
     def test_push_oserror_restarts_adb_server_and_retries_once(self):
         logs = []
@@ -741,6 +795,191 @@ class AndroidVideoTests(unittest.TestCase):
                 logs,
             )
             manager.stop()
+
+    def test_mirror_manager_retries_native_encoder_failure_at_1080p(self):
+        from android_screenrecord_h264 import AndroidScreenrecordH264Session
+
+        logs = []
+        manager = MirrorManager(log=logs.append)
+        attempts = []
+        expected_1080p = {
+            "sessionId": "scrcpy-1080p-1",
+            "url": "http://127.0.0.1:12345/stream/scrcpy-1080p-1",
+            "deviceKey": "android:test",
+            "deviceName": "Xiaomi 14",
+            "deviceKind": "android",
+            "width": 1080,
+            "height": 1800,
+            "fps": 60,
+            "quality": "1080p",
+            "transport": "h264",
+            "controlTransport": "scrcpy",
+        }
+
+        def fake_start(session_self):
+            attempts.append(session_self.quality)
+            if session_self.quality == "native":
+                raise AndroidEncoderError("设备视频编码器不支持当前画质，请切换到 1080p 或 720p 后重试。")
+            return expected_1080p
+
+        with (
+            patch("android_video.scrcpy_server_path", return_value=Path("server.jar")),
+            patch.object(AndroidVideoSession, "start", new=fake_start),
+            patch.object(AndroidVideoSession, "stop") as scrcpy_stop,
+            patch.object(AndroidScreenrecordH264Session, "start") as sr_h264_start,
+            patch.object(MirrorSession, "start") as mjpeg_start,
+        ):
+            result = manager.start(
+                device_key="android:test",
+                device_kind="android",
+                device_name="Xiaomi 14",
+                identifier="device-secret",
+                prefer_h264=True,
+                audio=True,
+            )
+            self.assertEqual(attempts, ["native", "1080p"])
+            self.assertEqual(result["quality"], "1080p")
+            self.assertEqual(result["transport"], "h264")
+            self.assertEqual(result["controlTransport"], "scrcpy")
+            scrcpy_stop.assert_called_once()
+            sr_h264_start.assert_not_called()
+            mjpeg_start.assert_not_called()
+            self.assertTrue(
+                any(
+                    "backend fallback from=scrcpy-h264 to=scrcpy-h264 reason=encoder_unavailable "
+                    "quality=native target=1080p class=AndroidEncoderError" in line
+                    for line in logs
+                ),
+                logs,
+            )
+            self.assertFalse(any("device-secret" in line for line in logs))
+            manager.stop()
+
+    def test_mirror_manager_falls_back_to_screenrecord_after_encoder_downgrade_fails(self):
+        from android_screenrecord_h264 import AndroidScreenrecordH264Session
+
+        logs = []
+        manager = MirrorManager(log=logs.append)
+        attempts = []
+        expected_sr_h264 = {
+            "sessionId": "sr-h264-1",
+            "url": "http://127.0.0.1:12345/stream/sr-h264-1",
+            "deviceKey": "android:test",
+            "deviceName": "Xiaomi 14",
+            "deviceKind": "android",
+            "width": 1200,
+            "height": 2670,
+            "fps": 30,
+            "quality": "native",
+            "transport": "h264",
+            "controlTransport": "adb",
+        }
+
+        def fake_start(session_self):
+            attempts.append(session_self.quality)
+            raise AndroidEncoderError("设备视频编码器不支持当前画质，请切换到 1080p 或 720p 后重试。")
+
+        with (
+            patch("android_video.scrcpy_server_path", return_value=Path("server.jar")),
+            patch.object(AndroidVideoSession, "start", new=fake_start),
+            patch.object(AndroidVideoSession, "stop") as scrcpy_stop,
+            patch.object(
+                AndroidScreenrecordH264Session,
+                "start",
+                return_value=expected_sr_h264,
+            ) as sr_h264_start,
+            patch.object(AndroidScreenrecordH264Session, "stop"),
+            patch.object(MirrorSession, "start") as mjpeg_start,
+        ):
+            result = manager.start(
+                device_key="android:test",
+                device_kind="android",
+                device_name="Xiaomi 14",
+                identifier="device-secret",
+                prefer_h264=True,
+                audio=True,
+            )
+            self.assertEqual(attempts, ["native", "1080p"])
+            self.assertEqual(result["sessionId"], "sr-h264-1")
+            self.assertEqual(result["quality"], "native")
+            self.assertEqual(result["transport"], "h264")
+            self.assertEqual(result["controlTransport"], "adb")
+            self.assertEqual(scrcpy_stop.call_count, 2)
+            sr_h264_start.assert_called_once()
+            mjpeg_start.assert_not_called()
+            self.assertTrue(
+                any(
+                    "backend fallback from=scrcpy-h264 to=screenrecord-h264 reason=encoder_unavailable "
+                    "class=AndroidEncoderError" in line
+                    for line in logs
+                ),
+                logs,
+            )
+            manager.stop()
+
+    def test_mirror_manager_encoder_failure_final_message_is_not_push_error(self):
+        from android_screenrecord_h264 import AndroidScreenrecordH264Session
+
+        manager = MirrorManager(log=lambda _m: None)
+
+        def fake_start(_session_self):
+            raise AndroidEncoderError("设备视频编码器不支持当前画质，请切换到 1080p 或 720p 后重试。")
+
+        with (
+            patch("android_video.scrcpy_server_path", return_value=Path("server.jar")),
+            patch.object(AndroidVideoSession, "start", new=fake_start),
+            patch.object(AndroidVideoSession, "stop"),
+            patch.object(
+                AndroidScreenrecordH264Session,
+                "start",
+                side_effect=MirrorError("screenrecord h264 timeout"),
+            ),
+            patch.object(AndroidScreenrecordH264Session, "stop"),
+            patch.object(MirrorSession, "start", side_effect=MirrorError("mjpeg timeout")),
+            patch.object(MirrorSession, "stop"),
+        ):
+            with self.assertRaises(MirrorError) as ctx:
+                manager.start(
+                    device_key="android:test",
+                    device_kind="android",
+                    device_name="Xiaomi 14",
+                    identifier="device-secret",
+                    prefer_h264=True,
+                )
+        text = str(ctx.exception)
+        self.assertIn("Android 视频编码器不支持当前画质，自动降低到 1080p 后仍失败", text)
+        self.assertIn("mjpeg timeout", text)
+        self.assertNotIn("ADB 文件推送失败", text)
+
+    def test_mirror_manager_respects_no_fallback_env_for_encoder_error(self):
+        from android_screenrecord_h264 import AndroidScreenrecordH264Session
+
+        manager = MirrorManager(log=lambda _m: None)
+        attempts = []
+
+        def fake_start(session_self):
+            attempts.append(session_self.quality)
+            raise AndroidEncoderError("设备视频编码器不支持当前画质，请切换到 1080p 或 720p 后重试。")
+
+        with (
+            patch.dict("os.environ", {"PMD_ANDROID_VIDEO_NO_FALLBACK": "1"}),
+            patch("android_video.scrcpy_server_path", return_value=Path("server.jar")),
+            patch.object(AndroidVideoSession, "start", new=fake_start),
+            patch.object(AndroidVideoSession, "stop"),
+            patch.object(AndroidScreenrecordH264Session, "start") as sr_h264_start,
+            patch.object(MirrorSession, "start") as mjpeg_start,
+        ):
+            with self.assertRaises(AndroidEncoderError):
+                manager.start(
+                    device_key="android:test",
+                    device_kind="android",
+                    device_name="Xiaomi 14",
+                    identifier="device-secret",
+                    prefer_h264=True,
+                )
+        self.assertEqual(attempts, ["native"])
+        sr_h264_start.assert_not_called()
+        mjpeg_start.assert_not_called()
 
     def test_mirror_manager_respects_no_fallback_env_for_android_push_blocked(self):
         from android_screenrecord_h264 import AndroidScreenrecordH264Session

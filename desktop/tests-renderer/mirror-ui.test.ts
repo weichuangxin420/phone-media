@@ -35,6 +35,7 @@ import {
   mirrorAudioUrl,
   mirrorEscapeAction,
   mirrorQualityFallbackNotice,
+  shouldShowMirrorScriptEntry,
 } from "../src/renderer/mirror/mirror-ui.ts";
 
 test("Esc 对 Android 发送返回键、iPhone 走左边缘返回手势", () => {
@@ -62,6 +63,29 @@ test("仅在实际画质被自动降低时提示编码器降级", () => {
   assert.equal(mirrorQualityFallbackNotice("1080p", "1080p"), null);
   assert.equal(mirrorQualityFallbackNotice("720p", "native"), null);
   assert.equal(mirrorQualityFallbackNotice("1080p", "native"), null);
+});
+
+test("投屏侧边栏脚本入口仅在实验功能开启且主进程支持时显示", () => {
+  assert.equal(shouldShowMirrorScriptEntry(true, true), true);
+  assert.equal(shouldShowMirrorScriptEntry(false, true), false);
+  assert.equal(shouldShowMirrorScriptEntry(true, false), false);
+  assert.equal(shouldShowMirrorScriptEntry(false, false), false);
+});
+
+test("投屏侧边栏脚本入口接线：底部固定区按钮打开控制台，失败提示中文错误", () => {
+  const dock = readFileSync(new URL("../src/renderer/mirror/MirrorDock.tsx", import.meta.url), "utf8");
+  const windowSource = readFileSync(new URL("../src/renderer/mirror/MirrorWindow.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../src/renderer/styles/mirror.css", import.meta.url), "utf8");
+
+  assert.match(dock, /scriptEntryVisible: boolean;/);
+  assert.match(dock, /onOpenScripts: \(\) => void;/);
+  assert.match(dock, /<div className="mirror-dock-footer">[\s\S]{0,200}scriptEntryVisible \? \(\s*<DockButton label="自动化脚本" onClick=\{onOpenScripts\}>/);
+  assert.match(windowSource, /canLaunchAutomationConsole\(\)/);
+  assert.match(windowSource, /shouldShowMirrorScriptEntry\(\s*automationEntryVisible,\s*preferences\.experimentalFeatures,?\s*\)/);
+  assert.match(windowSource, /automationBridge\.openConsole\(\)/);
+  assert.match(windowSource, /sanitizeAutomationError\(error\)/);
+  assert.match(windowSource, /showToast\(sanitizeAutomationError\(error\), "error"\)/);
+  assert.match(css, /\.mirror-dock-footer\s*\{[^}]*flex-direction:\s*column;/s);
 });
 
 test("Windows 和 macOS 的 iPhone H.264 会话都上报 MCP 策略", () => {

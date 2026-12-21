@@ -285,6 +285,18 @@ export function SettingsIcon() {
   );
 }
 
+/** 自动化脚本：终端提示符 + 光标（与主窗口「自动化脚本」入口同一语义）。 */
+export function ScriptIcon() {
+  return (
+    <Icon>
+      <g stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+        <rect x="2.2" y="3" width="11.6" height="10" rx="1.2" />
+        <path d="m4.6 6.1 1.8 1.7-1.8 1.7M8.2 9.8h3.2" />
+      </g>
+    </Icon>
+  );
+}
+
 export function RefreshIcon() {
   return (
     <Icon>

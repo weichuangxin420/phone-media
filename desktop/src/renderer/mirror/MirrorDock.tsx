@@ -23,6 +23,7 @@ import {
   RecordIcon,
   RefreshIcon,
   RotateIcon,
+  ScriptIcon,
   SettingsIcon,
   SlidersIcon,
   SpeakerIcon,
@@ -114,6 +115,9 @@ export interface MirrorDockProps {
   clipboardBusy: boolean;
   /** 主进程剪贴板状态说明：仅用于阻断时的按钮提示，不把内部状态直接铺在界面上。 */
   clipboardMessage?: string;
+  /** 主进程支持打开自动化脚本控制台且实验功能开启时显示；与主窗口顶栏入口一致。 */
+  scriptEntryVisible: boolean;
+  onOpenScripts: () => void;
   settingsOpen: boolean;
   onOpenSettings: () => void;
   onClipboard: (action: MirrorClipboardRequest["action"]) => void;
@@ -151,6 +155,8 @@ export function MirrorDock({
   clipboardEnabled,
   clipboardBusy,
   clipboardMessage,
+  scriptEntryVisible,
+  onOpenScripts,
   settingsOpen,
   onOpenSettings,
   onClipboard,
@@ -348,8 +354,13 @@ export function MirrorDock({
 
       </div>
 
-      {/* 设置入口固定在 Dock 底部：按钮再多也不会被滚动到可视区外。 */}
+      {/* 脚本与设置入口固定在 Dock 底部：按钮再多也不会被滚动到可视区外。 */}
       <div className="mirror-dock-footer">
+        {scriptEntryVisible ? (
+          <DockButton label="自动化脚本" onClick={onOpenScripts}>
+            <ScriptIcon />
+          </DockButton>
+        ) : null}
         <DockButton
           label="投屏设置"
           pressed={settingsOpen}

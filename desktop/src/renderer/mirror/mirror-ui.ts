@@ -74,6 +74,14 @@ export function mirrorQualityFallbackNotice(
   return `设备编码器不支持当前画质，已自动降低画质（${MIRROR_QUALITY_NAMES[actual]}）。`;
 }
 
+/** 投屏侧边栏脚本入口：与主窗口顶栏一致，受实验功能开关控制并依赖主进程能力。 */
+export function shouldShowMirrorScriptEntry(
+  automationConsoleAvailable: boolean,
+  experimentalFeatures: boolean,
+): boolean {
+  return automationConsoleAvailable && experimentalFeatures;
+}
+
 export type MirrorPhase = "idle" | "starting" | "connecting" | "streaming" | "error";
 
 function positiveInt(value: number | null): number | null {

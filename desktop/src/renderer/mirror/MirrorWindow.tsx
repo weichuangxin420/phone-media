@@ -46,6 +46,7 @@ import { playH264 } from "./h264";
 import { continuousInput, appendControlRequest, unicodeTextProblem } from "./input";
 import { androidEdgeBackStart, androidEdgeBackTriggered, type AndroidEdgeBackStart } from "./edge-back";
 import { isCompositionKeyEvent } from "../text/composition";
+import { automationBridge, canLaunchAutomationConsole, sanitizeAutomationError } from "../automation/bridge";
 import {
   DEFAULT_PREFERENCES,
   loadPreferences,
@@ -84,6 +85,7 @@ import {
   shouldReportIosMcpPolicy,
   mirrorAudioUrl,
   mirrorQualityFallbackNotice,
+  shouldShowMirrorScriptEntry,
   mirrorControlsHint,
   windowsIphoneControlLabel,
   mirrorLossAction,
@@ -343,6 +345,8 @@ export function MirrorWindow() {
   }>({ pending: false, armed: false, baselineMessage: "" });
   const [clipboardBusy, setClipboardBusy] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /* 自动化脚本入口：仅在主进程接入且实验功能开启时显示（与主窗口顶栏一致）。 */
+  const [automationEntryVisible] = useState(() => canLaunchAutomationConsole());
   // 收起右侧操作栏：只影响本窗口的本次显示，不写偏好；收起后在右边缘留展开把手。
   const [dockCollapsed, setDockCollapsed] = useState(false);
   // 手机声音默认打开；静音状态只记在本机，避免每次投屏都重新选。
@@ -569,6 +573,13 @@ export function MirrorWindow() {
     },
     [],
   );
+
+  /* 投屏侧边栏脚本入口：打开（或前置）现有独立自动化脚本控制台。 */
+  const openAutomationScripts = useCallback(() => {
+    void automationBridge.openConsole().catch((error: unknown) => {
+      showToast(sanitizeAutomationError(error), "error");
+    });
+  }, [showToast]);
 
   const closeKeyboard = useCallback(() => {
     keyboardOpenRef.current = false;
@@ -3454,6 +3465,11 @@ export function MirrorWindow() {
             void start(true);
           }}
           reconnectDisabled={busy}
+          scriptEntryVisible={shouldShowMirrorScriptEntry(
+            automationEntryVisible,
+            preferences.experimentalFeatures,
+          )}
+          onOpenScripts={openAutomationScripts}
           settingsOpen={settingsOpen}
           onOpenSettings={openSettings}
         />

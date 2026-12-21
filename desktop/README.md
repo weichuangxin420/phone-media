@@ -173,11 +173,12 @@ sidecar ──> automation_backend.py ──> 脚本子进程（独立进程组 
 ```
 
 - 脚本类型随宿主平台：macOS `.py/.sh/.command`、Linux `.py/.sh`、Windows `.py/.bat/.cmd/.ps1`；
-- 注入 `PHONE_DEVICE_PLATFORM/ID/NAME`，iPhone 追加 `PHONE_DEVICE_UDID/UDID`，Android 追加 `PHONE_DEVICE_SERIAL/ANDROID_SERIAL`，并设置 `PYTHONUNBUFFERED=1`、`PYTHONIOENCODING=utf-8`；工作目录为脚本所在目录；
+- 注入 `PHONE_DEVICE_PLATFORM/ID/NAME`，iPhone 追加 `PHONE_DEVICE_UDID/UDID`，Android 追加 `PHONE_DEVICE_SERIAL/ANDROID_SERIAL`，并设置 `PYTHONUNBUFFERED=1`、`PYTHONIOENCODING=utf-8`；macOS 且 `pmd-ocr` helper 可用时追加 `PHONE_MEDIA_OCR`；工作目录为脚本所在目录；
 - 单行日志最多 4000 字符 + `…`，界面保留 600 行 / 256 KB，超出丢弃最早的行并提示；后端待取缓冲 2048 行；
 - 停止为整组结束（POSIX `SIGTERM` → 3 秒 → `SIGKILL`；Windows `taskkill /T /F`），运行中关闭控制台需二次确认，关闭应用会兜底停止脚本；
 - 与 Tk 主应用共用 `automation_backend.py` 的校验与停止语义；脚本类型、环境变量、错误文案、与 Tk 的差异和验证状态详见 [docs/automation-scripts.md](docs/automation-scripts.md)；
 - 验证：sidecar 自动化测试 16 项通过（`desktop/tests` 全套 219 项 OK，2 项无 Android 跳过）；安装版在真实 iPhone 上经 CDP 驱动完成 B1–B5 端到端，16 项检查全过（截图与报告在 `artifacts/manual-test/automation-e2e/installed/`，`artifacts/` 被 git 忽略）。
+- 示例：[examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py) 与同目录 [pdd_goods_ocr_search.config.json](../examples/automation/pdd_goods_ocr_search.config.json) 可按 goodsId 列表在拼多多 App 搜索商品链接并用 OCR 检查预期文案。2026-12-21 在隔离安装版 0.1.52 控制台用真实 Xiaomi 14（Android 16）验证：默认配置 3 个示例 goodsId 均未出现「后天达」→ 退出码 3，通过 `PDD_GOODS_OCR_CONFIG` 指定的 2 个 goodsId +「本店近期」配置 → 第 1 条命中、退出码 0。两次均经 `window.desktop.startAutomation` IPC 启动（跳过系统原生文件选择框），console error/warning 为 0，手机分别留在搜索页/商品页；只识别当前可见屏，Windows 与其它设备未验证。详见 [docs/automation-scripts.md](docs/automation-scripts.md) 第 10 节 C 层与 `artifacts/manual-test/pdd-goods-ocr-20261221/report.md`（ignored）。
 
 ## 传输文字
 

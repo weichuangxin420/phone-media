@@ -84,6 +84,28 @@ python device_info.py
 - 设备未连接、未授权或工具缺失时打印真实错误并以非零退出码结束，不会返回模拟数据；
 - 退出码：0 成功，1 工具或设备错误，2 环境变量缺失/平台值无效。
 
+## pdd_goods_ocr_search.py（拼多多商品链接搜索 + OCR）
+
+按 `goods_ids` 顺序逐个在拼多多 App 中搜索商品链接并识别当前页面文案，默认读取同目录的 `pdd_goods_ocr_search.config.json`：
+
+```json
+{
+  "goods_ids": "991759644807\n1036716899861\n1017136735339",
+  "expected_text": "后天达"
+}
+```
+
+- `goods_ids`：拼多多 goodsId 列表。支持中英文逗号、空格、换行分隔的文本，也支持整数或由数字字符串/整数组成的数组；只接受纯数字，自动去重并保持顺序。
+- `expected_text`：期望在商品页出现的文案；比较时统一全半角并忽略空白/零宽字符，任一 OCR 行或相邻行拼接后包含即视为命中。示例「后天达」只是占位，请按实际页面文案修改。
+- 在应用控制台里不需要填写参数：选中脚本、点「运行」即可，脚本会读取同目录配置；运行前手机需解锁，拼多多 App 已打开并停在搜索输入页（搜索框可见）。
+- 命令行可用 `--goods-ids`、`--expected-text`、`--config` 覆盖；对应的环境变量为 `PDD_GOODS_IDS`、`PDD_EXPECTED_TEXT`、`PDD_GOODS_OCR_CONFIG`。优先级：命令行 > 环境变量 > 配置文件。
+- 其他参数：`--serial`（或 `PHONE_DEVICE_SERIAL` / `ANDROID_SERIAL`，只连接一台授权设备时可省略）、`--timeout`（每条商品页点击搜索后等待 OCR 命中的最长秒数，默认 15）、`--poll-interval`（两次 OCR 之间的等待秒数，默认 0.8）、`--verbose`（输出每次 OCR 的全部识别行）。adb 查找顺序与 `device_info.py` 相同，也可用 `PHONE_MEDIA_ADB` 指定。
+- OCR 依赖 macOS 的 `pmd-ocr` helper。在 macOS 应用内运行且 helper 可用时，应用会自动注入 `PHONE_MEDIA_OCR`；手动运行时脚本会查找 `PHONE_MEDIA_OCR`、仓库 `desktop/native/pmd-ocr`、PATH 与安装版应用内的 helper。Windows 当前没有该 helper，未验证。
+- 流程：清空搜索框 → 写入并校验 `https://mobile.yangkeduo.com/goods.html?goods_id=<id>` → 点顶部「搜索」→ 等待商品页 → 截图 OCR。命中立即停止并停在商品页；未命中按返回键回搜索页再搜下一条；全部未命中回到搜索页并以退出码 3 结束。
+- 退出码：0 命中并停止，1 运行/设备/界面/OCR 错误，2 配置、参数或平台错误，3 全部未命中，130 被中断。
+- 限制：只 OCR 当前可见屏，不滚动页面；OCR 可能漏识别小字或受弹层/动态页面影响；所有 goodsId 串行处理，命中后不会检查后续；每条未命中默认要等满 `--timeout` 秒（可调小）。
+- 验证（2026-12-21，macOS 安装版 0.1.52 + 真实 Xiaomi 14 / Android 16）：3 个示例 goodsId 在验证时页面均未出现「后天达」，默认配置经隔离安装版控制台运行结果为全部未命中、退出码 3；用 2 个 goodsId + 预期「本店近期」验证第一条命中并停止、退出码 0，另一组 2 个 goodsId + 预期「预计7小时内发货」验证第一条未命中后返回搜索页并在第二条命中。拼多多页面发货文案会随商品和时间变化，请选择稳定出现的预期文案。
+
 ## 更多说明
 
 完整功能说明、脚本类型、环境变量表、自定义虚拟环境、日志上限、停止行为和验证状态见 [`docs/automation-scripts.md`](../../docs/automation-scripts.md)。

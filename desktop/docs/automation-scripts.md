@@ -121,7 +121,7 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 | 结束后的设备显示 | 不在运行即显示当前选中设备 | 当前实现仍显示该轮固定设备（待 shell 评估是否对齐） |
 | 已验证宿主 | Windows（Android 真机）、macOS（iPhone/Android 真机） | macOS（iPhone 真机；安装版 E2E 16 项检查通过，见第 10 节） |
 
-## 10. 验证状态（2026-10-23）
+## 10. 验证状态（2026-10-23；2026-12-21 补充）
 
 ### A 层：sidecar 自动化测试（已完成）
 
@@ -141,10 +141,18 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 - 证据：`desktop/artifacts/manual-test/automation-e2e/installed/` 下 `00-main-window.png`（主窗口）、`01-console-idle.png`（控制台首屏，可交视觉评审）、`02-console-device-info-top.png`（完成后状态/脚本信息）、`03-console-device-info-log-tail.png`（真实日志尾部，设备 ID 行已裁掉）、`04-console-stopped-top.png`（已停止）、`electron.log` 与报告（`artifacts/` 被 git 忽略）。
 - 说明：安装版冻结于打包时的 sidecar 协议 2；仓库当前协议 3（传输文字通道）不影响 automation 语义，A 层测试在协议 3 下同样全绿。E2E 驱动脚本见同目录 `run-e2e.mjs`，测试计划见 `TEST_PLAN.md`。
 
+### C 层：pdd_goods_ocr_search.py 示例脚本（2026-12-21，通过）
+
+- 前置：隔离安装版 0.1.52（全新 `PMD_ARTIFACTS_DIR`、CDP）、真实 Xiaomi 14（Android 16，1200×2670，序列号 `d490e50d`）停在拼多多搜索页；macOS 的 `pmd-ocr` helper 由应用自动注入。
+- 默认配置（3 个示例 goodsId +「后天达」）经控制台 `window.desktop.startAutomation` IPC 启动（**跳过系统原生文件选择框**，未点击「选择脚本…」）：3 条全部未命中、逐条返回搜索页，终态 `failed` / 退出码 3，界面「失败 · 退出码 3 · 耗时 1 分 25 秒」，共 64 条自动化事件，console error/warning 均为 0。
+- 通过启动环境 `PDD_GOODS_OCR_CONFIG` 指定临时配置（2 个 goodsId +「本店近期」）：第 1 条 OCR 6.1 秒命中「本店近期2.1万单仅2小时发货」，终态 `succeeded` / 退出码 0，界面「完成 · 退出码 0 · 耗时 18 秒」，手机留在该商品页；console error/warning 均为 0。
+- 前置条件不满足（手机不在搜索页）时脚本退出码 1，控制台显示「失败 · 退出码 1」和「未找到拼多多搜索输入框…请先在拼多多打开搜索输入页后再运行。」
+- 证据：`desktop/artifacts/manual-test/pdd-goods-ocr-20261221/`（ignored），含 `console-default-all-miss.json`、`console-env-config-success-first.json`、`console-preflight-not-search-page.json` 与截图；脚本单测 30 项、全量根测试 281 OK (skipped=17)。**限制**：仅 Xiaomi 14 / Android 16；只识别当前可见屏、不滚动；3 个示例 ID 验证时均未出现「后天达」，命中路径用页面实际出现的其他文案验证；Windows 与其它设备未验证。
+
 ### 未验证（不要当成已完成）
 
 - Windows 宿主与 `.bat/.cmd/.ps1`、`taskkill /T /F` 整树停止路径：代码复用 `automation_backend` 且仅 POSIX 路径在 macOS 实测，Windows 需在 Windows 构建机上跑；
-- Linux 宿主；Android 真机（本轮无 Android 连接）；WPD/HarmonyOS 的「不支持运行」界面路径只做过 sidecar 单元测试，未在对应真机上点过；
+- Linux 宿主；Android 真机（2026-10-23 当时的 B 层无 Android 连接；2026-12-21 仅对 PDD 示例脚本做了真实 Xiaomi 14 验证，见 C 层）；WPD/HarmonyOS 的「不支持运行」界面路径只做过 sidecar 单元测试，未在对应真机上点过；
 - 安装版的 Developer ID 签名/公证（只做本机 ad-hoc 签名）。
 
 ## 11. 复现与测试入口
@@ -158,6 +166,12 @@ cd desktop && python3 -m unittest discover -s tests -p 'test_sidecar_automation.
 
 # 手工验证脚本：控制台里选择 examples/automation/device_info.py 运行
 # （会在日志中出现真实设备平台、UDID、机型标识、iOS 版本，均来自真实 libimobiledevice 命令）
+
+# 拼多多商品链接 + OCR 示例脚本的单测（不连接设备）
+python3 -m unittest tests.test_pdd_goods_ocr_search
+
+# 真机手工运行前：解锁手机，在拼多多 App 打开搜索页；控制台中选择
+# examples/automation/pdd_goods_ocr_search.py，编辑同目录 pdd_goods_ocr_search.config.json 后点运行
 ```
 
 ## 12. 隐私边界

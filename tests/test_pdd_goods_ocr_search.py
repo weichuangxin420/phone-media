@@ -1,0 +1,332 @@
+"""拼多多商品链接搜索与 OCR 匹配示例脚本的单元测试（不访问真实设备）。"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_PATH = PROJECT_ROOT / "examples" / "automation" / "pdd_goods_ocr_search.py"
+
+
+def _load_script():
+    name = "pdd_goods_ocr_search"
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, SCRIPT_PATH)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"无法加载示例脚本：{SCRIPT_PATH}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+pdd = _load_script()
+
+
+def _hierarchy(inner: str) -> str:
+    return (
+        "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>"
+        '<hierarchy rotation="0">'
+        '<node index="0" text="" class="android.widget.FrameLayout" '
+        'package="com.xunmeng.pinduoduo" clickable="false" focused="false" '
+        'bounds="[0,0][1200,2670]">'
+        + inner
+        + "</node></hierarchy>"
+    )
+
+
+SEARCH_EDIT_TEXT = "https://mobile.yangkeduo.com/goods.html?goods_id=991759644807"
+SEARCH_EDIT = (
+    '<node index="0" text="' + SEARCH_EDIT_TEXT + '" class="android.widget.EditText" '
+    'package="com.xunmeng.pinduoduo" content-desc="搜索" clickable="true" focused="true" '
+    'bounds="[120,151][1034,260]" />'
+)
+SEARCH_BUTTON = (
+    '<node index="1" text="搜索" class="android.widget.TextView" '
+    'package="com.xunmeng.pinduoduo" content-desc="" clickable="true" focused="false" '
+    'bounds="[1034,134][1200,277]" />'
+)
+
+
+class GoodsIdTests(unittest.TestCase):
+    def test_separators_and_order_with_dedupe(self):
+        raw = "991759644807,1036716899861，1017136735339\n991759644807\t 42"
+        self.assertEqual(
+            pdd.parse_goods_ids(raw),
+            ["991759644807", "1036716899861", "1017136735339", "42"],
+        )
+
+    def test_empty_value_is_rejected(self):
+        for raw in ("", "   ", "\n,，\t"):
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(pdd.InputError, "为空"):
+                    pdd.parse_goods_ids(raw)
+
+    def test_non_digit_token_is_rejected(self):
+        with self.assertRaisesRegex(pdd.InputError, "abc") as caught:
+            pdd.parse_goods_ids("991759644807, abc")
+        self.assertIn("只包含数字", str(caught.exception))
+
+    def test_full_width_digits_are_rejected(self):
+        with self.assertRaisesRegex(pdd.InputError, "只包含数字"):
+            pdd.parse_goods_ids("１２３")
+
+    def test_build_goods_url(self):
+        self.assertEqual(
+            pdd.build_goods_url("991759644807"),
+            "https://mobile.yangkeduo.com/goods.html?goods_id=991759644807",
+        )
+        with self.assertRaises(pdd.InputError):
+            pdd.build_goods_url("goods-1")
+
+
+class OcrMatchTests(unittest.TestCase):
+    def test_normalize_removes_spaces_and_zero_width_characters(self):
+        self.assertEqual(pdd.normalize_text(" 后天\u3000达\u200b "), "后天达")
+        self.assertEqual(pdd.normalize_text("２４小时"), "24小时")
+
+    def test_single_item_match_ignores_ocr_spaces(self):
+        items = [
+            {"text": "20:36"},
+            {"text": "本店近期4万人下单后隔日送达"},
+            {"text": "后天 达"},
+        ]
+        match = pdd.find_ocr_match(items, "后天达")
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(match.mode, "item")
+        self.assertEqual(match.snippet, "后天 达")
+
+    def test_combined_match_across_adjacent_items(self):
+        items = [{"text": "本店近期4万人下单后"}, {"text": "天达，超时必赔"}]
+        match = pdd.find_ocr_match(items, "后天达")
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(match.mode, "combined")
+        self.assertIn("后天达", match.snippet)
+
+    def test_no_match(self):
+        items = [{"text": "本店近期4万人下单后隔日送达"}, {"text": "24小时发货"}]
+        self.assertIsNone(pdd.find_ocr_match(items, "后天达"))
+
+    def test_empty_expected_text_is_rejected(self):
+        with self.assertRaises(pdd.InputError):
+            pdd.find_ocr_match([{"text": "后天达"}], " \u200b")
+
+    def test_hint_lines_filter_and_limit(self):
+        items = [
+            {"text": "本店近期4万人下单后隔日送达"},
+            {"text": "24小时发货"},
+            {"text": "与配送无关的文案"},
+            {"text": "本店近期4万人下单后隔日送达"},
+            {"text": "预计7小时内发货"},
+        ]
+        hints = pdd.ocr_hint_lines(items, "后天达", limit=2)
+        self.assertEqual(hints, ["本店近期4万人下单后隔日送达", "24小时发货"])
+
+
+class UiStructureTests(unittest.TestCase):
+    def test_find_search_input_and_button(self):
+        xml = _hierarchy(SEARCH_EDIT + SEARCH_BUTTON)
+        field = pdd.find_search_input(xml)
+        self.assertIsNotNone(field)
+        assert field is not None
+        self.assertEqual(field.text, SEARCH_EDIT_TEXT)
+        self.assertTrue(field.focused)
+        self.assertEqual(field.bounds, (120, 151, 1034, 260))
+        self.assertEqual(field.package, "com.xunmeng.pinduoduo")
+
+        button = pdd.find_search_button(xml)
+        self.assertIsNotNone(button)
+        assert button is not None
+        self.assertEqual(button.bounds, (1034, 134, 1200, 277))
+
+    def test_unfocused_search_input_is_reported(self):
+        unfocused = SEARCH_EDIT.replace('focused="true"', 'focused="false"')
+        field = pdd.find_search_input(_hierarchy(unfocused + SEARCH_BUTTON))
+        self.assertIsNotNone(field)
+        assert field is not None
+        self.assertFalse(field.focused)
+
+    def test_lower_ime_search_button_is_ignored(self):
+        ime_button = (
+            '<node index="2" text="搜索" class="android.widget.Button" '
+            'package="com.sohu.inputmethod.sogou" clickable="true" focused="false" '
+            'bounds="[930,2330][1140,2470]" />'
+        )
+        button = pdd.find_search_button(_hierarchy(SEARCH_EDIT + SEARCH_BUTTON + ime_button))
+        self.assertIsNotNone(button)
+        assert button is not None
+        self.assertEqual(button.bounds, (1034, 134, 1200, 277))
+
+    def test_fallback_top_input_without_description_requires_search_button(self):
+        plain_input = SEARCH_EDIT.replace(' content-desc="搜索"', "")
+        self.assertIsNotNone(pdd.find_search_input(_hierarchy(plain_input + SEARCH_BUTTON)))
+        self.assertIsNone(pdd.find_search_input(_hierarchy(plain_input)))
+
+    def test_product_page_without_edit_text_is_not_search_page(self):
+        xml = _hierarchy(
+            '<node index="0" text="¥24.33" class="android.widget.TextView" '
+            'package="com.xunmeng.pinduoduo" clickable="false" focused="false" '
+            'bounds="[40,1080][400,1200]" />'
+        )
+        self.assertIsNone(pdd.find_search_input(xml))
+        self.assertIsNone(pdd.find_search_button(xml))
+        self.assertEqual(pdd.page_package(xml), "com.xunmeng.pinduoduo")
+
+    def test_invalid_xml_raises_automation_error(self):
+        with self.assertRaises(pdd.AutomationError):
+            pdd.page_package("<hierarchy>")
+
+    def test_bounds_center(self):
+        self.assertEqual(pdd.bounds_center((1034, 134, 1200, 277)), (1117, 205))
+
+
+class InputResolutionTests(unittest.TestCase):
+    def _write_config(self, directory: Path, payload) -> Path:
+        path = directory / "config.json"
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_reads_config_and_parses_ids(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = self._write_config(
+                Path(temporary),
+                {
+                    "goods_ids": "991759644807, 1036716899861\n1017136735339，991759644807",
+                    "expected_text": "后天达",
+                },
+            )
+            inputs = pdd.resolve_search_inputs(config=str(config), env={})
+        self.assertEqual(
+            inputs.goods_ids,
+            ["991759644807", "1036716899861", "1017136735339"],
+        )
+        self.assertEqual(inputs.expected_text, "后天达")
+        self.assertEqual(inputs.config_path, config)
+        self.assertIn(str(config), inputs.goods_source)
+        self.assertIn(str(config), inputs.expected_source)
+
+    def test_environment_overrides_config(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = self._write_config(
+                Path(temporary),
+                {"goods_ids": "111", "expected_text": "配置文案"},
+            )
+            inputs = pdd.resolve_search_inputs(
+                config=str(config),
+                env={"PDD_GOODS_IDS": "222 333", "PDD_EXPECTED_TEXT": "环境文案"},
+            )
+        self.assertEqual(inputs.goods_ids, ["222", "333"])
+        self.assertEqual(inputs.expected_text, "环境文案")
+        self.assertIn("PDD_GOODS_IDS", inputs.goods_source)
+        self.assertIn("PDD_EXPECTED_TEXT", inputs.expected_source)
+
+    def test_cli_overrides_environment_and_config(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = self._write_config(
+                Path(temporary),
+                {"goods_ids": "111", "expected_text": "配置文案"},
+            )
+            inputs = pdd.resolve_search_inputs(
+                config=str(config),
+                goods_ids="444,555",
+                expected_text="命令行文案",
+                env={"PDD_GOODS_IDS": "222", "PDD_EXPECTED_TEXT": "环境文案"},
+            )
+        self.assertEqual(inputs.goods_ids, ["444", "555"])
+        self.assertEqual(inputs.expected_text, "命令行文案")
+        self.assertEqual(inputs.goods_source, "命令行 --goods-ids")
+        self.assertEqual(inputs.expected_source, "命令行 --expected-text")
+
+    def test_config_array_form_is_supported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = self._write_config(
+                Path(temporary),
+                {"goods_ids": [991759644807, "1036716899861"], "expected_text": "后天达"},
+            )
+            inputs = pdd.resolve_search_inputs(config=str(config), env={})
+        self.assertEqual(inputs.goods_ids, ["991759644807", "1036716899861"])
+
+    def test_missing_explicit_config_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            missing = Path(temporary) / "missing.json"
+            with self.assertRaisesRegex(pdd.InputError, "找不到配置文件"):
+                pdd.resolve_search_inputs(config=str(missing), env={})
+
+    def test_invalid_json_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "bad.json"
+            config.write_text("{invalid", encoding="utf-8")
+            with self.assertRaisesRegex(pdd.InputError, "不是有效 JSON"):
+                pdd.resolve_search_inputs(config=str(config), env={})
+
+    def test_missing_fields_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            empty = self._write_config(Path(temporary), {})
+            with self.assertRaisesRegex(pdd.InputError, "未提供 goodsId"):
+                pdd.resolve_search_inputs(config=str(empty), env={})
+            goods_only = self._write_config(Path(temporary), {"goods_ids": "123"})
+            with self.assertRaisesRegex(pdd.InputError, "未提供预期文案"):
+                pdd.resolve_search_inputs(config=str(goods_only), env={})
+
+    def test_invalid_config_goods_id_reports_config_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = self._write_config(
+                Path(temporary),
+                {"goods_ids": "123,abc", "expected_text": "达"},
+            )
+            with self.assertRaisesRegex(pdd.InputError, "abc") as caught:
+                pdd.resolve_search_inputs(config=str(config), env={})
+            self.assertIn(str(config), str(caught.exception))
+
+    def test_non_string_expected_text_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = self._write_config(
+                Path(temporary),
+                {"goods_ids": "123", "expected_text": 456},
+            )
+            with self.assertRaisesRegex(pdd.InputError, "必须是字符串"):
+                pdd.resolve_search_inputs(config=str(config), env={})
+
+    def test_blank_normalized_expected_text_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = self._write_config(
+                Path(temporary),
+                {"goods_ids": "123", "expected_text": " \u200b "},
+            )
+            with self.assertRaisesRegex(pdd.InputError, "不能为空"):
+                pdd.resolve_search_inputs(config=str(config), env={})
+
+    def test_default_config_has_example_inputs(self):
+        inputs = pdd.resolve_search_inputs(env={})
+        self.assertEqual(
+            inputs.goods_ids,
+            ["991759644807", "1036716899861", "1017136735339"],
+        )
+        self.assertEqual(inputs.expected_text, "后天达")
+        self.assertEqual(inputs.config_path, pdd.DEFAULT_CONFIG_PATH)
+
+
+class ToolLocationTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "仅验证 POSIX 可执行权限")
+    def test_phone_media_ocr_environment_override(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            helper = Path(temporary) / "fake-pmd-ocr"
+            helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            helper.chmod(helper.stat().st_mode | stat.S_IXUSR)
+            found = pdd.find_ocr_helper({"PHONE_MEDIA_OCR": str(helper)})
+        self.assertEqual(found, str(helper.resolve()))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,7 +4,8 @@
 
 相关文件：
 
-- 示例脚本：[examples/automation/device_info.py](../examples/automation/device_info.py)
+- 示例脚本：[examples/automation/device_info.py](../examples/automation/device_info.py)、[examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py)
+- 拼多多示例配置：[examples/automation/pdd_goods_ocr_search.config.json](../examples/automation/pdd_goods_ocr_search.config.json)
 - 示例说明：[examples/automation/README.md](../examples/automation/README.md)
 - 实现模块：`automation_backend.py`（脚本校验、环境变量与子进程执行，不含界面代码）
 
@@ -78,6 +79,7 @@
 | `ANDROID_SERIAL` | Android | 与 ADB 工具链约定一致的序列号变量，便于 `adb` 命令自动选中设备 |
 | `PHONE_DEVICE_UDID` | iPhone | 设备 UDID |
 | `UDID` | iPhone | 与 `PHONE_DEVICE_UDID` 相同的 UDID，方便兼容部分工具 |
+| `PHONE_MEDIA_OCR` | macOS（helper 可用时） | 指向 `pmd-ocr` helper 的绝对路径；非 macOS 或 helper 不可用时不会设置 |
 
 读取示例（Python）：
 
@@ -101,6 +103,7 @@ else:
 - **adb**：应用自己通过 `PHONE_MEDIA_ADB`、应用目录 / 便携包根目录的 `platform-tools` 目录、PATH 和 Android SDK 环境变量查找 adb。脚本不一定会继承到“应用找到的 adb 路径”，需要自己调用 adb 时，请按同样的顺序查找，或在启动应用前设置 `PHONE_MEDIA_ADB`（该变量会继承给脚本）。
 - **libimobiledevice**：iPhone 脚本需要 `idevice_id` / `ideviceinfo` 等真实工具。macOS 上通常位于 `/opt/homebrew/bin` 并在 PATH 中；从应用内运行时，也应检查运行解释器所在便携目录的 `bin` 目录。Windows 便携包内同样带有这些工具，但 Windows 上的 iPhone 通过 WPD 通道显示，当前不提供脚本执行。
 - 示例脚本 `device_info.py` 已实现上述查找逻辑，可以直接参考。
+- **macOS OCR helper**：`PHONE_MEDIA_OCR` 只在 macOS 且 helper 可用时注入，指向安装版 `Contents/Resources/app/native/pmd-ocr` 或开发态 `desktop/native/pmd-ocr`。helper 支持从 stdin 或 `--image <png>` 读取截图，输出包含 `items` 的 JSON；未注入时脚本不应伪造 OCR 结果。Windows 当前不会注入该变量。示例脚本 `pdd_goods_ocr_search.py` 也会按 `PHONE_MEDIA_OCR`、仓库 `desktop/native/pmd-ocr`、PATH 与安装版应用路径查找 helper。
 
 ## 自定义虚拟环境与第三方库
 
@@ -243,6 +246,23 @@ SDK 版本: 36
 
 iPhone 分支在当前无设备时按真实结果报错（`idevice_id -l` 检测到 0 台设备，目标是 UDID 不在列表中），退出码 1，没有读取或编造任何设备数据。
 
+## 示例脚本 pdd_goods_ocr_search.py（拼多多商品链接 + OCR）
+
+[examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py) 与同目录 [pdd_goods_ocr_search.config.json](../examples/automation/pdd_goods_ocr_search.config.json) 按 goodsId 列表在拼多多 App 中逐个搜索商品链接，并用 OCR 匹配商品页文案；仅支持真实 Android，需要拼多多 App、可用的 ADB 与 macOS 的 `pmd-ocr` helper。
+
+- 输入：`goods_ids` 支持中英文逗号、空格、换行分隔的文本、单个整数或由数字字符串/整数组成的数组（只接受纯数字，去重保序）；`expected_text` 是预期文案。匹配前统一全半角并去掉空白和零宽字符，支持单行或相邻 OCR 行拼接。
+- 在控制台运行无需参数，默认读取同目录配置。覆盖优先级：命令行（`--goods-ids` / `--expected-text` / `--config`）> 环境变量（`PDD_GOODS_IDS` / `PDD_EXPECTED_TEXT` / `PDD_GOODS_OCR_CONFIG`）> 配置文件。其他参数：`--serial`、`--timeout`（默认 15 秒）、`--poll-interval`（默认 0.8 秒）、`--verbose`。
+- 流程：运行前手机必须解锁并停在拼多多搜索页（搜索框可见）。脚本清空搜索框，写入并校验 `https://mobile.yangkeduo.com/goods.html?goods_id=<id>`，点击顶部「搜索」，等待商品页后截图并调用 OCR。命中立即停止并留在该商品页，后续 goodsId 不再检查；未命中按返回键回搜索页（最多 3 次）再检查下一条；全部未命中则停在搜索页并返回退出码 3。
+- 退出码：`0` 命中，`1` 运行/设备/界面/OCR 错误，`2` 输入/配置/平台错误，`3` 全部未命中，`130` 被中断。启动时会先预热 OCR（上限 45 秒）；之后每次 OCR 通常不到 1 秒。
+- 限制：只识别当前可见屏，不滚动页面；仅处理 Android 上的拼多多搜索页；OCR 可能漏识别；商品页发货文案会随商品和时间变化（同一条商品曾出现「本店近期1.8万人下单后次日送达」「本店近期4万人下单后隔日送达」「本店近期2.1万单仅2小时发货」），应选择稳定出现的预期文案。Windows 未验证。
+- 自动化测试：`tests/test_pdd_goods_ocr_search.py` 30 项（输入/配置、OCR 匹配与提示、界面结构判定、主流程命中/未命中返回/退出码等；不连接真实设备）。全量根测试 `python3 -m unittest discover -s tests` 为 **281 OK (skipped=17)**。
+
+**真实设备验证（2026-12-21，macOS 0.1.52 安装版 + Xiaomi 14 / Android 16，1200×2670）**：
+
+- 命令行两组各 2 个 goodsId：预期「本店近期」时第 1 条 OCR 第 1 次命中即停止（退出码 0）；预期「预计7小时内发货」时第 1 条 7 次 OCR 未命中后返回搜索页，第 2 条命中并停止（退出码 0）；预期「隔日送达」时均未命中并回到搜索页（退出码 3）；非法 goodsId 输入返回退出码 2。
+- 隔离安装版控制台：默认配置 3 个示例 goodsId +「后天达」全部未命中，逐条返回搜索页，控制台显示「失败 · 退出码 3 · 耗时 1 分 25 秒」；用 `PDD_GOODS_OCR_CONFIG` 指向 2 个 goodsId +「本店近期」的配置，第 1 条命中，控制台显示「完成 · 退出码 0 · 耗时 18 秒」。两次 console error/warning 均为 0。控制台通过 `window.desktop.startAutomation` IPC 启动，跳过系统原生文件选择框。
+- 3 个示例 goodsId 在验证时均未出现「后天达」，示例配置以全部未命中（退出码 3）结束；命中路径由页面实际出现的其他文案验证。测试后手机已回到拼多多搜索页。证据：`desktop/artifacts/manual-test/pdd-goods-ocr-20261221/report.md`（ignored，不提交）。
+
 ## 应用内端到端验证（Phase 2，2026-10-23）
 
 在 macOS 27.0.1 / arm64、Python 3.14.2 上，用真实 Android 设备（Xiaomi 23127PN0CC，Android 16 / SDK 36，USB 调试已授权）执行：
@@ -274,6 +294,7 @@ python3 examples/automation/verify_real_device.py
 | --- | --- | --- |
 | 示例脚本 Android 分支，真实设备手动运行 | 已通过（2026-10-23） | 真实 Xiaomi 23127PN0CC / Android 16 / SDK 36；输出与独立 adb 命令对照一致，退出码 0 |
 | 示例脚本 iPhone 分支，真实设备 | 未验证 | 当前 `idevice_id -l` 为空，无 iPhone 连接；只验证了“无设备时如实报错” |
+| 示例脚本 PDD 商品搜索 + OCR（真实 Android / 隔离安装版控制台） | 已通过（2026-12-21） | 真实 Xiaomi 14 / Android 16：命中即停、未命中返回搜索页继续、全部未命中退出码 3、非法输入退出码 2；默认配置 3 个示例 ID 全未命中，`PDD_GOODS_OCR_CONFIG` 覆盖配置首条命中；控制台经 IPC 启动，未自动操作原生文件选择框；Windows 及其它机型未验证 |
 | 环境变量缺失 / 平台值非法 | 已通过（2026-10-23） | 返回退出码 2 并输出中文错误，不执行设备命令 |
 | 应用内运行、环境变量注入、流式输出、退出码、重复运行 | 已通过（2026-10-23，真实 Android） | `verify_real_device.py` 42 项检查全通过；输出与独立 adb 对照一致，详见上一节 |
 | 停止语义（根进程 + 子进程进程组清理） | 已通过（2026-10-23，macOS） | 运行中点“停止”后状态为“已停止”，根进程与子进程均退出、无残留；Windows 停止语义未验证 |
@@ -291,6 +312,7 @@ python3 examples/automation/verify_real_device.py
 - **“当前设备不支持脚本执行（仅 Android / iPhone）”**：当前选中的是 HarmonyOS 或 Windows WPD 通道的 iPhone，或者还没有选中设备。请改选真实的 Android / iPhone（iPhone 需在 macOS 上通过 libimobiledevice 通道连接）。
 - **“未找到 adb”**：确认 `adb devices -l` 能列出设备；把 adb 所在目录加入 PATH，或在启动应用前设置 `PHONE_MEDIA_ADB`。Windows 便携包的 adb 在包的 `platform-tools` 目录，脚本可参考示例的查找逻辑。
 - **iPhone 脚本失败 / 找不到 ideviceinfo**：确认手机解锁、已信任本电脑，`idevice_id -l` 能看到 UDID；确认已安装 libimobiledevice。
+- **pdd_goods_ocr_search.py 找不到 OCR helper / 未找到拼多多搜索输入框**：前者确认在 macOS 运行且 `PHONE_MEDIA_OCR` 指向可执行的 `pmd-ocr`（应用内运行时通常自动注入）；后者确认手机已解锁、拼多多在前台且停在带搜索框的搜索页。脚本只识别当前可见屏，不会滚动页面。
 - **直接选 `.py` 报 `ModuleNotFoundError`**：应用的 Python 环境没有该第三方库（Windows 便携包尤其如此）。请用自建虚拟环境 + 包装脚本运行。
 - **中文乱码**：应用内运行会注入 `PYTHONIOENCODING=utf-8`；手动运行时请自行设置该变量，Windows 终端还需要 UTF-8 代码页。
 - **脚本输出被截断**：后端单行最多保留 4000 字符、内部缓冲最多 400 行，控制台只保留最近 600 行 / 256 KB，较早内容会被丢弃；需要完整日志时请让脚本自己写文件。

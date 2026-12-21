@@ -31,6 +31,7 @@
 
 - 「传输文字」按设备隔离草稿，向兼容后端发送/获取文字；获取成功后自动复制到系统剪贴板，单次 64 KB 上限。
 - 「自动化脚本」控制台可从主窗口顶栏或投屏窗口右侧 Dock 底部（「投屏设置」上方）打开（需先在设置中开启实验功能）；可运行本地 `.py` / `.sh` / `.bat` / `.ps1` 等脚本，运行时固定当前设备并注入 `PHONE_DEVICE_*` 环境变量；输出有界、支持停止，退出时清理子进程组。
+- 示例脚本 [examples/automation/pdd_goods_ocr_search.py](examples/automation/pdd_goods_ocr_search.py)：按 goodsId 列表在拼多多 App 中逐个搜索商品链接，用 macOS 版 OCR helper 检查当前商品页是否出现预期文案（默认配置示例为「后天达」）；命中立即停止并停在商品页，未命中按返回键回搜索页继续，全部未命中退出码 3。在应用内直接选择脚本运行即可，无需参数；goodsId 与预期文案在[同目录配置](examples/automation/pdd_goods_ocr_search.config.json)中修改。使用说明与限制见[自动化脚本](docs/automation-scripts.md)和[示例说明](examples/automation/README.md)。
 
 ### 设置、更新与诊断
 

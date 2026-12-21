@@ -117,6 +117,10 @@ export interface MirrorDockProps {
   clipboardMessage?: string;
   /** 主进程支持打开自动化脚本控制台且实验功能开启时显示；与主窗口顶栏入口一致。 */
   scriptEntryVisible: boolean;
+  /** 同窗脚本面板当前是否展开；收起面板不会停止脚本。 */
+  scriptPanelOpen: boolean;
+  /** 同窗脚本正在运行：面板收起时在 Dock 入口上显示轻提示。 */
+  scriptRunning: boolean;
   onOpenScripts: () => void;
   settingsOpen: boolean;
   onOpenSettings: () => void;
@@ -156,6 +160,8 @@ export function MirrorDock({
   clipboardBusy,
   clipboardMessage,
   scriptEntryVisible,
+  scriptPanelOpen,
+  scriptRunning,
   onOpenScripts,
   settingsOpen,
   onOpenSettings,
@@ -357,7 +363,12 @@ export function MirrorDock({
       {/* 脚本与设置入口固定在 Dock 底部：按钮再多也不会被滚动到可视区外。 */}
       <div className="mirror-dock-footer">
         {scriptEntryVisible ? (
-          <DockButton label="自动化脚本" onClick={onOpenScripts}>
+          <DockButton
+            label="自动化脚本"
+            pressed={scriptPanelOpen}
+            attention={scriptRunning && !scriptPanelOpen}
+            onClick={onOpenScripts}
+          >
             <ScriptIcon />
           </DockButton>
         ) : null}

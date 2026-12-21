@@ -32,6 +32,7 @@ import {
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
   type OpenDialogOptions,
+  type WebContents,
 } from "electron";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -226,6 +227,8 @@ const MIRROR_WINDOW_TOPBAR_HEIGHT = 36;
 const MIRROR_WINDOW_DOCK_WIDTH = 44;
 // 设置页沿用主窗口 560px 面板：遮罩左右各 24px 留白，内容宽度至少 608px。
 const MIRROR_WINDOW_SETTINGS_CONTENT_WIDTH = 608;
+// 共窗脚本面板宽度；需与 renderer/styles/automation-panel.css 的 --mirror-automation-panel-width 一致。
+const MIRROR_WINDOW_AUTOMATION_PANEL_WIDTH = 420;
 const MIRROR_WINDOW_SCREEN_MARGIN = 24;
 const AUTOMATION_MAX_SCRIPT_PATH_LENGTH = 4096;
 const AUTOMATION_MAX_DEVICE_NAME_LENGTH = 200;
@@ -777,8 +780,18 @@ function scheduleClipboardWatchCheck(): void {
 }
 /** 已按哪组画面尺寸调整过投屏窗口；避免每次状态轮询都跟用户手动缩放打架。 */
 let mirrorWindowStreamKey: string | null = null;
-/** 投屏窗口的界面状态：Dock 是否收起、设置页是否打开；两者都会改变窗口内容宽度。 */
-let mirrorChromeState: MirrorChromeState = { dockCollapsed: false, settingsOpen: false };
+/**
+ * 投屏窗口的界面状态：Dock 是否收起、设置页是否打开、共窗脚本面板是否可见/已挂载。
+ * 脚本面板与 Dock 一样占用窗口宽度；面板打开过之后保持挂载，收起面板不会停止运行中的脚本。
+ */
+interface MirrorChromeInternalState extends MirrorChromeState {
+  automationPanelOpen: boolean;
+  automationPanelMounted: boolean;
+}
+function createDefaultMirrorChromeState(): MirrorChromeInternalState {
+  return { dockCollapsed: false, settingsOpen: false, automationPanelOpen: false, automationPanelMounted: false };
+}
+let mirrorChromeState: MirrorChromeInternalState = createDefaultMirrorChromeState();
 /**
  * macOS 投屏窗口自定义顶栏拖动：投屏渲染层只通知开始/结束，主进程按系统光标
  * 移动窗口（统计用 DIP，跨屏同一坐标系）。不再依赖 -webkit-app-region: drag。
@@ -814,6 +827,8 @@ let mirrorTrace: MirrorSessionTrace | null = null;
 let mirrorWindowCloseReason: "user" | "ipc" | "load-failed" = "user";
 let automationState: AutomationState = createIdleAutomationState();
 let automationCloseApproved = false;
+/** 已确认停止共窗脚本并关闭投屏窗口时放行 close；用户取消确认时保持 false。 */
+let mirrorWindowCloseApproved = false;
 let automationFallbackSeq = 0;
 let lastDevicesSnapshot: DevicesSnapshot | null = null;
 /** 最近一次真实媒体列表，仅用于上传日志前替换媒体文件名。 */
@@ -1727,9 +1742,16 @@ function assertMainWindowSender(event: IpcMainInvokeEvent): void {
   }
 }
 
+/**
+ * 有副作用的自动化 IPC 接受独立控制台窗口，或共用投屏窗口的脚本面板（同窗模式）。
+ */
 function assertAutomationConsoleSender(event: IpcMainInvokeEvent): void {
-  const window = automationWindow;
-  if (window === null || window.isDestroyed() || event.sender !== window.webContents) {
+  const consoleWindow = automationWindow;
+  const mirror = mirrorWindow;
+  const consoleSender =
+    consoleWindow !== null && !consoleWindow.isDestroyed() && event.sender === consoleWindow.webContents;
+  const mirrorSender = mirror !== null && !mirror.isDestroyed() && event.sender === mirror.webContents;
+  if (!consoleSender && !mirrorSender) {
     throw new Error("自动化脚本控制台尚未打开。");
   }
 }
@@ -1797,14 +1819,19 @@ function automationStateForRenderer(): AutomationState {
   return { ...automationState, device: currentSelectedAutomationDevice() };
 }
 
-function broadcastAutomationEvent(event: AutomationEvent): void {
-  const window = automationWindow;
+function sendAutomationEventToWindow(window: BrowserWindow | null, event: AutomationEvent): void {
   if (window === null || window.isDestroyed() || window.webContents.isDestroyed()) return;
   try {
     window.webContents.send(IPC.automationEvent, event);
   } catch {
     // 窗口销毁竞态下忽略推送失败。
   }
+}
+
+/** 日志/状态同时推给独立控制台和投屏窗口内的脚本面板；关闭确认只发给发起关闭的窗口。 */
+function broadcastAutomationEvent(event: AutomationEvent): void {
+  sendAutomationEventToWindow(automationWindow, event);
+  sendAutomationEventToWindow(mirrorWindow, event);
 }
 
 function setAutomationState(next: AutomationState): void {
@@ -2066,7 +2093,53 @@ function handleSidecarProcessGone(detail: string): void {
   }
 }
 
+/**
+ * 已有从未运行过脚本的独立控制台时关闭它，把脚本界面合入投屏窗口。
+ * 运行中或已结束（succeeded/failed/stopped）的控制台不强制关闭，避免丢失日志与结果；
+ * 用户可自行关闭后，下次从主窗口或投屏 Dock 打开脚本入口即使用同窗面板。
+ * 返回是否已关闭空闲控制台。
+ */
+function closeIdleAutomationConsole(): boolean {
+  const window = automationWindow;
+  if (window === null || window.isDestroyed() || automationState.status !== "idle") return false;
+  automationCloseApproved = true;
+  window.close();
+  automationCloseApproved = false;
+  return true;
+}
+
+/** 在投屏窗口中展开共窗脚本面板：先更新主进程状态（首次加载时恢复），再发即时事件。 */
+function openAutomationPanelInMirror(): void {
+  const window = mirrorWindow;
+  if (window === null || window.isDestroyed()) return;
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+  const changed = !mirrorChromeState.automationPanelOpen;
+  if (changed) {
+    mirrorChromeState = { ...mirrorChromeState, automationPanelOpen: true };
+    refitMirrorWindow();
+  }
+  sendMirrorAutomationOpenEvent(window);
+}
+
+function sendMirrorAutomationOpenEvent(window: BrowserWindow): void {
+  if (window.isDestroyed() || window.webContents.isDestroyed()) return;
+  try {
+    window.webContents.send(IPC.mirrorAutomationOpen);
+  } catch {
+    // 窗口销毁竞态下忽略推送失败。
+  }
+}
+
 async function openAutomationConsole(): Promise<void> {
+  // 投屏窗口存在时，脚本控制台与投屏共用一个窗口：展开展示共窗脚本面板。
+  const mirror = mirrorWindow;
+  if (mirror !== null && !mirror.isDestroyed()) {
+    closeIdleAutomationConsole();
+    openAutomationPanelInMirror();
+    return;
+  }
   const existing = automationWindow;
   if (existing !== null && !existing.isDestroyed()) {
     if (existing.isMinimized()) existing.restore();
@@ -2114,12 +2187,21 @@ function createAutomationWindow(): BrowserWindow {
   window.on("page-title-updated", (event) => {
     event.preventDefault();
   });
+  // 记录“这次关闭已被允许”：窗口在页面加载完成前被并入投屏窗口时，loadFile 会以 ERR_FAILED 拒绝，
+  // 那属于预期的正常关闭，不能记成加载失败。
+  let closing = false;
   window.on("close", (event) => {
     // 运行中由渲染层弹自定义确认框；用户确认后走 closeAutomationConsole(true)。
-    if (quitting || automationCloseApproved || IS_SELF_CHECK) return;
-    if (!isAutomationActive()) return;
+    if (quitting || automationCloseApproved || IS_SELF_CHECK) {
+      closing = true;
+      return;
+    }
+    if (!isAutomationActive()) {
+      closing = true;
+      return;
+    }
     event.preventDefault();
-    broadcastAutomationEvent({ type: "close-request" });
+    sendAutomationEventToWindow(window, { type: "close-request" });
   });
   window.on("closed", () => {
     if (automationWindow === window) automationWindow = null;
@@ -2128,19 +2210,21 @@ function createAutomationWindow(): BrowserWindow {
   });
   installWindowDiagnostics(window, allowDevTools);
   window.webContents.on("did-fail-load", (_event, errorCode, errorDescription, _url, isMainFrame) => {
-    if (!isMainFrame || window.isDestroyed()) return;
+    if (!isMainFrame || closing || window.isDestroyed()) return;
     console.error("自动化控制台加载失败（" + errorCode + "）：" + errorDescription);
     window.destroy();
   });
   void loadRenderer(window, { panel: "automation" }).catch((error: unknown) => {
+    // 空闲控制台在加载完成前被并入投屏窗口时会正常关闭窗口，不应记录为加载失败。
+    if (closing || window.isDestroyed()) return;
     console.error("自动化控制台加载失败：" + describeError(error));
-    if (!window.isDestroyed()) window.destroy();
+    window.destroy();
   });
   trustRendererWindow(window);
   return window;
 }
 
-async function handleChooseAutomationScript(): Promise<string | null> {
+async function handleChooseAutomationScript(sender: WebContents): Promise<string | null> {
   const suffixes = automationScriptSuffixes();
   const options: OpenDialogOptions = {
     title: "选择自动化脚本",
@@ -2153,12 +2237,22 @@ async function handleChooseAutomationScript(): Promise<string | null> {
       },
     ],
   };
+  // 原生选择框挂在发起窗口上：投屏窗口里的脚本面板不能把对话框挂到已隐藏的首页。
+  const mirror = mirrorWindow;
   const parent =
-    automationWindow !== null && !automationWindow.isDestroyed()
+    automationWindow !== null && !automationWindow.isDestroyed() && sender === automationWindow.webContents
       ? automationWindow
-      : mainWindow !== null && !mainWindow.isDestroyed()
-        ? mainWindow
-        : null;
+      : mirror !== null && !mirror.isDestroyed() && sender === mirror.webContents
+        ? mirror
+        : mainWindow !== null && !mainWindow.isDestroyed() && sender === mainWindow.webContents
+          ? mainWindow
+          : automationWindow !== null && !automationWindow.isDestroyed()
+            ? automationWindow
+            : mirror !== null && !mirror.isDestroyed()
+              ? mirror
+              : mainWindow !== null && !mainWindow.isDestroyed()
+                ? mainWindow
+                : null;
   const result =
     parent === null ? await dialog.showOpenDialog(options) : await dialog.showOpenDialog(parent, options);
   if (result.canceled || result.filePaths.length === 0) return null;
@@ -2188,14 +2282,42 @@ async function handleStopAutomation(): Promise<AutomationState> {
   return state;
 }
 
-/** force=false 时等价于用户点关闭按钮；force=true 表示已确认停止并关闭。 */
-async function handleCloseAutomationConsole(forceValue: unknown): Promise<void> {
-  const window = automationWindow;
+/**
+ * force=false 时等价于用户点关闭按钮；force=true 表示已确认停止并关闭。
+ * 控制台 IPC 可由独立控制台或共窗脚本面板发起，按发起方关闭对应窗口：
+ * 独立控制台走原来的关闭确认；投屏窗口在弹窗确认后停止脚本并关闭整个投屏窗口。
+ */
+async function handleCloseAutomationConsole(forceValue: unknown, sender: WebContents): Promise<void> {
   const force = forceValue === true;
+  const mirror = mirrorWindow;
+  if (mirror !== null && !mirror.isDestroyed() && sender === mirror.webContents) {
+    if (!force) {
+      if (isAutomationActive()) {
+        sendAutomationEventToWindow(mirror, { type: "close-request" });
+        return;
+      }
+      mirrorWindowCloseApproved = true;
+      mirror.close();
+      mirrorWindowCloseApproved = false;
+      return;
+    }
+    mirrorWindowCloseApproved = true;
+    if (isAutomationActive()) {
+      try {
+        await handleStopAutomation();
+      } catch (error) {
+        console.error("停止自动化脚本失败：" + describeError(error));
+      }
+    }
+    if (!mirror.isDestroyed()) mirror.close();
+    mirrorWindowCloseApproved = false;
+    return;
+  }
+  const window = automationWindow;
   if (window === null || window.isDestroyed()) return;
   if (!force) {
     if (isAutomationActive()) {
-      broadcastAutomationEvent({ type: "close-request" });
+      sendAutomationEventToWindow(window, { type: "close-request" });
       return;
     }
     automationCloseApproved = true;
@@ -2227,22 +2349,30 @@ function resolveMirrorHideHome(request: unknown): boolean {
 async function openMirrorWindow(hideHome = true): Promise<void> {
   const startedAt = Date.now();
   const existing = mirrorWindow;
+  // 若独立控制台空闲就并入投屏窗口；运行中保留独立控制台，不丢当前日志。
+  const migratedConsole = closeIdleAutomationConsole();
   if (existing !== null && !existing.isDestroyed()) {
     if (existing.isMinimized()) existing.restore();
     existing.show();
     existing.focus();
     if (hideHome) hideMainWindowForMirror();
-    logPerformance("mirror-window-open", "ms=" + (Date.now() - startedAt) + " reused=1");
+    if (migratedConsole) openAutomationPanelInMirror();
+    logPerformance("mirror-window-open", "ms=" + (Date.now() - startedAt) + " reused=1 migrated=" + (migratedConsole ? 1 : 0));
     return;
   }
   mirrorWindow = createMirrorWindow(hideHome);
-  logPerformance("mirror-window-open", "ms=" + (Date.now() - startedAt) + " reused=0");
+  if (migratedConsole) {
+    // 新窗口渲染层首次读取窗口状态时据此展开共窗脚本面板。
+    mirrorChromeState = { ...mirrorChromeState, automationPanelOpen: true };
+  }
+  logPerformance("mirror-window-open", "ms=" + (Date.now() - startedAt) + " reused=0 migrated=" + (migratedConsole ? 1 : 0));
 }
 
 function createMirrorWindow(hideHome: boolean): BrowserWindow {
   const createdAt = Date.now();
   mirrorWindowStreamKey = null;
-  mirrorChromeState = { dockCollapsed: false, settingsOpen: false };
+  mirrorChromeState = createDefaultMirrorChromeState();
+  mirrorWindowCloseApproved = false;
   mirrorStreamSize = null;
   mirrorWindowCloseReason = "user";
   const isMac = process.platform === "darwin";
@@ -2292,6 +2422,13 @@ window.webContents.on("console-message", (details) => {
   window.on("page-title-updated", (event) => {
     event.preventDefault();
   });
+  window.on("close", (event) => {
+    // 共窗脚本运行中时，关闭投屏窗口前由脚本面板弹确认框；确认后走 closeAutomationConsole(true)。
+    if (quitting || mirrorWindowCloseApproved || IS_SELF_CHECK) return;
+    if (!mirrorChromeState.automationPanelMounted || !isAutomationActive()) return;
+    event.preventDefault();
+    sendAutomationEventToWindow(window, { type: "close-request" });
+  });
   // 自定义顶栏拖动只在按住期间跟随光标；失焦、隐藏、全屏、关闭都要立即停，
   // 不能等渲染层的 pointerup（切到别的窗口/被系统接管时收不到）。
   window.on("blur", () => endMirrorWindowDrag("blur"));
@@ -2302,15 +2439,23 @@ window.webContents.on("console-message", (details) => {
     // 关闭原因在清空会话前算好：quitting 优先，其余按触发来源记录。
     const closeReason = quitting ? "quit" : mirrorWindowCloseReason;
     const hadSession = activeMirrorContext !== null || mirrorStartedAt !== null;
+    // 共窗脚本面板已挂载时，窗口关闭后不能留下无人可见的运行中脚本；正常关闭已在确认框里停止。
+    const ownsAutomationPanel = mirrorChromeState.automationPanelMounted;
     if (mirrorWindow === window) mirrorWindow = null;
     mirrorWindowCloseReason = "user";
     mirrorWindowStreamKey = null;
-    mirrorChromeState = { dockCollapsed: false, settingsOpen: false };
+    mirrorChromeState = createDefaultMirrorChromeState();
+    mirrorWindowCloseApproved = false;
     mirrorStreamSize = null;
     logPerformance("mirror-window-closed", "reason=" + closeReason + " had_session=" + (hadSession ? 1 : 0));
     // 窗口关闭后立即停止采集并清理所有临时录屏文件，绝不留在后台。
     void stopMirrorSession();
     void releaseAllMirrorRecordings();
+    if (!quitting && ownsAutomationPanel && isAutomationActive()) {
+      void handleStopAutomation().catch((error) => {
+        console.error("关闭投屏窗口时停止自动化脚本失败：" + describeError(error));
+      });
+    }
     // 通知首页复位顶栏投屏开关；首页未被隐藏时没有 visibilitychange，只能靠这条事件。
     if (!quitting && mainWindow !== null && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
       mainWindow.webContents.send(IPC.mirrorWindowClosed);
@@ -2707,8 +2852,11 @@ function fitMirrorWindowToStream(width: number | null, height: number | null): v
 
   mirrorStreamSize = { width, height };
   const dockWidth = mirrorChromeState.dockCollapsed ? 0 : MIRROR_WINDOW_DOCK_WIDTH;
+  const panelWidth = mirrorChromeState.automationPanelOpen ? MIRROR_WINDOW_AUTOMATION_PANEL_WIDTH : 0;
   const chromeHeight = MIRROR_WINDOW_TOPBAR_HEIGHT + (mirrorChromeState.controlHeight ?? 0);
-  const key = width + "x" + height + ":" + dockWidth + ":" + chromeHeight + (mirrorChromeState.settingsOpen ? ":settings" : "");
+  const key =
+    width + "x" + height + ":" + dockWidth + ":" + chromeHeight + ":" + panelWidth +
+    (mirrorChromeState.settingsOpen ? ":settings" : "");
   if (mirrorWindowStreamKey === key) return;
 
   const display = screen.getDisplayMatching(window.getBounds());
@@ -2716,38 +2864,45 @@ function fitMirrorWindowToStream(width: number | null, height: number | null): v
     MIRROR_WINDOW_MIN_CONTENT_HEIGHT,
     display.workArea.height - MIRROR_WINDOW_SCREEN_MARGIN * 2,
   );
+  const minContentWidth = MIRROR_WINDOW_MIN_CONTENT_WIDTH + panelWidth;
+  const maxContentWidth = Math.max(
+    minContentWidth,
+    display.workArea.width - MIRROR_WINDOW_SCREEN_MARGIN * 2,
+  );
   // 竖屏维持窄窗口；横屏优先用更宽的窗口，让画面填满舞台、避免上下大片黑边。
+  // 共窗脚本面板额外占一列，不参与手机画面比例计算。
   let contentWidth =
-    width > height
+    (width > height
       ? Math.min(
           MIRROR_WINDOW_MAX_CONTENT_WIDTH,
-          Math.max(MIRROR_WINDOW_DEFAULT_CONTENT_WIDTH, display.workArea.width - MIRROR_WINDOW_SCREEN_MARGIN * 4),
+          Math.max(
+            MIRROR_WINDOW_DEFAULT_CONTENT_WIDTH,
+            display.workArea.width - MIRROR_WINDOW_SCREEN_MARGIN * 4 - panelWidth,
+          ),
         )
-      : MIRROR_WINDOW_DEFAULT_CONTENT_WIDTH;
-  const imageHeightFor = (candidateWidth: number): number => ((candidateWidth - dockWidth) * height) / width;
+      : MIRROR_WINDOW_DEFAULT_CONTENT_WIDTH) + panelWidth;
+  const imageHeightFor = (candidateWidth: number): number =>
+    (Math.max(0, candidateWidth - dockWidth - panelWidth) * height) / width;
   let contentHeight = Math.ceil(imageHeightFor(contentWidth) + chromeHeight);
 
   if (contentHeight > maxContentHeight) {
     contentHeight = maxContentHeight;
     const maxImageWidth = ((contentHeight - chromeHeight) * width) / height;
     contentWidth = Math.min(
-      Math.max(Math.round(maxImageWidth + dockWidth), MIRROR_WINDOW_MIN_CONTENT_WIDTH),
-      MIRROR_WINDOW_MAX_CONTENT_WIDTH,
-    );
-    contentHeight = Math.min(
-      maxContentHeight,
-      Math.ceil(imageHeightFor(contentWidth) + chromeHeight),
+      Math.max(Math.round(maxImageWidth + dockWidth + panelWidth), minContentWidth),
+      MIRROR_WINDOW_MAX_CONTENT_WIDTH + panelWidth,
     );
   }
 
-  contentHeight = Math.min(maxContentHeight, Math.max(contentHeight, MIRROR_WINDOW_MIN_CONTENT_HEIGHT));
+  contentWidth = Math.min(Math.max(contentWidth, minContentWidth), maxContentWidth);
   // 设置页与主窗口同宽（560px 面板 + 遮罩留白）：临时撑到 608px，画面被遮罩盖住不会露黑边。
   if (mirrorChromeState.settingsOpen) {
-    contentWidth = Math.min(
-      Math.max(contentWidth, MIRROR_WINDOW_SETTINGS_CONTENT_WIDTH),
-      display.workArea.width - MIRROR_WINDOW_SCREEN_MARGIN * 2,
-    );
+    contentWidth = Math.min(Math.max(contentWidth, MIRROR_WINDOW_SETTINGS_CONTENT_WIDTH), maxContentWidth);
   }
+  contentHeight = Math.min(
+    maxContentHeight,
+    Math.max(Math.ceil(imageHeightFor(contentWidth) + chromeHeight), MIRROR_WINDOW_MIN_CONTENT_HEIGHT),
+  );
   mirrorWindowStreamKey = key;
   window.setContentSize(contentWidth, contentHeight, false);
 
@@ -2765,6 +2920,7 @@ function fitMirrorWindowToStream(width: number | null, height: number | null): v
       " size=" + contentWidth + "x" + contentHeight +
       " stream=" + width + "x" + height +
       " dock=" + dockWidth +
+      " panel=" + panelWidth +
       " settings=" + (mirrorChromeState.settingsOpen ? 1 : 0),
   );
 }
@@ -2787,9 +2943,25 @@ function handleMirrorChrome(value: unknown): void {
   }
   const controlHeight = record.controlHeight === undefined ? 0 : record.controlHeight;
   if (typeof controlHeight !== "number" || !Number.isInteger(controlHeight) || controlHeight < 0 || controlHeight > 160) throw new Error("投屏控制条尺寸不正确。");
+  // 面板字段缺省时保留主进程当前值：首次加载竞态下渲染层尚未拿到窗口状态，不能覆盖主窗口已打开的请求。
+  const automationPanelOpen =
+    record.automationPanelOpen === undefined ? mirrorChromeState.automationPanelOpen : record.automationPanelOpen;
+  const automationPanelMounted =
+    record.automationPanelMounted === undefined ? mirrorChromeState.automationPanelMounted : record.automationPanelMounted;
+  if (typeof automationPanelOpen !== "boolean" || typeof automationPanelMounted !== "boolean") {
+    throw new Error("投屏窗口界面参数不正确。");
+  }
   if (mirrorChromeState.dockCollapsed === record.dockCollapsed && mirrorChromeState.settingsOpen === record.settingsOpen
-    && (mirrorChromeState.controlHeight ?? 0) === controlHeight) return;
-  mirrorChromeState = { dockCollapsed: record.dockCollapsed, settingsOpen: record.settingsOpen, controlHeight };
+    && (mirrorChromeState.controlHeight ?? 0) === controlHeight
+    && mirrorChromeState.automationPanelOpen === automationPanelOpen
+    && mirrorChromeState.automationPanelMounted === automationPanelMounted) return;
+  mirrorChromeState = {
+    dockCollapsed: record.dockCollapsed,
+    settingsOpen: record.settingsOpen,
+    controlHeight,
+    automationPanelOpen,
+    automationPanelMounted,
+  };
   refitMirrorWindow();
 }
 
@@ -3153,7 +3325,11 @@ async function handleSendMirrorInput(requestValue: unknown): Promise<void> {
 }
 
 function mirrorWindowState(window: BrowserWindow): MirrorWindowState {
-  return { alwaysOnTop: window.isAlwaysOnTop(), fullscreen: window.isFullScreen() };
+  return {
+    alwaysOnTop: window.isAlwaysOnTop(),
+    fullscreen: window.isFullScreen(),
+    automationPanelOpen: mirrorChromeState.automationPanelOpen,
+  };
 }
 
 function handleSetMirrorAlwaysOnTop(enabled: unknown): MirrorWindowState {
@@ -5160,7 +5336,7 @@ function registerIpcHandlers() {
     handleIpc(IPC.automationGetState, () => automationStateForRenderer());
     handleIpc(IPC.automationSelectScript, (event) => invokeWithChineseError("选择脚本失败。", async () => {
         assertAutomationConsoleSender(event);
-        return handleChooseAutomationScript();
+        return handleChooseAutomationScript(event.sender);
     }));
     handleIpc(IPC.automationRun, (event, request) => invokeWithChineseError("启动自动化脚本失败。", async () => {
         assertAutomationConsoleSender(event);
@@ -5172,7 +5348,7 @@ function registerIpcHandlers() {
     }));
     handleIpc(IPC.automationCloseConsole, (event, force) => invokeWithChineseError("关闭控制台失败。", async () => {
         assertAutomationConsoleSender(event);
-        await handleCloseAutomationConsole(force);
+        await handleCloseAutomationConsole(force, event.sender);
     }));
     handleIpc(IPC.textTransferGet, (_event, request) => invokeWithChineseError("获取手机文字失败，请稍后重试。", () => handleGetDeviceText(request)));
     handleIpc(IPC.textTransferSend, (_event, request) => invokeWithChineseError("发送文字失败，请稍后重试。", () => handleSendDeviceText(request)));

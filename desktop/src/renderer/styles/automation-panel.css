@@ -1,0 +1,301 @@
+/* 投屏窗口内嵌自动化脚本面板（同窗模式）。
+   面板宽度与主进程 MIRROR_WINDOW_AUTOMATION_PANEL_WIDTH 一致：窗口态占一列，
+   全屏态作为覆盖在画面右侧的抽屉（给 Dock 和悬浮窗口按钮让位）。 */
+
+.mirror-shell {
+  --mirror-automation-panel-width: 420px;
+}
+
+.mirror-automation-panel {
+  flex: 0 0 var(--mirror-automation-panel-width);
+  width: var(--mirror-automation-panel-width);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-left: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.mirror-automation-panel[hidden] {
+  display: none;
+}
+
+.automation-panel-head {
+  flex: none;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 0 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-1);
+  user-select: none;
+}
+
+.automation-panel-head .brand {
+  flex: none;
+  gap: 7px;
+}
+
+.automation-panel-head .brand-mark {
+  width: 22px;
+  height: 22px;
+}
+
+.automation-panel-head .brand-title {
+  font-size: 12px;
+}
+
+.automation-panel-head .brand-badge {
+  font-size: 8.5px;
+}
+
+.automation-panel-close {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--text-2);
+}
+
+.automation-panel-close:hover {
+  border-color: var(--line);
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+
+.automation-panel-close .mirror-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.automation-panel-status {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.automation-panel-status .console-device-chip {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 100%;
+  padding: 3px 9px 3px 7px;
+  font-size: 11px;
+}
+
+.automation-panel-status .console-device-glyph {
+  font-size: 12px;
+}
+
+.automation-panel-status .console-status {
+  flex: 0 0 auto;
+  padding: 3px 9px 3px 8px;
+  font-size: 11px;
+}
+
+.automation-panel-status .console-status-detail {
+  font-size: 9.5px;
+}
+
+.automation-panel-status .console-offline {
+  flex: 1 1 100%;
+  text-align: center;
+  font-size: 10px;
+}
+
+.automation-panel-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  overflow: hidden;
+}
+
+.mirror-automation-panel .console-panel {
+  border-radius: 4px;
+}
+
+.mirror-automation-panel .script-panel {
+  flex: none;
+  gap: 8px;
+  padding: 10px;
+}
+
+.mirror-automation-panel .panel-heading {
+  gap: 8px;
+}
+
+.mirror-automation-panel .panel-caption {
+  flex: 1 1 0;
+}
+
+.mirror-automation-panel .script-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.mirror-automation-panel .script-file {
+  flex: none;
+  width: 100%;
+  min-width: 0;
+}
+
+.mirror-automation-panel .script-actions {
+  width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 6px;
+}
+
+.mirror-automation-panel .script-actions .button {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 30px;
+  padding: 5px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.mirror-automation-panel .console-run-button {
+  min-width: 0;
+  flex: 1 1 64px;
+}
+
+.mirror-automation-panel .script-meta {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-height: 0;
+}
+
+.mirror-automation-panel .script-warning {
+  align-items: flex-start;
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.mirror-automation-panel .script-hint {
+  font-size: 9.5px;
+  line-height: 1.5;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.mirror-automation-panel .console-error {
+  padding: 6px 8px;
+  font-size: 10.5px;
+}
+
+.mirror-automation-panel .log-panel {
+  flex: 1 1 auto;
+  min-height: 120px;
+}
+
+.mirror-automation-panel .log-head {
+  gap: 7px;
+  padding: 7px 10px;
+}
+
+.mirror-automation-panel .log-lines {
+  padding: 8px 10px 12px;
+  font-size: 10.5px;
+  line-height: 1.55;
+}
+
+.mirror-automation-panel .log-line {
+  grid-template-columns: 26px minmax(0, 1fr);
+  gap: 6px;
+  contain-intrinsic-size: auto 17px;
+}
+
+.mirror-automation-panel .log-seq {
+  font-size: 9px;
+}
+
+.mirror-automation-panel .log-empty {
+  min-height: 96px;
+  padding: 14px;
+}
+
+.mirror-automation-panel .log-empty-display {
+  font-size: 20px;
+}
+
+.mirror-automation-panel .log-empty-text {
+  font-size: 11px;
+}
+
+.mirror-automation-panel .log-resume {
+  bottom: 8px;
+  padding: 4px 10px;
+  font-size: 10.5px;
+}
+
+.mirror-automation-panel .console-footer {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 3px;
+  min-height: 0;
+  padding: 0 2px;
+}
+
+.mirror-automation-panel .console-footer-meta {
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: 8.5px;
+  line-height: 1.4;
+}
+
+.mirror-automation-panel .console-footer-hint {
+  font-size: 9.5px;
+  line-height: 1.45;
+}
+
+/* 关闭确认框必须高于设置页（100）与面板：即使设置页正开着，关闭投屏窗口的确认也不能被遮住。 */
+.mirror-shell .console-dialog-scrim {
+  z-index: 120;
+}
+
+/* 全屏：面板改为覆盖在画面右侧的抽屉，避开右上角浮动窗口按钮与右侧 Dock。 */
+.mirror-shell[data-fullscreen="true"] .mirror-automation-panel {
+  position: absolute;
+  top: 48px;
+  right: 44px;
+  bottom: 0;
+  z-index: 14;
+  width: var(--mirror-automation-panel-width);
+  border-top: 1px solid var(--line);
+  box-shadow: none;
+}
+
+.mirror-shell[data-fullscreen="true"] .mirror-body[data-dock-collapsed="true"] .mirror-automation-panel {
+  right: 0;
+}
+
+/* 全屏时键盘输入与录屏卡片让开抽屉，避免被面板遮住。 */
+.mirror-shell[data-fullscreen="true"][data-automation-open="true"] .mirror-keyboard,
+.mirror-shell[data-fullscreen="true"][data-automation-open="true"] .mirror-recording-card {
+  right: calc(var(--mirror-automation-panel-width) + 56px);
+}
+
+@media (max-width: 760px) {
+  .mirror-automation-panel {
+    flex-basis: min(var(--mirror-automation-panel-width), 64vw);
+    width: min(var(--mirror-automation-panel-width), 64vw);
+  }
+}

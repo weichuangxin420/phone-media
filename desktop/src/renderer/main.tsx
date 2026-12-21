@@ -7,6 +7,7 @@ import "./styles/app.css";
 import "./styles/automation.css";
 import "./styles/mirror.css";
 import "./styles/qr-tool.css";
+import "./styles/automation-panel.css";
 
 const container = document.getElementById("root");
 

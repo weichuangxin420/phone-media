@@ -1,6 +1,6 @@
 # 自动化脚本控制台（desktop/）
 
-TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台：先在主窗口「设置」→「实验功能」打开「显示实验入口」，再点顶栏「自动化脚本」打开独立窗口，对**当前选中的真实 Android / iPhone** 运行用户自己的本地脚本，流式展示输出，支持停止、关闭控制台与退出应用时的进程清理。入口默认隐藏。
+TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台：先在主窗口「设置」→「实验功能」打开「显示实验入口」，再点主窗口顶栏或投屏窗口右侧 Dock 底部的「自动化脚本」入口；投屏窗口存在时控制台嵌入投屏窗口右侧 420px 面板，无投屏时打开独立窗口。对**当前选中的真实 Android / iPhone** 运行用户自己的本地脚本，流式展示输出，支持停止、关闭控制台与退出应用时的进程清理。入口默认隐藏。
 
 它复用仓库根目录的 `automation_backend.py`（后缀校验、`PHONE_DEVICE_*` 环境变量、独立进程组/整树停止、有界输出），与 Tk 主应用的「自动化脚本」是同一套后端语义；区别在宿主与界面实现（见第 9 节）。共享能力边界、示例脚本与 Tk 版验证见根目录 [docs/automation-scripts.md](../../docs/automation-scripts.md)。
 
@@ -14,8 +14,10 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 
 ## 2. 入口与窗口行为
 
-- 入口：先在主窗口「设置」→「实验功能」打开「显示实验入口」，顶栏才出现「自动化脚本」按钮（`title="打开自动化脚本控制台"`）；仅当主进程暴露 `openAutomationConsole` 时出现。关闭实验开关只隐藏入口，不关闭已打开的控制台。
-- 窗口：独立 `BrowserWindow`，默认 980×760、最小 760×560；标题固定为 **自动化脚本 · Phone Media**（页面 `<title>` 不覆盖）；macOS 使用 `hiddenInset` 标题栏。
+- 入口：先在主窗口「设置」→「实验功能」打开「显示实验入口」，主窗口顶栏与投屏窗口右侧 44px Dock 底部（「投屏设置」上方）才出现「自动化脚本」入口；仅当主进程暴露 `openAutomationConsole` 时出现。关闭实验开关只隐藏入口，不关闭已展开的脚本面板、已打开的控制台，也不中断运行中的脚本。
+- 窗口：投屏窗口存在时，两个入口都在投屏窗口右侧展开 420px 内嵌面板（不另开窗口），投屏画面留在左侧、最右为 44px Dock；全屏时面板为右侧覆盖抽屉并避开顶栏按钮与 Dock。无投屏时回退独立控制台 `BrowserWindow`（`?panel=automation`），默认 980×760、最小 760×560；标题固定为 **自动化脚本 · Phone Media**（页面 `<title>` 不覆盖）；macOS 使用 `hiddenInset` 标题栏。
+- 迁移：打开投屏时，仅从未运行过脚本（`automationState.status === "idle"`）的独立控制台会并入投屏窗口并初始展开；运行中或已有结束结果（`succeeded`/`failed`/`stopped`）的独立控制台不强制关闭，避免丢失日志与结果。
+- 收起与关闭：收起面板不中断脚本，投屏 Dock 按钮以 `aria-pressed` 反映面板是否展开、以 `data-attention` 提示脚本运行中但面板已收起；面板内 `Esc` 只收起面板、不发送 Android 返回键，面板外 `Esc` 保留返回行为。运行中关闭投屏窗口弹确认框（`Esc`/「继续运行」取消并保持投屏与脚本；「停止脚本并关闭」先停止再关闭，关闭后日志不留）；确认框层级高于设置页（z-index 120 > 100）；从入口展开面板会先关闭设置页。
 - 页面：同一份单页构建，URL 带 `?panel=automation` 分流到控制台根组件（`.console-shell`）。
 - 重复点击入口：不新开窗口，恢复并聚焦已有控制台。
 - 控制台打开期间每 2 秒轮询一次自动化状态（窗口隐藏时 6 秒），并与主进程推送的 `automation.state` 事件合并；轮询是兜底，不替代事件流。
@@ -87,7 +89,7 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 ## 7. 停止与关闭清理语义
 
 - **停止按钮**：状态先变 `stopping`；POSIX 下向脚本所在的独立进程组发送 `SIGTERM`，等待 `STOP_GRACE_SECONDS = 3.0` 秒仍未退出则 `SIGKILL`；Windows 下优先 `taskkill /T /F /PID <pid>` 结束整棵进程树，失败再回落 `terminate()/kill()`。最终状态为 `stopped`。
-- **关闭控制台（运行中）**：渲染层确认「停止脚本并关闭」后，主进程先执行与停止按钮相同的停止逻辑，再关闭窗口；确认框取消或 `Esc` 则脚本继续运行。
+- **关闭控制台（运行中）**：渲染层确认「停止脚本并关闭」后，主进程先执行与停止按钮相同的停止逻辑，再关闭窗口；确认框取消或 `Esc` 则脚本继续运行。投屏共窗模式下，运行中关闭投屏窗口同样弹确认框；确认后先停止脚本再关闭投屏窗口，关闭后日志不留存。空闲（`idle`）独立控制台在打开投屏时被迁移关闭，不属于用户关闭运行中脚本。
 - **关闭应用**：`before-quit` 先兜底停止运行中的脚本；sidecar 的 shutdown 再停止一次并等待最多 2 秒，然后关闭设备 Provider 并退出。退出后不得残留 Electron / sidecar / 脚本（含脚本自己启动的子进程）。
 - **sidecar 意外退出**：主进程把状态降级为 `failed`，错误文案「设备服务已中断，正在运行的脚本已结束。」。
 - **输出监控异常**：sidecar 把状态降级为 `failed`，错误文案「自动化脚本输出处理已中断。」并推送 `automation.error`。
@@ -111,7 +113,7 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 
 | 维度 | Tk 主应用（`app.py`） | TypeScript 桌面前端（`desktop/`） |
 | --- | --- | --- |
-| 窗口 | Tk 非模态独立控制台 | 独立 `BrowserWindow`（`?panel=automation`） |
+| 窗口 | Tk 非模态独立控制台 | 投屏存在时内嵌投屏窗口右侧 420px 面板；无投屏时独立 `BrowserWindow`（`?panel=automation`） |
 | 进程结构 | `app.py` 进程内 `automation_backend` + Tk UI | Electron 主进程 + Python sidecar（JSON Lines）+ React 渲染层 |
 | 脚本类型 / 环境变量 / 校验 / 停止语义 | `automation_backend.py` | 同一份 `automation_backend.py`（sidecar 导入） |
 | 单行日志上限 | 4000 字符 + `…` | 相同，主进程/渲染层再加防御性截断 |
@@ -119,7 +121,7 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 | 界面日志上限 | 600 行 / 256 KB | 相同（`useLogStream`） |
 | 状态同步 | Tk 事件/轮询 | `automation.state` 事件 + 2 秒（隐藏时 6 秒）轮询兜底 |
 | 结束后的设备显示 | 不在运行即显示当前选中设备 | 当前实现仍显示该轮固定设备（待 shell 评估是否对齐） |
-| 已验证宿主 | Windows（Android 真机）、macOS（iPhone/Android 真机） | macOS（iPhone 真机；安装版 E2E 16 项检查通过，见第 10 节） |
+| 已验证宿主 | Windows（Android 真机）、macOS（iPhone/Android 真机） | macOS（iPhone 真机；安装版 E2E 16 项检查通过；2026-12-21 投屏共窗面板在隔离开发版 + 真实 Xiaomi 14 上 21/21 通过，见第 10 节） |
 
 ## 10. 验证状态（2026-10-23；2026-12-21 补充）
 
@@ -149,11 +151,23 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 - 前置条件不满足（手机不在搜索页）时脚本退出码 1，控制台显示「失败 · 退出码 1」和「未找到拼多多搜索输入框…请先在拼多多打开搜索输入页后再运行。」
 - 证据：`desktop/artifacts/manual-test/pdd-goods-ocr-20261221/`（ignored），含 `console-default-all-miss.json`、`console-env-config-success-first.json`、`console-preflight-not-search-page.json` 与截图；脚本单测 30 项、全量根测试 281 OK (skipped=17)。**限制**：仅 Xiaomi 14 / Android 16；只识别当前可见屏、不滚动；3 个示例 ID 验证时均未出现「后天达」，命中路径用页面实际出现的其他文案验证；Windows 与其它设备未验证。
 
+### D 层：投屏共窗脚本面板（2026-12-21，开发版通过；未打包安装版）
+
+- 前置：隔离开发版 Electron（当前仓库源码构建，独立 `PMD_ARTIFACTS_DIR`/userData、CDP 9361）+ 真实 Xiaomi 14；正常安装版进程保持运行未操作；无 mock 设备；脚本夹具 `long_shared_probe.py` 只输出 tick/PID、不访问设备或网络。
+- 完整流程脚本 `shared_probe.mjs` 21 项检查全部通过：
+  - 无投屏时主窗口入口打开独立控制台；点击开启投屏后空闲控制台被迁移并入投屏窗口，只存在主窗口 + 投屏窗口；布局 `innerWidth=980`、`stage x=0 w=516`、`panel x=516 w=420`、`dock x=936 w=44`（516+420+44=980），面板初始展开且 Dock `aria-pressed=true`。
+  - 面板收起后窗口宽 560、`aria-pressed=false`；Dock 再点重开宽 980；再收起后从主窗口入口打开仍只展开同一投屏窗口，页面仅 2 个；全屏 2560×1440 时面板 `x=2096 w=420`（绝对定位覆盖抽屉），避开顶栏与 Dock。
+  - 经 `window.desktop.startAutomation` 启动 `examples/automation/device_info.py`（跳过原生文件选择框）：真实执行完成、退出码 0，随后真实点击面板「运行」按钮重跑成功；长脚本真实启动、面板「停止」（退出码 -15、PID 退出）与重跑；运行中收起面板后脚本仍 running，日志 45→50 行且 Dock `data-attention=true`。
+  - 面板内 Esc 不触发 Android 返回（sidecar `key.back` 0→0）且面板收起；面板外 Esc `key.back` 0→1 且面板保持。关闭确认框出现时窗口仍开、脚本仍运行；框内 Esc 取消且不触发返回；设置页打开后确认框 scrim z=120 > 设置 z=100 且 `elementFromPoint` 命中对话框；再次关闭后点「停止脚本并关闭」：只剩主窗口、脚本 `stopped`/退出码 -15/PID 已退出。
+- 离线：typecheck、build、renderer **365/365**、MCP **24/24**、`desktop/tests` discover 839（**Ran 826, OK, skipped=13**）、根 `tests` **281 OK (skipped=17)**。
+- 最终日志抑制：迁移关闭尚在加载的空闲独立控制台时 `ERR_FAILED (-2)` 不记作加载失败；因手机从 USB 断开，改以无设备探测验证（`migration_log_probe.json`：`automationPages=0`、`mirrorPages=1`、`startup.log` 无「自动化控制台加载失败」）。完整 21/21 在加该标记前的构建上通过（`closing` 改动只影响关闭时的错误日志）。
+- 证据与限制：`desktop/artifacts/manual-test/mirror-shared-window-20261221/report.md`（ignored）。保留的 `shared_probe.first-layout-check.json` 是修正断言前的 20/21 原始输出（唯一 FAIL 为漏算 44px Dock 的测试公式，实际数据证明布局正确）；修正后 21/21 输出/截图因后续清理步骤覆盖，仅恢复 4 张 JPEG 预览（`screens/recovered-*`）。验证末尾手机从 USB 消失（`adb devices -l` 为空、系统 USB 无 Xiaomi，正常安装版既有投屏随 `mirror.device-lost stream-ended` 结束）；未打包/替换安装版。未验证原生文件选择框、运行中/已结束独立控制台保留的 UI 场景、真实系统 Cmd/Ctrl+C 守卫、真实 iPhone/Windows。
 ### 未验证（不要当成已完成）
 
 - Windows 宿主与 `.bat/.cmd/.ps1`、`taskkill /T /F` 整树停止路径：代码复用 `automation_backend` 且仅 POSIX 路径在 macOS 实测，Windows 需在 Windows 构建机上跑；
 - Linux 宿主；Android 真机（2026-10-23 当时的 B 层无 Android 连接；2026-12-21 仅对 PDD 示例脚本做了真实 Xiaomi 14 验证，见 C 层）；WPD/HarmonyOS 的「不支持运行」界面路径只做过 sidecar 单元测试，未在对应真机上点过；
 - 安装版的 Developer ID 签名/公证（只做本机 ad-hoc 签名）。
+- 投屏共窗脚本面板（2026-12-21）：完整 21/21 只在隔离开发版 + 真实 Xiaomi 14 上验证；最终仅增加关闭日志抑制标记后手机从 USB 断开，未能在最终二进制重跑全套真机流程；原生文件选择框未自动操作（首次经 IPC 启动）；运行中/已结束独立控制台不强制迁移的 UI 场景未实测；面板内真实系统 `Cmd/Ctrl+C` 守卫仅静态测试覆盖；真实 iPhone、Windows 未验证；未重新打包或替换安装版。
 
 ## 11. 复现与测试入口
 

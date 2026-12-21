@@ -223,6 +223,15 @@ const bridge: DesktopBridge = {
       ipcRenderer.removeListener(IPC.mirrorWindowClosed, handler);
     };
   },
+  onMirrorAutomationOpen: (listener: () => void): (() => void) => {
+    const handler = (): void => {
+      listener();
+    };
+    ipcRenderer.on(IPC.mirrorAutomationOpen, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC.mirrorAutomationOpen, handler);
+    };
+  },
   // 整个 request 原样转发（含精确滚动的时效与收尾）；主进程统一校验。
   sendMirrorInput: (request: MirrorInputRequest): Promise<void> =>
     ipcRenderer.invoke(IPC.mirrorInput, request) as Promise<void>,

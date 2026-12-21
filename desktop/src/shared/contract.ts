@@ -128,6 +128,8 @@ export const IPC = {
   /** 投屏：读取投屏窗口的置顶/全屏状态。 */
   mirrorWindowState: "pmd:mirror-window-state",
   mirrorChrome: "pmd:mirror-chrome",
+  /** 主进程 -> 投屏窗口：在共窗脚本面板中显示自动化脚本（事件推送，不是 invoke）。 */
+  mirrorAutomationOpen: "pmd:mirror-automation-open",
   /** 投屏（macOS）：自定义顶栏开始按住拖动，由主进程按系统光标移动窗口；仅投屏窗口可用。 */
   mirrorDragStart: "pmd:mirror-drag-start",
   /** 投屏（macOS）：结束顶栏拖动并停止跟随光标；仅投屏窗口可用，重复调用无副作用。 */
@@ -780,16 +782,22 @@ export interface MirrorInputErrorEvent {
   message: string;
 }
 
-/** 投屏窗口的置顶/全屏状态。 */
+/** 投屏窗口的置顶/全屏状态，以及启动时恢复共窗脚本面板是否展开。 */
 export interface MirrorWindowState {
   alwaysOnTop: boolean;
   fullscreen: boolean;
+  /** 主进程记录的脚本面板展开状态；投屏窗口首次读取时据此恢复（旧主进程缺省为 false）。 */
+  automationPanelOpen: boolean;
 }
 
-/** 投屏窗口的界面状态：右下角开关收起 Dock、打开设置页都需要主进程调整窗口宽度。 */
+/** 投屏窗口的界面状态：右下角收起 Dock、打开设置页、展开共窗脚本面板都需要主进程调整窗口宽度。 */
 export interface MirrorChromeState {
   dockCollapsed: boolean;
   settingsOpen: boolean;
+  /** 共窗脚本面板是否可见；缺省表示渲染层尚未完成首次同步，主进程保留当前值。 */
+  automationPanelOpen?: boolean;
+  /** 共窗脚本面板是否已挂载（打开过）；运行中关闭投屏窗口需据此弹出确认。 */
+  automationPanelMounted?: boolean;
   /** iPhone 控制条实测高度，含窄窗换行；主进程限制为 0..160。 */
   controlHeight?: number;
 }
@@ -946,6 +954,8 @@ export interface DesktopBridge {
   closeMirrorWindow(): Promise<void>;
   /** 订阅投屏窗口关闭事件；首页未隐藏时也能据此复位顶栏开关。 */
   onMirrorWindowClosed(listener: () => void): () => void;
+  /** 订阅主进程“在共窗脚本面板中打开自动化脚本”请求（事件推送）。 */
+  onMirrorAutomationOpen(listener: () => void): () => void;
   /** 向当前投屏会话注入一次输入；未连接控制时 reject 中文错误。 */
   sendMirrorInput(request: MirrorInputRequest): Promise<void>;
   mirrorClipboard(request: MirrorClipboardRequest): Promise<MirrorClipboardState>;
@@ -957,7 +967,7 @@ export interface DesktopBridge {
   setMirrorFullscreen(enabled: boolean): Promise<MirrorWindowState>;
   /** 读取投屏窗口的置顶/全屏状态。 */
   getMirrorWindowState(): Promise<MirrorWindowState>;
-  /** 同步投屏窗口的 Dock 收起与设置页状态，主进程据此调整窗口宽度、避免画面两侧黑边。 */
+  /** 同步投屏窗口的 Dock 收起、设置页与共窗脚本面板状态，主进程据此调整窗口宽度、避免画面两侧黑边。 */
   setMirrorChrome(state: MirrorChromeState): Promise<void>;
   /** macOS 投屏窗口顶栏：开始由主进程按系统光标移动窗口；全屏或投屏窗口不存在时返回 false。 */
   startMirrorWindowDrag(): Promise<boolean>;

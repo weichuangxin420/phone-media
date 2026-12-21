@@ -340,7 +340,7 @@ Tk 主应用的可见功能已全部迁移到桌面端，新增界面沿用同�
 - 视频预览只保留原生播放/进度/静音控件，隐藏原生倍速菜单与画中画
   （controlsList="nodownload noplaybackrate" + disablePictureInPicture），倍速统一由
   自定义 0.5×–2× 控制，避免两套入口重复；
-- 自动化控制台窗口沿用同一套终端浅色 tokens（独立窗口，不共享主窗口 DOM）：面板
+- 自动化控制台（独立窗口或投屏窗口内嵌面板）沿用同一套终端浅色 tokens（不共享主窗口 DOM）：面板
   --surface-1、去 shadow、运行按钮 accent、停止按钮 danger、日志序号 --text-3、
   错误行 danger、目标设备卡 6px 方角，详见 docs/automation-scripts.md；底栏元信息与
   日志序号使用 --text-3（实测 ≥ 4.5:1），空态主标签为「无输出」；

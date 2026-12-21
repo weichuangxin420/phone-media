@@ -72,20 +72,76 @@ test("投屏侧边栏脚本入口仅在实验功能开启且主进程支持时�
   assert.equal(shouldShowMirrorScriptEntry(false, false), false);
 });
 
-test("投屏侧边栏脚本入口接线：底部固定区按钮打开控制台，失败提示中文错误", () => {
+test("投屏侧边栏脚本入口接线：底部固定区按钮展开/收起同窗面板", () => {
   const dock = readFileSync(new URL("../src/renderer/mirror/MirrorDock.tsx", import.meta.url), "utf8");
   const windowSource = readFileSync(new URL("../src/renderer/mirror/MirrorWindow.tsx", import.meta.url), "utf8");
   const css = readFileSync(new URL("../src/renderer/styles/mirror.css", import.meta.url), "utf8");
 
   assert.match(dock, /scriptEntryVisible: boolean;/);
+  assert.match(dock, /scriptPanelOpen: boolean;/);
+  assert.match(dock, /scriptRunning: boolean;/);
   assert.match(dock, /onOpenScripts: \(\) => void;/);
-  assert.match(dock, /<div className="mirror-dock-footer">[\s\S]{0,200}scriptEntryVisible \? \(\s*<DockButton label="自动化脚本" onClick=\{onOpenScripts\}>/);
+  assert.match(
+    dock,
+    /<div className="mirror-dock-footer">[\s\S]{0,200}scriptEntryVisible \? \(\s*<DockButton\s+label="自动化脚本"\s+pressed=\{scriptPanelOpen\}\s+attention=\{scriptRunning && !scriptPanelOpen\}\s+onClick=\{onOpenScripts\}/,
+  );
   assert.match(windowSource, /canLaunchAutomationConsole\(\)/);
   assert.match(windowSource, /shouldShowMirrorScriptEntry\(\s*automationEntryVisible,\s*preferences\.experimentalFeatures,?\s*\)/);
-  assert.match(windowSource, /automationBridge\.openConsole\(\)/);
-  assert.match(windowSource, /sanitizeAutomationError\(error\)/);
-  assert.match(windowSource, /showToast\(sanitizeAutomationError\(error\), "error"\)/);
+  assert.match(windowSource, /import \{ AutomationPanel \} from "\.\.\/automation\/AutomationPanel";/);
+  assert.match(windowSource, /window\.desktop\.onMirrorAutomationOpen/);
+  assert.match(windowSource, /const toggleAutomationScripts = useCallback\(\(\) => \{/);
+  assert.match(windowSource, /scriptPanelOpen=\{automationPanelOpen\}/);
+  assert.match(windowSource, /scriptRunning=\{automationRunning\}/);
+  assert.match(windowSource, /onOpenScripts=\{toggleAutomationScripts\}/);
+  assert.match(windowSource, /data-automation-open=\{automationPanelOpen \? "true" : "false"\}/);
+  assert.match(windowSource, /<AutomationPanel\s+visible=\{automationPanelOpen\}/);
+  assert.doesNotMatch(windowSource, /automationBridge\.openConsole\(\)/);
   assert.match(css, /\.mirror-dock-footer\s*\{[^}]*flex-direction:\s*column;/s);
+});
+
+test("同窗脚本面板在投屏窗口内并排渲染，关闭确认框不随面板隐藏", () => {
+  const panel = readFileSync(new URL("../src/renderer/automation/AutomationPanel.tsx", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../src/renderer/styles/automation-panel.css", import.meta.url), "utf8");
+  const mainTsx = readFileSync(new URL("../src/renderer/main.tsx", import.meta.url), "utf8");
+  const mainSource = readFileSync(new URL("../src/electron/main.ts", import.meta.url), "utf8");
+  const contract = readFileSync(new URL("../src/shared/contract.ts", import.meta.url), "utf8");
+  const preload = readFileSync(new URL("../src/electron/preload.ts", import.meta.url), "utf8");
+  const footer = readFileSync(new URL("../src/renderer/automation/components/ConsoleFooter.tsx", import.meta.url), "utf8");
+
+  assert.match(mainTsx, /import "\.\/styles\/automation-panel\.css";/);
+  assert.match(panel, /useAutomationSession\(\)/);
+  assert.match(panel, /className="mirror-automation-panel"/);
+  assert.match(panel, /hidden=\{!visible\}/);
+  assert.match(panel, /<\/aside>\s*<ConfirmCloseDialog/);
+  assert.match(panel, /shortcutsEnabled/);
+  assert.match(panel, /onRunningChange\?\.\(running\)/);
+  assert.match(panel, /onDialogOpenChange\?\.\(session\.closeRequested\)/);
+  assert.match(footer, /embedded\?: boolean;/);
+  assert.match(footer, /关闭投屏窗口会停止正在运行的脚本；收起面板不会中断/);
+
+  assert.match(css, /\.mirror-shell \{\s*--mirror-automation-panel-width:\s*420px;/);
+  assert.match(css, /\.mirror-automation-panel \{[^}]*flex: 0 0 var\(--mirror-automation-panel-width\);/s);
+  assert.match(css, /\.mirror-automation-panel\[hidden\] \{\s*display: none;/);
+  assert.match(css, /\.mirror-shell\[data-fullscreen="true"\] \.mirror-automation-panel \{[^}]*position: absolute;[^}]*right: 44px;/s);
+
+  assert.match(mainSource, /const MIRROR_WINDOW_AUTOMATION_PANEL_WIDTH = 420;/);
+  assert.match(mainSource, /function closeIdleAutomationConsole\(\)/);
+  assert.match(mainSource, /function openAutomationPanelInMirror\(\)/);
+  assert.match(mainSource, /function sendAutomationEventToWindow\b/);
+  assert.match(mainSource, /handleCloseAutomationConsole\(forceValue: unknown, sender: WebContents\)/);
+  assert.match(mainSource, /handleChooseAutomationScript\(event\.sender\)/);
+  assert.match(mainSource, /await handleCloseAutomationConsole\(force, event\.sender\);/);
+  assert.match(mainSource, /IPC\.mirrorAutomationOpen/);
+  assert.match(mainSource, /handleStopAutomation\(\)/);
+  assert.match(mainSource, /mirrorWindowCloseApproved = true;/);
+  assert.match(mainSource, /const ownsAutomationPanel = mirrorChromeState\.automationPanelMounted;/);
+  assert.match(contract, /mirrorAutomationOpen: "pmd:mirror-automation-open"/);
+  assert.match(contract, /automationPanelOpen: boolean;/);
+  assert.match(contract, /automationPanelOpen\?: boolean;/);
+  assert.match(contract, /automationPanelMounted\?: boolean;/);
+  assert.match(contract, /onMirrorAutomationOpen\(listener: \(\) => void\): \(\) => void;/);
+  assert.match(preload, /onMirrorAutomationOpen: \(listener: \(\) => void\): \(\(\) => void\) =>/);
+  assert.match(preload, /ipcRenderer\.on\(IPC\.mirrorAutomationOpen/);
 });
 
 test("Windows 和 macOS 的 iPhone H.264 会话都上报 MCP 策略", () => {

@@ -46,7 +46,8 @@ import { playH264 } from "./h264";
 import { continuousInput, appendControlRequest, unicodeTextProblem } from "./input";
 import { androidEdgeBackStart, androidEdgeBackTriggered, type AndroidEdgeBackStart } from "./edge-back";
 import { isCompositionKeyEvent } from "../text/composition";
-import { automationBridge, canLaunchAutomationConsole, sanitizeAutomationError } from "../automation/bridge";
+import { canLaunchAutomationConsole } from "../automation/bridge";
+import { AutomationPanel } from "../automation/AutomationPanel";
 import {
   DEFAULT_PREFERENCES,
   loadPreferences,
@@ -169,6 +170,7 @@ type Phase = "idle" | "starting" | "connecting" | "streaming" | "error";
 const EMPTY_WINDOW_STATE: MirrorWindowState = {
   alwaysOnTop: false,
   fullscreen: false,
+  automationPanelOpen: false,
 };
 
 function clamp(value: number, min: number, max: number): number {
@@ -349,6 +351,13 @@ export function MirrorWindow() {
   const [automationEntryVisible] = useState(() => canLaunchAutomationConsole());
   // 收起右侧操作栏：只影响本窗口的本次显示，不写偏好；收起后在右边缘留展开把手。
   const [dockCollapsed, setDockCollapsed] = useState(false);
+  // 自动化脚本面板与投屏共用本窗口：收起面板不停止脚本，日志留在面板内。
+  const [automationPanelOpen, setAutomationPanelOpen] = useState(false);
+  const [automationPanelMounted, setAutomationPanelMounted] = useState(false);
+  // 首次读取主进程窗口状态并完成面板状态回填后，才允许把面板状态写回主进程，
+  // 避免挂载时默认 false 覆盖主进程已记录（例如刚从独立控制台迁移）的展开状态。
+  const [mirrorChromeHydrated, setMirrorChromeHydrated] = useState(false);
+  const [automationRunning, setAutomationRunning] = useState(false);
   // 手机声音默认打开；静音状态只记在本机，避免每次投屏都重新选。
   const [audioMuted, setAudioMuted] = useState<boolean>(() => {
     try {
@@ -364,8 +373,19 @@ export function MirrorWindow() {
   useEffect(() => {
     const bridge = window.desktop;
     if (typeof bridge.setMirrorChrome !== "function") return;
-    void bridge.setMirrorChrome({ dockCollapsed, settingsOpen }).catch(() => undefined);
-  }, [dockCollapsed, settingsOpen]);
+    if (!mirrorChromeHydrated) {
+      void bridge.setMirrorChrome({ dockCollapsed, settingsOpen }).catch(() => undefined);
+      return;
+    }
+    void bridge
+      .setMirrorChrome({
+        dockCollapsed,
+        settingsOpen,
+        automationPanelOpen,
+        automationPanelMounted,
+      })
+      .catch(() => undefined);
+  }, [automationPanelMounted, automationPanelOpen, dockCollapsed, mirrorChromeHydrated, settingsOpen]);
   const [preferences, setPreferences] = useState<AppPreferences>(() =>
     loadPreferences(),
   );
@@ -422,6 +442,11 @@ export function MirrorWindow() {
   const keyboardOpenRef = useRef(false);
   const startedRef = useRef(false);
   const closingRef = useRef(false);
+  /** 面板挂载过即保留该事实：主进程据此决定关闭窗口时是否弹停止脚本确认。 */
+  const automationPanelMountedRef = useRef(false);
+  const chromeHydratedRef = useRef(false);
+  /** 共窗面板的关闭确认框打开时，投屏快捷键（含 Windows Esc 关窗）必须让路。 */
+  const automationDialogOpenRef = useRef(false);
   const deviceLostRoundsRef = useRef(0);
   /** 连续「会话已结束」的轮数：出过画面后中断要确认两轮才自动退出投屏。 */
   const sessionLostRoundsRef = useRef(0);
@@ -574,12 +599,40 @@ export function MirrorWindow() {
     [],
   );
 
-  /* 投屏侧边栏脚本入口：打开（或前置）现有独立自动化脚本控制台。 */
-  const openAutomationScripts = useCallback(() => {
-    void automationBridge.openConsole().catch((error: unknown) => {
-      showToast(sanitizeAutomationError(error), "error");
+  /* 展开本窗口内的脚本面板；面板由投屏窗口承载，不再另开独立控制台。 */
+  const openAutomationPanel = useCallback(() => {
+    automationPanelMountedRef.current = true;
+    setAutomationPanelMounted(true);
+    setAutomationPanelOpen(true);
+    // 从主窗口入口展开时若设置页正开着，先收起设置页，避免面板被遮住。
+    setSettingsOpen(false);
+  }, []);
+
+  const closeAutomationPanel = useCallback(() => {
+    setAutomationPanelOpen(false);
+  }, []);
+
+  /* 投屏侧边栏脚本入口：展开/收起同窗脚本面板。 */
+  const toggleAutomationScripts = useCallback(() => {
+    if (automationPanelOpen) {
+      setAutomationPanelOpen(false);
+      return;
+    }
+    openAutomationPanel();
+  }, [automationPanelOpen, openAutomationPanel]);
+
+  const handleAutomationDialogOpenChange = useCallback((open: boolean) => {
+    automationDialogOpenRef.current = open;
+  }, []);
+
+  /* 主窗口顶栏或新建投屏请求展开脚本控制台时，由主进程通知本窗口展开面板。 */
+  useEffect(() => {
+    const subscribe = window.desktop.onMirrorAutomationOpen;
+    if (typeof subscribe !== "function") return;
+    return subscribe(() => {
+      openAutomationPanel();
     });
-  }, [showToast]);
+  }, [openAutomationPanel]);
 
   const closeKeyboard = useCallback(() => {
     keyboardOpenRef.current = false;
@@ -720,10 +773,23 @@ export function MirrorWindow() {
     if (closingRef.current) {
       return;
     }
-    closingRef.current = true;
     cancelGesture();
-    startedRef.current = false;
     closeKeyboard();
+    if (automationPanelMountedRef.current) {
+      /*
+       * 脚本面板已挂载：关闭窗口交给主进程判定。脚本空闲时直接关窗并停止投屏；
+       * 运行中由主进程发 close-request，面板弹确认框。取消时窗口和投屏必须原样保留，
+       * 所以这里不能提前置 closingRef 或停止投屏。
+       */
+      try {
+        void window.desktop.closeMirrorWindow().catch(() => undefined);
+      } catch {
+        /* 忽略关闭竞态。 */
+      }
+      return;
+    }
+    closingRef.current = true;
+    startedRef.current = false;
     try {
       void window.desktop.stopMirror().catch(() => undefined);
     } catch {
@@ -1420,8 +1486,21 @@ export function MirrorWindow() {
         fullscreenExpectationRef.current = null;
       }
       applyWindowState(next);
+      if (!chromeHydratedRef.current) {
+        chromeHydratedRef.current = true;
+        if (next.automationPanelOpen === true) {
+          automationPanelMountedRef.current = true;
+          setAutomationPanelMounted(true);
+          setAutomationPanelOpen(true);
+        }
+        setMirrorChromeHydrated(true);
+      }
     } catch {
-      /* 窗口状态读取失败不阻断投屏。 */
+      /* 窗口状态读取失败不阻断投屏；首次失败也要允许后续把面板状态同步给主进程。 */
+      if (!chromeHydratedRef.current) {
+        chromeHydratedRef.current = true;
+        setMirrorChromeHydrated(true);
+      }
     }
   }, [applyWindowState]);
 
@@ -2883,9 +2962,21 @@ export function MirrorWindow() {
   useEffect(() => {
     const onClipboardKey = (event: KeyboardEvent) => {
       const current = sessionRef.current;
-      if (event.defaultPrevented || !canControl() || !canUseClipboard() || !current
-        || event.isComposing || event.keyCode === 229) return;
-      if (event.target instanceof HTMLElement && event.target.closest("input, textarea, button, [contenteditable=true]")) return;
+      if (
+        event.defaultPrevented ||
+        automationDialogOpenRef.current ||
+        !canControl() ||
+        !canUseClipboard() ||
+        !current ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) return;
+      if (
+        event.target instanceof HTMLElement &&
+        event.target.closest(
+          "input, textarea, button, [contenteditable=true], .mirror-automation-panel, .console-dialog-scrim",
+        )
+      ) return;
       if (event.ctrlKey || event.metaKey) {
         const key = event.key.toLowerCase();
         if (key === "v" || key === "c") {
@@ -2920,11 +3011,12 @@ export function MirrorWindow() {
           target instanceof HTMLElement &&
           (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
         const deviceKind = sessionRef.current?.deviceKind ?? null;
+        const dialogOpen = settingsOpen || automationDialogOpenRef.current;
         if (
           isCaptureShortcut({
             key: event.key,
             repeat: event.repeat,
-            dialogOpen: settingsOpen,
+            dialogOpen,
             editableTarget,
             deviceKind,
             capturing: capturingRef.current,
@@ -2938,7 +3030,7 @@ export function MirrorWindow() {
           deviceKind !== "iphone" &&
           !event.repeat &&
           !editableTarget &&
-          !settingsOpen
+          !dialogOpen
         ) {
           /* 鸿蒙与 WPD 没有对应能力：明确说明，避免快捷键像失灵。 */
           showToast("截屏到剪贴板目前仅支持 Android 与 iPhone 设备。");
@@ -2947,6 +3039,17 @@ export function MirrorWindow() {
       }
       if (event.key !== "Escape") {
         return;
+      }
+      // 共窗面板的关闭确认框自行处理 Esc（取消确认）；不能让投屏同时执行返回/退出全屏。
+      if (automationDialogOpenRef.current) {
+        return;
+      }
+      // 焦点在面板内且未打开设置页时，由面板自己用 Esc 收起（不触发 Android 返回）；
+      // 焦点在关闭确认框内时由对话框自己用 Esc 取消确认。
+      if (!settingsOpen && event.target instanceof HTMLElement) {
+        const inAutomationPanel = event.target.closest(".mirror-automation-panel") !== null;
+        const inConfirmDialog = event.target.closest(".console-dialog-scrim") !== null;
+        if (inAutomationPanel || inConfirmDialog) return;
       }
       event.preventDefault();
       if (settingsOpen) {
@@ -3097,6 +3200,7 @@ export function MirrorWindow() {
     <div
       className="mirror-shell"
       data-fullscreen={windowState.fullscreen ? "true" : "false"}
+      data-automation-open={automationPanelOpen ? "true" : "false"}
       onDragEnter={handleApkDragEnter}
       onDragOver={handleApkDragOver}
       onDragLeave={handleApkDragLeave}
@@ -3211,7 +3315,10 @@ export function MirrorWindow() {
         </section>
       ) : null}
 
-      <div className="mirror-body">
+      <div
+        className="mirror-body"
+        data-dock-collapsed={dockCollapsed ? "true" : "false"}
+      >
         <main className="mirror-stage" aria-label="手机画面">
           {session?.transport === "h264" ? (
             <canvas
@@ -3424,6 +3531,16 @@ export function MirrorWindow() {
           ) : null}
         </main>
 
+        {automationPanelMounted ? (
+          <AutomationPanel
+            visible={automationPanelOpen}
+            shortcutsEnabled={!settingsOpen}
+            onClose={closeAutomationPanel}
+            onRunningChange={setAutomationRunning}
+            onDialogOpenChange={handleAutomationDialogOpenChange}
+          />
+        ) : null}
+
         {dockCollapsed ? null : (
         <MirrorDock
           deviceKind={session?.deviceKind ?? status?.deviceKind ?? null}
@@ -3469,7 +3586,9 @@ export function MirrorWindow() {
             automationEntryVisible,
             preferences.experimentalFeatures,
           )}
-          onOpenScripts={openAutomationScripts}
+          scriptPanelOpen={automationPanelOpen}
+          scriptRunning={automationRunning}
+          onOpenScripts={toggleAutomationScripts}
           settingsOpen={settingsOpen}
           onOpenSettings={openSettings}
         />

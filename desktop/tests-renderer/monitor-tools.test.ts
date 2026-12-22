@@ -15,6 +15,7 @@ import {
   MONITOR_RECENT_VISITS_PRESETS,
   MONITOR_RECENT_VISITS_QUERY_MAIN,
   MONITOR_RECENT_VISITS_QUERY_SUB,
+  MONITOR_SERVICE_DEFAULT_ORIGIN,
   MONITOR_TOOL_PATHS,
   describeRecentVisitJsonAction,
   formatLocalDateTime,
@@ -77,6 +78,7 @@ test("固定查询条件、路径、默认分钟与轮询间隔对齐 Web 前端
   assert.equal(MONITOR_TOOL_PATHS.authStatus, "/charles/monitor-log/auth/status");
   assert.equal(MONITOR_TOOL_PATHS.loginOpen, "/charles/monitor-log/login/open");
   assert.equal(MONITOR_TOOL_PATHS.recentVisits, "/charles/monitor-log/recent-visits");
+  assert.equal(MONITOR_SERVICE_DEFAULT_ORIGIN, "http://hanshousang-hss.test.net");
 });
 
 test("最近商详时间范围只接受 1-60 的整数字符串", () => {
@@ -252,8 +254,8 @@ test("最近商详错误分支对齐 Web：429 Retry-After、HTTP 错误、业�
     { result: null, error: "查询失败，后端未返回有效结果" },
   );
   assert.deepEqual(
-    interpretMonitorRecentVisitsOutcome(outcome({ status: 0, ok: false, success: false, errorMsg: "无法连接本机 Monitor 服务（已尝试 http://127.0.0.1:3000、http://127.0.0.1:9090）。请确认 Web 前端或后端已启动。" })),
-    { result: null, error: "无法连接本机 Monitor 服务（已尝试 http://127.0.0.1:3000、http://127.0.0.1:9090）。请确认 Web 前端或后端已启动。" },
+    interpretMonitorRecentVisitsOutcome(outcome({ status: 0, ok: false, success: false, errorMsg: "无法连接 Monitor 服务（已尝试 http://hanshousang-hss.test.net）。请检查网络连接后重试。" })),
+    { result: null, error: "无法连接 Monitor 服务（已尝试 http://hanshousang-hss.test.net）。请检查网络连接后重试。" },
   );
 });
 
@@ -423,14 +425,16 @@ test("主进程 Monitor IPC 只接受主窗口 sender，并以统一中文错误
   );
 });
 
-test("主进程只请求本机 Web/后端，校验预设与分钟数，网络响应有界且不写日志", () => {
+test("主进程只请求线上 Web 同域服务，校验预设与分钟数，网络响应有界且不写日志", () => {
   const monitorSection = mainSource.slice(
     mainSource.indexOf("// ---------- 小工具：Monitor 日志鉴权与最近商详"),
     mainSource.indexOf("function registerIpcHandlers() {"),
   );
   assert.ok(monitorSection.length > 1000, "应能定位 Monitor 主进程代码段");
-  assert.match(monitorSection, /const MONITOR_SERVICE_DEFAULT_ORIGINS = \["http:\/\/127\.0\.0\.1:3000", "http:\/\/127\.0\.0\.1:9090"\](?: as const)?;/);
+  assert.match(monitorSection, /const MONITOR_SERVICE_DEFAULT_ORIGINS = \[MONITOR_SERVICE_DEFAULT_ORIGIN\] as const;/);
   assert.match(monitorSection, /process\.env\.PMD_CHARLES_ORIGIN/);
+  assert.doesNotMatch(monitorSection, /127\.0\.0\.1:3000|127\.0\.0\.1:9090|localhost/);
+  assert.match(monitorSection, /无法连接 Monitor 服务（已尝试/);
   assert.match(monitorSection, /url\.protocol === "http:" \|\| url\.protocol === "https:"/);
   assert.match(monitorSection, /url\.username === ""[\s\S]{0,120}?url\.password === ""/);
   assert.match(monitorSection, /url\.pathname === "\/"/);
@@ -473,7 +477,10 @@ test("鉴权模块：打开即检查，登录后 pending 期间每 3 秒串行�
   assert.match(monitorUiSource, /\{loginPending \? "等待手机确认…" : authAction === "open" \? "正在登录…" : "登录"\}/);
   assert.match(monitorUiSource, /\{authAction === "status" \? "检查中…" : "检查鉴权状态"\}/);
   assert.match(monitorUiSource, /disabled=\{authActionInFlight \|\| loginPending\}/);
-  assert.match(monitorUiSource, /登录凭据仅由后端管理并保存在本机私有会话文件中；页面不接收、展示或导出 Cookie 和 Token/);
+  assert.match(monitorUiSource, /登录凭据仅由后端管理并保存在服务端私有会话文件中；页面不接收、展示或导出 Cookie 和 Token/);
+  assert.match(monitorUiSource, /Monitor · 线上服务/);
+  assert.doesNotMatch(monitorUiSource, /Monitor · 本机服务|只请求本机/);
+  assert.doesNotMatch(dialogSource, /只请求本机 Charles|只请求本机服务/);
 });
 
 test("最近商详模块：固定大号/小号按钮、loading 防重、自动复制上一条、手动复制与空态/警告", () => {

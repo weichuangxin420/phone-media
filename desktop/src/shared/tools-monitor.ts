@@ -15,6 +15,12 @@ export const MONITOR_TOOL_PATHS = {
   recentVisits: "/charles/monitor-log/recent-visits",
 } as const;
 
+/**
+ * 线上 Web 端同域 origin：与 charles_goods_data 线上页面一样请求
+ * `http://hanshousang-hss.test.net/charles/monitor-log/**`，默认不请求本机服务。
+ */
+export const MONITOR_SERVICE_DEFAULT_ORIGIN = "http://hanshousang-hss.test.net";
+
 export const MONITOR_AUTH_POLL_INTERVAL_MS = 3000;
 export const MONITOR_RECENT_VISITS_DEFAULT_MINUTES = 10;
 export const MONITOR_RECENT_VISITS_MIN_MINUTES = 1;

@@ -882,9 +882,9 @@ export interface DesktopBridge {
   readQrClipboardImage(): Promise<QrClipboardReadResult>;
   /** 小工具：用系统默认浏览器打开已校验的 http/https 二维码链接；主进程再次校验后才打开。 */
   openQrExternalUrl(url: string): Promise<void>;
-  /** 小工具：检查 Monitor 鉴权状态；主进程请求本机 Charles Web/后端并返回有界结果，网络失败放在 errorMsg。 */
+  /** 小工具：检查 Monitor 鉴权状态；主进程请求线上 Monitor Web 服务并返回有界结果，网络失败放在 errorMsg。 */
   checkMonitorAuthStatus(): Promise<MonitorHttpOutcome>;
-  /** 小工具：发起 Monitor 登录；主进程请求本机 Charles Web/后端，等待手机确认期间由渲染层轮询状态。 */
+  /** 小工具：发起 Monitor 登录；主进程请求线上 Monitor Web 服务，等待手机确认期间由渲染层轮询状态。 */
   startMonitorLogin(): Promise<MonitorHttpOutcome>;
   /** 小工具：查询最近商详访问；主进程只接受大号/小号固定条件与 1-60 分钟。 */
   queryMonitorRecentVisits(request: MonitorRecentVisitsQueryRequest): Promise<MonitorHttpOutcome>;

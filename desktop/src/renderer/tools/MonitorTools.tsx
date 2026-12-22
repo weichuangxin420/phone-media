@@ -154,7 +154,7 @@ export function MonitorAuthModule() {
         </span>
       </header>
       <p className="qr-module-lead">
-        通过 HTTP 接口登录并采集日志，无需 Chrome；手机确认仍由本机准入客户端完成。
+        通过 HTTP 接口登录并采集日志，无需 Chrome；手机确认仍由服务端准入客户端完成。
       </p>
       <div className="qr-module-body">
         <div className="monitor-auth-meta" aria-label="Monitor 鉴权信息">
@@ -163,7 +163,7 @@ export function MonitorAuthModule() {
             <strong>{sessionInitialized ? "已初始化" : "未初始化"}</strong>
           </div>
           <div>
-            <span>本机准入客户端</span>
+            <span>服务端准入客户端</span>
             <strong>{clientLabel}</strong>
           </div>
           <div>
@@ -202,11 +202,11 @@ export function MonitorAuthModule() {
           </button>
         </div>
         <p className="monitor-hint">
-          保持本机准入客户端运行；鉴权失效时点击「登录」，在手机上 Knock 确认登录请求。
+          保持服务端准入客户端运行；鉴权失效时点击「登录」，在手机上 Knock 确认登录请求。
           等待期间自动每 3 秒检查一次；完成 CAS 和 Monitor 业务登录后，以真实日志接口成功为准。
         </p>
         <p className="monitor-auth-note">
-          登录凭据仅由后端管理并保存在本机私有会话文件中；页面不接收、展示或导出 Cookie 和 Token，日志也不记录其内容。
+          登录凭据仅由后端管理并保存在服务端私有会话文件中；页面不接收、展示或导出 Cookie 和 Token，日志也不记录其内容。
         </p>
       </div>
     </section>
@@ -314,7 +314,7 @@ export function RecentVisitsModule() {
           <span className="qr-module-kicker">Monitor · 商详</span>
           <h3 className="qr-module-title" id="qr-module-monitor-recent-title">最近商详访问记录</h3>
         </div>
-        <span className="qr-module-badge">Monitor · 本机服务</span>
+        <span className="qr-module-badge">Monitor · 线上服务</span>
       </header>
       <p className="qr-module-lead">
         按大号 / 小号固定条件查询 Monitor 日志，提取 goods_id 并补充到商品库。

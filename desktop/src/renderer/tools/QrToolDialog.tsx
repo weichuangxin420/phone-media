@@ -4,8 +4,8 @@
  * 二维码模块只通过主进程 clipboard（W3C ClipboardItem 的 image/* Blob）读取图片，
  * 渲染层用 canvas + jsQR 离线解析，不读取本地文件路径、不写日志；二维码文本只在用户明确点击
  * 「用默认浏览器打开」时，经主进程再次校验后交给系统默认浏览器。
- * Monitor 模块通过主进程 IPC 请求本机 Charles Web/后端（见 MonitorTools.tsx），
- * 请求只含固定查询条件或分钟数，不发送手机、媒体或设备信息，鉴权凭据留在后端。
+ * Monitor 模块通过主进程 IPC 请求线上 Web 服务（与线上页面同域，见 MonitorTools.tsx），
+ * 请求只含固定查询条件或分钟数，不发送手机、媒体或设备信息，鉴权凭据留在服务端。
  */
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
@@ -298,7 +298,7 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
               小工具
             </h2>
             <p className="qr-tool-subtitle" id="qr-tool-subtitle">
-              二维码解析在本机离线处理；Monitor 鉴权与查询只请求本机 Charles Web/后端，不读取或上传手机媒体、文件名。
+              二维码解析在本机离线处理；Monitor 鉴权与查询只请求线上 Web 服务，不读取或上传手机媒体、文件名。
             </p>
           </div>
           <button type="button" className="qr-tool-close" onClick={onClose} aria-label="关闭小工具">
@@ -451,7 +451,7 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
         </div>
 
         <footer className="qr-tool-footer">
-          <span>二维码离线处理 · Monitor 只请求本机服务，不附带手机信息</span>
+          <span>二维码离线处理 · Monitor 只请求线上服务，不附带手机信息</span>
           <span>Esc 关闭 · 点击遮罩关闭</span>
         </footer>
       </section>

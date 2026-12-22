@@ -127,6 +127,7 @@ import {
   MONITOR_RECENT_VISITS_MAX_MINUTES,
   MONITOR_RECENT_VISITS_MIN_MINUTES,
   MONITOR_RECENT_VISITS_MINUTES_ERROR,
+  MONITOR_SERVICE_DEFAULT_ORIGIN,
   MONITOR_TOOL_PATHS,
   getMonitorRecentVisitsPreset,
   parseMonitorApiEnvelope,
@@ -5189,22 +5190,21 @@ function handleQrOpenExternal(rawUrl: unknown): Promise<void> {
   });
 }
 
-// ---------- 小工具：Monitor 日志鉴权与最近商详（本机 Charles Web/后端） ----------
+// ---------- 小工具：Monitor 日志鉴权与最近商详（线上 Web 服务） ----------
 
 /*
- * 与 charles_goods_data 前端对齐：只请求本机 Web 前端/后端的 /charles/monitor-log/**；
- * 默认先请求 Web 前端 http://127.0.0.1:3000（其把 /charles/** 转发到 9090），
- * 连接失败再回退到后端 http://127.0.0.1:9090。部署在其它端口时可设置
- * PMD_CHARLES_ORIGIN 为 http(s) origin。请求体只含固定查询条件/分钟数，
- * 不发送手机、媒体或设备信息；响应不写日志，鉴权凭据留在后端。
+ * 与 charles_goods_data 线上 Web 端对齐：请求与线上页面同域的 /charles/monitor-log/**
+ * （默认 http://hanshousang-hss.test.net，不请求本机 3000/9090）。部署在其它环境时
+ * 可用 PMD_CHARLES_ORIGIN 指定 http(s) origin。请求体只含固定查询条件/分钟数，
+ * 不发送手机、媒体或设备信息；响应不写日志，鉴权凭据留在服务端。
  */
-const MONITOR_SERVICE_DEFAULT_ORIGINS = ["http://127.0.0.1:3000", "http://127.0.0.1:9090"] as const;
+const MONITOR_SERVICE_DEFAULT_ORIGINS = [MONITOR_SERVICE_DEFAULT_ORIGIN] as const;
 const MONITOR_RESPONSE_MAX_BYTES = 32 * 1024 * 1024;
 const MONITOR_AUTH_TIMEOUT_MS = 70_000;
 const MONITOR_LOGIN_TIMEOUT_MS = 70_000;
 const MONITOR_RECENT_VISITS_TIMEOUT_MS = 200_000;
 
-/** 仅接受 http/https origin；非法覆盖值回退到默认地址，避免请求任意路径。 */
+/** 仅接受 http/https origin；非法覆盖值回退到线上默认域名，避免请求任意路径。 */
 function monitorServiceOrigins(): string[] {
   const configured = process.env.PMD_CHARLES_ORIGIN?.trim();
   if (configured) {
@@ -5250,7 +5250,7 @@ function parseRecentVisitsQueryRequest(raw: unknown): MonitorRecentVisitsQueryRe
 
 /**
  * 发送一次请求并返回有界、无凭据的结果。HTTP 错误与业务错误保留给渲染层按 Web 逻辑
- * 展示；网络错误先尝试下一个本机 origin，全部失败时返回 status=0 的中文说明。
+ * 展示；网络错误返回 status=0 的中文说明。
  */
 async function requestMonitorEndpoint(
   path: string,
@@ -5319,8 +5319,8 @@ async function requestMonitorEndpoint(
     ok: false,
     success: false,
     errorMsg: timedOut
-      ? "请求本机 Monitor 服务超时，请确认 Web 前端或后端已启动后重试。"
-      : `无法连接本机 Monitor 服务（已尝试 ${origins.join("、")}）。请确认 Web 前端或后端已启动。`,
+      ? "请求 Monitor 服务超时，请检查网络连接后重试。"
+      : `无法连接 Monitor 服务（已尝试 ${origins.join("、")}）。请检查网络连接后重试。`,
     retryAfterSeconds: null,
     result: null,
   };

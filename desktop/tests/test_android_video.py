@@ -636,6 +636,43 @@ class AndroidVideoTests(unittest.TestCase):
         )
         self.assertFalse(any("device-secret" in line for line in logs))
 
+    def test_clipboard_watch_set_clipboard_delegates_to_control_channel(self):
+        logs = []
+        watch = AndroidClipboardWatch(
+            identifier="device-secret",
+            session_id="clip-3",
+            adb_path="adb.exe",
+            log=logs.append,
+        )
+        channel = Mock()
+        channel.closed = False
+        watch._channel = channel
+        watch._started = True
+
+        watch.set_clipboard("电脑文字🙂", paste=True)
+
+        channel.set_clipboard.assert_called_once_with("电脑文字🙂", paste=True)
+        self.assertFalse(any("电脑文字" in line or "device-secret" in line for line in logs))
+
+    def test_clipboard_watch_set_clipboard_rejects_missing_or_stopped_channel(self):
+        watch = AndroidClipboardWatch(
+            identifier="device-secret",
+            session_id="clip-4",
+            adb_path="adb.exe",
+            log=lambda _m: None,
+        )
+        with self.assertRaisesRegex(MirrorError, "剪贴板通道已断开"):
+            watch.set_clipboard("文字", paste=True)
+
+        channel = Mock()
+        channel.closed = False
+        watch._channel = channel
+        watch._started = True
+        watch._stopped = True
+        with self.assertRaisesRegex(MirrorError, "剪贴板通道已断开"):
+            watch.set_clipboard("文字", paste=True)
+        channel.set_clipboard.assert_not_called()
+
     def test_start_raises_push_blocked_error_when_adb_push_oserror(self):
         session = AndroidVideoSession(
             device_key="android:test", device_kind="android", device_name="test",

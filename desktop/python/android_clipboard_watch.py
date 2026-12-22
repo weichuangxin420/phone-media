@@ -2,8 +2,9 @@
 
 与投屏会话的区别：视频、音频全部关闭，手机端不抓屏、不编码画面，只保留一条
 scrcpy 控制 socket。主进程按需发送 GET_CLIPBOARD 读取纯文本，因此常驻的额外
-开销很小。协议依据 Genymobile/scrcpy v3.3.4（Apache-2.0）；jar 使用与投屏相同
-的固定 SHA-256 校验。
+开销很小。后台只读手机→电脑；2026-12-22 起主窗口手动粘贴时也经同一
+控制通道写入并触发粘贴。协议依据 Genymobile/scrcpy v3.3.4（Apache-2.0）；
+jar 使用与投屏相同的固定 SHA-256 校验。
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ def _log(message: str) -> None:
 
 
 class AndroidClipboardWatch:
-    """控制-only scrcpy 会话：只读取 Android 剪贴板纯文本。"""
+    """控制-only scrcpy 会话：读取 Android 剪贴板纯文本，手动粘贴时写入。"""
 
     def __init__(
         self,
@@ -95,6 +96,13 @@ class AndroidClipboardWatch:
         if channel is None or channel.closed or self._stopped:
             raise MirrorError("Android 剪贴板通道已断开，请重新连接手机。")
         return channel.get_clipboard(copy=copy, timeout=timeout)
+
+    def set_clipboard(self, text: str, *, paste: bool = False) -> None:
+        """把电脑文字写进手机剪贴板；paste=True 时由 scrcpy 触发粘贴按键。"""
+        channel = self._channel
+        if channel is None or channel.closed or self._stopped:
+            raise MirrorError("Android 剪贴板通道已断开，请重新连接手机。")
+        channel.set_clipboard(text, paste=paste)
 
     def stop(self) -> None:
         with self._lock:

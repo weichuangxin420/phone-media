@@ -684,8 +684,13 @@ const watchClipboard = new MirrorClipboard({
       throw error;
     }
   },
-  writeRemote: async () => {
-    throw new Error("后台同步不写手机剪贴板。");
+  // 无投屏快捷粘贴：文字由主进程从系统剪贴板读取，再经控制-only 会话写入并触发粘贴。
+  writeRemote: async (context, text, paste) => {
+    await requireSidecar().request(
+      SIDECAR_METHODS.clipboardWatchSet,
+      { deviceKey: context.deviceKey, sessionId: context.sessionId, text: checkedClipboardText(text), paste },
+      20_000,
+    );
   },
   isCurrent: (context) => clipboardWatchSessionId === context.sessionId
     && clipboardWatchDeviceKey === context.deviceKey
@@ -709,7 +714,7 @@ function desiredClipboardWatchDevice(): string | null {
  *
  * force 用于「start 请求可能已在 sidecar 建了会话、但本地还没记下 sessionId」的路径：
  * 例如 start 在飞时开始投屏，本地没有会话记录，只靠 hadSession 判断就不会给 sidecar 发 stop，
- * 结果留下一个只读控制通道（adb 子进程 + 手机端 JAR）直到下次 start 才被替换回收。
+ * 结果留下一个控制-only 通道（adb 子进程 + 手机端 JAR；后台只读，手动粘贴时才写入）直到下次 start 才被替换回收。
  */
 function stopClipboardWatch(force = false): void {
   const hadSession = clipboardWatchSessionId !== null;
@@ -726,11 +731,20 @@ function stopClipboardWatch(force = false): void {
   }
 }
 
-async function ensureClipboardWatch(): Promise<void> {
+interface ClipboardWatchEnsureOptions {
+  /** 手动快捷粘贴等不起退避时，立即尝试（失败仍写退避）。 */
+  force?: boolean;
+  /** 手动触发时把启动失败抛回调用方，用于显示中文错误。 */
+  strict?: boolean;
+}
+
+async function ensureClipboardWatch(options: ClipboardWatchEnsureOptions = {}): Promise<string | null> {
+  const force = options.force === true;
+  const strict = options.strict === true;
   const desired = desiredClipboardWatchDevice();
   if (desired === null) {
     if (clipboardWatchSessionId !== null) stopClipboardWatch();
-    return;
+    return null;
   }
   if (clipboardWatchSessionId !== null) {
     if (clipboardWatchDeviceKey !== desired) {
@@ -738,13 +752,15 @@ async function ensureClipboardWatch(): Promise<void> {
     } else if (clipboardWatchFailures >= 3) {
       // 连续读失败（拔线/ADB 重连）：重开会话，别让同步静默失效。
       stopClipboardWatch();
-      clipboardWatchRetryAt = Date.now() + 3_000;
-      return;
+      if (!force) {
+        clipboardWatchRetryAt = Date.now() + 3_000;
+        return null;
+      }
     } else {
-      return;
+      return clipboardWatchSessionId;
     }
   }
-  if (Date.now() < clipboardWatchRetryAt) return;
+  if (!force && Date.now() < clipboardWatchRetryAt) return null;
   const epoch = clipboardWatchEpoch;
   const sessionId = randomUUID();
   try {
@@ -753,7 +769,8 @@ async function ensureClipboardWatch(): Promise<void> {
       // 启动期间开始投屏/切设备：start 请求已经成功，sidecar 侧确实建了会话，
       // 必须强制回收（本地没有 sessionId，普通 stop 不会发请求）。
       stopClipboardWatch(true);
-      return;
+      if (strict) throw new Error("设备已切换，请重新粘贴文字。");
+      return null;
     }
     clipboardWatchSessionId = sessionId;
     clipboardWatchDeviceKey = desired;
@@ -763,7 +780,10 @@ async function ensureClipboardWatch(): Promise<void> {
     if (!started && clipboardWatchSessionId === sessionId) {
       clipboardWatchRetryAt = Date.now() + 3_000;
       stopClipboardWatch();
+      if (strict) throw new Error("Android 剪贴板通道尚未就绪，请稍后重试。");
+      return null;
     }
+    return clipboardWatchSessionId;
   } catch (error) {
     clipboardWatchSessionId = null;
     clipboardWatchDeviceKey = null;
@@ -771,12 +791,23 @@ async function ensureClipboardWatch(): Promise<void> {
     // 请求超时/响应丢失时 sidecar 可能已经建好会话，尽力回收一次。
     stopClipboardWatch(true);
     console.warn("后台剪贴板同步启动失败：" + describeError(error));
+    if (strict) throw error instanceof Error ? error : new Error("Android 剪贴板通道尚未就绪，请稍后重试。");
+    return null;
   }
 }
 
 /** 触发一次检查（异步排队，不阻塞设备轮询）。 */
 function scheduleClipboardWatchCheck(): void {
-  clipboardWatchChain = clipboardWatchChain.then(() => ensureClipboardWatch()).catch(() => undefined);
+  clipboardWatchChain = clipboardWatchChain.then(async () => {
+    await ensureClipboardWatch();
+  }).catch(() => undefined);
+}
+
+/** 手动快捷粘贴前按需确保控制-only 会话已就绪；与定时检查共用同一条串行链。 */
+async function ensureClipboardWatchForManualPaste(): Promise<string | null> {
+  const run = clipboardWatchChain.then(() => ensureClipboardWatch({ force: true, strict: true }));
+  clipboardWatchChain = run.then(() => undefined, () => undefined);
+  return run;
 }
 /** 已按哪组画面尺寸调整过投屏窗口；避免每次状态轮询都跟用户手动缩放打架。 */
 let mirrorWindowStreamKey: string | null = null;
@@ -4882,6 +4913,47 @@ async function handleCaptureScreen(requestValue: unknown): Promise<{ ok: boolean
         screenCaptureInFlight = false;
     }
 }
+/** 未开启投屏时，把电脑剪贴板纯文本粘贴到当前 Android 手机（经控制-only 会话）。 */
+async function handlePasteClipboardToDevice(requestValue: unknown): Promise<void> {
+    const record = expectRecord(requestValue, "粘贴参数不正确。");
+    const deviceKey = expectNonEmptyString(record.deviceKey, "粘贴参数不正确。", MAX_ID_LENGTH);
+    if (activeMirrorContext !== null)
+        throw new Error("投屏期间请在投屏窗口粘贴文字。");
+    const snapshot = lastDevicesSnapshot;
+    if (snapshot === null || snapshot.activeKey === null)
+        throw new Error("请先连接手机。");
+    if (snapshot.activeKey !== deviceKey)
+        throw new Error("设备已切换，请重新选择手机。");
+    const device = snapshot.devices.find((item) => item.key === deviceKey);
+    if (device === undefined)
+        throw new Error("该设备已经断开，请刷新设备列表。");
+    if (device.kind !== "android") {
+        if (device.kind === "iphone")
+            throw new Error("iPhone 需先开启投屏后才能粘贴文字。");
+        throw new Error("粘贴文字到手机目前仅支持 Android 与 iPhone 设备。");
+    }
+    if (desiredClipboardWatchDevice() !== deviceKey) {
+        if (device.detail.includes("未授权") || device.detail.includes("离线"))
+            throw new Error("Android 设备未授权或离线，无法粘贴文字。");
+        throw new Error("设备暂时不可用，请稍后重试。");
+    }
+    const sessionId = await ensureClipboardWatchForManualPaste();
+    if (sessionId === null || clipboardWatchSessionId !== sessionId || clipboardWatchDeviceKey !== deviceKey)
+        throw new Error("Android 剪贴板通道尚未就绪，请稍后重试。");
+    if (activeMirrorContext !== null)
+        throw new Error("投屏期间请在投屏窗口粘贴文字。");
+    if (lastDevicesSnapshot?.activeKey !== deviceKey)
+        throw new Error("设备已切换，请重新选择手机。");
+    try {
+        await watchClipboard.act({ deviceKey, sessionId }, "paste");
+    }
+    catch (error) {
+        const message = describeError(error);
+        if (message.includes("投屏会话已变化") || message.includes("投屏窗口前台"))
+            throw new Error("手机剪贴板通道已变化，请重试。");
+        throw error;
+    }
+}
 /** 主进程侧 APK 校验：绝对路径 + .apk 后缀 + PK 文件头；sidecar 会再校验一次。 */
 function validateApkPath(pathValue: unknown): string {
     const trimmed = expectNonEmptyString(pathValue, "APK 文件路径不正确。", APK_MAX_PATH_LENGTH);
@@ -5357,6 +5429,10 @@ function registerIpcHandlers() {
     handleIpc(IPC.downloadUpdate, (_event, request) => invokeWithChineseError("下载更新失败，请稍后重试。", () => handleDownloadUpdate(request)));
     handleIpc(IPC.copyVideo, (_event, request) => invokeWithChineseError("复制视频失败，请稍后重试。", () => handleCopyVideo(request)));
     handleIpc(IPC.captureScreen, (_event, request) => invokeWithChineseError("获取屏幕截图失败，请稍后重试。", () => handleCaptureScreen(request)));
+    handleIpc(IPC.pasteClipboardToDevice, (event, request) => invokeWithChineseError("粘贴文字失败，请稍后重试。", async () => {
+        assertMainWindowSender(event);
+        await handlePasteClipboardToDevice(request);
+    }));
     handleIpc(IPC.copyMirrorFrame, (_event, request) => invokeWithChineseError("复制投屏截图失败，请稍后重试。", () => handleCopyMirrorFrame(request)));
     handleIpc(IPC.installApk, (_event, request) => invokeWithChineseError("安装 APK 失败，请稍后重试。", () => handleInstallApk(request)));
     handleIpc(IPC.cancelApkInstall, () => invokeWithChineseError("取消 APK 安装失败。", handleCancelApkInstall));

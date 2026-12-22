@@ -40,6 +40,7 @@ import { shouldApplyDeviceSnapshot, shouldApplyMediaSnapshot } from "./snapshotG
 import { isOfflineDevice, visibleDevices } from "./deviceVisibility";
 import { thumbnailCacheKey } from "./thumbnails";
 import { DEVICE_PENDING_TIMEOUT_MS, shouldShowDevicePending } from "./devicePending";
+import { deviceQuickShortcut, isEditableShortcutTarget } from "./deviceShortcuts";
 import {
   DEFAULT_PREFERENCES,
   loadPreferences,
@@ -320,15 +321,6 @@ function sameMediaItems(current: readonly MediaItemInfo[], next: readonly MediaI
     }
   }
   return true;
-}
-
-/** 焦点在输入框/可编辑区域时，键盘交给控件本身处理，暂停列表快捷键。 */
-function isEditableEventTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) {
-    return false;
-  }
-  const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
 function parseCreatedAt(value: string): Date | null {
@@ -1292,6 +1284,9 @@ export function App() {
   const pendingDeviceTimerRef = useRef<number | undefined>(undefined);
   /* 复制/截图/APK 等非 React 回调里需要读取当前设备（kind / 名称 / key）。 */
   const activeDeviceRef = useRef<DeviceInfo | null>(null);
+  /* 主窗口 F3 截屏 / Cmd(Ctrl)+V 粘贴在飞时忽略连按。 */
+  const screenShortcutBusyRef = useRef(false);
+  const pasteShortcutBusyRef = useRef(false);
   const itemsRef = useRef<MediaItemInfo[]>([]);
   /* 已应用的媒体快照：用于判断轮询结果是否与当前列表完全一致。 */
   const mediaRef = useRef<MediaSnapshot | null>(null);
@@ -1810,6 +1805,81 @@ export function App() {
     }
   }, [pushToast]);
 
+  /* 未投屏时的 F3：复用既有真实 Android 截图，不要求已选媒体。 */
+  const captureScreenShortcut = useCallback(async () => {
+    if (screenShortcutBusyRef.current) {
+      return;
+    }
+    const device = activeDeviceRef.current;
+    if (!device) {
+      pushToast("请先连接手机。", "info");
+      return;
+    }
+    if (device.kind !== "android") {
+      pushToast(
+        device.kind === "iphone"
+          ? "iPhone 需先开启投屏后才能使用 F3 截屏。"
+          : "截屏到剪贴板目前仅支持 Android 与 iPhone 设备。",
+        "info",
+      );
+      return;
+    }
+    const deviceKey = device.key;
+    screenShortcutBusyRef.current = true;
+    try {
+      const result = await window.desktop.captureScreen({ deviceKey });
+      if (activeKeyRef.current !== deviceKey) {
+        return;
+      }
+      pushToast(
+        result.ok ? "屏幕截图已复制到剪贴板。" : "截图失败，请重试。",
+        result.ok ? "success" : "error",
+      );
+    } catch (error) {
+      if (activeKeyRef.current !== deviceKey) {
+        return;
+      }
+      pushToast(sanitizeError(error), "error");
+    } finally {
+      screenShortcutBusyRef.current = false;
+    }
+  }, [pushToast]);
+
+  /* 未投屏时的 Cmd(Ctrl)+V：文字由主进程读系统剪贴板并写入当前 Android 手机。 */
+  const pasteClipboardShortcut = useCallback(async () => {
+    if (pasteShortcutBusyRef.current) {
+      return;
+    }
+    const device = activeDeviceRef.current;
+    if (!device) {
+      pushToast("请先连接手机。", "info");
+      return;
+    }
+    if (device.kind !== "android") {
+      pushToast(
+        device.kind === "iphone"
+          ? "iPhone 需先开启投屏后才能粘贴文字。"
+          : "粘贴文字到手机目前仅支持 Android 与 iPhone 设备。",
+        "info",
+      );
+      return;
+    }
+    const deviceKey = device.key;
+    pasteShortcutBusyRef.current = true;
+    try {
+      await window.desktop.pasteClipboardToDevice({ deviceKey });
+      if (activeKeyRef.current === deviceKey) {
+        pushToast("电脑文字已粘贴到手机。", "success");
+      }
+    } catch (error) {
+      if (activeKeyRef.current === deviceKey) {
+        pushToast(sanitizeError(error), "error");
+      }
+    } finally {
+      pasteShortcutBusyRef.current = false;
+    }
+  }, [pushToast]);
+
   const copySelected = useCallback(() => {
     const list = itemsRef.current;
     const item = selectedIdRef.current
@@ -2123,8 +2193,29 @@ export function App() {
         }
         return;
       }
+      const editableTarget = isEditableShortcutTarget(event.target);
       /* 输入框内保留原生编辑/复制行为；焦点链的按键由 TextTransferPanel 处理。 */
-      if (isEditableEventTarget(event.target)) {
+      if (editableTarget) {
+        return;
+      }
+      const quickShortcut = deviceQuickShortcut({
+        key: event.key,
+        repeat: event.repeat,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        composing: event.isComposing || event.keyCode === 229,
+        overlayOpen: settingsOpen || qrToolOpen || iosInstallTarget !== null || previewRef.current !== null,
+        editableTarget,
+        mirrorActive: mirrorOnRef.current,
+      });
+      if (quickShortcut === "screenshot") {
+        event.preventDefault();
+        void captureScreenShortcut();
+        return;
+      }
+      if (quickShortcut === "paste") {
+        event.preventDefault();
+        void pasteClipboardShortcut();
         return;
       }
       if (copyShortcut) {
@@ -2168,13 +2259,16 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    captureScreenShortcut,
     closePreview,
     copyPreview,
     copySelected,
     focusMessageInputAtEnd,
+    iosInstallTarget,
     moveSelection,
     navigatePreview,
     openSelected,
+    pasteClipboardShortcut,
     settingsOpen,
     qrToolOpen,
   ]);

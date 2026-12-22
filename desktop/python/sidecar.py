@@ -198,6 +198,7 @@ _CONTROL_METHODS = frozenset(
         "mirror.clipboard.get",
         "mirror.clipboard.set",
         "clipboard.watch.read",
+        "clipboard.watch.set",
         "clipboard.watch.stop",
         "mcp.configure",
         "mcp.cancel",
@@ -383,8 +384,9 @@ _MIRROR_STATUS_SLOW_LOGGED_AT: float | None = None
 _MIRROR_QUALITIES = ("native", "1080p", "720p")
 _MIRROR_KINDS = ("android", "iphone")
 
-# 无投屏时的 Android 剪贴板同步：控制-only scrcpy 会话，只读手机剪贴板，
-# 不抓屏不编码。与投屏会话互斥（投屏自带同步），切设备/退出时关闭。
+# 无投屏时的 Android 剪贴板同步：控制-only scrcpy 会话，不抓屏不编码。
+# 后台只读手机→电脑；主窗口手动粘贴才经同一通道写手机并触发粘贴。
+# 与投屏会话互斥（投屏自带同步），切设备/退出时关闭。
 _CLIPBOARD_WATCH: AndroidClipboardWatch | None = None
 _CLIPBOARD_WATCH_LOCK = threading.Lock()
 
@@ -4887,6 +4889,34 @@ def handle_clipboard_watch_read(params: dict) -> dict:
     return {"text": watch.get_clipboard(copy=False)}
 
 
+def handle_clipboard_watch_set(params: dict) -> dict:
+    """无投屏快捷粘贴：经既有控制-only 会话写入文字并触发粘贴。"""
+    started_at = time.perf_counter()
+    text = params.get("text")
+    if not isinstance(text, str):
+        raise RuntimeError("剪贴板文字格式不正确。")
+    paste = params.get("paste", False)
+    if not isinstance(paste, bool):
+        raise RuntimeError("剪贴板参数不正确。")
+    key, _kind, identifier = _clipboard_watch_device(params)
+    watch = _current_clipboard_watch(params.get("sessionId"))
+    if watch.identifier != identifier:
+        raise RuntimeError("设备已切换，请重新粘贴文字。")
+    watch.set_clipboard(text, paste=paste)
+    # 等待期间切换设备/断开：不把后续状态记到新设备上。
+    _clipboard_watch_device(params)
+    _log(
+        "clipboard.watch set paste=%d bytes=%d ms=%.1f device=%s"
+        % (
+            int(paste),
+            len(text.encode("utf-8")),
+            (time.perf_counter() - started_at) * 1000.0,
+            _device_tag(key),
+        )
+    )
+    return {"ok": True}
+
+
 def handle_clipboard_watch_stop(params: dict) -> dict:
     session_id = params.get("sessionId")
     with _CLIPBOARD_WATCH_LOCK:
@@ -4964,6 +4994,7 @@ HANDLERS = {
     "mirror.clipboard.set": handle_mirror_clipboard_set,
     "clipboard.watch.start": handle_clipboard_watch_start,
     "clipboard.watch.read": handle_clipboard_watch_read,
+    "clipboard.watch.set": handle_clipboard_watch_set,
     "clipboard.watch.stop": handle_clipboard_watch_stop,
     "shutdown": handle_shutdown,
 }

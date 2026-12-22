@@ -75,6 +75,8 @@ export const IPC = {
   copyVideo: "pmd:copy-video",
   /** 复制 Android 当前屏幕：sidecar 真实 adb 截图，主进程写图片剪贴板。 */
   captureScreen: "pmd:capture-screen",
+  /** 未开启投屏时，把电脑剪贴板纯文本粘贴到当前 Android 手机；文字由主进程读取，不经渲染层。 */
+  pasteClipboardToDevice: "pmd:paste-clipboard-to-device",
   /** 复制 iPhone 投屏当前帧：渲染层把 H.264 画布转成 PNG data URL，主进程校验后写剪贴板。 */
   copyMirrorFrame: "pmd:copy-mirror-frame",
   /** 把本地 .apk 安装到当前选中的 Android 设备（非阻塞，结果通过 apkEvent 推送）。 */
@@ -179,9 +181,10 @@ export const SIDECAR_METHODS = {
   mirrorInput: "mirror.input",
   mirrorClipboardGet: "mirror.clipboard.get",
   mirrorClipboardSet: "mirror.clipboard.set",
-  /** 无投屏时的 Android 剪贴板同步：控制-only scrcpy 会话，只读手机纯文本。 */
+  /** 无投屏时的 Android 剪贴板同步：控制-only scrcpy 会话，纯文本读写；只由主进程调用。 */
   clipboardWatchStart: "clipboard.watch.start",
   clipboardWatchRead: "clipboard.watch.read",
+  clipboardWatchSet: "clipboard.watch.set",
   clipboardWatchStop: "clipboard.watch.stop",
   mcpConfigure: "mcp.configure",
   mcpCapture: "mcp.capture",
@@ -382,6 +385,11 @@ export interface VideoCopyRequest {
 
 /** 复制 Android 当前屏幕请求。 */
 export interface CaptureScreenRequest {
+  deviceKey: string;
+}
+
+/** 未开启投屏时，将电脑剪贴板纯文本粘贴到当前 Android 手机的请求。 */
+export interface PasteClipboardRequest {
   deviceKey: string;
 }
 
@@ -914,6 +922,8 @@ export interface DesktopBridge {
   copyVideo(request: VideoCopyRequest): Promise<CopyResult>;
   /** 复制当前 Android 屏幕截图到系统剪贴板；失败时 reject 中文错误。 */
   captureScreen(request: CaptureScreenRequest): Promise<CopyResult>;
+  /** 未开启投屏时，将电脑剪贴板纯文本粘贴到当前 Android 手机；文字由主进程读取。 */
+  pasteClipboardToDevice(request: PasteClipboardRequest): Promise<void>;
   /** 复制 iPhone 投屏窗口当前帧到系统剪贴板；失败时 reject 中文错误。 */
   copyMirrorFrame(request: CopyMirrorFrameRequest): Promise<CopyResult>;
   /** 把本地 .apk 安装到指定 Android 设备；立即返回，结果通过 onApkEvent 推送。 */

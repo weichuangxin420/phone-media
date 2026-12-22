@@ -1,0 +1,101 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+import { deviceQuickShortcut, isEditableShortcutTarget, type DeviceQuickShortcutInput } from "../src/renderer/deviceShortcuts.ts";
+
+const BASE: DeviceQuickShortcutInput = {
+  key: "",
+  repeat: false,
+  metaKey: false,
+  ctrlKey: false,
+  composing: false,
+  overlayOpen: false,
+  editableTarget: false,
+  mirrorActive: false,
+};
+
+test("F3 在未投屏、无弹层且焦点不在输入控件时触发截屏", () => {
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "F3" }), "screenshot");
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "F3", ctrlKey: true }), "screenshot");
+});
+
+test("Cmd/Ctrl+V 触发粘贴，其他组合键与单独 V 不触发", () => {
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "v", metaKey: true }), "paste");
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "v", ctrlKey: true }), "paste");
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "V", metaKey: true }), "paste");
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "v" }), null);
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "c", metaKey: true }), null);
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "Enter" }), null);
+});
+
+test("投屏开启、重复按键、弹层、输入控件与输入法组合时都不触发", () => {
+  const f3 = { ...BASE, key: "F3" };
+  assert.equal(deviceQuickShortcut({ ...f3, mirrorActive: true }), null);
+  assert.equal(deviceQuickShortcut({ ...f3, overlayOpen: true }), null);
+  assert.equal(deviceQuickShortcut({ ...f3, editableTarget: true }), null);
+  assert.equal(deviceQuickShortcut({ ...f3, repeat: true }), null);
+  assert.equal(deviceQuickShortcut({ ...f3, composing: true }), null);
+  const paste = { ...BASE, key: "v", metaKey: true };
+  assert.equal(deviceQuickShortcut({ ...paste, mirrorActive: true }), null);
+  assert.equal(deviceQuickShortcut({ ...paste, overlayOpen: true }), null);
+  assert.equal(deviceQuickShortcut({ ...paste, editableTarget: true }), null);
+  assert.equal(deviceQuickShortcut({ ...paste, repeat: true }), null);
+  assert.equal(deviceQuickShortcut({ ...paste, composing: true }), null);
+});
+
+test("可编辑目标识别覆盖 input/textarea/select/contenteditable 与普通节点", () => {
+  assert.equal(isEditableShortcutTarget({ tagName: "INPUT" }), true);
+  assert.equal(isEditableShortcutTarget({ tagName: "TEXTAREA" }), true);
+  assert.equal(isEditableShortcutTarget({ tagName: "SELECT" }), true);
+  assert.equal(isEditableShortcutTarget({ tagName: "DIV", isContentEditable: true }), true);
+  assert.equal(isEditableShortcutTarget({ tagName: "BUTTON" }), false);
+  assert.equal(isEditableShortcutTarget({ tagName: "DIV", isContentEditable: false }), false);
+  assert.equal(isEditableShortcutTarget(null), false);
+});
+
+const contractSource = readFileSync(new URL("../src/shared/contract.ts", import.meta.url), "utf8");
+const preloadSource = readFileSync(new URL("../src/electron/preload.ts", import.meta.url), "utf8");
+const mainSource = readFileSync(new URL("../src/electron/main.ts", import.meta.url), "utf8");
+const appSource = readFileSync(new URL("../src/renderer/App.tsx", import.meta.url), "utf8");
+
+test("契约、preload 与主进程成套提供未投屏粘贴 IPC 与 sidecar 方法", () => {
+  assert.match(contractSource, /pasteClipboardToDevice: "pmd:paste-clipboard-to-device"/);
+  assert.match(contractSource, /clipboardWatchSet: "clipboard\.watch\.set"/);
+  assert.match(contractSource, /export interface PasteClipboardRequest \{\s*deviceKey: string;\s*\}/);
+  assert.match(contractSource, /pasteClipboardToDevice\(request: PasteClipboardRequest\): Promise<void>;/);
+  assert.match(preloadSource, /ipcRenderer\.invoke\(IPC\.pasteClipboardToDevice, request\) as Promise<void>/);
+  assert.match(mainSource, /IPC\.pasteClipboardToDevice/);
+  assert.match(mainSource, /assertMainWindowSender\(event\);/);
+  assert.match(mainSource, /SIDECAR_METHODS\.clipboardWatchSet/);
+  assert.match(mainSource, /async function handlePasteClipboardToDevice/);
+});
+
+test("主进程只按 deviceKey 接收请求并读取系统剪贴板，不把文字经渲染层传入", () => {
+  const handler = mainSource.slice(mainSource.indexOf("async function handlePasteClipboardToDevice"), mainSource.indexOf("function validateApkPath"));
+  assert.match(handler, /expectNonEmptyString\(record\.deviceKey/);
+  assert.doesNotMatch(handler, /record\.text/);
+  assert.match(handler, /ensureClipboardWatchForManualPaste\(\)/);
+  assert.match(handler, /watchClipboard\.act\(\{ deviceKey, sessionId \}, "paste"\)/);
+  const watchStart = mainSource.indexOf("const watchClipboard = new MirrorClipboard");
+  const writeRemoteStart = mainSource.indexOf("writeRemote: async", watchStart);
+  const writeRemote = mainSource.slice(writeRemoteStart, mainSource.indexOf("isCurrent: (context)", writeRemoteStart));
+  assert.match(writeRemote, /SIDECAR_METHODS\.clipboardWatchSet/);
+  assert.match(writeRemote, /checkedClipboardText\(text\)/);
+});
+
+test("主窗口快捷键接线：仅未投屏非输入非模态时触发 F3/Cmd+V", () => {
+  assert.match(appSource, /import \{ deviceQuickShortcut, isEditableShortcutTarget \} from "\.\/deviceShortcuts"/);
+  assert.match(appSource, /overlayOpen: settingsOpen \|\| qrToolOpen \|\| iosInstallTarget !== null \|\| previewRef\.current !== null/);
+  assert.match(appSource, /mirrorActive: mirrorOnRef\.current/);
+  assert.match(appSource, /void captureScreenShortcut\(\)/);
+  assert.match(appSource, /void pasteClipboardShortcut\(\)/);
+  assert.match(appSource, /window\.desktop\.captureScreen\(\{ deviceKey \}\)/);
+  assert.match(appSource, /window\.desktop\.pasteClipboardToDevice\(\{ deviceKey \}\)/);
+  assert.match(appSource, /"屏幕截图已复制到剪贴板。"/);
+  assert.match(appSource, /"电脑文字已粘贴到手机。"/);
+  const deps = appSource.slice(appSource.indexOf("/* 键盘交互 */"), appSource.indexOf("/* 供 --self-check"));
+  assert.match(deps, /captureScreenShortcut/);
+  assert.match(deps, /pasteClipboardShortcut/);
+  assert.match(deps, /iosInstallTarget/);
+});

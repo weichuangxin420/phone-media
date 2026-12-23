@@ -350,6 +350,10 @@ cp -R "$DIST_ELECTRON_DIR"/. "$APP_DIR/dist-electron"/
 cp -R "$DESKTOP_DIR/python"/. "$APP_DIR/python"/
 cp -R "$DESKTOP_DIR/coredevice_helper"/. "$APP_DIR/coredevice_helper"/
 cp "$DESKTOP_DIR/package.json" "$APP_DIR/package.json"
+mkdir -p "$APP_DIR/examples/automation"
+cp -R "$REPO_ROOT/examples/automation"/. "$APP_DIR/examples/automation"/
+find "$APP_DIR/examples/automation" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
+find "$APP_DIR/examples/automation" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
 python3 "$DESKTOP_DIR/scripts/prepare_android_video.py" "$APP_DIR/native"
 # Windows 系统 OCR helper：main.ts 在 resources/app/native 下按平台解析；仅复制，不执行。
 cp "$DESKTOP_DIR/native/windows/pmd_ocr.ps1" "$APP_DIR/native/pmd_ocr.ps1"
@@ -577,6 +581,11 @@ check_required "resources/app/python/ios_quicktime.py"
 check_required "resources/app/python/ios_quicktime_worker.py"
 check_required "resources/app/python/ios_quicktime_protocol.py"
 check_required "resources/app/python/ios_quicktime_runtime.py"
+check_required "resources/app/examples/automation/device_info.py"
+check_required "resources/app/examples/automation/verify_real_device.py"
+check_required "resources/app/examples/automation/pdd_goods_ocr_search.py"
+check_required "resources/app/examples/automation/pdd_goods_ocr_search.config.json"
+check_required "resources/app/examples/automation/pdd_product_browser.py"
 check_required "resources/app/vendor/ios-quicktime/runtime.json"
 check_required "resources/app/vendor/ios-quicktime/quicktime-NOTICE.txt"
 check_required "resources/app/vendor/ios-quicktime/usb/core.py"

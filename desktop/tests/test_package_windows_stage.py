@@ -100,6 +100,47 @@ class PackageWindowsNativeTests(unittest.TestCase):
             self.assertFalse((staging / "Uninstall.exe").exists())
             self.assertTrue((staging / "resources" / "default_app.asar").is_file())
 
+    def test_automation_examples_are_required_and_copied_without_python_caches(self) -> None:
+        required = set(stage.REQUIRED_STAGING_FILES)
+        for name in stage.AUTOMATION_EXAMPLE_FILES:
+            self.assertIn(f"resources/app/examples/automation/{name}", required)
+            source = REPO_ROOT / "examples" / "automation" / name
+            self.assertTrue(source.is_file(), f"仓库缺少预设脚本文件：{source}")
+            self.assertGreater(source.stat().st_size, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            src = root / "examples" / "automation"
+            (src / "__pycache__").mkdir(parents=True)
+            (src / "__pycache__" / "stale.cpython-314.pyc").write_bytes(b"cache")
+            (src / "stale.pyc").write_bytes(b"cache")
+            (src / "README.md").write_text("说明", encoding="utf-8")
+            for name in stage.AUTOMATION_EXAMPLE_FILES:
+                (src / name).write_text("# fixture\n", encoding="utf-8")
+            app_dir = Path(tmp) / "staging" / "resources" / "app"
+            stage.copy_automation_examples(root, app_dir)
+            dst = app_dir / "examples" / "automation"
+            for name in stage.AUTOMATION_EXAMPLE_FILES:
+                self.assertEqual((dst / name).read_text(encoding="utf-8"), "# fixture\n")
+            self.assertTrue((dst / "README.md").is_file())
+            self.assertFalse((dst / "__pycache__").exists())
+            self.assertFalse((dst / "stale.pyc").exists())
+
+            (src / "pdd_product_browser.py").unlink()
+            with self.assertRaises(SystemExit):
+                stage.copy_automation_examples(root, app_dir)
+
+    def test_shell_packages_copy_preset_automation_examples(self) -> None:
+        macos = (REPO_ROOT / "desktop" / "scripts" / "package_macos_app.sh").read_text(encoding="utf-8")
+        windows = (REPO_ROOT / "desktop" / "scripts" / "package_windows_app.sh").read_text(encoding="utf-8")
+        self.assertIn('$REPO_ROOT/examples/automation', macos)
+        self.assertIn('$REPO_ROOT/examples/automation', windows)
+        for name in stage.AUTOMATION_EXAMPLE_FILES:
+            self.assertIn(name, macos)
+            self.assertIn(f'resources/app/examples/automation/{name}', windows)
+        self.assertRegex(macos, r"examples/automation.*__pycache__")
+        self.assertRegex(windows, r"examples/automation.*__pycache__")
+
 
 if __name__ == "__main__":
     unittest.main()

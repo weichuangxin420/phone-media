@@ -7,6 +7,7 @@
 import type {
   AutomationEvent,
   AutomationRunRequest,
+  AutomationScriptOption,
   AutomationState,
   EnvironmentInfo,
 } from "../../shared/contract";
@@ -19,7 +20,7 @@ export function hasAutomationApi(): boolean {
   const api = window.desktop;
   return (
     typeof api.getAutomationState === "function" &&
-    typeof api.chooseAutomationScript === "function" &&
+    typeof api.listAutomationScripts === "function" &&
     typeof api.startAutomation === "function" &&
     typeof api.stopAutomation === "function" &&
     typeof api.onAutomationEvent === "function"
@@ -55,11 +56,11 @@ export const automationBridge = {
     return await window.desktop.getAutomationState();
   },
 
-  async chooseScript(): Promise<string | null> {
+  async listScripts(): Promise<AutomationScriptOption[]> {
     if (!hasAutomationApi()) {
       throw new Error(AUTOMATION_UNAVAILABLE_MESSAGE);
     }
-    return await window.desktop.chooseAutomationScript();
+    return await window.desktop.listAutomationScripts();
   },
 
   async start(request: AutomationRunRequest): Promise<AutomationState> {

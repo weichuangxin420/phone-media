@@ -90,6 +90,11 @@ REQUIRED_STAGING_FILES = (
     "resources/app/python/ios_quicktime_worker.py",
     "resources/app/python/ios_quicktime_protocol.py",
     "resources/app/python/ios_quicktime_runtime.py",
+    "resources/app/examples/automation/device_info.py",
+    "resources/app/examples/automation/verify_real_device.py",
+    "resources/app/examples/automation/pdd_goods_ocr_search.py",
+    "resources/app/examples/automation/pdd_goods_ocr_search.config.json",
+    "resources/app/examples/automation/pdd_product_browser.py",
     "resources/app/vendor/ios-quicktime/runtime.json",
     "resources/app/vendor/ios-quicktime/quicktime-NOTICE.txt",
     "resources/app/vendor/ios-quicktime/usb/core.py",
@@ -226,6 +231,30 @@ def run_python_script(script: Path, *args: str) -> None:
     )
     if result.returncode != 0:
         fail(f"辅助脚本执行失败（rc={result.returncode}）：{script}")
+
+
+AUTOMATION_EXAMPLE_FILES = (
+    "device_info.py",
+    "verify_real_device.py",
+    "pdd_goods_ocr_search.py",
+    "pdd_goods_ocr_search.config.json",
+    "pdd_product_browser.py",
+)
+
+
+def copy_automation_examples(repo_root: Path, app_dir: Path) -> None:
+    """复制预设脚本目录到 resources/app/examples/automation，排除 Python 缓存并校验必需文件。"""
+    src = repo_root / "examples" / "automation"
+    for name in AUTOMATION_EXAMPLE_FILES:
+        source_file = src / name
+        if not source_file.is_file() or source_file.stat().st_size == 0:
+            fail(f"examples/automation 缺少必需示例脚本或配置：{name}")
+    shutil.copytree(
+        src,
+        app_dir / "examples" / "automation",
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+    )
 
 
 def clean_pycache(root: Path) -> None:
@@ -380,6 +409,7 @@ def cmd_stage(args: argparse.Namespace) -> None:
     copy_tree_contents(desktop_dir / "python", app_dir / "python")
     copy_tree_contents(desktop_dir / "coredevice_helper", app_dir / "coredevice_helper")
     shutil.copy2(desktop_dir / "package.json", app_dir / "package.json")
+    copy_automation_examples(repo_root, app_dir)
 
     run_python_script(
         desktop_dir / "scripts" / "prepare_android_video.py",
@@ -539,6 +569,15 @@ def cmd_verify(args: argparse.Namespace) -> None:
         "--verify-only",
         str(staging_dir),
     )
+
+    examples_dir = app_dir / "examples" / "automation"
+    leftover = [
+        path
+        for path in examples_dir.rglob("*")
+        if path.name == "__pycache__" or path.suffix.lower() in {".pyc", ".pyo"}
+    ] if examples_dir.is_dir() else []
+    if leftover:
+        fail(f"staging 的 examples/automation 残留 Python 缓存：{leftover[0]}")
 
     if not args.allow_no_coredevice:
         for rel in (

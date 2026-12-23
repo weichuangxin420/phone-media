@@ -19,6 +19,7 @@ import {
   type ApkOpenRequest,
   type AutomationEvent,
   type AutomationRunRequest,
+  type AutomationScriptOption,
   type AutomationState,
   type CaptureScreenRequest,
   type CopyAnnotatedImageRequest,
@@ -121,8 +122,8 @@ const bridge: DesktopBridge = {
   reportReady: (): Promise<void> => ipcRenderer.invoke(IPC.reportReady) as Promise<void>,
   openAutomationConsole: (): Promise<void> =>
     ipcRenderer.invoke(IPC.automationOpenConsole) as Promise<void>,
-  chooseAutomationScript: (): Promise<string | null> =>
-    ipcRenderer.invoke(IPC.automationSelectScript) as Promise<string | null>,
+  listAutomationScripts: (): Promise<AutomationScriptOption[]> =>
+    ipcRenderer.invoke(IPC.automationListScripts) as Promise<AutomationScriptOption[]>,
   getAutomationState: (): Promise<AutomationState> =>
     ipcRenderer.invoke(IPC.automationGetState) as Promise<AutomationState>,
   startAutomation: (request: AutomationRunRequest): Promise<AutomationState> =>

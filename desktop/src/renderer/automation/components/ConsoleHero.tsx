@@ -18,7 +18,7 @@ export function ConsoleHero({ state, environment, loading }: ConsoleHeroProps) {
     if (loading && state === null) return "正在读取当前设备…";
     if (device === null) return "请先连接并选中 Android 或 iPhone。";
     if (running) return "本次运行目标已固定，运行期间切换设备不影响脚本。";
-    if (supported) return "当前选中设备，可以运行本地脚本。";
+    if (supported) return "当前选中设备，可以运行预设脚本。";
     return "当前设备不支持脚本执行（仅 Android / iPhone）。";
   })();
 
@@ -32,7 +32,7 @@ export function ConsoleHero({ state, environment, loading }: ConsoleHeroProps) {
           自动化脚本<span className="console-hero-serif">Console</span>
         </h1>
         <p className="console-hero-text">
-          选择本地脚本，在当前选中的 Android / iPhone 上运行；脚本以当前用户权限在本机执行，媒体与文件名不会上传。
+          从预设目录选择脚本，在当前选中的 Android / iPhone 上运行；脚本以当前用户权限在本机执行，媒体与文件名不会上传。
         </p>
       </div>
       <aside className="console-target" data-tone={targetTone} aria-label="脚本运行目标设备">

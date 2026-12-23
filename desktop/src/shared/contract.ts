@@ -47,7 +47,8 @@ export const IPC = {
   monitorRecentVisits: "pmd:monitor-recent-visits",
   reportReady: "pmd:report-ready",
   automationOpenConsole: "pmd:automation-open-console",
-  automationSelectScript: "pmd:automation-select-script",
+  /** 列出预设脚本目录中的可选脚本（只读，不弹原生文件选择框）。 */
+  automationListScripts: "pmd:automation-list-scripts",
   automationRun: "pmd:automation-run",
   automationStop: "pmd:automation-stop",
   automationGetState: "pmd:automation-state",
@@ -506,7 +507,15 @@ export interface AutomationState {
   error: string | null;
 }
 
-/** 开始一次运行：脚本由 native 对话框选择，deviceKey 由渲染层传入当前选中设备。 */
+/** 预设脚本目录中的可选脚本（路径仅用于本地展示与启动，不写入日志）。 */
+export interface AutomationScriptOption {
+  /** 预设目录内脚本的绝对路径（realpath 规范化后）。 */
+  path: string;
+  /** 脚本文件名（不含目录）。 */
+  name: string;
+}
+
+/** 开始一次运行：脚本从预设目录列表选择，deviceKey 由渲染层传入当前选中设备。 */
 export interface AutomationRunRequest {
   scriptPath: string;
   deviceKey: string;
@@ -897,8 +906,8 @@ export interface DesktopBridge {
   reportReady(): Promise<void>;
   /** 打开（或聚焦）自动化脚本控制台窗口。 */
   openAutomationConsole(): Promise<void>;
-  /** 打开 native 文件选择框，按宿主平台过滤脚本后缀；取消返回 null。 */
-  chooseAutomationScript(): Promise<string | null>;
+  /** 列出预设脚本目录（examples/automation）中当前平台允许的脚本；只读，无原生对话框。 */
+  listAutomationScripts(): Promise<AutomationScriptOption[]>;
   /** 读取当前自动化状态（控制台挂载时使用）。 */
   getAutomationState(): Promise<AutomationState>;
   /** 开始对当前选中设备运行脚本；失败时 reject 中文错误。 */

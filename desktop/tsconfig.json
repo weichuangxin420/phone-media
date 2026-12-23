@@ -28,5 +28,8 @@
     "src/renderer",
     "src/shared",
     "src/renderer/global.d.ts"
+  ],
+  "exclude": [
+    "src/shared/automation-scripts.ts"
   ]
 }

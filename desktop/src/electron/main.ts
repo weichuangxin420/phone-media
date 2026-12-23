@@ -7,7 +7,7 @@
  * - 单实例锁、窗口创建、导航与 window.open 加固；
  * - IPC 网关：environment / listDevices / selectDevice / listMedia /
  *   loadThumbnail / openPreview / releasePreview / copyImage / reportReady、
- *   自动化脚本控制台（打开/选择脚本/运行/停止/状态/事件推送）、
+ *   自动化脚本控制台（打开/列出预设脚本/运行/停止/状态/事件推送）、
  *   传输文字（主进程 GET/POST 真实后端、成功后写系统剪贴板）、
  *   视频文件剪贴板、Android 当前屏幕截图，以及 APK 拖放/系统“打开方式”安装（非阻塞事件）；
  * - 通过 SidecarClient 复用 Python 侧真实设备与媒体能力；
@@ -31,7 +31,6 @@ import {
   shell,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
-  type OpenDialogOptions,
   type WebContents,
 } from "electron";
 import { spawn } from "node:child_process";
@@ -70,6 +69,7 @@ import {
   type AdbDiagnostics,
   type AutomationDevice,
   type AutomationEvent,
+  type AutomationScriptOption,
   type ApkInstallEvent,
   type ApkOpenRequest,
   type IosAppInstallEvent,
@@ -112,6 +112,11 @@ import {
 } from "../shared/contract";
 import { buildDiagnosticPayload, type DiagnosticLogFile } from "../shared/diagnostics";
 import { clipboardWatchTarget, iosClipboardTarget } from "../shared/clipboard-watch";
+import {
+  AUTOMATION_MAX_SCRIPT_PATH_LENGTH,
+  listAutomationScripts,
+  resolveAutomationScriptPath,
+} from "../shared/automation-scripts";
 import {
   QR_CLIPBOARD_MAX_BYTES,
   QR_CLIPBOARD_PNG_PREFIX,
@@ -231,9 +236,7 @@ const MIRROR_WINDOW_SETTINGS_CONTENT_WIDTH = 608;
 // 共窗脚本面板宽度；需与 renderer/styles/automation-panel.css 的 --mirror-automation-panel-width 一致。
 const MIRROR_WINDOW_AUTOMATION_PANEL_WIDTH = 420;
 const MIRROR_WINDOW_SCREEN_MARGIN = 24;
-const AUTOMATION_MAX_SCRIPT_PATH_LENGTH = 4096;
 const AUTOMATION_MAX_DEVICE_NAME_LENGTH = 200;
-const AUTOMATION_FILTER_NAME = "自动化脚本";
 const AUTOMATION_SUFFIXES_BY_PLATFORM: Readonly<Record<string, readonly string[]>> = {
   darwin: [".py", ".sh", ".command"],
   win32: [".py", ".bat", ".cmd", ".ps1"],
@@ -2049,23 +2052,24 @@ function normalizeAutomationState(raw: unknown): AutomationState | null {
   };
 }
 
-/** 主进程侧脚本校验：绝对路径 + 平台后缀 + 普通文件；sidecar 会再校验一次。 */
+/**
+ * 预设脚本目录唯一来源：安装版 app.getAppPath()/examples/automation，开发态仓库根 examples/automation。
+ * runtime.json 标明安装包，避免直接运行 .app 内 Electron 二进制时 app.isPackaged 误判为开发态。
+ */
+function automationScriptDirectory(): string {
+  const packaged = RUNTIME_CONFIG.loaded || app.isPackaged;
+  return packaged
+    ? path.join(app.getAppPath(), "examples", "automation")
+    : path.join(REPOSITORY_ROOT, "examples", "automation");
+}
+
+/** 主进程侧脚本校验：仅允许预设目录内、平台后缀、非符号链接的普通文件；sidecar 仍会再校验一次。 */
 function validateAutomationScriptPath(scriptPathValue: unknown): string {
-  const trimmed = expectNonEmptyString(scriptPathValue, "脚本参数不正确。", AUTOMATION_MAX_SCRIPT_PATH_LENGTH);
-  const absolute = path.isAbsolute(trimmed) ? trimmed : path.resolve(trimmed);
-  const suffix = path.extname(absolute).toLowerCase();
-  const suffixes = automationScriptSuffixes();
-  if (!suffixes.includes(suffix)) {
-    throw new Error(
-      "当前系统不支持 " + (suffix.length > 0 ? suffix : "无扩展名") + " 脚本，可用类型：" + suffixes.join("、"),
-    );
-  }
-  try {
-    if (!statSync(absolute).isFile()) throw new Error("请选择有效的自动化脚本文件。");
-  } catch {
-    throw new Error("请选择有效的自动化脚本文件。");
-  }
-  return absolute;
+  return resolveAutomationScriptPath(
+    scriptPathValue,
+    automationScriptDirectory(),
+    automationScriptSuffixes(),
+  );
 }
 
 function forwardAutomationLogEvent(data: Record<string, unknown>): void {
@@ -2396,39 +2400,9 @@ function createAutomationWindow(): BrowserWindow {
   return window;
 }
 
-async function handleChooseAutomationScript(sender: WebContents): Promise<string | null> {
-  const suffixes = automationScriptSuffixes();
-  const options: OpenDialogOptions = {
-    title: "选择自动化脚本",
-    buttonLabel: "选择",
-    properties: ["openFile"],
-    filters: [
-      {
-        name: AUTOMATION_FILTER_NAME,
-        extensions: suffixes.map((suffix) => suffix.replace(/^\./, "")),
-      },
-    ],
-  };
-  // 原生选择框挂在发起窗口上：投屏窗口里的脚本面板不能把对话框挂到已隐藏的首页。
-  const mirror = mirrorWindow;
-  const parent =
-    automationWindow !== null && !automationWindow.isDestroyed() && sender === automationWindow.webContents
-      ? automationWindow
-      : mirror !== null && !mirror.isDestroyed() && sender === mirror.webContents
-        ? mirror
-        : mainWindow !== null && !mainWindow.isDestroyed() && sender === mainWindow.webContents
-          ? mainWindow
-          : automationWindow !== null && !automationWindow.isDestroyed()
-            ? automationWindow
-            : mirror !== null && !mirror.isDestroyed()
-              ? mirror
-              : mainWindow !== null && !mainWindow.isDestroyed()
-                ? mainWindow
-                : null;
-  const result =
-    parent === null ? await dialog.showOpenDialog(options) : await dialog.showOpenDialog(parent, options);
-  if (result.canceled || result.filePaths.length === 0) return null;
-  return validateAutomationScriptPath(result.filePaths[0]);
+/** 只读列出预设脚本目录中当前平台允许的脚本；不弹原生对话框，不触碰脚本内容。 */
+function handleListAutomationScripts(): AutomationScriptOption[] {
+  return listAutomationScripts(automationScriptDirectory(), automationScriptSuffixes());
 }
 
 async function handleStartAutomation(requestValue: unknown): Promise<AutomationState> {
@@ -5557,9 +5531,9 @@ function registerIpcHandlers() {
     });
     handleIpc(IPC.automationOpenConsole, () => invokeWithChineseError("打开自动化脚本控制台失败。", openAutomationConsole));
     handleIpc(IPC.automationGetState, () => automationStateForRenderer());
-    handleIpc(IPC.automationSelectScript, (event) => invokeWithChineseError("选择脚本失败。", async () => {
+    handleIpc(IPC.automationListScripts, (event) => invokeWithChineseError("读取脚本列表失败。", async () => {
         assertAutomationConsoleSender(event);
-        return handleChooseAutomationScript(event.sender);
+        return handleListAutomationScripts();
     }));
     handleIpc(IPC.automationRun, (event, request) => invokeWithChineseError("启动自动化脚本失败。", async () => {
         assertAutomationConsoleSender(event);

@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AutomationEvent,
+  AutomationScriptOption,
   AutomationState,
   EnvironmentInfo,
 } from "../../../shared/contract";
@@ -17,7 +18,7 @@ import { useLogStream, type LogStream } from "./useLogStream";
 const STATE_POLL_MS = 2000;
 const STATE_POLL_HIDDEN_MS = 6000;
 
-export type AutomationBusy = "choosing" | "starting" | "stopping" | null;
+export type AutomationBusy = "starting" | "stopping" | null;
 
 export interface AutomationSession {
   state: AutomationState | null;
@@ -26,6 +27,9 @@ export interface AutomationSession {
   available: boolean;
   scriptPath: string | null;
   scriptName: string | null;
+  scripts: AutomationScriptOption[];
+  scriptsLoading: boolean;
+  scriptsError: string | null;
   busy: AutomationBusy;
   error: string | null;
   closeRequested: boolean;
@@ -33,7 +37,8 @@ export interface AutomationSession {
   closeError: string | null;
   logs: LogStream;
   dismissError(): void;
-  chooseScript(): Promise<void>;
+  selectScript(path: string): void;
+  reloadScripts(): Promise<void>;
   runScript(): Promise<void>;
   stopScript(): Promise<void>;
   requestClose(): void;
@@ -47,6 +52,9 @@ export function useAutomationSession(): AutomationSession {
   const [environment, setEnvironment] = useState<EnvironmentInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [scriptPath, setScriptPath] = useState<string | null>(null);
+  const [scripts, setScripts] = useState<AutomationScriptOption[]>([]);
+  const [scriptsLoading, setScriptsLoading] = useState(available);
+  const [scriptsError, setScriptsError] = useState<string | null>(null);
   const [busy, setBusy] = useState<AutomationBusy>(null);
   const [error, setError] = useState<string | null>(null);
   const [closeRequested, setCloseRequested] = useState(false);
@@ -56,6 +64,8 @@ export function useAutomationSession(): AutomationSession {
   const stateRef = useRef<AutomationState | null>(null);
   const busyRef = useRef<AutomationBusy>(null);
   const scriptPathRef = useRef<string | null>(null);
+  const scriptsRef = useRef<AutomationScriptOption[]>([]);
+  const scriptsRequestRef = useRef(0);
   const logStream = useLogStream();
   const appendLog = logStream.append;
 
@@ -89,14 +99,16 @@ export function useAutomationSession(): AutomationSession {
       stateRef.current = next;
       setState(next);
       setLoading(false);
+      // 运行中以主进程状态为准；空闲时只在尚未选择时采用上次脚本，
+      // 避免把用户在列表里刚选中的脚本在下一轮轮询时改回旧值。
       const nextPath = next.scriptPath;
-      if (nextPath !== null && nextPath.length > 0 && nextPath !== scriptPathRef.current) {
+      const activeNow = next.status === "running" || next.status === "stopping";
+      if (nextPath !== null && nextPath.length > 0 && (activeNow || scriptPathRef.current === null)) {
         scriptPathRef.current = nextPath;
         setScriptPath(nextPath);
       }
       // 只在状态迁移时补一行运行边界，轮询返回的相同快照不会重复追加。
       const wasActive = previous !== null && (previous.status === "running" || previous.status === "stopping");
-      const activeNow = next.status === "running" || next.status === "stopping";
       if (activeNow && !wasActive) {
         appendRunBoundary(next, true);
       } else if (!activeNow && wasActive) {
@@ -186,26 +198,82 @@ export function useAutomationSession(): AutomationSession {
 
   const dismissError = useCallback(() => setError(null), []);
 
-  const chooseScript = useCallback(async () => {
+  /** 挂载时读取预设脚本列表；失败保留可重试的错误状态，不阻塞已有脚本路径的展示。 */
+  const reloadScripts = useCallback(async () => {
+    if (!available) {
+      setScriptsLoading(false);
+      return;
+    }
+    const request = scriptsRequestRef.current + 1;
+    scriptsRequestRef.current = request;
+    setScriptsLoading(true);
+    setScriptsError(null);
+    try {
+      const options = await automationBridge.listScripts();
+      if (scriptsRequestRef.current !== request) return;
+      const nextScripts = options.filter(
+        (option) =>
+          option !== null &&
+          typeof option === "object" &&
+          typeof option.path === "string" &&
+          option.path.length > 0 &&
+          typeof option.name === "string" &&
+          option.name.length > 0,
+      );
+      scriptsRef.current = nextScripts;
+      setScripts(nextScripts);
+      // 预设目录里已不存在的旧选择在空闲时清掉；运行中保留以展示正在执行的脚本。
+      const current = scriptPathRef.current;
+      const currentState = stateRef.current;
+      const activeNow =
+        currentState !== null &&
+        (currentState.status === "running" || currentState.status === "stopping");
+      if (current !== null && !activeNow && !nextScripts.some((option) => option.path === current)) {
+        scriptPathRef.current = null;
+        setScriptPath(null);
+      }
+    } catch (caught) {
+      if (scriptsRequestRef.current !== request) return;
+      scriptsRef.current = [];
+      setScripts([]);
+      setScriptsError(sanitizeAutomationError(caught));
+    } finally {
+      if (scriptsRequestRef.current === request) setScriptsLoading(false);
+    }
+  }, [available]);
+
+  useEffect(() => {
+    if (!available) {
+      setScriptsLoading(false);
+      return;
+    }
+    void reloadScripts();
+    return () => {
+      // 卸载/失效后丢弃旧请求结果，避免异步返回更新已关闭窗口。
+      scriptsRequestRef.current += 1;
+    };
+  }, [available, reloadScripts]);
+
+  const selectScript = useCallback((path: string) => {
     if (busyRef.current !== null) return;
     const current = stateRef.current;
     if (current !== null && (current.status === "running" || current.status === "stopping")) {
       return;
     }
-    changeBusy("choosing");
-    setError(null);
-    try {
-      const selected = await automationBridge.chooseScript();
-      if (selected !== null && selected.length > 0) {
-        scriptPathRef.current = selected;
-        setScriptPath(selected);
-      }
-    } catch (caught) {
-      setError(sanitizeAutomationError(caught));
-    } finally {
-      changeBusy(null);
+    const next = path.trim();
+    if (next.length === 0) {
+      scriptPathRef.current = null;
+      setScriptPath(null);
+      return;
     }
-  }, [changeBusy]);
+    if (!scriptsRef.current.some((option) => option.path === next)) {
+      setError("请从脚本列表中选择脚本。");
+      return;
+    }
+    scriptPathRef.current = next;
+    setScriptPath(next);
+    setError(null);
+  }, []);
 
   const runScript = useCallback(async () => {
     if (busyRef.current !== null) return;
@@ -215,7 +283,7 @@ export function useAutomationSession(): AutomationSession {
     }
     const path = scriptPathRef.current;
     if (path === null || path.length === 0) {
-      setError("请先选择一个本地脚本。");
+      setError("请先从脚本列表中选择一个脚本。");
       return;
     }
     changeBusy("starting");
@@ -275,8 +343,13 @@ export function useAutomationSession(): AutomationSession {
     }
   }, []);
 
+  const activeForName = state?.status === "running" || state?.status === "stopping";
   const derivedScriptName =
-    state?.scriptName ?? (scriptPath === null ? null : splitScriptPath(scriptPath).name);
+    activeForName && typeof state?.scriptName === "string" && state.scriptName.length > 0
+      ? state.scriptName
+      : scriptPath === null
+        ? null
+        : splitScriptPath(scriptPath).name;
 
   return {
     state,
@@ -285,6 +358,9 @@ export function useAutomationSession(): AutomationSession {
     available,
     scriptPath,
     scriptName: derivedScriptName,
+    scripts,
+    scriptsLoading,
+    scriptsError,
     busy,
     error,
     closeRequested,
@@ -292,7 +368,8 @@ export function useAutomationSession(): AutomationSession {
     closeError,
     logs: logStream,
     dismissError,
-    chooseScript,
+    selectScript,
+    reloadScripts,
     runScript,
     stopScript,
     requestClose,

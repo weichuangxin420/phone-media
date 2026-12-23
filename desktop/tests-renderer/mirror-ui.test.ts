@@ -129,7 +129,9 @@ test("同窗脚本面板在投屏窗口内并排渲染，关闭确认框不随�
   assert.match(mainSource, /function openAutomationPanelInMirror\(\)/);
   assert.match(mainSource, /function sendAutomationEventToWindow\b/);
   assert.match(mainSource, /handleCloseAutomationConsole\(forceValue: unknown, sender: WebContents\)/);
-  assert.match(mainSource, /handleChooseAutomationScript\(event\.sender\)/);
+  assert.match(mainSource, /function handleListAutomationScripts\(\): AutomationScriptOption\[\]/);
+  assert.match(mainSource, /handleIpc\(IPC\.automationListScripts,/);
+  assert.doesNotMatch(mainSource, /handleChooseAutomationScript/);
   assert.match(mainSource, /await handleCloseAutomationConsole\(force, event\.sender\);/);
   assert.match(mainSource, /IPC\.mirrorAutomationOpen/);
   assert.match(mainSource, /handleStopAutomation\(\)/);

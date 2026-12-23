@@ -126,13 +126,17 @@ export function AutomationPanel({
         <main className="automation-panel-body">
           <ScriptPanel
             scriptPath={session.scriptPath}
+            scripts={session.scripts}
+            scriptsLoading={session.scriptsLoading}
+            scriptsError={session.scriptsError}
             state={session.state}
             busy={session.busy}
             available={session.available}
             suffixes={suffixes}
             error={session.error}
-            onChoose={() => {
-              void session.chooseScript();
+            onSelectScript={session.selectScript}
+            onReloadScripts={() => {
+              void session.reloadScripts();
             }}
             onRun={() => {
               void session.runScript();

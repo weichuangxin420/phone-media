@@ -132,6 +132,14 @@ mkdir -p "$APP_DIR"
 ditto "$DESKTOP_DIR/dist" "$APP_DIR/dist"
 ditto "$DESKTOP_DIR/dist-electron" "$APP_DIR/dist-electron"
 ditto "$DESKTOP_DIR/python" "$APP_DIR/python"
+# 预设自动化脚本目录：控制台从 examples/automation 列出并启动脚本，安装版不依赖仓库路径。
+mkdir -p "$APP_DIR/examples/automation"
+ditto "$REPO_ROOT/examples/automation" "$APP_DIR/examples/automation"
+find "$APP_DIR/examples/automation" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+find "$APP_DIR/examples/automation" \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
+for example_file in device_info.py verify_real_device.py pdd_goods_ocr_search.py pdd_goods_ocr_search.config.json pdd_product_browser.py; do
+  [ -s "$APP_DIR/examples/automation/$example_file" ] || fail "应用包缺少预设脚本：examples/automation/$example_file"
+done
 ditto "$BUILD_DIR/native" "$APP_DIR/native"
 [ -x "$APP_DIR/native/pmd-ocr" ] || fail "应用包缺少 OCR helper：$APP_DIR/native/pmd-ocr"
 ditto "$DESKTOP_DIR/coredevice_helper" "$APP_DIR/coredevice_helper"

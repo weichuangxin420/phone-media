@@ -1,6 +1,6 @@
 # 自动化脚本控制台（desktop/）
 
-TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台：先在主窗口「设置」→「实验功能」打开「显示实验入口」，再点主窗口顶栏或投屏窗口右侧 Dock 底部的「自动化脚本」入口；投屏窗口存在时控制台嵌入投屏窗口右侧 420px 面板，无投屏时打开独立窗口。对**当前选中的真实 Android / iPhone** 运行用户自己的本地脚本，流式展示输出，支持停止、关闭控制台与退出应用时的进程清理。入口默认隐藏。
+TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台：先在主窗口「设置」→「实验功能」打开「显示实验入口」，再点主窗口顶栏或投屏窗口右侧 Dock 底部的「自动化脚本」入口；投屏窗口存在时控制台嵌入投屏窗口右侧 420px 面板，无投屏时打开独立窗口。对**当前选中的真实 Android / iPhone** 从预设目录 `examples/automation` 的下拉列表选择脚本并运行，流式展示输出，支持停止、关闭控制台与退出应用时的进程清理。入口默认隐藏；已移除系统原生文件选择框与路径输入框。
 
 它复用仓库根目录的 `automation_backend.py`（后缀校验、`PHONE_DEVICE_*` 环境变量、独立进程组/整树停止、有界输出），与 Tk 主应用的「自动化脚本」是同一套后端语义；区别在宿主与界面实现（见第 9 节）。共享能力边界、示例脚本与 Tk 版验证见根目录 [docs/automation-scripts.md](../../docs/automation-scripts.md)。
 
@@ -11,6 +11,7 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 - 同一时间只允许一个脚本运行；脚本在**开始运行时固定**当前选中的设备，运行期间切换设备不改变本次目标。
 - 脚本在本机以子进程运行：stdin 关闭，stdout/stderr 合并后流式读取；进程属于独立进程组（POSIX）或独立进程树（Windows），停止时整组结束。
 - 脚本输出只进入控制台日志，不写入 sidecar 日志、memory 日志或自检报告；自动化事件只记录平台、脚本后缀、状态、退出码与耗时。
+- 脚本来源固定为预设目录：开发态为仓库 `examples/automation`，安装版为 `app.getAppPath()/examples/automation`（macOS 包内 `Contents/Resources/app/examples/automation`）。控制台只列出该目录顶层、当前平台后缀的普通文件；启动时主进程再次以 realpath 校验脚本位于该目录内且不是符号链接。
 
 ## 2. 入口与窗口行为
 
@@ -34,8 +35,19 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 | Linux | `.py` `.sh` | 同上 |
 | Windows | `.py` `.bat` `.cmd` `.ps1` | `.py` 用 sidecar 自己的 Python；`.bat`/`.cmd` 用 `cmd.exe /c`；`.ps1` 用 `powershell -NoProfile -ExecutionPolicy Bypass -File` |
 
-- 脚本必须是绝对路径的普通文件，扩展名不区分大小写；选择框按平台后缀过滤，路径长度上限 4096。
+- 脚本列表由主进程 IPC `automationListScripts` 通过共享模块 `desktop/src/shared/automation-scripts.ts` 读取预设目录：只列顶层的普通文件，忽略以 `.` 开头的隐藏文件、子目录和符号链接；后缀按平台过滤、不区分大小写；按文件名码位排序、最多 200 项。列表项为 `{path, name}`，其中 `path` 为 realpath 规范路径。
+- 启动脚本前主进程再次校验：路径必须为非空绝对路径、≤4096 字符、无 NUL、后缀受支持；`lstat` 拒绝符号链接与非普通文件；`realpath` 必须位于预设目录内（拒绝 `..` 穿越与同前缀兄弟目录）；目录缺失/不可读、文件不存在、目录外、符号链接各有中文错误。sidecar 仍复用 `automation_backend` 的后缀与脚本文件校验。
+- 渲染层脚本选择器（`ScriptPanel.tsx`）：带 `label` 的原生 `<select>` 下拉列表 + 刷新/重试小按钮，无「选择…」按钮、无路径输入框、不调用系统文件选择框。列表不可用「脚本列表不可用」，读取中「正在读取脚本列表…」，失败「脚本列表读取失败」（错误 `role="alert"`、按钮文案「重试」），空目录「暂无可选脚本」，当前选择不在列表「当前脚本不在预设列表中」，默认「请选择脚本」；列表不可用、加载、错误、空列表、运行/停止/busy 时选择框禁用；刷新按钮加载中隐藏、运行/停止/busy 时禁用；已选脚本标签为「预设」。
 - 安装版（`.app`）中的 Python 解释器来自打包时写入的 `Contents/Resources/app/runtime.json`（`pythonPath`）；开发模式使用启动 sidecar 的 `sys.executable`。
+
+### 示例脚本 pdd_product_browser.py（仅 Android / Appium）
+
+- 流程：循环点击拼多多首页商品进入详情、停留后返回首页，再向上滑动加载新商品。
+- 前置（应用不自动安装/启动/下载）：真实 Android 已解锁并授权 USB 调试，拼多多已登录，本机有 `adb`；用户自行启动 Appium Server（`--server` 默认 `http://127.0.0.1:4723`）并安装 UiAutomator2 驱动；运行脚本的 Python 必须能导入 `appium`（Appium-Python-Client）与 `selenium`（应用自带 Python / Windows 包默认不含这些包，需自建虚拟环境或包装脚本；本目录不附带 `config.properties`，脚本不读取它）。旧版 Appium 0.48 + selenium 3.141 + urllib3 2.x 走 legacy 回退分支时，脚本会先将 `RemoteConnection` 连接超时显式设为 30 秒，避免默认 socket 哨兵对象导致池化连接报类型错误；该分支只验证到无 Server 时的 `Connection refused`。
+- 设备选择：`--udid` > 注入 `PHONE_DEVICE_SERIAL` > 注入 `ANDROID_SERIAL` > 自动发现唯一在线 Android；使用注入序列号时先执行 `adb -s <serial> get-state` 校验在线，离线报中文错误且不回退自动发现。`PHONE_DEVICE_PLATFORM` 非 `android`（如 `ios`）直接中文报错并以退出码 1 结束，不调用设备命令。
+- 参数：`--max-products` 默认 `0`（持续循环浏览），正整数为成功访问商品数上限；`--detail-seconds` 0.5、`--wait-timeout` 6、`--scroll-pause` 1.5（实际等待不低于 1.5 秒）；负数由 argparse 以退出码 2 拒绝。
+- 退出码：`0` 正常完成、`130` 中断/停止信号、`1` 运行/设备/Appium/界面错误。异常日志对注入的序列号与选中 `--udid` 脱敏；发现多台设备只报数量、不列序列号。
+- 测试与验证状态：`tests/test_pdd_product_browser.py` 14 项离线单测（缺 `appium`/`selenium` 时整类跳过，新增 legacy 连接超时兼容用例）；2026-12-23 隔离安装版 + 真实 Xiaomi 14 已验证预设下拉选择并点击运行，无 Appium Server 时 0.2 秒连接失败、退出码 1、日志 `Connection refused` 且失败日志不含序列号；**未在真实 Appium Server 下完整循环浏览，也未在 Windows 验证**。
 
 ## 4. 环境变量、解释器与工作目录
 
@@ -101,10 +113,14 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 | 已有脚本运行 | 已有自动化脚本正在运行，请先停止或等待结束。 |
 | 设备已断开 | 该设备已经断开，请刷新设备列表。 |
 | 不支持设备（WPD/HarmonyOS） | 当前设备不支持运行自动化脚本，请选择 Android 或 iPhone。 |
-| 后缀不被当前系统支持 | 当前系统不支持 <后缀> 脚本，可用类型：<列表> |
-| 脚本文件无效 | 请选择有效的自动化脚本文件。 |
+| 后缀不被当前系统支持 | 当前系统不支持 <后缀> 脚本，可用类型：<列表>（无扩展名显示「无扩展名」） |
+| 脚本路径不合法 | 脚本路径不合法，请从脚本列表中选择。（空值/非字符串/相对路径/超过 4096 字符/含 NUL） |
+| 预设脚本目录不可用 | 预设脚本目录不可用，请检查应用安装包是否完整。 |
+| 脚本不在预设目录 / 不存在 | 只能运行预设脚本目录中的脚本。 / 预设脚本目录中没有该脚本，请重新选择。 |
+| 脚本是符号链接或不是普通文件 | 只能运行预设脚本目录中的普通脚本文件，不能是符号链接。 / 只能运行预设脚本目录中的普通脚本文件。 |
+| 脚本列表读取失败 | 读取脚本列表失败。（后接具体中文原因） |
 | 参数不合法 | 脚本参数不正确。 / 设备参数不正确。 / 自动化参数不正确。 |
-| 渲染层前置检查 | 请先选择一个本地脚本。 / 请先连接并选中 Android 或 iPhone。 |
+| 渲染层前置检查 | 请从脚本列表中选择脚本。 / 请先从脚本列表中选择一个脚本。 / 请先连接并选中 Android 或 iPhone。 |
 | 非控制台窗口调用 | 自动化脚本控制台尚未打开。 |
 | 主进程未接入该能力 | 当前桌面端尚未接入自动化脚本控制台，请使用包含该功能的主进程版本。 |
 | 脚本无法启动 | 无法启动自动化脚本，请检查脚本权限和运行环境。 |
@@ -115,15 +131,16 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 | --- | --- | --- |
 | 窗口 | Tk 非模态独立控制台 | 投屏存在时内嵌投屏窗口右侧 420px 面板；无投屏时独立 `BrowserWindow`（`?panel=automation`） |
 | 进程结构 | `app.py` 进程内 `automation_backend` + Tk UI | Electron 主进程 + Python sidecar（JSON Lines）+ React 渲染层 |
-| 脚本类型 / 环境变量 / 校验 / 停止语义 | `automation_backend.py` | 同一份 `automation_backend.py`（sidecar 导入） |
+| 脚本来源与选择 | 原生文件选择框 + 可手动输入绝对路径 | 仅预设目录 `examples/automation` 的下拉列表（自绘 `<select>`），无原生文件选择框/路径输入框；启动前主进程额外做 realpath containment 校验 |
+| 脚本类型 / 环境变量 / 校验 / 停止语义 | `automation_backend.py` | 同一份 `automation_backend.py`（sidecar 导入），主进程启动前再做预设目录与后缀校验 |
 | 单行日志上限 | 4000 字符 + `…` | 相同，主进程/渲染层再加防御性截断 |
 | 后端待取缓冲 | 默认 400 行 | 2048 行（desktop sidecar 覆盖） |
 | 界面日志上限 | 600 行 / 256 KB | 相同（`useLogStream`） |
 | 状态同步 | Tk 事件/轮询 | `automation.state` 事件 + 2 秒（隐藏时 6 秒）轮询兜底 |
 | 结束后的设备显示 | 不在运行即显示当前选中设备 | 当前实现仍显示该轮固定设备（待 shell 评估是否对齐） |
-| 已验证宿主 | Windows（Android 真机）、macOS（iPhone/Android 真机） | macOS（iPhone 真机；安装版 E2E 16 项检查通过；2026-12-21 投屏共窗面板在隔离开发版 + 真实 Xiaomi 14 上 21/21 通过，见第 10 节） |
+| 已验证宿主 | Windows（Android 真机）、macOS（iPhone/Android 真机） | macOS（iPhone 真机；安装版 E2E 16 项检查通过；2026-12-21 投屏共窗面板在隔离开发版 + 真实 Xiaomi 14 上 21/21 通过；2026-12-23 预设目录下拉选择器随本地 0.1.52 构建替换安装版，隔离安装版 + 真实 Xiaomi 14 独立控制台 19/19、投屏共窗面板 8/8，见第 10 节 E 层） |
 
-## 10. 验证状态（2026-10-23；2026-12-21 补充）
+## 10. 验证状态（2026-10-23；2026-12-21、2026-12-23 补充）
 
 ### A 层：sidecar 自动化测试（已完成）
 
@@ -146,7 +163,7 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 ### C 层：pdd_goods_ocr_search.py 示例脚本（2026-12-21，通过）
 
 - 前置：隔离安装版 0.1.52（全新 `PMD_ARTIFACTS_DIR`、CDP）、真实 Xiaomi 14（Android 16，1200×2670，序列号 `d490e50d`）停在拼多多搜索页；macOS 的 `pmd-ocr` helper 由应用自动注入。
-- 默认配置（3 个示例 goodsId +「后天达」）经控制台 `window.desktop.startAutomation` IPC 启动（**跳过系统原生文件选择框**，未点击「选择脚本…」）：3 条全部未命中、逐条返回搜索页，终态 `failed` / 退出码 3，界面「失败 · 退出码 3 · 耗时 1 分 25 秒」，共 64 条自动化事件，console error/warning 均为 0。
+- 默认配置（3 个示例 goodsId +「后天达」）经控制台 `window.desktop.startAutomation` IPC 启动（当时版本的控制台仍带系统原生文件选择框，测试跳过该框、未点击「选择脚本…」；2026-12-23 已移除原生选择框，见 E 层）：3 条全部未命中、逐条返回搜索页，终态 `failed` / 退出码 3，界面「失败 · 退出码 3 · 耗时 1 分 25 秒」，共 64 条自动化事件，console error/warning 均为 0。
 - 通过启动环境 `PDD_GOODS_OCR_CONFIG` 指定临时配置（2 个 goodsId +「本店近期」）：第 1 条 OCR 6.1 秒命中「本店近期2.1万单仅2小时发货」，终态 `succeeded` / 退出码 0，界面「完成 · 退出码 0 · 耗时 18 秒」，手机留在该商品页；console error/warning 均为 0。
 - 前置条件不满足（手机不在搜索页）时脚本退出码 1，控制台显示「失败 · 退出码 1」和「未找到拼多多搜索输入框…请先在拼多多打开搜索输入页后再运行。」
 - 证据：`desktop/artifacts/manual-test/pdd-goods-ocr-20261221/`（ignored），含 `console-default-all-miss.json`、`console-env-config-success-first.json`、`console-preflight-not-search-page.json` 与截图；脚本单测 30 项、全量根测试 281 OK (skipped=17)。**限制**：仅 Xiaomi 14 / Android 16；只识别当前可见屏、不滚动；3 个示例 ID 验证时均未出现「后天达」，命中路径用页面实际出现的其他文案验证；Windows 与其它设备未验证。
@@ -157,17 +174,28 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 - 完整流程脚本 `shared_probe.mjs` 21 项检查全部通过：
   - 无投屏时主窗口入口打开独立控制台；点击开启投屏后空闲控制台被迁移并入投屏窗口，只存在主窗口 + 投屏窗口；布局 `innerWidth=980`、`stage x=0 w=516`、`panel x=516 w=420`、`dock x=936 w=44`（516+420+44=980），面板初始展开且 Dock `aria-pressed=true`。
   - 面板收起后窗口宽 560、`aria-pressed=false`；Dock 再点重开宽 980；再收起后从主窗口入口打开仍只展开同一投屏窗口，页面仅 2 个；全屏 2560×1440 时面板 `x=2096 w=420`（绝对定位覆盖抽屉），避开顶栏与 Dock。
-  - 经 `window.desktop.startAutomation` 启动 `examples/automation/device_info.py`（跳过原生文件选择框）：真实执行完成、退出码 0，随后真实点击面板「运行」按钮重跑成功；长脚本真实启动、面板「停止」（退出码 -15、PID 退出）与重跑；运行中收起面板后脚本仍 running，日志 45→50 行且 Dock `data-attention=true`。
+  - 经 `window.desktop.startAutomation` 启动 `examples/automation/device_info.py`（跳过当时版本的原生文件选择框；2026-12-23 已移除该选择框，见 E 层）：真实执行完成、退出码 0，随后真实点击面板「运行」按钮重跑成功；长脚本真实启动、面板「停止」（退出码 -15、PID 退出）与重跑；运行中收起面板后脚本仍 running，日志 45→50 行且 Dock `data-attention=true`。
   - 面板内 Esc 不触发 Android 返回（sidecar `key.back` 0→0）且面板收起；面板外 Esc `key.back` 0→1 且面板保持。关闭确认框出现时窗口仍开、脚本仍运行；框内 Esc 取消且不触发返回；设置页打开后确认框 scrim z=120 > 设置 z=100 且 `elementFromPoint` 命中对话框；再次关闭后点「停止脚本并关闭」：只剩主窗口、脚本 `stopped`/退出码 -15/PID 已退出。
 - 离线：typecheck、build、renderer **365/365**、MCP **24/24**、`desktop/tests` discover 839（**Ran 826, OK, skipped=13**）、根 `tests` **281 OK (skipped=17)**。
 - 最终日志抑制：迁移关闭尚在加载的空闲独立控制台时 `ERR_FAILED (-2)` 不记作加载失败；因手机从 USB 断开，改以无设备探测验证（`migration_log_probe.json`：`automationPages=0`、`mirrorPages=1`、`startup.log` 无「自动化控制台加载失败」）。完整 21/21 在加该标记前的构建上通过（`closing` 改动只影响关闭时的错误日志）。
 - 证据与限制：`desktop/artifacts/manual-test/mirror-shared-window-20261221/report.md`（ignored）。保留的 `shared_probe.first-layout-check.json` 是修正断言前的 20/21 原始输出（唯一 FAIL 为漏算 44px Dock 的测试公式，实际数据证明布局正确）；修正后 21/21 输出/截图因后续清理步骤覆盖，仅恢复 4 张 JPEG 预览（`screens/recovered-*`）。验证末尾手机从 USB 消失（`adb devices -l` 为空、系统 USB 无 Xiaomi，正常安装版既有投屏随 `mirror.device-lost stream-ended` 结束）；未打包/替换安装版。未验证原生文件选择框、运行中/已结束独立控制台保留的 UI 场景、真实系统 Cmd/Ctrl+C 守卫、真实 iPhone/Windows。
+### E 层：预设脚本目录选择与 pdd_product_browser.py（2026-12-23，离线验证 + 打包替换 + 隔离安装版真机验证）
+
+- 变更：桌面端脚本选择从系统原生文件选择框/路径输入框改为预设目录下拉列表；删除 IPC `automationSelectScript` 与选择框处理器，新增 `automationListScripts`（`pmd:automation-list-scripts`）；主进程 `automationScriptDirectory()` 解析开发态仓库 `examples/automation` 或安装版 `app.getAppPath()/examples/automation`，`handleListAutomationScripts()` 调用共享 `listAutomationScripts`，启动校验调用 `resolveAutomationScriptPath`（realpath containment、非符号链接普通文件、后缀、≤4096，中文错误）；渲染层 `useAutomationSession` 挂载加载列表并支持 `reloadScripts`/`selectScript`，轮询状态不覆盖用户新选择；`ScriptPanel` 为带 label 的 `<select>` + 刷新/重试，含状态与禁用态；标签改「预设」；新增 `examples/automation/pdd_product_browser.py`（见第 3 节）与 `tests/test_pdd_product_browser.py` 14 项；旧版 Appium 回退路径将 `RemoteConnection` 连接超时设为 30 秒。
+- 打包：`package_macos_app.sh` 复制 `$REPO_ROOT/examples/automation` 到 `Contents/Resources/app/examples/automation` 并清理 `__pycache__`/`.pyc`；`package_windows_stage.py` 与 `package_windows_app.sh` 复制到 `resources/app/examples/automation`（排除缓存）；两边必需文件校验含 `device_info.py`、`verify_real_device.py`、`pdd_goods_ocr_search.py`、`pdd_goods_ocr_search.config.json`、`pdd_product_browser.py`；桌面端 Python 单测新增 staging 必需文件与缓存清除断言。**打包与替换**：2026-12-23 执行 `cd desktop && bash scripts/package_macos_app.sh --hdc-dir /Applications/dev/harmony-hdc` 成功，随后恢复发布 DMG 原始文件并校验 sha256 `ec2a0046…`；安装前温和退出用户应用并把旧安装版备份至 `/tmp/Phone Media-0.1.52-before-script-picker-20261223.app`，再用 `ditto` 替换 `/Applications/Phone Media.app`；替换后 `codesign --verify --deep --strict` 通过、版本 0.1.52、`.pyc`/`.pyo`/`__pycache__` 0、`Resources/app/examples/automation` 含 `README.md`、`device_info.py`、`pdd_goods_ocr_search.py`、`pdd_goods_ocr_search.config.json`、`pdd_product_browser.py`、`verify_real_device.py`，关键文件哈希与仓库一致（`main.js` 与 `pdd_product_browser.py`）。
+- 离线验证：`cd desktop && npm run typecheck` 通过；`npm run build` 通过；`npm run test:renderer` **392/392**（新增 `automation-scripts.test.ts` 8 项、`automation-script-picker.test.ts` 6 项）；`node --test tests/mcp-server.test.cjs` **24/24**；根 `python3 -m unittest discover -s tests` **295 OK (skipped=17)**（含 `test_pdd_product_browser.py` 14 项）；从仓库根运行 `python3 -m unittest discover -s desktop/tests` **874 OK (skipped=12)**（打包相关新增 2 项）；`py_compile`、`bash -n`、`git diff --check` 通过。
+- 安装版实测（2026-12-23 17:36 构建；独立 `PMD_ARTIFACTS_DIR`，不操作正常安装版数据）：
+  - 独立控制台（CDP 9381，主窗口 + `?panel=automation`，真实 Xiaomi 14，**19/19**）：预设下拉仅列安装包内 4 个脚本（`device_info.py`、`pdd_goods_ocr_search.py`、`pdd_product_browser.py`、`verify_real_device.py`，绝对路径位于 `Resources/app/examples/automation`）、首项占位「请选择脚本」、label 关联、无 file input/「选择脚本」按钮、`chooseAutomationScript` 为 undefined、刷新常驻；`device_info.py` 选中显示名称/「预设」标签/目录，点击运行后运行中 select/运行/刷新禁用、停止可用，完成后状态 `succeeded`、退出码 0、界面「完成 · 退出码 0 · 耗时 0.3 秒」、17 行日志；刷新后列表与选择保留；`pdd_product_browser.py` 从下拉选择并点击运行，运行中禁用态正确，无 Appium Server 时 0.2 秒失败、退出码 1、界面「失败 · 退出码 1」、日志 `Connection refused`，本轮失败日志不含设备序列号；直接从 IPC 启动预设目录外既有 `.py` 被「只能运行预设脚本目录中的脚本。」拒绝且状态未变；主窗口/控制台 console error/exception 0。
+  - 投屏共窗（CDP 9382，独立 runtime，真实 Xiaomi 14，**8/8**）：开启实验功能并打开空闲独立控制台后开启投屏，空闲控制台并入投屏窗（`automationPages=0`、窗口 980、右侧面板 420、真实 native H.264 画面）；共享面板下拉列出同一批 4 个脚本、label/刷新/不溢出；选中并运行 `device_info.py` 完成（运行中 select/运行/刷新禁用、停止可用），界面恢复可用；正常关闭投屏窗后 sidecar 日志 `mirror.stop done ... stopped=True`、无残留 scrcpy/Electron/sidecar，console error 0。报告与截图见 `artifacts/manual-test/script-picker-20261223/`。
+- 限制：`pdd_product_browser.py` 未在真实 Appium Server/UiAutomator2 下完整循环浏览（仅验证安装版下拉启动与无 Server 时连接失败，旧客户端兼容补丁也只验证到连接拒绝阶段；含真实 `--udid`/环境序列号在线校验与滑动返回未在 Appium 会话验证）；Windows 打包复制/安装版与真实 iPhone/其他 Android 未验证；线上 0.1.52 发布包仍为 2026-12-17 原构建（不含本改动），仅本机安装版已替换；旧安装版备份 `/tmp/Phone Media-0.1.52-before-script-picker-20261223.app`。
+
 ### 未验证（不要当成已完成）
 
 - Windows 宿主与 `.bat/.cmd/.ps1`、`taskkill /T /F` 整树停止路径：代码复用 `automation_backend` 且仅 POSIX 路径在 macOS 实测，Windows 需在 Windows 构建机上跑；
 - Linux 宿主；Android 真机（2026-10-23 当时的 B 层无 Android 连接；2026-12-21 仅对 PDD 示例脚本做了真实 Xiaomi 14 验证，见 C 层）；WPD/HarmonyOS 的「不支持运行」界面路径只做过 sidecar 单元测试，未在对应真机上点过；
 - 安装版的 Developer ID 签名/公证（只做本机 ad-hoc 签名）。
-- 投屏共窗脚本面板（2026-12-21）：完整 21/21 只在隔离开发版 + 真实 Xiaomi 14 上验证；最终仅增加关闭日志抑制标记后手机从 USB 断开，未能在最终二进制重跑全套真机流程；原生文件选择框未自动操作（首次经 IPC 启动）；运行中/已结束独立控制台不强制迁移的 UI 场景未实测；面板内真实系统 `Cmd/Ctrl+C` 守卫仅静态测试覆盖；真实 iPhone、Windows 未验证；未重新打包或替换安装版。
+- 投屏共窗脚本面板（2026-12-21）：完整 21/21 只在隔离开发版 + 真实 Xiaomi 14 上验证；最终仅增加关闭日志抑制标记后手机从 USB 断开，未能在最终二进制重跑全套真机流程；当时版本的原生文件选择框未自动操作（2026-12-23 已移除该选择框，改从预设目录下拉选择，见 E 层）；运行中/已结束独立控制台不强制迁移的 UI 场景未实测；面板内真实系统 `Cmd/Ctrl+C` 守卫仅静态测试覆盖；真实 iPhone、Windows 未验证；未重新打包或替换安装版。
+- 预设脚本目录选择器与 `pdd_product_browser.py`（2026-12-23）：离线单测、typecheck/build、打包、替换安装版及隔离安装版 + 真实 Xiaomi 14 的独立控制台 19/19、投屏共窗 420px 面板 8/8 已通过；`pdd_product_browser.py` 未在真实 Appium Server 下完整循环浏览（仅验证安装版下拉启动与无 Server 时连接失败，旧客户端回退路径仅验证到 `Connection refused`），Windows 与真实 iPhone/其他 Android 未验证；线上 0.1.52 发布包仍为旧构建，仅本机安装版替换。
 
 ## 11. 复现与测试入口
 
@@ -178,14 +206,21 @@ cd desktop && python3 -m unittest discover -s tests
 # 只跑自动化测试
 cd desktop && python3 -m unittest discover -s tests -p 'test_sidecar_automation.py'
 
-# 手工验证脚本：控制台里选择 examples/automation/device_info.py 运行
+# 手工验证脚本：在控制台「选择脚本」下拉列表选择 device_info.py 运行（脚本须位于预设目录 examples/automation）
 # （会在日志中出现真实设备平台、UDID、机型标识、iOS 版本，均来自真实 libimobiledevice 命令）
 
 # 拼多多商品链接 + OCR 示例脚本的单测（不连接设备）
 python3 -m unittest tests.test_pdd_goods_ocr_search
 
-# 真机手工运行前：解锁手机，在拼多多 App 打开搜索页；控制台中选择
-# examples/automation/pdd_goods_ocr_search.py，编辑同目录 pdd_goods_ocr_search.config.json 后点运行
+# 预设脚本列表/路径校验与选择器接线测试（无需设备）
+cd desktop && node --test tests-renderer/automation-scripts.test.ts tests-renderer/automation-script-picker.test.ts
+
+# pdd_product_browser.py 离线单测（缺 appium/selenium 时跳过）
+python3 -m unittest tests.test_pdd_product_browser
+
+# 真机手工运行前：解锁手机，在拼多多 App 打开搜索页；控制台「选择脚本」下拉列表选择
+# pdd_goods_ocr_search.py，编辑同目录 pdd_goods_ocr_search.config.json 后点运行
+# pdd_product_browser.py 运行前另需自行启动 Appium Server/UiAutomator2 并准备可导入 appium/selenium 的 Python
 ```
 
 ## 12. 隐私边界
@@ -193,4 +228,5 @@ python3 -m unittest tests.test_pdd_goods_ocr_search
 - 设备 ID 只通过环境变量交给脚本，不进入 `AutomationState`、`automation.*` 事件、界面错误或 sidecar 日志；
 - 脚本输出只存在于控制台内存与用户可见界面，不落盘、不上传；
 - 自动化事件与 sidecar 日志只记录平台、脚本后缀、成败、退出码、耗时；
-- E2E 产物默认脱敏（设备 ID 替换为「<设备 ID 已隐藏>」，截图避开脚本打印设备 ID 的行）。
+- E2E 产物默认脱敏（设备 ID 替换为「<设备 ID 已隐藏>」，截图避开脚本打印设备 ID 的行）；
+- 桌面端脚本列表 IPC 只接受控制台窗口 sender，只返回预设目录内脚本的名称与路径，不读取设备信息；`pdd_product_browser.py` 的异常日志对注入的设备序列号与选中 `--udid` 脱敏，自动发现歧义只报数量。

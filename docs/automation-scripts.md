@@ -2,18 +2,20 @@
 
 本应用可以在本机运行用户自己的自动化脚本，并把当前选中的手机作为目标设备传给脚本。本文档说明功能边界、脚本类型、环境变量、自定义 Python 环境、日志与停止行为、安全边界和当前真实验证状态。
 
+> 前端差异：本文档主体描述 Tk 主应用（`app.py`）的自动化控制台。`desktop/`（Electron）控制台已改为从预设目录 `examples/automation` 的**下拉列表**选择脚本（安装版读取应用包内 `examples/automation`），**不再弹出系统原生文件选择框，也没有手动路径输入框**；只列出顶层、当前平台后缀、非隐藏的普通文件（忽略子目录/符号链接，按名称排序，最多 200 项），启动时再用 realpath 校验脚本位于预设目录内、非符号链接、长度 ≤4096；空列表/读取失败/选择不在列表有中文状态与刷新/重试。详见 [`desktop/docs/automation-scripts.md`](../desktop/docs/automation-scripts.md)。下文“选择…”按钮、路径输入框及原生选择框的说明属于 Tk 主应用。
+
 相关文件：
 
-- 示例脚本：[examples/automation/device_info.py](../examples/automation/device_info.py)、[examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py)
+- 示例脚本：[examples/automation/device_info.py](../examples/automation/device_info.py)、[examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py)、[examples/automation/pdd_product_browser.py](../examples/automation/pdd_product_browser.py)（仅 Android，需自备 Appium Server、UiAutomator2 与可导入 `appium`/`selenium` 的 Python；应用不打包、不安装、不启动 Appium）
 - 拼多多示例配置：[examples/automation/pdd_goods_ocr_search.config.json](../examples/automation/pdd_goods_ocr_search.config.json)
 - 示例说明：[examples/automation/README.md](../examples/automation/README.md)
-- 实现模块：`automation_backend.py`（脚本校验、环境变量与子进程执行，不含界面代码）
+- 实现模块：`automation_backend.py`（脚本校验、环境变量与子进程执行，不含界面代码）；桌面端预设目录列表与启动路径校验在 `desktop/src/shared/automation-scripts.ts`（主进程 IPC `automationListScripts`）
 
 ## 功能说明
 
 1. 连接并选中一台 Android 手机或 iPhone。
 2. 点击主窗口顶栏右侧的“自动化脚本”按钮（或投屏窗口右侧 44px Dock 底部的“自动化脚本”按钮）：投屏窗口存在时，脚本控制台嵌入投屏窗口右侧 420px 面板，投屏画面保留在左侧，不另开窗口；无投屏时回退独立的脚本控制台窗口（不阻塞主窗口）。
-3. 点击“选择…”选择本地脚本（也可以直接在输入框输入或粘贴脚本绝对路径），然后点“运行”。
+3. 点击“选择…”选择本地脚本（也可以直接在输入框输入或粘贴脚本绝对路径），然后点“运行”。桌面端（`desktop/`）无“选择…”与路径输入框，改为从“选择脚本”下拉列表中选择预设目录 `examples/automation` 中的脚本（见上及桌面端文档）。
 4. 运行开始时，应用把当前选中的设备固定为本次目标；运行期间在设备列表切换设备不会改变已注入的目标设备。控制台右上角会显示“运行目标：Android · 设备名”。
 5. 脚本的输出以流式方式显示在“运行日志”里；窗口同时显示“运行中 · N 秒”、“完成 · 退出码 0 · 耗时”、“失败 · 退出码 N”、“已停止”等状态。
 6. 同一时间只运行一个脚本；运行期间“选择…”、路径输入框和“运行”按钮不可用，只保留“停止”。
@@ -23,6 +25,8 @@
 投屏共窗模式的行为边界：打开投屏时，只有从未运行过脚本（`idle`）的独立控制台会并入投屏窗口并初始展开；运行中或已有结束结果（`succeeded`/`failed`/`stopped`）的独立控制台不会强制关闭，避免丢失日志与结果。收起面板不中断脚本；全屏时面板是右侧覆盖抽屉；面板内 `Esc` 只收起面板，不发送 Android 返回键。实验功能开关只控制入口显隐，关闭不会关闭已展开的面板或已打开的控制台，也不会中断脚本。
 
 控制台没有脚本参数输入框；需要把配置传给脚本时，请让脚本读取自己的配置文件、环境变量或固定的相对路径。
+
+桌面端脚本来源与安全限制：仅允许预设目录 `examples/automation`（开发态仓库根目录；安装版为 `Resources/app/examples/automation`）内的普通文件。控制台脚本列表读取该目录顶层文件（忽略 `.` 开头隐藏文件、子目录与符号链接，后缀按宿主平台过滤且不区分大小写，按文件名排序，最多 200 项；空目录、目录缺失或不可读给出中文错误）。启动脚本时主进程再次校验：必须为绝对路径、长度不超过 4096、无 NUL、后缀受支持、`lstat` 为普通文件且不是符号链接、`realpath` 位于预设目录内（拒绝 `..` 穿越及同前缀兄弟目录）。自动发现或外部路径无法绕过该限制；启动后 sidecar 仍复用 `automation_backend` 的后缀/脚本校验。
 
 ## 支持边界
 
@@ -185,7 +189,7 @@ py -3 -m venv .venv
 ## 安全边界
 
 - 脚本以**当前登录用户的权限**在本机运行，不是沙箱：它可以读写该用户能访问的本地文件、启动其他进程、访问网络，也可以调用设备上的命令。应用不会隔离或限制脚本行为。
-- 应用只校验脚本后缀和路径，不审查脚本内容。请只运行自己编写或完全信任的脚本；来源不明的脚本请先阅读再运行。
+- 应用只校验脚本后缀和路径（桌面端还限制脚本必须位于预设目录内且不能是符号链接），不审查脚本内容。请只运行自己编写或完全信任的脚本；来源不明的脚本请先阅读再运行。
 - 脚本不会获得管理员 / SYSTEM 权限，也不会复用 Windows WPD 通道的系统计划任务。应用本身没有提权运行脚本的入口。
 - 脚本输出只进入控制台窗口，不写入 `memory.jsonl`；应用也不会把脚本或输出上传到网络。脚本自己产生的文件、日志和网络请求由脚本作者负责。
 - 设备 ID 等目标信息通过进程环境变量注入（而不是命令行参数），其他用户通常无法从进程列表直接读到；脚本自身如何打印或保存这些信息由脚本作者决定。
@@ -262,8 +266,21 @@ iPhone 分支在当前无设备时按真实结果报错（`idevice_id -l` 检测
 **真实设备验证（2026-12-21，macOS 0.1.52 安装版 + Xiaomi 14 / Android 16，1200×2670）**：
 
 - 命令行两组各 2 个 goodsId：预期「本店近期」时第 1 条 OCR 第 1 次命中即停止（退出码 0）；预期「预计7小时内发货」时第 1 条 7 次 OCR 未命中后返回搜索页，第 2 条命中并停止（退出码 0）；预期「隔日送达」时均未命中并回到搜索页（退出码 3）；非法 goodsId 输入返回退出码 2。
-- 隔离安装版控制台：默认配置 3 个示例 goodsId +「后天达」全部未命中，逐条返回搜索页，控制台显示「失败 · 退出码 3 · 耗时 1 分 25 秒」；用 `PDD_GOODS_OCR_CONFIG` 指向 2 个 goodsId +「本店近期」的配置，第 1 条命中，控制台显示「完成 · 退出码 0 · 耗时 18 秒」。两次 console error/warning 均为 0。控制台通过 `window.desktop.startAutomation` IPC 启动，跳过系统原生文件选择框。
+- 隔离安装版控制台：默认配置 3 个示例 goodsId +「后天达」全部未命中，逐条返回搜索页，控制台显示「失败 · 退出码 3 · 耗时 1 分 25 秒」；用 `PDD_GOODS_OCR_CONFIG` 指向 2 个 goodsId +「本店近期」的配置，第 1 条命中，控制台显示「完成 · 退出码 0 · 耗时 18 秒」。两次 console error/warning 均为 0。控制台通过 `window.desktop.startAutomation` IPC 启动，跳过当时版本的系统原生文件选择框（2026-12-23 起桌面端已移除原生选择框并改为预设目录下拉列表；新选择器未在真实 Electron 界面验证）。
 - 3 个示例 goodsId 在验证时均未出现「后天达」，示例配置以全部未命中（退出码 3）结束；命中路径由页面实际出现的其他文案验证。测试后手机已回到拼多多搜索页。证据：`desktop/artifacts/manual-test/pdd-goods-ocr-20261221/report.md`（ignored，不提交）。
+
+## 示例脚本 pdd_product_browser.py（拼多多循环浏览，Appium）
+
+[examples/automation/pdd_product_browser.py](../examples/automation/pdd_product_browser.py) 在 Appium 驱动下循环浏览拼多多首页商品：点击商品进入详情、停留后返回首页，再向上滑动加载新商品。**仅支持真实 Android**。2026-12-23 已随本机 0.1.52 本地构建打包替换安装版，并在隔离安装版 + 真实 Xiaomi 14 上验证：预设脚本下拉列出并选择该脚本、无 Appium Server 时 0.2 秒在连接阶段失败（退出码 1、日志 `Connection refused`、失败日志不含设备序列号）；**未在真实 Appium Server 下完成循环浏览，也未在 Windows 验证**。
+
+- 前置条件（应用不自动安装或启动这些组件，也不联网安装依赖）：
+  - 真实 Android 已解锁并授权 USB 调试，拼多多已登录；本机有可用 `adb`（查找顺序与 `device_info.py` 相同，可用 `PHONE_MEDIA_ADB` 指定）。
+  - 用户自行启动 Appium Server（`--server` 默认 `http://127.0.0.1:4723`）并安装 UiAutomator2 驱动。
+  - 运行脚本的 Python 必须能导入 `appium`（Appium-Python-Client）与 `selenium`。应用的 `.py` 使用自带解释器，默认不含这些包（Windows 便携包尤其如此），需自行准备虚拟环境或包装脚本；本目录不附带 `config.properties`，脚本也不读取它。旧版 Appium 0.48 + selenium 3.141 + urllib3 2.x 走 legacy 回退路径时，脚本会先将 `RemoteConnection` 连接超时显式设为 30 秒，避免默认 `socket._GLOBAL_DEFAULT_TIMEOUT` 哨兵对象导致池化连接报类型错误；该回退只验证到无 Server 时得到 `Connection refused`，旧客户端能否与 Appium Server 完整协作需按实际环境验证。
+- 设备选择：优先级 `--udid` > 注入的 `PHONE_DEVICE_SERIAL` > 注入的 `ANDROID_SERIAL` > 自动发现唯一在线 Android。使用注入序列号时先用 `adb -s <serial> get-state` 校验在线；离线报中文错误且不回退自动发现。`PHONE_DEVICE_PLATFORM` 非 `android`（如 `ios`）时直接报中文错误并退出码 1，不执行设备命令。
+- 参数：`--server`（默认 `http://127.0.0.1:4723`）、`--udid`、`--max-products`（默认 `0` 持续循环，正整数为成功访问商品数上限）、`--detail-seconds`（默认 0.5）、`--wait-timeout`（默认 6）、`--scroll-pause`（默认 1.5，实际等待不低于 1.5 秒）；负数由参数解析以退出码 2 拒绝。
+- 日志与退出码：退出码 `0` 正常完成、`130` 中断/停止信号、`1` 运行/设备/Appium/界面错误；异常日志对注入的序列号与选中的 `--udid` 脱敏，自动发现多台设备时只报数量、不列序列号。
+- 自动化测试：`tests/test_pdd_product_browser.py` **14 项通过**（当前环境可导入 `appium`/`selenium`；缺少依赖时整类跳过），覆盖平台守卫、设备优先级与离线失败、`--udid` 优先、自动发现回退、`adb get-state` 在线判断、发现歧义不含序列号、脱敏、旧版客户端连接超时兼容、默认参数及 `main()` 异常日志脱敏。全量根测试 **295 OK (skipped=17)**。
 
 ## 应用内端到端验证（Phase 2，2026-10-23）
 
@@ -296,7 +313,8 @@ python3 examples/automation/verify_real_device.py
 | --- | --- | --- |
 | 示例脚本 Android 分支，真实设备手动运行 | 已通过（2026-10-23） | 真实 Xiaomi 23127PN0CC / Android 16 / SDK 36；输出与独立 adb 命令对照一致，退出码 0 |
 | 示例脚本 iPhone 分支，真实设备 | 未验证 | 当前 `idevice_id -l` 为空，无 iPhone 连接；只验证了“无设备时如实报错” |
-| 示例脚本 PDD 商品搜索 + OCR（真实 Android / 隔离安装版控制台） | 已通过（2026-12-21） | 真实 Xiaomi 14 / Android 16：命中即停、未命中返回搜索页继续、全部未命中退出码 3、非法输入退出码 2；默认配置 3 个示例 ID 全未命中，`PDD_GOODS_OCR_CONFIG` 覆盖配置首条命中；控制台经 IPC 启动，未自动操作原生文件选择框；Windows 及其它机型未验证 |
+| 示例脚本 PDD 商品搜索 + OCR（真实 Android / 隔离安装版控制台） | 已通过（2026-12-21） | 真实 Xiaomi 14 / Android 16：命中即停、未命中返回搜索页继续、全部未命中退出码 3、非法输入退出码 2；默认配置 3 个示例 ID 全未命中，`PDD_GOODS_OCR_CONFIG` 覆盖配置首条命中；控制台经 IPC 启动，未自动操作当时版本的原生文件选择框；Windows 及其它机型未验证 |
+| 示例脚本 pdd_product_browser.py（拼多多循环浏览 + Appium） | 部分验证（离线 14 项 + 隔离安装版下拉启动/无 Server 失败） | 2026-12-23 隔离安装版 + 真实 Xiaomi 14：预设下拉选择并点击运行，无 Appium Server 时 0.2 秒在连接阶段失败、退出码 1、日志 `Connection refused`、失败日志不含序列号；需自备 Appium Server/UiAutomator2 与可导入 `appium`/`selenium` 的 Python，应用不打包、不安装、不启动 Appium；**未在真实 Appium Server 下完整循环浏览**，未验证 Windows 或其它机型 |
 | 环境变量缺失 / 平台值非法 | 已通过（2026-10-23） | 返回退出码 2 并输出中文错误，不执行设备命令 |
 | 应用内运行、环境变量注入、流式输出、退出码、重复运行 | 已通过（2026-10-23，真实 Android） | `verify_real_device.py` 42 项检查全通过；输出与独立 adb 对照一致，详见上一节 |
 | 停止语义（根进程 + 子进程进程组清理） | 已通过（2026-10-23，macOS） | 运行中点“停止”后状态为“已停止”，根进程与子进程均退出、无残留；Windows 停止语义未验证 |
@@ -307,7 +325,7 @@ python3 examples/automation/verify_real_device.py
 | iOS 真机自动化（Appium XCUITest、facebook-wda 等） | 未验证 | 无 iPhone、无完整 Xcode/WDA，工具链也不完整 |
 | WPD / HarmonyOS 脚本执行 | 不适用 | 产品不提供该能力 |
 
-结论：**Android 真机的应用内端到端链路（运行、环境变量注入、流式输出、退出码、停止、关闭、日志上限、无设备控件）已在 macOS 上验证通过。** 仍未验证：iPhone 真机自动化、Windows 主机与便携包（含 Windows 停止子树路径）、Appium/XCUITest 等 UI 自动化链路。
+结论：**Android 真机的应用内端到端链路（运行、环境变量注入、流式输出、退出码、停止、关闭、日志上限、无设备控件）已在 macOS 上验证通过。** 2026-12-23 桌面端预设脚本目录下拉选择器、打包随包复制与安装版隔离实测已通过（独立控制台 19/19、投屏共窗 420px 面板 8/8）；`pdd_product_browser.py` 仅验证到预设下拉启动与无 Appium Server 时连接失败。仍未验证：iPhone 真机自动化、Windows 主机与便携包（含 Windows 停止子树路径）、Appium/XCUITest 等 UI 自动化链路完整运行（含 `pdd_product_browser.py` 循环浏览）。
 
 ## 常见问题
 
@@ -315,6 +333,7 @@ python3 examples/automation/verify_real_device.py
 - **“未找到 adb”**：确认 `adb devices -l` 能列出设备；把 adb 所在目录加入 PATH，或在启动应用前设置 `PHONE_MEDIA_ADB`。Windows 便携包的 adb 在包的 `platform-tools` 目录，脚本可参考示例的查找逻辑。
 - **iPhone 脚本失败 / 找不到 ideviceinfo**：确认手机解锁、已信任本电脑，`idevice_id -l` 能看到 UDID；确认已安装 libimobiledevice。
 - **pdd_goods_ocr_search.py 找不到 OCR helper / 未找到拼多多搜索输入框**：前者确认在 macOS 运行且 `PHONE_MEDIA_OCR` 指向可执行的 `pmd-ocr`（应用内运行时通常自动注入）；后者确认手机已解锁、拼多多在前台且停在带搜索框的搜索页。脚本只识别当前可见屏，不会滚动页面。
+- **pdd_product_browser.py 无法导入 `appium` / `selenium`，或 Appium 连接失败**：应用不会安装这些包、也不会启动 Appium Server。请先在终端启动 Appium Server 并安装 UiAutomator2 驱动，再用能导入 `appium` 与 `selenium` 的 Python 解释器运行（应用控制台的 `.py` 默认用自带 Python，可改用包装脚本）；该脚本只支持 Android 设备。
 - **直接选 `.py` 报 `ModuleNotFoundError`**：应用的 Python 环境没有该第三方库（Windows 便携包尤其如此）。请用自建虚拟环境 + 包装脚本运行。
 - **中文乱码**：应用内运行会注入 `PYTHONIOENCODING=utf-8`；手动运行时请自行设置该变量，Windows 终端还需要 UTF-8 代码页。
 - **脚本输出被截断**：后端单行最多保留 4000 字符、内部缓冲最多 400 行，控制台只保留最近 600 行 / 256 KB，较早内容会被丢弃；需要完整日志时请让脚本自己写文件。

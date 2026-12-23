@@ -190,6 +190,8 @@ export const SIDECAR_METHODS = {
   iosClipboardEnsure: "ios.clipboard.ensure",
   iosClipboardPaste: "ios.clipboard.paste",
   iosClipboardStop: "ios.clipboard.stop",
+  /** 未投屏 iPhone F3 截图：复用常驻控制会话经 ScreenCaptureService 截屏，以预览令牌交回 PNG。 */
+  iosScreenshotCapture: "ios.screenshot.capture",
   mcpConfigure: "mcp.configure",
   mcpCapture: "mcp.capture",
   mcpInteract: "mcp.interact",

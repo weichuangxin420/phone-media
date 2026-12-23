@@ -17,6 +17,7 @@ CONTRACT_PATH = REPO_ROOT / "desktop" / "src" / "shared" / "contract.ts"
 sys.path.insert(0, str(REPO_ROOT / "desktop" / "python"))
 
 import sidecar  # noqa: E402
+from coredevice_control import CoreDeviceMcpError  # noqa: E402
 
 IPHONE_KEY = "iphone:device-1"
 IPHONE_UDID = "00008150-SECRET-UDID-1"
@@ -70,8 +71,9 @@ class FakeCoreDeviceController:
     instances: list["FakeCoreDeviceController"] = []
     next_states: list[dict] = []
 
-    def __init__(self, identifier, wait_for_initial_state=True) -> None:
+    def __init__(self, identifier, wait_for_initial_state=True, no_aux=False) -> None:
         self.identifier = identifier
+        self.no_aux_arg = no_aux
         self.wait_for_initial_state_arg = wait_for_initial_state
         self.closed = False
         self.set_calls: list[tuple[str, bool]] = []
@@ -134,8 +136,8 @@ class IosClipboardPasteTests(unittest.TestCase):
         sidecar._close_ios_clipboard_control()
 
     @staticmethod
-    def _spawn(identifier, wait_for_initial_state=True):
-        return FakeCoreDeviceController(identifier, wait_for_initial_state=wait_for_initial_state)
+    def _spawn(identifier, wait_for_initial_state=True, no_aux=False):
+        return FakeCoreDeviceController(identifier, wait_for_initial_state=wait_for_initial_state, no_aux=no_aux)
 
     def _prewarm(self):
         result = sidecar.handle_ios_clipboard_ensure({"deviceKey": IPHONE_KEY})
@@ -147,18 +149,20 @@ class IosClipboardPasteTests(unittest.TestCase):
         contract = CONTRACT_PATH.read_text(encoding="utf-8")
         block = contract.split("SIDECAR_METHODS = {", 1)[1].split("} as const", 1)[0]
         methods = re.findall(r"\"([a-z][a-z0-9._-]+)\"", block)
-        for name in ("ios.clipboard.ensure", "ios.clipboard.paste", "ios.clipboard.stop"):
+        for name in ("ios.clipboard.ensure", "ios.clipboard.paste", "ios.clipboard.stop", "ios.screenshot.capture"):
             self.assertIn(name, methods)
             self.assertIn(name, sidecar.HANDLERS)
         self.assertEqual(sidecar.SIDECAR_PROTOCOL, 21)
         self.assertIn("ios.clipboard.ensure", sidecar._MIRROR_EXECUTOR_METHODS)
         self.assertIn("ios.clipboard.paste", sidecar._CONTROL_METHODS)
         self.assertIn("ios.clipboard.stop", sidecar._CONTROL_METHODS)
+        self.assertIn("ios.screenshot.capture", sidecar._CONTROL_METHODS)
 
     def test_ensure_prewarms_once_and_reuses_ready_session(self) -> None:
         inst = self._prewarm()
         self.assertEqual(inst.identifier, IPHONE_UDID)
         self.assertIs(inst.wait_for_initial_state_arg, False)
+        self.assertIs(inst.no_aux_arg, True)
         again = sidecar.handle_ios_clipboard_ensure({"deviceKey": IPHONE_KEY})
         self.assertEqual(again, {"ready": True})
         self.assertEqual(len(FakeCoreDeviceController.instances), 1)
@@ -197,7 +201,7 @@ class IosClipboardPasteTests(unittest.TestCase):
         }
         r = sidecar.handle_ios_clipboard_ensure({"deviceKey": "android:1"})
         self.assertFalse(r["ready"])
-        self.assertIn("只有 iPhone", r["message"])
+        self.assertIn("仅支持 iPhone", r["message"])
 
         self._snapshot = dict(IPHONE_SNAPSHOT, activeKey="iphone:other")
         r = sidecar.handle_ios_clipboard_ensure({"deviceKey": IPHONE_KEY})
@@ -265,7 +269,7 @@ class IosClipboardPasteTests(unittest.TestCase):
     def test_stop_during_connect_invalidates_in_flight_session_and_skips_write(self) -> None:
         created: list[FakeCoreDeviceController] = []
 
-        def spawn(identifier, wait_for_initial_state=True):
+        def spawn(identifier, wait_for_initial_state=True, no_aux=False):
             inst = FakeCoreDeviceController(identifier, wait_for_initial_state=wait_for_initial_state)
             inst.on_wait_settled = lambda _c: sidecar.handle_ios_clipboard_stop({})
             created.append(inst)
@@ -347,7 +351,7 @@ class IosClipboardPasteTests(unittest.TestCase):
         }
         r = sidecar.handle_ios_clipboard_ensure({"deviceKey": wpd_key})
         self.assertFalse(r["ready"])
-        self.assertIn("只有 iPhone", r["message"])
+        self.assertIn("仅支持 iPhone", r["message"])
         self.assertEqual(FakeCoreDeviceController.instances, [])
 
         with (
@@ -357,6 +361,176 @@ class IosClipboardPasteTests(unittest.TestCase):
             r = sidecar.handle_ios_clipboard_ensure({"deviceKey": wpd_key})
             self.assertEqual(r, {"ready": True})
             self.assertEqual(FakeCoreDeviceController.instances[-1].identifier, "USB-UDID-9")
+
+
+
+def _tiny_png(width: int = 1206, height: int = 2622) -> bytes:
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + (13).to_bytes(4, "big")
+        + b"IHDR"
+        + width.to_bytes(4, "big")
+        + height.to_bytes(4, "big")
+        + b"\x08\x06\x00\x00\x00" + b"\x00" * 20
+    )
+
+
+class FakeShotController:
+    instances: list["FakeShotController"] = []
+
+    def __init__(self, identifier, wait_for_initial_state=True, no_aux=False) -> None:
+        self.identifier = identifier
+        self.no_aux_arg = no_aux
+        self.closed = False
+        self.shot_calls = 0
+        self.on_shot = None
+        self._png = _tiny_png()
+        self._state = {
+            "ready": True,
+            "phase": "connected",
+            "clipboard": True,
+            "message": "iPhone USB 控制已连接。",
+            "needsPreparation": False,
+        }
+        FakeShotController.instances.append(self)
+
+    def status(self) -> dict:
+        return dict(self._state)
+
+    def wait_settled(self, timeout: float) -> bool:
+        return True
+
+    def screenshot_capture(self) -> bytes:
+        if self.closed or not self._state.get("ready"):
+            raise sidecar.MirrorControlError("iPhone USB 控制尚未连接。")
+        self.shot_calls += 1
+        if self.on_shot is not None:
+            self.on_shot(self)
+        return self._png
+
+    def close(self) -> None:
+        self.closed = True
+        self._state.update(ready=False, phase="stopped", clipboard=False)
+
+
+class IosScreenshotCaptureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        sidecar._close_ios_clipboard_control()
+        FakeShotController.instances.clear()
+        self._prev_keys = set(sidecar._PREVIEWS.keys())
+        self.fake_mirror = FakeMirror()
+        self._snapshot = dict(IPHONE_SNAPSHOT, devices=[dict(d) for d in IPHONE_SNAPSHOT["devices"]])
+        self.patches = [
+            mock.patch.object(sidecar, "_MIRROR", self.fake_mirror),
+            mock.patch.object(sidecar, "_devices_snapshot", side_effect=lambda: self._snapshot),
+            mock.patch.object(sidecar, "has_coredevice_runtime", return_value=True),
+            mock.patch.object(sidecar, "IOSCoreDeviceController", side_effect=FakeShotController),
+        ]
+        for patcher in self.patches:
+            patcher.start()
+
+    def tearDown(self) -> None:
+        for patcher in reversed(self.patches):
+            patcher.stop()
+        sidecar._close_ios_clipboard_control()
+        for token in list(sidecar._PREVIEWS.keys()):
+            if token not in self._prev_keys:
+                sidecar.handle_media_release_preview({"token": token})
+
+    def test_screenshot_reuses_prewarmed_session_and_releases_preview_file(self) -> None:
+        pre = sidecar.handle_ios_clipboard_ensure({"deviceKey": IPHONE_KEY})
+        self.assertEqual(pre, {"ready": True})
+        inst = FakeShotController.instances[0]
+        with mock.patch.object(sidecar, "_log") as log_mock:
+            result = sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertEqual(len(FakeShotController.instances), 1)
+        self.assertEqual(inst.shot_calls, 1)
+        self.assertFalse(inst.closed)
+        self.assertEqual(result["width"], 1206)
+        self.assertEqual(result["height"], 2622)
+        self.assertEqual(result["size"], len(_tiny_png()))
+        shot_path = Path(result["path"])
+        self.assertTrue(shot_path.is_file())
+        self.assertEqual(shot_path.read_bytes(), _tiny_png())
+        logged = " ".join(str(call.args[0]) for call in log_mock.call_args_list)
+        self.assertIn("ios.screenshot capture bytes=", logged)
+        self.assertNotIn(IPHONE_UDID, logged)
+        self.assertNotIn(str(shot_path), logged)
+
+        sidecar.handle_media_release_preview({"token": result["token"]})
+        self.assertFalse(shot_path.exists())
+
+    def test_screenshot_connects_on_demand_without_prewarm(self) -> None:
+        result = sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertEqual(len(FakeShotController.instances), 1)
+        self.assertTrue(Path(result["path"]).is_file())
+
+    def test_screenshot_guards_non_iphone_and_mirror(self) -> None:
+        self._snapshot = {
+            "activeKey": "harmony:1",
+            "devices": [{"key": "harmony:1", "kind": "harmony", "identifier": "h1", "name": "H"}],
+        }
+        with self.assertRaisesRegex(RuntimeError, "仅支持 iPhone"):
+            sidecar.handle_ios_screenshot_capture({"deviceKey": "harmony:1"})
+
+        self._snapshot = dict(IPHONE_SNAPSHOT)
+        self.fake_mirror = FakeMirror(active=True)
+        with mock.patch.object(sidecar, "_MIRROR", self.fake_mirror):
+            with self.assertRaisesRegex(RuntimeError, "投屏期间请在投屏窗口截图"):
+                sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertEqual(FakeShotController.instances, [])
+
+    def test_screenshot_backlight_off_keeps_live_session_for_next_press(self) -> None:
+        def raise_backlight(inst):
+            raise CoreDeviceMcpError("backlight_off")
+
+        sidecar.handle_ios_clipboard_ensure({"deviceKey": IPHONE_KEY})
+        inst = FakeShotController.instances[0]
+        inst.on_shot = raise_backlight
+        with self.assertRaisesRegex(RuntimeError, "点亮 iPhone 屏幕"):
+            sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertIs(sidecar._IOS_CLIPBOARD_CONTROL, inst)
+        self.assertFalse(inst.closed)
+        inst.on_shot = None
+        result = sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertTrue(Path(result["path"]).is_file())
+        self.assertEqual(len(FakeShotController.instances), 1)
+
+    def test_screenshot_timeout_with_broken_channel_retires_cache(self) -> None:
+        def break_and_timeout(inst):
+            inst.closed = True
+            inst._state.update(ready=False, phase="error")
+            raise CoreDeviceMcpError("timeout")
+
+        sidecar.handle_ios_clipboard_ensure({"deviceKey": IPHONE_KEY})
+        inst = FakeShotController.instances[0]
+        inst.on_shot = break_and_timeout
+        with self.assertRaisesRegex(RuntimeError, "截图超时"):
+            sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertIsNone(sidecar._IOS_CLIPBOARD_CONTROL)
+
+        result = sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertEqual(len(FakeShotController.instances), 2)
+        self.assertTrue(Path(result["path"]).is_file())
+
+    def test_screenshot_switch_device_during_capture_discards_result(self) -> None:
+        def switch_mid_shot(inst):
+            self._snapshot = {
+                "activeKey": "android:x",
+                "devices": [{"key": "android:x", "kind": "android", "identifier": "s2", "name": "A"}],
+            }
+
+        inst = FakeShotController("placeholder")
+        FakeShotController.instances.clear()
+        with sidecar._IOS_CLIPBOARD_LOCK:
+            sidecar._IOS_CLIPBOARD_CONTROL = inst
+            sidecar._IOS_CLIPBOARD_DEVICE_KEY = IPHONE_KEY
+            sidecar._IOS_CLIPBOARD_EPOCH += 1
+        inst.on_shot = switch_mid_shot
+        with self.assertRaisesRegex(RuntimeError, "设备已切换"):
+            sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        new_tokens = [t for t in sidecar._PREVIEWS if t not in self._prev_keys]
+        self.assertEqual(new_tokens, [])
 
 
 if __name__ == "__main__":

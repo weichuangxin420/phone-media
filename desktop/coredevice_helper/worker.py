@@ -1038,13 +1038,14 @@ class Controller:
         allow_ddi_download: bool = False,
         video_sink: VideoPacketSink | None = None,
         audio_enabled: bool = False,
+        no_aux: bool = False,
     ):
         if not self.identifier:
             raise ValueError("invalid_input")
         connect_started = time.monotonic()
         self.log(
             f"connect start prepare={int(bool(prepare_image))} "
-            f"ddiDownload={int(bool(allow_ddi_download))} video={int(video_sink is not None)}"
+            f"ddiDownload={int(bool(allow_ddi_download))} video={int(video_sink is not None)} noaux={int(bool(no_aux))}"
         )
         from prepare import (
             DEFAULT_RESTORE,
@@ -1117,14 +1118,18 @@ class Controller:
             display = choose_display(await info.get_display_info())
         self.mcp_display_identity = (display["displayId"], display.get("uniqueId"))
         self.mcp_capture_supported = ScreenCaptureService.SERVICE_NAME in services
-        if video_sink is not None:
-            await video_sink.open()
-            self.stack.push_async_callback(video_sink.close)
-        self.aux = AuxiliaryMedia(rsd, display["displayId"], video_sink=video_sink,
-                                  audio_enabled=audio_enabled, log_cb=self.log)
-        # Register cleanup BEFORE open so a partial start cannot leak its receiver.
-        self.stack.push_async_callback(self.aux.close)
-        await self.aux.open()
+        # 未投屏手动控制常驻会话（no_aux）只开 HID/剪贴板/截图 RSD 服务，不开画面流：
+        # 不占用 DisplayService 媒体会话（避免与投屏 media_session_in_use 冲突）、
+        # 不后台跑手机硬件编码器/RTP 流量，也不会因手机熄屏无视频帧而误报 stream_stalled。
+        if not no_aux:
+            if video_sink is not None:
+                await video_sink.open()
+                self.stack.push_async_callback(video_sink.close)
+            self.aux = AuxiliaryMedia(rsd, display["displayId"], video_sink=video_sink,
+                                      audio_enabled=audio_enabled, log_cb=self.log)
+            # Register cleanup BEFORE open so a partial start cannot leak its receiver.
+            self.stack.push_async_callback(self.aux.close)
+            await self.aux.open()
         self.hid = await self.stack.enter_async_context(UniversalHIDServiceService(rsd))
         self._apply_hid_services(await self.hid.list_connected_services(), display)
         self.keyboard_id = await self.hid.create_keyboard_service(
@@ -1483,6 +1488,47 @@ class Controller:
         if paste:
             await self.key((0xE3, 0x19))  # UIKit paste: Unicode never enters a shell.
 
+    async def screenshot_capture(self, target) -> dict:
+        """未投屏 F3 截图：走 ScreenCaptureService，允许横屏，只拒绝熄屏与显示身份不一致。"""
+        if not self.mcp_capture_supported:
+            raise ValueError("ios_capture_unavailable")
+        if not isinstance(target, str) or not os.path.isabs(target) or os.path.basename(target) != "capture.png":
+            raise ValueError("invalid_input")
+        try:
+            async with _mcp_remote_service(DeviceInfoService(self.rsd), 0.8) as info:
+                display = choose_display(await info.get_display_info())
+        except Exception:
+            raise ValueError("ios_capture_unavailable") from None
+        if display.get("backlightState") == "off":
+            raise ValueError("backlight_off")
+        uid = display.get("uniqueId")
+        if ((display["displayId"], uid) != self.mcp_display_identity
+                or not (isinstance(uid, (str, uuid.UUID)) and str(uid) or uid is None and display.get("primary") is True)):
+            raise ValueError("ios_capture_unavailable")
+        display_uid = None if uid is None else str(uid)
+        try:
+            async with _mcp_remote_service(ScreenCaptureService(self.rsd), 4) as capture:
+                reply = await capture.capture_screenshot(display_unique_id=display_uid)
+        except TimeoutError:
+            raise ValueError("timeout") from None
+        except Exception:
+            raise ValueError("ios_capture_unavailable") from None
+        if not isinstance(reply, dict) or (display_uid is not None and str(reply.get("displayUniqueID", "")) != display_uid):
+            raise ValueError("invalid_image")
+        png = reply.get("image")
+        if not isinstance(png, bytes) or len(png) < 33 or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("invalid_image")
+        if len(png) > MCP_PNG_LIMIT:
+            raise ValueError("too_large")
+        width = int.from_bytes(png[16:20], "big")
+        height = int.from_bytes(png[20:24], "big")
+        if not (0 < width <= 20000 and 0 < height <= 20000):
+            raise ValueError("invalid_image")
+        fd = os.open(target, _screenshot_open_flags(), 0o600)
+        with os.fdopen(fd, "wb") as output:
+            output.write(png)
+        return {"size": len(png), "width": width, "height": height}
+
     async def gesture(self, start, end, duration, landscape):
         for value in (*start, *end):
             number(value, 0, 1)
@@ -1656,6 +1702,7 @@ async def serve():
     prepare_image = "--confirm-apple-personalization" in sys.argv
     allow_ddi_download = "--allow-ddi-download" in sys.argv
     video_mode = "--video" in sys.argv
+    no_aux_mode = "--no-aux" in sys.argv
     audio_mode = "--audio" in sys.argv
     mcp_ops = mcp_ops_supported(video_mode)
     video_sink: VideoPacketSink | None = None
@@ -1673,6 +1720,7 @@ async def serve():
                 allow_ddi_download=allow_ddi_download,
                 video_sink=video_sink,
                 audio_enabled=audio_mode,
+                no_aux=no_aux_mode,
             ),
             connect_timeout,
         )
@@ -1707,13 +1755,14 @@ async def serve():
             if current not in done:
                 current.cancel()
                 await asyncio.gather(current, return_exceptions=True)
-                await controller.aux.check_alive()
+                if controller.aux is not None:
+                    await controller.aux.check_alive()
                 continue
             request = current.result()
             current = None
             try:
                 op = request.get("op")
-                async with asyncio.timeout(7 if op == "mcp_screenshot" else 3):
+                async with asyncio.timeout(7 if op in ("mcp_screenshot", "screenshot_capture") else 3):
                     if op == "input":
                         await controller.input(request.get("event"), request.get("landscape", False))
                         result = {}
@@ -1727,6 +1776,8 @@ async def serve():
                     elif op == "clipboard_set" and isinstance(request.get("paste", False), bool):
                         await controller.set_clipboard(request.get("text"), request.get("paste", False))
                         result = {}
+                    elif op == "screenshot_capture":
+                        result = await controller.screenshot_capture(request.get("target"))
                     else:
                         raise ValueError("invalid_input")
                 emit({"id": request["id"], "ok": True, **result})

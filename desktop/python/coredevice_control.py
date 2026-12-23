@@ -67,6 +67,11 @@ ERRORS = {
     "clipboard_unavailable": "手机剪贴板不是可用的纯文本，未读取图片或文件。",
     "clipboard_changed": "手机剪贴板在读取期间发生变化，请重试。",
     "clipboard_not_confirmed": "手机未确认收到完整文字，请重试。",
+    "backlight_off": "请先点亮 iPhone 屏幕后再截图。",
+    "orientation_unavailable": "当前 iPhone 屏幕方向暂不可识别，请解锁后重试。",
+    "ios_capture_unavailable": "当前 iPhone 截图服务不可用，请确认开发者镜像已挂载后重试。",
+    "invalid_image": "iPhone 截图数据无效，请重试。",
+    "too_large": "iPhone 截图超过 20 MB 上限，无法复制。",
     "not_ready": "iPhone USB 控制尚未连接。",
     "TimeoutError": "iPhone 请求超时，请保持手机解锁后重新连接。",
     "CryptexdError": "Apple 开发者镜像准备失败，请保持手机解锁后重试。",
@@ -195,6 +200,7 @@ class IOSCoreDeviceController:
         video_port: int | None = None,
         video_token: str | None = None,
         audio: bool = False,
+        no_aux: bool = False,
         log: Callable[[str], None] | None = None,
         wait_for_initial_state: bool = True,
     ) -> None:
@@ -223,6 +229,10 @@ class IOSCoreDeviceController:
             args.append("--confirm-apple-personalization")
             if allow_ddi_download or sys.platform == "win32":
                 args.append("--allow-ddi-download")
+        if no_aux and video_port is not None:
+            raise ValueError("no_aux 不能与画面采集同时使用")
+        if no_aux:
+            args.append("--no-aux")
         if video_port is not None and video_token is not None:
             args.append("--video")
             env["PMD_COREDEVICE_VIDEO_PORT"] = str(int(video_port))
@@ -436,7 +446,7 @@ class IOSCoreDeviceController:
                 if response.get("ok") is not True:
                     code = response.get("code")
                     self._emit_log("coredevice rpc_error op=%s code=%s" % (_safe_token(op), _safe_token(code)))
-                    if op.startswith("mcp_") and isinstance(code, str) and code in _MCP_ERROR_CODES:
+                    if (op.startswith("mcp_") or op == "screenshot_capture") and isinstance(code, str) and code in _MCP_ERROR_CODES:
                         raise CoreDeviceMcpError(code)
                     raise MirrorControlError(error_message_for_code(code) or "iPhone 控制失败，请重新连接控制。")
                 return response
@@ -487,6 +497,29 @@ class IOSCoreDeviceController:
     def set_clipboard(self, text: str, *, paste: bool = False) -> None:
         text_bytes(text)
         self._request("clipboard_set", text=text, paste=paste)
+
+    def screenshot_capture(self) -> bytes:
+        """未投屏 F3 截图：复用控制会话内 ScreenCaptureService，返回校验过的 PNG 字节。"""
+        with tempfile.TemporaryDirectory(prefix="pmd-ios-shot-") as directory:
+            path = Path(directory) / "capture.png"
+            reply = self._request("screenshot_capture", timeout=10, target=str(path))
+            size = reply.get("size")
+            if type(size) is not int or not 33 <= size <= MCP_PNG_LIMIT:
+                raise CoreDeviceMcpError("invalid_image")
+            try:
+                fd = os.open(path, _screenshot_open_flags())
+                with os.fdopen(fd, "rb") as source:
+                    info = os.fstat(source.fileno())
+                    if (not stat.S_ISREG(info.st_mode)
+                            or not _screenshot_mode_ok(info.st_mode)
+                            or info.st_size != size):
+                        raise CoreDeviceMcpError("invalid_image")
+                    data = source.read(size + 1)
+            except OSError:
+                raise CoreDeviceMcpError("invalid_image") from None
+            if len(data) != size or data[:8] != b"\x89PNG\r\n\x1a\n":
+                raise CoreDeviceMcpError("invalid_image")
+            return data
 
     def close(self) -> None:
         with self._lock:

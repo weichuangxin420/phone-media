@@ -5003,7 +5003,7 @@ function isPngImageBytes(bytes: Buffer): boolean {
     const height = bytes.readUInt32BE(20);
     return width > 0 && height > 0 && width <= 20000 && height <= 20000;
 }
-/** 复制当前 Android 屏幕：sidecar 真实截图 -> 主进程写图片剪贴板。 */
+/** 复制当前 Android / iPhone 屏幕：sidecar 真实截图 -> 主进程写图片剪贴板。 */
 async function handleCaptureScreen(requestValue: unknown): Promise<{ ok: boolean }> {
     const record = expectRecord(requestValue, "截图参数不正确。");
     const deviceKey = expectNonEmptyString(record.deviceKey, "截图参数不正确。", MAX_ID_LENGTH);
@@ -5011,8 +5011,11 @@ async function handleCaptureScreen(requestValue: unknown): Promise<{ ok: boolean
         throw new Error("正在获取屏幕截图，请稍候。");
     screenCaptureInFlight = true;
     try {
-        await ensureActiveDeviceForKey(deviceKey, "设备已切换，请重新截图。");
-        const raw = await requireSidecar().request(SIDECAR_METHODS.deviceCaptureScreen, { deviceKey });
+        const targetDevice = await ensureActiveDeviceForKey(deviceKey, "设备已切换，请重新截图。");
+        const isIosTarget = targetDevice !== null && (targetDevice.kind === "iphone" || targetDevice.kind === "wpd");
+        const raw = isIosTarget
+            ? await requireSidecar().request(SIDECAR_METHODS.iosScreenshotCapture, { deviceKey }, 25_000)
+            : await requireSidecar().request(SIDECAR_METHODS.deviceCaptureScreen, { deviceKey });
         let capture;
         try {
             capture = normalizeScreenCaptureResult(raw);

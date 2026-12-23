@@ -91,6 +91,18 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual("--audio" in args, enabled)
                 self.assertIn("--video", args)
 
+    def test_no_aux_flag_forwarded_and_rejects_video_mode(self):
+        with mock.patch.object(bridge, "control_paths", return_value=(Path("/h"), Path("/r"))), \
+             mock.patch.object(bridge.IOSCoreDeviceController, "_read", return_value=None), \
+             mock.patch.object(bridge.subprocess, "Popen") as popen:
+            bridge.IOSCoreDeviceController("00008130001a2b3c4d5e6f70", no_aux=True, wait_for_initial_state=False)
+            self.assertIn("--no-aux", popen.call_args.args[0])
+            popen.reset_mock()
+            bridge.IOSCoreDeviceController("00008130001a2b3c4d5e6f70", wait_for_initial_state=False)
+            self.assertNotIn("--no-aux", popen.call_args.args[0])
+        with self.assertRaisesRegex(ValueError, "no_aux"):
+            bridge.IOSCoreDeviceController("00008130001a2b3c4d5e6f70", no_aux=True, video_port=1234, video_token="a" * 32)
+
     def test_child_codes_are_mapped_not_echoed(self):
         c = self.controller()
         c._consume({"event": "state", "phase": "error", "code": "private-device-id-secret"})

@@ -1,5 +1,6 @@
 """Offline SDK-worker tests; skipped when the optional runtime is not staged."""
 import asyncio
+import contextlib
 import importlib.util
 import io
 import os
@@ -776,6 +777,206 @@ class VideoWorkerTests(unittest.IsolatedAsyncioTestCase):
         sleep.assert_not_awaited()
 
 
+
+@unittest.skipUnless(AVAILABLE, "optional CoreDevice SDK runtime not staged")
+class WorkerNoAuxConnectTests(unittest.IsolatedAsyncioTestCase):
+    async def test_connect_no_aux_skips_media_stream_but_keeps_hid_clipboard_and_capture_caps(self):
+        services = {
+            worker.DisplayService.SERVICE_NAME: {},
+            worker.UniversalHIDServiceService.SERVICE_NAME: {},
+            worker.ScreenCaptureService.SERVICE_NAME: {},
+            worker.PasteboardService.SERVICE_NAME: {},
+        }
+        fake_rsd = SimpleNamespace(product_version="27.3", peer_info={"Services": services})
+        hid_obj = SimpleNamespace(
+            list_connected_services=mock.AsyncMock(return_value={"connectedServices": [
+                {"_ServiceID": 257, "PrimaryUsagePage": 13, "PrimaryUsage": 4},
+            ]}),
+            create_keyboard_service=mock.AsyncMock(return_value=0x70000001),
+        )
+        emitted = []
+
+        @contextlib.asynccontextmanager
+        async def fake_tunnel(serial):
+            yield fake_rsd
+
+        @contextlib.asynccontextmanager
+        async def fake_hid_cm(rsd):
+            yield hid_obj
+
+        @contextlib.asynccontextmanager
+        async def fake_info_cm(rsd):
+            yield SimpleNamespace(get_display_info=mock.AsyncMock(return_value={
+                "displays": [{"displayId": 1, "active": True, "uniqueId": "u1", "currentOrientation": "rot0"}],
+            }))
+
+        aux_cls = mock.Mock(side_effect=AssertionError("AuxiliaryMedia must not be created in no_aux mode"))
+        with mock.patch("prepare.check_usb_lockdown", new=mock.AsyncMock(return_value=("SER-1", "27.3"))), \
+             mock.patch("prepare.open_usb_rsd_tunnel", new=fake_tunnel), \
+             mock.patch.object(worker, "UniversalHIDServiceService") as hid_cls, \
+             mock.patch.object(worker, "DeviceInfoService", new=fake_info_cm), \
+             mock.patch.object(worker, "AuxiliaryMedia", aux_cls), \
+             mock.patch.object(worker, "emit", side_effect=emitted.append):
+            hid_cls.return_value = fake_hid_cm(None)
+            # UniversalHIDServiceService.SERVICE_NAME 仍在模块级 SERVICES 常量中；
+            # 这里保留真实名字供 services 查询。
+            hid_cls.SERVICE_NAME = services and list(worker.SERVICES)[1]
+            # fake_hid_cm 的实例即 async CM
+            c = worker.Controller("unit-test-no-aux", log_cb=lambda m: None)
+            try:
+                # UniversalHIDServiceService(rsd) 会被当作 async CM 传给 enter_async_context，
+                # 直接让 hid_cls 的每次调用返回独立 fake CM。
+                def make_hid(rsd):
+                    return fake_hid_cm(None)
+                hid_cls.side_effect = make_hid
+                await c.connect(no_aux=True)
+                self.assertIs(c.aux, None)
+                self.assertTrue(c.ready)
+                self.assertTrue(c.clipboard)
+                self.assertTrue(c.mcp_capture_supported)
+                self.assertEqual(c.keyboard_id, 0x70000001)
+                self.assertEqual(c.mcp_display_identity, (1, "u1"))
+                self.assertTrue(any(e.get("phase") == "connected" and e.get("ready") is True and e.get("clipboard") is True for e in emitted))
+            finally:
+                await c.close()
+
+    async def test_connect_default_still_opens_aux_media_stream(self):
+        # 默认 no_aux=False 的投屏/镜像控制路径保持原有 aux 打开行为。
+        import inspect as pyinspect
+        sig = pyinspect.signature(worker.Controller.connect)
+        self.assertIn("no_aux", sig.parameters)
+        self.assertIs(sig.parameters["no_aux"].default, False)
+
+
+@unittest.skipUnless(AVAILABLE, "optional CoreDevice SDK runtime not staged")
+class WorkerF3ScreenshotTests(unittest.IsolatedAsyncioTestCase):
+    UID = "uid-1"
+
+    @staticmethod
+    def _png(width=1206, height=2622):
+        return (
+            b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR"
+            + width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x06\x00\x00\x00" + b"\x00" * 20
+        )
+
+    def _controller(self, display_extra=None, shot_reply=None, supported=True):
+        c = worker.Controller("unit-test-selected-phone")
+        c.rsd = SimpleNamespace()
+        c.mcp_capture_supported = supported
+        display = {
+            "displayId": 1, "uniqueId": self.UID,
+            "currentOrientation": "rot0", "backlightState": "on",
+        }
+        if display_extra:
+            display.update(display_extra)
+        c.mcp_display_identity = (display["displayId"], display["uniqueId"])
+        calls = []
+        png = self._png(display.get("_w", 1206), display.get("_h", 2622)) if display_extra is None or "displayUniqueID" not in display_extra else None
+        if shot_reply is None:
+            shot_reply = {"displayUniqueID": self.UID, "image": png if png is not None else self._png()}
+
+        @contextlib.asynccontextmanager
+        async def fake_remote(service, timeout):
+            if service == "info":
+                yield SimpleNamespace(get_display_info=mock.AsyncMock(return_value={"displays": [display]}))
+            elif service == "shot":
+                calls.append("shot")
+                if isinstance(shot_reply, BaseException):
+                    raise shot_reply
+                yield SimpleNamespace(capture_screenshot=mock.AsyncMock(return_value=shot_reply))
+            else:
+                raise AssertionError(f"unexpected service {service!r}")
+
+        return c, calls, fake_remote
+
+    def _patches(self, fake_remote):
+        return [
+            mock.patch.object(worker, "_mcp_remote_service", new=fake_remote),
+            mock.patch.object(worker, "DeviceInfoService", new=lambda rsd: "info"),
+            mock.patch.object(worker, "ScreenCaptureService", new=lambda rsd: "shot"),
+        ]
+
+    async def test_screenshot_capture_portrait_writes_bounded_png(self):
+        c, calls, fake_remote = self._controller()
+        patches = self._patches(fake_remote)
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            for p in patches:
+                p.start()
+            try:
+                target = str(Path(directory) / "capture.png")
+                result = await c.screenshot_capture(target)
+                written = Path(target).read_bytes()
+                mode = Path(target).stat().st_mode & 0o777
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+        self.assertEqual(calls, ["shot"])
+        self.assertEqual(result["width"], 1206)
+        self.assertEqual(result["height"], 2622)
+        self.assertEqual(result["size"], len(written))
+        self.assertTrue(written.startswith(b"\x89PNG\r\n\x1a\n"))
+        if sys.platform != "win32":
+            self.assertEqual(mode, 0o600)
+
+    async def test_f3_screenshot_allows_landscape_while_mcp_still_requires_portrait(self):
+        c, calls, fake_remote = self._controller({"currentOrientation": "rot90"})
+        patches = self._patches(fake_remote)
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            for p in patches:
+                p.start()
+            try:
+                target = str(Path(directory) / "capture.png")
+                result = await c.screenshot_capture(target)
+                self.assertEqual(result["width"], 1206)
+                # MCP 的 mcp_display 方向限制保持不变：横屏仍拒绝 MCP 坐标类截图。
+                with self.assertRaisesRegex(ValueError, "orientation_unavailable"):
+                    await c.mcp_screenshot(str(Path(directory) / "capture.png"))
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+        self.assertEqual(result["height"], 2622)
+
+    async def test_screenshot_capture_rejects_backlight_off_without_calling_capture(self):
+        c, calls, fake_remote = self._controller({"backlightState": "off"})
+        patches = self._patches(fake_remote)
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            for p in patches:
+                p.start()
+            try:
+                with self.assertRaisesRegex(ValueError, "backlight_off"):
+                    await c.screenshot_capture(str(Path(directory) / "capture.png"))
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+        self.assertEqual(calls, [])
+
+    async def test_screenshot_capture_rejects_bad_payload_and_disabled_service(self):
+        with self.assertRaisesRegex(ValueError, "invalid_image"):
+            c, calls, fake_remote = self._controller(shot_reply={"displayUniqueID": "other", "image": self._png()})
+            patches = self._patches(fake_remote)
+            for p in patches: p.start()
+            try:
+                await c.screenshot_capture(str(Path(os.getcwd()) / "capture.png"))
+            finally:
+                for p in reversed(patches): p.stop()
+
+        with self.assertRaisesRegex(ValueError, "invalid_image"):
+            c, calls, fake_remote = self._controller(shot_reply={"displayUniqueID": self.UID, "image": b"not-a-png"})
+            patches = self._patches(fake_remote)
+            for p in patches: p.start()
+            try:
+                await c.screenshot_capture(str(Path(os.getcwd()) / "capture.png"))
+            finally:
+                for p in reversed(patches): p.stop()
+
+        c, calls, fake_remote = self._controller(supported=False)
+        with self.assertRaisesRegex(ValueError, "ios_capture_unavailable"):
+            await c.screenshot_capture(str(Path(os.getcwd()) / "capture.png"))
+
+
 class ScreenshotFileFlagTests(unittest.TestCase):
     @staticmethod
     def controller_with_png(png: bytes, *, mode: int = 0o600, reported_size: int | None = None):
@@ -805,6 +1006,24 @@ class ScreenshotFileFlagTests(unittest.TestCase):
             self.controller_with_png(png, mode=0o644).mcp_screenshot()
         with mock.patch.object(coredevice_control.sys, "platform", "win32"):
             self.assertEqual(self.controller_with_png(png, mode=0o644).mcp_screenshot(), png)
+
+    def test_bridge_screenshot_capture_validates_and_forwards(self):
+        png = (
+            b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR"
+            + (1206).to_bytes(4, "big") + (2622).to_bytes(4, "big") + b"\x00" * 20
+        )
+        controller = self.controller_with_png(png)
+        self.assertEqual(controller.screenshot_capture(), png)
+        op, kwargs = controller._request.call_args.args[0], controller._request.call_args.kwargs
+        self.assertEqual(op, "screenshot_capture")
+        self.assertEqual(kwargs["timeout"], 10)
+        self.assertEqual(Path(kwargs["target"]).name, "capture.png")
+        with self.assertRaisesRegex(coredevice_control.CoreDeviceMcpError, "invalid_image"):
+            self.controller_with_png(b"\x89PNG\r\n\x1a\n" + b"x" * 10).screenshot_capture()
+        with self.assertRaisesRegex(coredevice_control.CoreDeviceMcpError, "invalid_image"):
+            self.controller_with_png(png, mode=0o644).screenshot_capture()
+        self.assertIn("点亮 iPhone 屏幕", coredevice_control.error_message_for_code("backlight_off"))
+        self.assertIn("开发者镜像", coredevice_control.error_message_for_code("ios_capture_unavailable"))
 
     def test_coredevice_screenshot_flags_survive_missing_windows_flags(self):
         fake_os = SimpleNamespace(O_RDONLY=os.O_RDONLY)

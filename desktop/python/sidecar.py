@@ -49,7 +49,12 @@ from mirror_control import AndroidInputController, MirrorControlError  # noqa: E
 from android_control import AndroidSocketController, SCROLL_LIVE_MAX_AGE_MS, text_bytes  # noqa: E402
 from android_mcp import AndroidMcpBridge, AndroidMcpError, IOSMcpSession  # noqa: E402
 from iphone_control import IOSInputController  # noqa: E402
-from coredevice_control import IOSCoreDeviceController, has_coredevice_runtime  # noqa: E402
+from coredevice_control import (  # noqa: E402
+    CoreDeviceMcpError,
+    IOSCoreDeviceController,
+    error_message_for_code,
+    has_coredevice_runtime,
+)
 from android_clipboard_watch import AndroidClipboardWatch  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -202,6 +207,7 @@ _CONTROL_METHODS = frozenset(
         "clipboard.watch.stop",
         "ios.clipboard.paste",
         "ios.clipboard.stop",
+        "ios.screenshot.capture",
         "mcp.configure",
         "mcp.cancel",
         "mcp.ios-policy",
@@ -425,6 +431,7 @@ _IOS_CLIPBOARD_LOCK = threading.Lock()
 # stop/切设备/投屏开始时递增：即使会话尚在 wait_settled、尚未装回缓存，也会被作废并回收。
 _IOS_CLIPBOARD_EPOCH = 0
 _IOS_CLIPBOARD_PASTE_LOCK = threading.Lock()
+_IOS_SCREENSHOT_LOCK = threading.Lock()
 # 串行化「检查缓存 → 建连 → 装回缓存」整段，防止两个并发 ensure 同时起两个 CoreDevice 进程；
 # stop/切设备/投屏回收只取 _IOS_CLIPBOARD_LOCK，不会被本锁阻塞（靠 epoch 作废在飞建连）。
 _IOS_CLIPBOARD_ENSURE_LOCK = threading.Lock()
@@ -444,13 +451,13 @@ def _close_ios_clipboard_control() -> bool:
     return True
 
 
-def _ios_clipboard_target(params: dict) -> tuple[str, str]:
-    """校验未投屏 iPhone 粘贴目标并返回 (deviceKey, USB identifier)；规则与 mirror.start 一致。"""
+def _ios_clipboard_target(params: dict, action_label: str = "粘贴文字") -> tuple[str, str]:
+    """校验未投屏 iPhone 控制目标并返回 (deviceKey, USB identifier)；规则与 mirror.start 一致。"""
     key = params.get("deviceKey")
     if not isinstance(key, str) or not key:
         raise RuntimeError("设备参数不正确。")
     if _MIRROR.status().get("active"):
-        raise RuntimeError("投屏期间请在投屏窗口粘贴文字。")
+        raise RuntimeError("投屏期间请在投屏窗口" + action_label + "。")
     snapshot = _devices_snapshot()
     if snapshot.get("activeKey") != key:
         raise RuntimeError("设备已切换，请重新选择手机。")
@@ -467,11 +474,11 @@ def _ios_clipboard_target(params: dict) -> tuple[str, str]:
             raise RuntimeError("无法确认所选 iPhone 的 USB 身份。请重新连接并在“Apple 设备”中确认手机，或在设置中切换 AFC。") from exc
         kind = "iphone"
     if kind != "iphone":
-        raise RuntimeError("只有 iPhone 支持此未投屏粘贴通道。")
+        raise RuntimeError("该未投屏操作仅支持 iPhone 设备。")
     if not identifier:
         raise RuntimeError("无法识别当前 iPhone 设备。")
     if not has_coredevice_runtime():
-        raise RuntimeError("未打包 iPhone USB 控制组件，无法使用未投屏剪贴板。")
+        raise RuntimeError("未打包 iPhone USB 控制组件，无法使用未投屏控制功能。")
     return key, identifier
 
 
@@ -479,10 +486,10 @@ def _ios_clipboard_status_message(status: dict) -> str:
     if status.get("needsPreparation") is True:
         return (
             "iPhone 尚未准备好开发者镜像。请先开启一次投屏，在投屏窗口点击「准备并连接控制」"
-            "（或「准备 USB 控制」）完成开发者镜像准备后，再使用未投屏粘贴。"
+            "（或「准备 USB 控制」）完成开发者镜像准备后，再使用未投屏粘贴或截屏。"
         )
     message = str(status.get("message") or "").strip()
-    return message or "iPhone USB 剪贴板尚未就绪，请保持手机解锁后重试。"
+    return message or "iPhone USB 控制尚未就绪，请保持手机解锁后重试。"
 
 
 def _ensure_ios_clipboard_control(key: str, identifier: str) -> tuple[IOSCoreDeviceController | None, str | None]:
@@ -539,7 +546,7 @@ def _ensure_ios_clipboard_control_inner(key: str, identifier: str) -> tuple[IOSC
 
     started_at = time.perf_counter()
     try:
-        controller = IOSCoreDeviceController(identifier, wait_for_initial_state=False)
+        controller = IOSCoreDeviceController(identifier, wait_for_initial_state=False, no_aux=True)
     except Exception as exc:  # noqa: BLE001
         _log("ios.clipboard spawn failed class=%s" % type(exc).__name__)
         return None, "无法启动 iPhone USB 控制组件，请重新安装应用或重试。"
@@ -5122,6 +5129,22 @@ def handle_ios_clipboard_ensure(params: dict) -> dict:
     return {"ready": True}
 
 
+def _retire_ios_clipboard_control_if_broken(controller: IOSCoreDeviceController) -> None:
+    """通道已断开/超时时退役本地缓存，下次粘贴/截图自动重连；不影响已发出的动作。"""
+    global _IOS_CLIPBOARD_CONTROL, _IOS_CLIPBOARD_DEVICE_KEY, _IOS_CLIPBOARD_EPOCH
+    st = controller.status()
+    if controller.closed or st.get("ready") is not True:
+        with _IOS_CLIPBOARD_LOCK:
+            if _IOS_CLIPBOARD_CONTROL is controller:
+                _IOS_CLIPBOARD_CONTROL = None
+                _IOS_CLIPBOARD_DEVICE_KEY = None
+                _IOS_CLIPBOARD_EPOCH += 1
+                _close_controller_quietly(controller)
+            else:
+                # 已被新会话替换：只关旧引用，不触碰新缓存。
+                pass
+
+
 def handle_ios_clipboard_paste(params: dict) -> dict:
     """未投屏 iPhone 手动粘贴：写入电脑纯文本到手机剪贴板并触发 Cmd+V。"""
     global _IOS_CLIPBOARD_CONTROL, _IOS_CLIPBOARD_DEVICE_KEY, _IOS_CLIPBOARD_EPOCH
@@ -5147,15 +5170,8 @@ def handle_ios_clipboard_paste(params: dict) -> dict:
         try:
             controller.set_clipboard(text, paste=paste)
         except MirrorControlError as exc:
-            # 通道已断开/超时：退役本地缓存，下次粘贴会自动重连；已发出的内容不重放。
-            st = controller.status()
-            if controller.closed or st.get("ready") is not True:
-                with _IOS_CLIPBOARD_LOCK:
-                    if _IOS_CLIPBOARD_CONTROL is controller:
-                        _IOS_CLIPBOARD_CONTROL = None
-                        _IOS_CLIPBOARD_DEVICE_KEY = None
-                        _IOS_CLIPBOARD_EPOCH += 1
-                _close_controller_quietly(controller)
+            # 已发出的内容不重放；断链则退役缓存，下次手动操作自动重连。
+            _retire_ios_clipboard_control_if_broken(controller)
             raise RuntimeError(str(exc) or "粘贴文字失败，请稍后重试。") from None
         # 等待期间切设备/开始投屏：不把成功记到新状态（文字已写入原目标手机）。
         _ios_clipboard_target(params)
@@ -5167,8 +5183,65 @@ def handle_ios_clipboard_paste(params: dict) -> dict:
 
 
 def handle_ios_clipboard_stop(params: dict) -> dict:
-    """释放未投屏 iPhone 常驻剪贴板会话；总是递增代次以作废在飞启动。"""
+    """释放未投屏 iPhone 常驻会话；总是递增代次以作废在飞启动。"""
     return {"stopped": _close_ios_clipboard_control()}
+
+
+def handle_ios_screenshot_capture(params: dict) -> dict:
+    """未投屏 iPhone F3 截图：复用常驻 CoreDevice 会话经 ScreenCaptureService 截屏并返回 PNG 预览令牌。
+
+    与 Android 截图一致的边界：不经过投屏窗口；主进程读完文件后释放预览令牌并删除临时 PNG。
+    """
+    key, identifier = _ios_clipboard_target(params, action_label="截图")
+    started_at = time.perf_counter()
+    with _IOS_SCREENSHOT_LOCK:
+        controller, error = _ensure_ios_clipboard_control(key, identifier)
+        if controller is None:
+            raise RuntimeError(error or "iPhone USB 控制尚未就绪，请保持手机解锁后重试。")
+        with _IOS_CLIPBOARD_LOCK:
+            current = _IOS_CLIPBOARD_CONTROL is controller and _IOS_CLIPBOARD_DEVICE_KEY == key
+        if not current:
+            raise RuntimeError("iPhone 控制会话已变化，请重新截图。")
+        _ios_clipboard_target(params, action_label="截图")
+        try:
+            png = controller.screenshot_capture()
+        except CoreDeviceMcpError as exc:
+            _retire_ios_clipboard_control_if_broken(controller)
+            if exc.code == "timeout":
+                raise RuntimeError("iPhone 截图超时，请点亮屏幕后重试。") from None
+            raise RuntimeError(error_message_for_code(exc.code) or "iPhone 截图失败，请稍后重试。") from None
+        except MirrorControlError as exc:
+            _retire_ios_clipboard_control_if_broken(controller)
+            raise RuntimeError(str(exc) or "iPhone 截图失败，请稍后重试。") from None
+        # 截图等待期间切设备或开始投屏：不把旧手机画面交给新目标。
+        _ios_clipboard_target(params, action_label="截图")
+    if not isinstance(png, bytes) or len(png) < 33 or png[:8] != b"\x89PNG\r\n\x1a\n" or png[12:16] != b"IHDR":
+        raise RuntimeError("iPhone 截图解码失败，请重试。")
+    if len(png) > MAX_SCREENSHOT_BYTES:
+        raise RuntimeError("截图数据超过 20 MB，已拒绝处理。")
+    width = int.from_bytes(png[16:20], "big")
+    height = int.from_bytes(png[20:24], "big")
+    if not (0 < width <= 20000 and 0 < height <= 20000):
+        raise RuntimeError("iPhone 截图尺寸无效，请重试。")
+    token = secrets.token_urlsafe(18)
+    try:
+        PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+        target = PREVIEW_DIR / (token + ".png")
+        target.write_bytes(png)
+    except OSError as exc:
+        raise RuntimeError("无法保存 iPhone 屏幕截图。") from exc
+    _register_preview({"token": token, "path": target, "source": None, "cleanup": True})
+    _log(
+        "ios.screenshot capture bytes=%d ms=%.1f device=%s"
+        % (len(png), (time.perf_counter() - started_at) * 1000.0, _device_tag(key))
+    )
+    return {
+        "token": token,
+        "path": str(target),
+        "width": width,
+        "height": height,
+        "size": len(png),
+    }
 
 
 def handle_shutdown(params: dict) -> dict:
@@ -5241,6 +5314,7 @@ HANDLERS = {
     "ios.clipboard.ensure": handle_ios_clipboard_ensure,
     "ios.clipboard.paste": handle_ios_clipboard_paste,
     "ios.clipboard.stop": handle_ios_clipboard_stop,
+    "ios.screenshot.capture": handle_ios_screenshot_capture,
     "shutdown": handle_shutdown,
 }
 

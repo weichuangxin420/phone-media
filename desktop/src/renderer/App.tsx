@@ -1805,7 +1805,7 @@ export function App() {
     }
   }, [pushToast]);
 
-  /* 未投屏时的 F3：复用既有真实 Android 截图，不要求已选媒体。 */
+  /* 未投屏时的 F3：Android 走既有真实截图、iPhone 复用常驻控制会话截屏，均写入电脑剪贴板。 */
   const captureScreenShortcut = useCallback(async () => {
     if (screenShortcutBusyRef.current) {
       return;
@@ -1815,13 +1815,8 @@ export function App() {
       pushToast("请先连接手机。", "info");
       return;
     }
-    if (device.kind !== "android") {
-      pushToast(
-        device.kind === "iphone"
-          ? "iPhone 需先开启投屏后才能使用 F3 截屏。"
-          : "截屏到剪贴板目前仅支持 Android 与 iPhone 设备。",
-        "info",
-      );
+    if (device.kind !== "android" && device.kind !== "iphone" && device.kind !== "wpd") {
+      pushToast("截屏到剪贴板目前仅支持 Android 与 iPhone 设备。", "info");
       return;
     }
     const deviceKey = device.key;

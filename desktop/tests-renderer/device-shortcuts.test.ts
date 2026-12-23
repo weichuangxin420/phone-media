@@ -119,6 +119,19 @@ test("iPhone 未投屏 Cmd+V 走主进程读剪贴板与 ios.clipboard 常驻会
   assert.match(mainSource, /SIDECAR_METHODS\.iosClipboardStop/);
 });
 
+test("未投屏 F3 主进程对 iPhone 走常驻会话截图并复用剪贴板写入与令牌释放", () => {
+  const mainSource = readFileSync(new URL("../src/electron/main.ts", import.meta.url), "utf8");
+  const start = mainSource.indexOf("async function handleCaptureScreen(");
+  assert.ok(start > 0, "handleCaptureScreen exists");
+  const body = mainSource.slice(start, mainSource.indexOf("async function handlePasteClipboardToDevice(", start));
+  assert.match(body, /isIosTarget/);
+  assert.match(body, /SIDECAR_METHODS\.iosScreenshotCapture/);
+  assert.match(body, /SIDECAR_METHODS\.deviceCaptureScreen/);
+  assert.match(body, /isPngImageBytes/);
+  assert.match(body, /clipboard\.write/);
+  assert.match(body, /releaseSidecarPreviewToken/);
+});
+
 test("主窗口快捷键接线：仅未投屏非输入非模态时触发 F3/Cmd+V", () => {
   assert.match(appSource, /import \{ deviceQuickShortcut, isEditableShortcutTarget \} from "\.\/deviceShortcuts"/);
   assert.match(appSource, /overlayOpen: settingsOpen \|\| qrToolOpen \|\| iosInstallTarget !== null \|\| previewRef\.current !== null/);
@@ -126,6 +139,8 @@ test("主窗口快捷键接线：仅未投屏非输入非模态时触发 F3/Cmd+
   assert.match(appSource, /void captureScreenShortcut\(\)/);
   assert.match(appSource, /void pasteClipboardShortcut\(\)/);
   assert.match(appSource, /window\.desktop\.captureScreen\(\{ deviceKey \}\)/);
+  assert.match(appSource, /device\.kind !== "android" && device\.kind !== "iphone" && device\.kind !== "wpd"/);
+  assert.doesNotMatch(appSource, /iPhone 需先开启投屏后才能使用 F3 截屏/);
   assert.match(appSource, /window\.desktop\.pasteClipboardToDevice\(\{ deviceKey \}\)/);
   assert.match(appSource, /"屏幕截图已复制到剪贴板。"/);
   assert.match(appSource, /"电脑文字已粘贴到手机。"/);

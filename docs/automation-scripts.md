@@ -269,18 +269,24 @@ iPhone 分支在当前无设备时按真实结果报错（`idevice_id -l` 检测
 - 隔离安装版控制台：默认配置 3 个示例 goodsId +「后天达」全部未命中，逐条返回搜索页，控制台显示「失败 · 退出码 3 · 耗时 1 分 25 秒」；用 `PDD_GOODS_OCR_CONFIG` 指向 2 个 goodsId +「本店近期」的配置，第 1 条命中，控制台显示「完成 · 退出码 0 · 耗时 18 秒」。两次 console error/warning 均为 0。控制台通过 `window.desktop.startAutomation` IPC 启动，跳过当时版本的系统原生文件选择框（2026-12-23 起桌面端已移除原生选择框并改为预设目录下拉列表；新选择器未在真实 Electron 界面验证）。
 - 3 个示例 goodsId 在验证时均未出现「后天达」，示例配置以全部未命中（退出码 3）结束；命中路径由页面实际出现的其他文案验证。测试后手机已回到拼多多搜索页。证据：`desktop/artifacts/manual-test/pdd-goods-ocr-20261221/report.md`（ignored，不提交）。
 
-## 示例脚本 pdd_product_browser.py（拼多多循环浏览，Appium）
+## 示例脚本 pdd_product_browser.py（拼多多批量访问商详 / 循环浏览，Appium）
 
-[examples/automation/pdd_product_browser.py](../examples/automation/pdd_product_browser.py) 在 Appium 驱动下循环浏览拼多多首页商品：点击商品进入详情、停留后返回首页，再向上滑动加载新商品。**仅支持真实 Android**。2026-12-23 已随本机 0.1.52 本地构建打包替换安装版，并在隔离安装版 + 真实 Xiaomi 14 上验证：预设脚本下拉列出并选择该脚本、无 Appium Server 时 0.2 秒在连接阶段失败（退出码 1、日志 `Connection refused`、失败日志不含设备序列号）；**未在真实 Appium Server 下完成循环浏览，也未在 Windows 验证**。
+[examples/automation/pdd_product_browser.py](../examples/automation/pdd_product_browser.py) 支持两种模式，**仅支持真实 Android**：
+
+- **goodsId 模式**：从脚本同目录的 [pdd_product_browser.config.json](../examples/automation/pdd_product_browser.config.json) 读取 `goods_ids`（也支持 `--config` / `--goods-ids` / 环境变量 `PDD_PRODUCT_BROWSER_CONFIG` / `PDD_GOODS_IDS`，优先级命令行 > 环境变量 > 配置文件）；按列表顺序在拼多多搜索框输入 `https://mobile.yangkeduo.com/goods.html?goods_id=<id>`，点击搜索并等待进入 `NewPageActivity`，停留 `--detail-seconds` 后返回搜索页继续下一个。脚本会从拼多多首页（点击顶部搜索入口）、搜索页或商详页引导到搜索页；前台不是拼多多时会尝试启动 App；`--max-products` > 0 时只处理前 N 个。
+- **首页循环模式**：`goods_ids` 为空、默认配置文件不存在且未提供命令行/环境变量时，保持原行为——在 Appium 驱动下点击拼多多首页商品、停留后返回首页、再向上滑动加载新商品（默认 `--max-products 0` 持续运行）。
+
+2026-12-23 已随本机 0.1.52 本地构建打包替换安装版，并在隔离安装版 + 真实 Xiaomi 14 上验证：预设脚本下拉列出并选择该脚本、无 Appium Server 时 0.2 秒在连接阶段失败（退出码 1、日志 `Connection refused`、失败日志不含设备序列号）。**goodsId 模式的搜索/商详访问流程与真实 Appium Server 下的完整运行未测试（本轮按用户要求未做真机/界面测试），也未在 Windows 验证**。
 
 - 前置条件（应用不自动安装或启动这些组件，也不联网安装依赖）：
   - 真实 Android 已解锁并授权 USB 调试，拼多多已登录；本机有可用 `adb`（查找顺序与 `device_info.py` 相同，可用 `PHONE_MEDIA_ADB` 指定）。
   - 用户自行启动 Appium Server（`--server` 默认 `http://127.0.0.1:4723`）并安装 UiAutomator2 驱动。
   - 运行脚本的 Python 必须能导入 `appium`（Appium-Python-Client）与 `selenium`。应用的 `.py` 使用自带解释器，默认不含这些包（Windows 便携包尤其如此），需自行准备虚拟环境或包装脚本；本目录不附带 `config.properties`，脚本也不读取它。旧版 Appium 0.48 + selenium 3.141 + urllib3 2.x 走 legacy 回退路径时，脚本会先将 `RemoteConnection` 连接超时显式设为 30 秒，避免默认 `socket._GLOBAL_DEFAULT_TIMEOUT` 哨兵对象导致池化连接报类型错误；该回退只验证到无 Server 时得到 `Connection refused`，旧客户端能否与 Appium Server 完整协作需按实际环境验证。
+- goodsId 格式：支持中英文逗号、空格、换行分隔的文本，也支持整数或数字字符串数组；只接受纯数字，自动去重并保持顺序。空值表示首页循环模式。显式指定的配置文件不存在或 JSON 无效时报中文错误并以退出码 2 结束。
 - 设备选择：优先级 `--udid` > 注入的 `PHONE_DEVICE_SERIAL` > 注入的 `ANDROID_SERIAL` > 自动发现唯一在线 Android。使用注入序列号时先用 `adb -s <serial> get-state` 校验在线；离线报中文错误且不回退自动发现。`PHONE_DEVICE_PLATFORM` 非 `android`（如 `ios`）时直接报中文错误并退出码 1，不执行设备命令。
-- 参数：`--server`（默认 `http://127.0.0.1:4723`）、`--udid`、`--max-products`（默认 `0` 持续循环，正整数为成功访问商品数上限）、`--detail-seconds`（默认 0.5）、`--wait-timeout`（默认 6）、`--scroll-pause`（默认 1.5，实际等待不低于 1.5 秒）；负数由参数解析以退出码 2 拒绝。
-- 日志与退出码：退出码 `0` 正常完成、`130` 中断/停止信号、`1` 运行/设备/Appium/界面错误；异常日志对注入的序列号与选中的 `--udid` 脱敏，自动发现多台设备时只报数量、不列序列号。
-- 自动化测试：`tests/test_pdd_product_browser.py` **14 项通过**（当前环境可导入 `appium`/`selenium`；缺少依赖时整类跳过），覆盖平台守卫、设备优先级与离线失败、`--udid` 优先、自动发现回退、`adb get-state` 在线判断、发现歧义不含序列号、脱敏、旧版客户端连接超时兼容、默认参数及 `main()` 异常日志脱敏。全量根测试 **295 OK (skipped=17)**。
+- 参数：`--server`（默认 `http://127.0.0.1:4723`）、`--udid`、`--config`、`--goods-ids`、`--max-products`（默认 `0`；首页循环模式为持续循环，goodsId 模式为最大处理数量、0 表示全部）、`--detail-seconds`（默认 0.5）、`--wait-timeout`（默认 6）、`--scroll-pause`（默认 1.5，实际等待不低于 1.5 秒）；负数由参数解析以退出码 2 拒绝。
+- 日志与退出码：退出码 `0` 正常完成（goodsId 模式全部成功或首页循环正常结束）、`1` 运行/设备/Appium/界面错误或 goodsId 模式有商品失败（失败项记录并继续后续）、`2` goodsId 配置/参数错误、`130` 中断/停止信号；异常日志对注入的序列号与选中的 `--udid` 脱敏，自动发现多台设备时只报数量、不列序列号。
+- 自动化测试：`tests/test_pdd_product_browser.py` **20 项通过**（当前环境可导入 `appium`/`selenium`；缺少依赖时整类跳过），覆盖平台守卫、设备优先级与离线失败、`--udid` 优先、自动发现回退、`adb get-state` 在线判断、发现歧义不含序列号、脱敏、旧版客户端连接超时兼容、goodsId 解析与输入优先级、默认参数及 `main()` 异常日志脱敏。全量根测试上次完整运行 **295 OK (skipped=17)**（2026-12-23 加入 goodsId 模式后未重跑全量，按用户要求未测试）。
 
 ## 应用内端到端验证（Phase 2，2026-10-23）
 
@@ -314,7 +320,7 @@ python3 examples/automation/verify_real_device.py
 | 示例脚本 Android 分支，真实设备手动运行 | 已通过（2026-10-23） | 真实 Xiaomi 23127PN0CC / Android 16 / SDK 36；输出与独立 adb 命令对照一致，退出码 0 |
 | 示例脚本 iPhone 分支，真实设备 | 未验证 | 当前 `idevice_id -l` 为空，无 iPhone 连接；只验证了“无设备时如实报错” |
 | 示例脚本 PDD 商品搜索 + OCR（真实 Android / 隔离安装版控制台） | 已通过（2026-12-21） | 真实 Xiaomi 14 / Android 16：命中即停、未命中返回搜索页继续、全部未命中退出码 3、非法输入退出码 2；默认配置 3 个示例 ID 全未命中，`PDD_GOODS_OCR_CONFIG` 覆盖配置首条命中；控制台经 IPC 启动，未自动操作当时版本的原生文件选择框；Windows 及其它机型未验证 |
-| 示例脚本 pdd_product_browser.py（拼多多循环浏览 + Appium） | 部分验证（离线 14 项 + 隔离安装版下拉启动/无 Server 失败） | 2026-12-23 隔离安装版 + 真实 Xiaomi 14：预设下拉选择并点击运行，无 Appium Server 时 0.2 秒在连接阶段失败、退出码 1、日志 `Connection refused`、失败日志不含序列号；需自备 Appium Server/UiAutomator2 与可导入 `appium`/`selenium` 的 Python，应用不打包、不安装、不启动 Appium；**未在真实 Appium Server 下完整循环浏览**，未验证 Windows 或其它机型 |
+| 示例脚本 pdd_product_browser.py（批量访问商详 / 循环浏览 + Appium） | 部分验证（离线 20 项 + 隔离安装版下拉启动/无 Server 失败） | 2026-12-23 隔离安装版 + 真实 Xiaomi 14：预设下拉选择并点击运行，无 Appium Server 时 0.2 秒在连接阶段失败、退出码 1、日志 `Connection refused`、失败日志不含序列号；**goodsId 模式（读取配置/命令行/环境变量后搜索并逐个进入商详）未测试**；需自备 Appium Server/UiAutomator2 与可导入 `appium`/`selenium` 的 Python，应用不打包、不安装、不启动 Appium；未验证 Windows 或其它机型 |
 | 环境变量缺失 / 平台值非法 | 已通过（2026-10-23） | 返回退出码 2 并输出中文错误，不执行设备命令 |
 | 应用内运行、环境变量注入、流式输出、退出码、重复运行 | 已通过（2026-10-23，真实 Android） | `verify_real_device.py` 42 项检查全通过；输出与独立 adb 对照一致，详见上一节 |
 | 停止语义（根进程 + 子进程进程组清理） | 已通过（2026-10-23，macOS） | 运行中点“停止”后状态为“已停止”，根进程与子进程均退出、无残留；Windows 停止语义未验证 |
@@ -325,7 +331,7 @@ python3 examples/automation/verify_real_device.py
 | iOS 真机自动化（Appium XCUITest、facebook-wda 等） | 未验证 | 无 iPhone、无完整 Xcode/WDA，工具链也不完整 |
 | WPD / HarmonyOS 脚本执行 | 不适用 | 产品不提供该能力 |
 
-结论：**Android 真机的应用内端到端链路（运行、环境变量注入、流式输出、退出码、停止、关闭、日志上限、无设备控件）已在 macOS 上验证通过。** 2026-12-23 桌面端预设脚本目录下拉选择器、打包随包复制与安装版隔离实测已通过（独立控制台 19/19、投屏共窗 420px 面板 8/8）；`pdd_product_browser.py` 仅验证到预设下拉启动与无 Appium Server 时连接失败。仍未验证：iPhone 真机自动化、Windows 主机与便携包（含 Windows 停止子树路径）、Appium/XCUITest 等 UI 自动化链路完整运行（含 `pdd_product_browser.py` 循环浏览）。
+结论：**Android 真机的应用内端到端链路（运行、环境变量注入、流式输出、退出码、停止、关闭、日志上限、无设备控件）已在 macOS 上验证通过。** 2026-12-23 桌面端预设脚本目录下拉选择器、打包随包复制与安装版隔离实测已通过（独立控制台 19/19、投屏共窗 420px 面板 8/8）；`pdd_product_browser.py` 仅验证到预设下拉启动与无 Appium Server 时连接失败，2026-12-23 新增的 goodsId 输入/批量访问商详流程按用户要求未测试。仍未验证：iPhone 真机自动化、Windows 主机与便携包（含 Windows 停止子树路径）、Appium/XCUITest 等 UI 自动化链路完整运行（含 `pdd_product_browser.py` 的 goodsId 模式与首页循环）。
 
 ## 常见问题
 

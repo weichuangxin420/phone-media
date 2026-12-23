@@ -42,12 +42,13 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 
 ### 示例脚本 pdd_product_browser.py（仅 Android / Appium）
 
-- 流程：循环点击拼多多首页商品进入详情、停留后返回首页，再向上滑动加载新商品。
+- 两种模式：① goodsId 模式——读取同目录 `pdd_product_browser.config.json` 的 `goods_ids`（也支持 `--config` / `--goods-ids` / 环境变量 `PDD_PRODUCT_BROWSER_CONFIG` / `PDD_GOODS_IDS`，优先级命令行 > 环境变量 > 配置文件），按顺序在拼多多搜索框输入商品链接、点「搜索」并进入 `NewPageActivity`，停留后返回搜索页继续，`--max-products` >0 时只处理前 N 个；② `goods_ids` 为空或未提供时，循环点击拼多多首页商品进入详情、停留后返回首页，再向上滑动加载新商品。
+- goodsId 格式：中英文逗号、空格或换行分隔文本，或整数/数字字符串数组；只接受纯数字，去重保序。goodsId 模式会从拼多多首页（点击顶部搜索入口）、搜索页或商详页引导到搜索页；前台不是拼多多时尝试启动 App；仍无法进入搜索页时给出中文提示。
 - 前置（应用不自动安装/启动/下载）：真实 Android 已解锁并授权 USB 调试，拼多多已登录，本机有 `adb`；用户自行启动 Appium Server（`--server` 默认 `http://127.0.0.1:4723`）并安装 UiAutomator2 驱动；运行脚本的 Python 必须能导入 `appium`（Appium-Python-Client）与 `selenium`（应用自带 Python / Windows 包默认不含这些包，需自建虚拟环境或包装脚本；本目录不附带 `config.properties`，脚本不读取它）。旧版 Appium 0.48 + selenium 3.141 + urllib3 2.x 走 legacy 回退分支时，脚本会先将 `RemoteConnection` 连接超时显式设为 30 秒，避免默认 socket 哨兵对象导致池化连接报类型错误；该分支只验证到无 Server 时的 `Connection refused`。
 - 设备选择：`--udid` > 注入 `PHONE_DEVICE_SERIAL` > 注入 `ANDROID_SERIAL` > 自动发现唯一在线 Android；使用注入序列号时先执行 `adb -s <serial> get-state` 校验在线，离线报中文错误且不回退自动发现。`PHONE_DEVICE_PLATFORM` 非 `android`（如 `ios`）直接中文报错并以退出码 1 结束，不调用设备命令。
-- 参数：`--max-products` 默认 `0`（持续循环浏览），正整数为成功访问商品数上限；`--detail-seconds` 0.5、`--wait-timeout` 6、`--scroll-pause` 1.5（实际等待不低于 1.5 秒）；负数由 argparse 以退出码 2 拒绝。
-- 退出码：`0` 正常完成、`130` 中断/停止信号、`1` 运行/设备/Appium/界面错误。异常日志对注入的序列号与选中 `--udid` 脱敏；发现多台设备只报数量、不列序列号。
-- 测试与验证状态：`tests/test_pdd_product_browser.py` 14 项离线单测（缺 `appium`/`selenium` 时整类跳过，新增 legacy 连接超时兼容用例）；2026-12-23 隔离安装版 + 真实 Xiaomi 14 已验证预设下拉选择并点击运行，无 Appium Server 时 0.2 秒连接失败、退出码 1、日志 `Connection refused` 且失败日志不含序列号；**未在真实 Appium Server 下完整循环浏览，也未在 Windows 验证**。
+- 参数：`--config`、`--goods-ids`、`--max-products`（默认 `0`；首页循环模式为持续循环，goodsId 模式为最大处理数量、0 表示全部）、`--detail-seconds` 0.5、`--wait-timeout` 6、`--scroll-pause` 1.5（实际等待不低于 1.5 秒）；负数由 argparse 以退出码 2 拒绝。
+- 退出码：`0` 正常完成（goodsId 模式全部成功或首页循环正常结束）、`1` 运行/设备/Appium/界面错误或 goodsId 模式有商品失败（记录后继续后续）、`2` goodsId 配置/参数错误、`130` 中断/停止信号。异常日志对注入的序列号与选中 `--udid` 脱敏；发现多台设备只报数量、不列序列号。
+- 测试与验证状态：`tests/test_pdd_product_browser.py` 20 项离线单测（缺 `appium`/`selenium` 时整类跳过，新增 goodsId 解析/优先级/错误返回用例）；2026-12-23 隔离安装版 + 真实 Xiaomi 14 曾验证预设下拉选择并点击运行，无 Appium Server 时 0.2 秒连接失败、退出码 1、日志 `Connection refused` 且失败日志不含序列号；**goodsId 模式与真实 Appium Server 下完整流程按用户要求未测试，也未在 Windows 验证**。
 
 ## 4. 环境变量、解释器与工作目录
 
@@ -220,7 +221,8 @@ python3 -m unittest tests.test_pdd_product_browser
 
 # 真机手工运行前：解锁手机，在拼多多 App 打开搜索页；控制台「选择脚本」下拉列表选择
 # pdd_goods_ocr_search.py，编辑同目录 pdd_goods_ocr_search.config.json 后点运行
-# pdd_product_browser.py 运行前另需自行启动 Appium Server/UiAutomator2 并准备可导入 appium/selenium 的 Python
+# pdd_product_browser.py：编辑同目录 pdd_product_browser.config.json 的 goods_ids，
+# 另需自行启动 Appium Server/UiAutomator2 并准备可导入 appium/selenium 的 Python
 ```
 
 ## 12. 隐私边界

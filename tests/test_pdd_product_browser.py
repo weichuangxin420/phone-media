@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -274,6 +275,83 @@ class PddProductBrowserScriptTests(unittest.TestCase):
         self.assertIn("运行失败", output)
         self.assertIn("***", output)
         self.assertNotIn("PMD-TEST-SERIAL-999", output)
+
+
+    def test_parser_exposes_goods_input_defaults_and_options(self) -> None:
+        parser = self.mod.build_parser()
+        defaults = parser.parse_args([])
+        self.assertIsNone(defaults.config)
+        self.assertIsNone(defaults.goods_ids)
+        args = parser.parse_args(["--goods-ids", "123,456", "--config", "/tmp/goods.json"])
+        self.assertEqual(args.goods_ids, "123,456")
+        self.assertEqual(args.config, "/tmp/goods.json")
+
+    def test_parse_goods_ids_supports_separators_dedupes_and_rejects_invalid(self) -> None:
+        self.assertEqual(self.mod.parse_goods_ids(""), [])
+        self.assertEqual(
+            self.mod.parse_goods_ids(" 991759644807, 1036716899861\n991759644807， 42 "),
+            ["991759644807", "1036716899861", "42"],
+        )
+        with self.assertRaises(self.mod.InputError) as ctx:
+            self.mod.parse_goods_ids("991759644807,abc")
+        self.assertIn("只包含数字", str(ctx.exception))
+        self.assertEqual(self.mod.build_goods_url("123"), "https://mobile.yangkeduo.com/goods.html?goods_id=123")
+        with self.assertRaises(self.mod.InputError):
+            self.mod.build_goods_url("12x")
+
+    def test_resolve_goods_inputs_default_config_missing_means_home_feed_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.json"
+            with mock.patch.object(self.mod, "DEFAULT_CONFIG_PATH", missing):
+                result = self.mod.resolve_goods_inputs(env={})
+        self.assertEqual(result.goods_ids, [])
+        self.assertEqual(result.source, "")
+        self.assertIsNone(result.config_path)
+
+    def test_resolve_goods_inputs_priority_and_value_types(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "pdd_product_browser.config.json"
+            config_path.write_text('{"goods_ids": [111, "222", 333]}', encoding="utf-8")
+            from_config = self.mod.resolve_goods_inputs(env={"PDD_PRODUCT_BROWSER_CONFIG": str(config_path)})
+            self.assertEqual(from_config.goods_ids, ["111", "222", "333"])
+            self.assertIn("配置文件", from_config.source)
+            from_env = self.mod.resolve_goods_inputs(
+                env={"PDD_PRODUCT_BROWSER_CONFIG": str(config_path), "PDD_GOODS_IDS": "444\n555"}
+            )
+            self.assertEqual(from_env.goods_ids, ["444", "555"])
+            self.assertIn("PDD_GOODS_IDS", from_env.source)
+            from_cli = self.mod.resolve_goods_inputs(
+                config=str(config_path),
+                goods_ids="666",
+                env={"PDD_GOODS_IDS": "444"},
+            )
+            self.assertEqual(from_cli.goods_ids, ["666"])
+            self.assertIn("--goods-ids", from_cli.source)
+
+    def test_resolve_goods_inputs_reports_missing_explicit_config_and_bad_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.json"
+            with self.assertRaises(self.mod.InputError) as missing_ctx:
+                self.mod.resolve_goods_inputs(config=str(missing), env={})
+            self.assertIn("找不到配置文件", str(missing_ctx.exception))
+            bad = Path(tmp) / "bad.json"
+            bad.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(self.mod.InputError) as bad_ctx:
+                self.mod.resolve_goods_inputs(env={"PDD_PRODUCT_BROWSER_CONFIG": str(bad)})
+            self.assertIn("不是有效 JSON", str(bad_ctx.exception))
+
+    def test_main_goods_config_error_returns_2_without_connecting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            bad.write_text('{"goods_ids": "12x"}', encoding="utf-8")
+            with mock.patch.object(self.mod, "resolve_target_udid", return_value="PMD-TEST-SERIAL-A"):
+                with mock.patch.object(self.mod, "create_driver", side_effect=AssertionError("不应连接 Appium")):
+                    with self.assertLogs("pdd-browser", level="ERROR") as logs:
+                        code = self.mod.main(["--config", str(bad)])
+        self.assertEqual(code, 2)
+        output = "\n".join(logs.output)
+        self.assertIn("配置错误", output)
+        self.assertNotIn("PMD-TEST-SERIAL-A", output)
 
 
 if __name__ == "__main__":

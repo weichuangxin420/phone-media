@@ -111,9 +111,23 @@ python device_info.py
 - 限制：只 OCR 当前可见屏，不滚动页面；OCR 可能漏识别小字或受弹层/动态页面影响；所有 goodsId 串行处理，命中后不会检查后续；每条未命中默认要等满 `--timeout` 秒（可调小）。
 - 验证（2026-12-21，macOS 安装版 0.1.52 + 真实 Xiaomi 14 / Android 16）：3 个示例 goodsId 在验证时页面均未出现「后天达」，默认配置经隔离安装版控制台运行结果为全部未命中、退出码 3；用 2 个 goodsId + 预期「本店近期」验证第一条命中并停止、退出码 0，另一组 2 个 goodsId + 预期「预计7小时内发货」验证第一条未命中后返回搜索页并在第二条命中。拼多多页面发货文案会随商品和时间变化，请选择稳定出现的预期文案。
 
-## pdd_product_browser.py（拼多多循环浏览商品，Appium）
+## pdd_product_browser.py（拼多多批量访问商详 / 首页循环，Appium）
 
-循环浏览拼多多首页商品：在 Appium 驱动下点击商品、停留详情后返回首页，再向上滑动加载新商品。仅支持**真实 Android**。
+两种模式，仅支持**真实 Android**：
+
+- **goodsId 模式**：在脚本同目录的 `pdd_product_browser.config.json` 中填写 `goods_ids`；脚本会按顺序在拼多多搜索框输入每个商品链接，进入商品详情页（`NewPageActivity`），停留后返回搜索页继续下一个。也支持命令行 `--goods-ids "id1,id2"` / `--config 路径` 或环境变量 `PDD_GOODS_IDS` / `PDD_PRODUCT_BROWSER_CONFIG`（优先级：命令行 > 环境变量 > 配置文件）。
+- **首页循环模式**：`goods_ids` 留空或未提供时，保持原行为——在 Appium 驱动下点击拼多多首页商品、停留详情后返回首页、再向上滑动加载新商品（默认持续运行到手动停止）。
+
+配置示例（默认文件 `pdd_product_browser.config.json`，`goods_ids` 留空即首页循环）：
+
+```json
+{
+  "goods_ids": "991759644807\n1036716899861"
+}
+```
+
+- `goods_ids`：拼多多 goodsId 列表，支持中英文逗号、空格、换行分隔的文本，也支持整数或数字字符串数组；只接受纯数字，自动去重并保持顺序。goodsId 模式按列表顺序处理，全部完成后回到搜索页；`--max-products` 大于 0 时只处理前 N 个。
+- goodsId 模式会把手机从拼多多首页（点击顶部搜索入口）、搜索页或商详页引导到搜索页；若前台不是拼多多会尝试启动 App，仍无法进入搜索页时给出中文提示。首页循环模式仍要求手机已停在拼多多首页信息流。
 
 前置条件（应用不会自动安装组件、不会启动 Appium Server，也不会联网下载依赖）：
 
@@ -126,10 +140,10 @@ python device_info.py
 
 - 优先级：命令行 `--udid` > 注入的 `PHONE_DEVICE_SERIAL` > 注入的 `ANDROID_SERIAL` > 自动发现唯一在线 Android。使用注入序列号时会先以 `adb -s <serial> get-state` 校验该设备在线；离线时报中文错误且不回退自动发现其他设备。
 - `--max-products` 默认 `0`，表示持续循环浏览；设为正整数时在成功访问指定数量商品后结束。其他参数：`--server`、`--detail-seconds`（默认 0.5）、`--wait-timeout`（默认 6）、`--scroll-pause`（默认 1.5，实际等待不低于 1.5 秒）。
-- 退出码：`0` 正常完成，`130` 收到中断/停止信号，`1` 运行、设备、Appium 或界面错误。
+- 退出码：`0` 正常完成（goodsId 模式全部商品访问成功，或首页循环正常结束），`1` 运行/设备/Appium/界面错误或 goodsId 模式有商品失败（失败项记录后继续后续），`2` goodsId 配置/参数错误，`130` 收到中断/停止信号。
 - 异常日志会对注入的序列号值与选中的 `--udid` 脱敏；自动发现有多台设备时只报识别到的台数，不列出序列号。
-- 单测：`python3 -m unittest tests.test_pdd_product_browser`（缺少 Appium/Selenium 时整类跳过，14 项），覆盖平台守卫、设备优先级/在线校验、自动发现错误脱敏、`redact_device_ids`、旧版客户端连接超时兼容、默认参数与异常日志脱敏。
-- 安装版验证状态：2026-12-23 随本地 0.1.52 构建打包并替换本机安装版；隔离安装版 + 真实 Xiaomi 14 已验证可在预设下拉列表中选择并点击运行，无 Appium Server 时 0.2 秒连接失败、退出码 1、日志 `Connection refused`，失败日志不含设备序列号。**未在真实 Appium Server 下完成循环浏览，也未在 Windows 验证**。
+- 单测：`python3 -m unittest tests.test_pdd_product_browser`（缺少 Appium/Selenium 时整类跳过），覆盖平台守卫、设备优先级/在线校验、自动发现错误脱敏、`redact_device_ids`、旧版客户端连接超时兼容、goodsId 解析与输入优先级、默认参数与异常日志脱敏。
+- 安装版验证状态：2026-12-23 曾随本地 0.1.52 构建打包并替换本机安装版，验证可在预设下拉列表选择并启动（无 Appium Server 时连接失败、退出码 1）；**goodsId 模式、真实 Appium Server 下的完整访问流程与 Windows 均未验证**。
 
 ## 更多说明
 

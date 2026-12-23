@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""循环浏览拼多多首页商品：点击商品、返回首页、手指向上滑动。
+"""拼多多商品访问脚本：按 goodsId 批量访问商详，或循环浏览首页信息流。
+
+两种运行模式：
+1. 指定 goodsId：按列表顺序在拼多多 App 中搜索商品链接并逐个进入商品详情页
+   （NewPageActivity），停留 detail-seconds 后返回搜索页继续下一个。goodsId 默认读取
+   脚本同目录的 pdd_product_browser.config.json 的 goods_ids 字段；也支持
+   --goods-ids 或环境变量 PDD_GOODS_IDS 覆盖（优先级：命令行 > 环境变量 > 配置文件）。
+2. 未提供 goodsId（配置为空或不存在）：保持原行为，循环点击拼多多首页商品、停留后
+   返回并上滑加载新商品，--max-products 0 持续运行。
 
 前置条件（应用不会自动安装组件、不会启动 Appium Server，也不会联网下载依赖）：
 - Android 真机已解锁并授权 USB 调试，拼多多已登录；需要可执行的 adb。
@@ -9,22 +17,28 @@
 - 控制台运行时优先使用注入的 PHONE_DEVICE_SERIAL / ANDROID_SERIAL，并先用 adb 校验该设备在线；
   仅当二者都没有时才自动发现唯一在线 Android 设备。PHONE_DEVICE_PLATFORM 非 android（如 iPhone）
   时会直接给出中文错误。
-- 默认 --max-products 0 持续循环浏览，直到在控制台停止或收到中断信号；退出码 0 正常完成、
-  130 中断、1 运行/设备/Appium 错误。日志与错误不打印设备标识，不读取 config.properties。
+- 首页循环模式要求手机停在拼多多首页；goodsId 模式会从当前拼多多页面（首页/搜索页/商详）
+  尝试进入搜索页并逐个搜索，若无法自动进入会给出中文提示。应用不读取 config.properties。
+- 退出码：0 正常完成、1 运行/设备/Appium/界面错误、2 goodsId 配置或参数错误、
+  130 中断；goodsId 模式部分商品失败时继续处理并在结束时返回 1。日志与错误不打印设备标识。
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from typing import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import Callable, Iterable, Mapping, Sequence
 
 from appium import webdriver
 from selenium.common.exceptions import (
@@ -47,11 +61,29 @@ HOME_ACTIVITY_SUFFIX = "HomeActivity"
 DETAIL_ACTIVITY_SUFFIX = "NewPageActivity"
 WAIT_POLL_SECONDS = 2.0
 MIN_SCROLL_PAUSE_SECONDS = 1.5
+GOODS_URL_PREFIX = "https://mobile.yangkeduo.com/goods.html?goods_id="
+GOODS_ID_PATTERN = re.compile(r"[0-9]+")
+GOODS_SPLIT_PATTERN = re.compile(r"[,，\s]+")
+BOUNDS_PATTERN = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+DEFAULT_CONFIG_NAME = "pdd_product_browser.config.json"
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().with_name(DEFAULT_CONFIG_NAME)
+ADB_TIMEOUT = 25.0
+PAGE_STATE_TIMEOUT = 4.0
+RETURN_WAIT_SECONDS = 3.0
+MAX_BACK_PRESSES = 3
 
 LOG = logging.getLogger("pdd-browser")
 
 ENV_PLATFORM = "PHONE_DEVICE_PLATFORM"
 ENV_SERIAL_KEYS = ("PHONE_DEVICE_SERIAL", "ANDROID_SERIAL")
+ENV_GOODS_IDS = "PDD_GOODS_IDS"
+ENV_CONFIG = "PDD_PRODUCT_BROWSER_CONFIG"
+
+Bounds = tuple[int, int, int, int]
+
+
+class InputError(ValueError):
+    """goodsId 配置或参数不符合要求。"""
 
 
 @dataclass(frozen=True)
@@ -160,6 +192,119 @@ def redact_device_ids(text: str, device_ids: Iterable[str]) -> str:
     for identifier in sorted({value for value in device_ids if value}, key=len, reverse=True):
         redacted = redacted.replace(identifier, "***")
     return redacted
+
+
+@dataclass(frozen=True)
+class GoodsInputs:
+    goods_ids: list[str]
+    source: str
+    config_path: Path | None
+
+
+def parse_goods_ids(raw: str) -> list[str]:
+    """把逗号/空格/换行分隔的 goodsId 解析为去重后的数字列表；空文本返回空列表。"""
+    if not isinstance(raw, str):
+        raise InputError("goodsId 列表必须是文本，支持中英文逗号、空格和换行分隔。")
+    tokens = [token for token in GOODS_SPLIT_PATTERN.split(raw.strip()) if token]
+    invalid = [token for token in tokens if not GOODS_ID_PATTERN.fullmatch(token)]
+    if invalid:
+        preview = "、".join(f"「{token[:30]}」" for token in invalid[:3])
+        more = " 等" if len(invalid) > 3 else ""
+        raise InputError(f"goodsId 必须只包含数字，发现无效内容：{preview}{more}。")
+    unique: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        if token not in seen:
+            seen.add(token)
+            unique.append(token)
+    return unique
+
+
+def goods_value_to_text(raw: object, source: str) -> str:
+    """把配置中的 goods_ids（文本、整数或数组）转换为待解析文本。"""
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return str(raw)
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for item in raw:
+            if isinstance(item, (str, int)) and not isinstance(item, bool):
+                parts.append(str(item))
+            else:
+                raise InputError(f"{source} 的 goods_ids 数组只能包含数字字符串或整数。")
+        return "\n".join(parts)
+    raise InputError(f"{source} 的 goods_ids 必须是分隔文本、字符串数组或整数。")
+
+
+def load_config_file(path: Path, *, required: bool) -> dict[str, object] | None:
+    """读取 goodsId JSON 配置；默认文件缺失时返回 None，显式指定缺失则报错。"""
+    try:
+        exists = path.exists()
+    except OSError as exc:
+        raise InputError(f"无法检查配置文件：{path}（{exc}）") from exc
+    if not exists:
+        if required:
+            raise InputError(f"找不到配置文件：{path}")
+        return None
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        raise InputError(f"读取配置文件失败：{path}（{exc}）") from exc
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise InputError(
+            f"配置文件不是有效 JSON：{path}（第 {exc.lineno} 行第 {exc.colno} 列：{exc.msg}）"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise InputError(f"配置文件顶层必须是 JSON 对象：{path}")
+    return payload
+
+
+def build_goods_url(goods_id: str) -> str:
+    """由已校验的 goodsId 拼接拼多多商品链接。"""
+    if not GOODS_ID_PATTERN.fullmatch(goods_id):
+        raise InputError(f"goodsId 必须是纯数字：「{goods_id}」。")
+    return f"{GOODS_URL_PREFIX}{goods_id}"
+
+
+def resolve_goods_inputs(
+    *,
+    config: str | None = None,
+    goods_ids: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> GoodsInputs:
+    """按“命令行 > 环境变量 > 配置文件”的顺序解析 goodsId；未配置时返回空列表（首页循环模式）。"""
+    environment = os.environ if env is None else env
+    explicit_config = (config or "").strip() or (environment.get(ENV_CONFIG) or "").strip() or None
+    config_path = Path(explicit_config).expanduser() if explicit_config else DEFAULT_CONFIG_PATH
+    loaded_config = load_config_file(config_path, required=explicit_config is not None)
+    config_source = f"配置文件 {config_path}" if loaded_config is not None else ""
+
+    raw: object | None = None
+    source = ""
+    if goods_ids is not None:
+        raw = goods_ids
+        source = "命令行 --goods-ids"
+    elif (environment.get(ENV_GOODS_IDS) or "").strip():
+        raw = environment[ENV_GOODS_IDS]
+        source = f"环境变量 {ENV_GOODS_IDS}"
+    elif loaded_config is not None and "goods_ids" in loaded_config:
+        raw = loaded_config["goods_ids"]
+        source = config_source
+
+    if raw is None:
+        return GoodsInputs(goods_ids=[], source="", config_path=config_path if loaded_config is not None else None)
+    try:
+        parsed = parse_goods_ids(goods_value_to_text(raw, source))
+    except InputError as exc:
+        raise InputError(f"{source or 'goodsId 输入'}：{exc}") from exc
+    return GoodsInputs(
+        goods_ids=parsed,
+        source=source if parsed else "",
+        config_path=config_path if loaded_config is not None else None,
+    )
 
 
 def discover_single_android_device() -> str:
@@ -333,6 +478,386 @@ def wait_for_detail(driver, timeout: float) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class SearchField:
+    text: str
+    focused: bool
+    bounds: Bounds
+    package: str
+
+
+@dataclass(frozen=True)
+class SearchButton:
+    bounds: Bounds
+
+
+def parse_bounds(raw: str | None) -> Bounds | None:
+    """解析 uiautomator bounds 字符串；无效或空区域返回 None。"""
+    if not raw:
+        return None
+    match = BOUNDS_PATTERN.fullmatch(raw.strip())
+    if match is None:
+        return None
+    left, top, right, bottom = (int(part) for part in match.groups())
+    if right <= left or bottom <= top:
+        return None
+    return left, top, right, bottom
+
+
+def bounds_center(bounds: Bounds) -> tuple[int, int]:
+    left, top, right, bottom = bounds
+    return ((left + right) // 2, (top + bottom) // 2)
+
+
+def parse_ui(xml: str) -> tuple[list[ET.Element], int, int]:
+    """解析 uiautomator dump XML，返回节点列表和屏幕宽高。"""
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError as exc:
+        raise RuntimeError("读取到的手机界面结构不是有效 XML，uiautomator dump 可能被截断。") from exc
+    nodes = list(root.iter("node"))
+    root_bounds = parse_bounds(root.get("bounds"))
+    if root_bounds is not None:
+        return nodes, root_bounds[2], root_bounds[3]
+    width = 0
+    height = 0
+    for node in nodes:
+        bounds = parse_bounds(node.get("bounds"))
+        if bounds is not None:
+            width = max(width, bounds[2])
+            height = max(height, bounds[3])
+    return nodes, width, height
+
+
+def page_package(xml: str) -> str:
+    """返回当前界面节点所属的应用包名。"""
+    nodes, _, _ = parse_ui(xml)
+    for node in nodes:
+        package = (node.get("package") or "").strip()
+        if package:
+            return package
+    return ""
+
+
+def find_search_input(nodes: Sequence[ET.Element], width: int, height: int) -> SearchField | None:
+    """查找拼多多搜索输入框；仅当顶部存在可点击「搜索」按钮时才接受回退节点。"""
+    del width
+    fallback: SearchField | None = None
+    for node in nodes:
+        if not (node.get("class") or "").endswith("EditText"):
+            continue
+        bounds = parse_bounds(node.get("bounds"))
+        if bounds is None:
+            continue
+        field = SearchField(
+            text=node.get("text") or "",
+            focused=(node.get("focused") or "").lower() == "true",
+            bounds=bounds,
+            package=node.get("package") or "",
+        )
+        if "搜索" in (node.get("content-desc") or ""):
+            return field
+        if (
+            fallback is None
+            and height > 0
+            and bounds[1] < height * 0.2
+            and (node.get("clickable") or "").lower() == "true"
+        ):
+            fallback = field
+    if fallback is not None and find_search_button(nodes, height) is not None:
+        return fallback
+    return None
+
+
+def find_search_button(nodes: Sequence[ET.Element], height: int) -> SearchButton | None:
+    """查找拼多多搜索页顶部可点击的「搜索」按钮。"""
+    if height <= 0:
+        return None
+    best: Bounds | None = None
+    best_key: tuple[int, int] | None = None
+    for node in nodes:
+        if (node.get("text") or "").strip() != "搜索":
+            continue
+        if (node.get("clickable") or "").lower() != "true":
+            continue
+        bounds = parse_bounds(node.get("bounds"))
+        if bounds is None or bounds[1] >= height * 0.25:
+            continue
+        key = (bounds[1], -bounds[2])
+        if best_key is None or key < best_key:
+            best_key = key
+            best = bounds
+    return SearchButton(bounds=best) if best is not None else None
+
+
+def find_home_search_entry(nodes: Sequence[ET.Element], width: int, height: int) -> Bounds | None:
+    """在拼多多首页顶部定位搜索栏入口（宽节点优先）。"""
+    del width
+    best: Bounds | None = None
+    best_key: tuple[int, int, int] | None = None
+    for node in nodes:
+        bounds = parse_bounds(node.get("bounds"))
+        if bounds is None:
+            continue
+        if height > 0 and bounds[1] > height * 0.2:
+            continue
+        text = (node.get("text") or "").strip()
+        desc = (node.get("content-desc") or "").strip()
+        resource_id = (node.get("resource-id") or "").lower()
+        clickable = (node.get("clickable") or "").lower() == "true"
+        is_search = "搜索" in text or "搜索" in desc or ("search" in resource_id and clickable)
+        if not is_search:
+            continue
+        width_px = bounds[2] - bounds[0]
+        key = (-width_px, bounds[1], bounds[0])
+        if best_key is None or key < best_key:
+            best_key = key
+            best = bounds
+    return best
+
+
+class AdbClient:
+    """对单台真实 Android 设备的 ADB 封装（一律显式传序列号，错误信息不含序列号）。"""
+
+    def __init__(self, adb_path: str, serial: str) -> None:
+        self.adb_path = adb_path
+        self.serial = serial
+
+    def _run(self, args: Sequence[str], *, timeout: float = ADB_TIMEOUT, check: bool = True) -> subprocess.CompletedProcess[str]:
+        command = [self.adb_path, "-s", self.serial, *args]
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"ADB 命令超时（{timeout:.0f} 秒）：{' '.join(args[:3])}") from exc
+        except FileNotFoundError as exc:
+            raise RuntimeError("找不到 adb，请先安装 Android platform-tools 并加入 PATH") from exc
+        except OSError as exc:
+            raise RuntimeError(f"无法执行 adb：{exc}") from exc
+        if check and completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip().replace("\n", " ")[:300]
+            raise RuntimeError(f"ADB 命令失败（{completed.returncode}）：{detail or '无输出'}")
+        return completed
+
+    def shell(self, *args: str, timeout: float = ADB_TIMEOUT, check: bool = True) -> str:
+        completed = self._run(["shell", *args], timeout=timeout, check=check)
+        return (completed.stdout or "").strip()
+
+    def dump_ui(self) -> str:
+        """读取当前界面 XML；短暂失败时重试。"""
+        last_error = "无输出"
+        for attempt in range(3):
+            dump = self._run(["shell", "uiautomator", "dump", "/sdcard/window.xml"], timeout=20, check=False)
+            output = (dump.stdout or "").strip()
+            if dump.returncode != 0 or "dumped to" not in output:
+                last_error = (dump.stderr or output or f"退出码 {dump.returncode}").strip().replace("\n", " ")[:200]
+            else:
+                cat = self._run(["shell", "cat", "/sdcard/window.xml"], timeout=15, check=False)
+                xml = cat.stdout or ""
+                if cat.returncode == 0 and "<hierarchy" in xml:
+                    return xml
+                last_error = "读取界面 XML 失败或内容不完整"
+            if attempt < 2:
+                time.sleep(0.4)
+        raise RuntimeError(f"读取手机界面结构失败（uiautomator dump）：{last_error}")
+
+    def tap(self, x: int, y: int) -> None:
+        self.shell("input", "tap", str(x), str(y))
+
+
+def current_activity(driver) -> str:
+    """读取当前 Activity 名；失败时返回空字符串。"""
+    try:
+        return str(driver.current_activity or "")
+    except Exception:
+        return ""
+
+
+def focus_search_field(adb: AdbClient, field: SearchField) -> SearchField:
+    """确认搜索输入框已聚焦；未聚焦时点击一次并复查。"""
+    if field.focused:
+        return field
+    x, y = bounds_center(field.bounds)
+    LOG.info("点击拼多多搜索输入框：(%d, %d)", x, y)
+    adb.tap(x, y)
+    time.sleep(0.4)
+    nodes, width, height = parse_ui(adb.dump_ui())
+    updated = find_search_input(nodes, width, height)
+    if updated is None:
+        raise RuntimeError("点击搜索输入框后输入框消失；请确认拼多多停留在搜索页。")
+    if not updated.focused:
+        raise RuntimeError("点击拼多多搜索输入框后仍未获得输入焦点，请确认手机未锁屏且无弹窗遮挡。")
+    return updated
+
+
+def ensure_goods_search_page(driver, adb: AdbClient, *, timeout: float = PAGE_STATE_TIMEOUT) -> SearchField:
+    """确保拼多多停留在搜索输入页：首页点击搜索入口，商详/其他页有限次返回。"""
+    deadline = time.monotonic() + max(timeout, PAGE_STATE_TIMEOUT)
+    last_package = ""
+    launched = False
+    back_presses = 0
+    while time.monotonic() < deadline:
+        xml = adb.dump_ui()
+        package = page_package(xml)
+        if package:
+            last_package = package
+        nodes, width, height = parse_ui(xml)
+        if last_package and last_package != PDD_PACKAGE:
+            if launched:
+                raise RuntimeError(
+                    f"当前前台应用不是拼多多（{last_package}），无法访问商品；请先打开拼多多后重试。"
+                )
+            LOG.info("当前前台不是拼多多，尝试打开拼多多 App")
+            try:
+                adb.shell("monkey", "-p", PDD_PACKAGE, "-c", "android.intent.category.LAUNCHER", "1", timeout=15)
+            except RuntimeError as exc:
+                raise RuntimeError("无法自动打开拼多多 App，请先手动打开拼多多并停在首页或搜索页后重试。") from exc
+            launched = True
+            time.sleep(1.5)
+            continue
+        field = find_search_input(nodes, width, height)
+        button = find_search_button(nodes, height)
+        if field is not None and button is not None:
+            return focus_search_field(adb, field)
+        activity = current_activity(driver)
+        if not activity or activity.endswith(HOME_ACTIVITY_SUFFIX):
+            entry = find_home_search_entry(nodes, width, height)
+            if entry is not None:
+                x, y = bounds_center(entry)
+                LOG.info("点击拼多多首页搜索入口：(%d, %d)", x, y)
+                adb.tap(x, y)
+                time.sleep(1.0)
+                continue
+        if back_presses >= MAX_BACK_PRESSES:
+            break
+        back_presses += 1
+        LOG.info("尝试返回上一页以进入拼多多搜索页（第%d次）", back_presses)
+        try:
+            driver.back()
+        except WebDriverException:
+            adb.shell("input", "keyevent", "KEYCODE_BACK")
+        time.sleep(1.0)
+    raise RuntimeError(
+        f"未能进入拼多多搜索页（当前前台：{last_package or '未知'}）；"
+        "请先打开拼多多首页或搜索页，并确认未锁屏、无弹窗遮挡后重试。"
+    )
+
+
+def type_goods_url(adb: AdbClient, url: str) -> SearchField:
+    """清空搜索框旧内容，输入商品链接，并通过界面结构校验写入结果。"""
+    adb.shell("input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
+    time.sleep(0.15)
+    adb.shell("input", "keyevent", "KEYCODE_DEL")
+    time.sleep(0.15)
+    adb.shell("input", "text", url)
+    time.sleep(0.45)
+    nodes, width, height = parse_ui(adb.dump_ui())
+    field = find_search_input(nodes, width, height)
+    if field is not None and field.text == url:
+        return field
+    if field is None:
+        raise RuntimeError("输入商品链接后未找到拼多多搜索输入框，脚本停止。")
+    # 某些输入法/Android 版本全选删除无效时，按当前内容长度逐字删除后再输入。
+    current = field.text
+    field = focus_search_field(adb, field)
+    adb.shell("input", "keyevent", "KEYCODE_MOVE_END")
+    delete_count = max(len(current) + 4, 8)
+    adb.shell("input", "keyevent", *(["KEYCODE_DEL"] * delete_count))
+    time.sleep(0.3)
+    adb.shell("input", "text", url)
+    time.sleep(0.45)
+    nodes, width, height = parse_ui(adb.dump_ui())
+    field = find_search_input(nodes, width, height)
+    if field is None or field.text != url:
+        shown = field.text[:80] if field is not None else "未找到输入框"
+        raise RuntimeError(f"无法把商品链接写入拼多多搜索输入框（当前内容：「{shown}」）。")
+    return field
+
+
+def click_search_button(adb: AdbClient) -> tuple[int, int]:
+    """点击搜索页顶部的「搜索」按钮。"""
+    nodes, width, height = parse_ui(adb.dump_ui())
+    button = find_search_button(nodes, height)
+    if button is None:
+        field = find_search_input(nodes, width, height)
+        detail = f"（输入框内容：「{field.text[:80]}」）" if field is not None else ""
+        raise RuntimeError(f"未找到拼多多搜索页顶部的「搜索」按钮{detail}。")
+    x, y = bounds_center(button.bounds)
+    adb.tap(x, y)
+    return x, y
+
+
+def return_to_search_page(driver, adb: AdbClient, timeout: float) -> SearchField:
+    """从商品详情或异常页面返回拼多多搜索页；退回首页时会重新点击搜索入口。"""
+    for attempt in range(1, MAX_BACK_PRESSES + 1):
+        xml = adb.dump_ui()
+        nodes, width, height = parse_ui(xml)
+        field = find_search_input(nodes, width, height)
+        if field is not None and find_search_button(nodes, height) is not None:
+            return focus_search_field(adb, field)
+        try:
+            driver.back()
+        except WebDriverException:
+            adb.shell("input", "keyevent", "KEYCODE_BACK")
+        wait_deadline = time.monotonic() + RETURN_WAIT_SECONDS
+        while time.monotonic() < wait_deadline:
+            xml = adb.dump_ui()
+            nodes, width, height = parse_ui(xml)
+            package = page_package(xml)
+            if package and package != PDD_PACKAGE:
+                raise RuntimeError(f"按返回键后前台应用变成了 {package}，脚本停止。")
+            field = find_search_input(nodes, width, height)
+            if field is not None and find_search_button(nodes, height) is not None:
+                return focus_search_field(adb, field)
+            if current_activity(driver).endswith(HOME_ACTIVITY_SUFFIX):
+                return ensure_goods_search_page(driver, adb, timeout=max(timeout, PAGE_STATE_TIMEOUT))
+            time.sleep(0.3)
+    raise RuntimeError(f"连续按 {MAX_BACK_PRESSES} 次返回键后仍未回到拼多多搜索页，脚本停止。")
+
+
+def browse_goods(
+    driver,
+    adb: AdbClient,
+    goods_ids: Sequence[str],
+    *,
+    detail_seconds: float,
+    wait_timeout: float,
+) -> tuple[int, int]:
+    """按 goodsId 顺序逐个进入商详，返回 (成功数, 失败数)。"""
+    ensure_goods_search_page(driver, adb, timeout=wait_timeout)
+    visited = 0
+    failed = 0
+    total = len(goods_ids)
+    for index, goods_id in enumerate(goods_ids, 1):
+        url = build_goods_url(goods_id)
+        LOG.info("[%d/%d] goodsId=%s，搜索并打开商详：%s", index, total, goods_id, url)
+        type_goods_url(adb, url)
+        x, y = click_search_button(adb)
+        LOG.info("已点击「搜索」(%d, %d)，等待进入商品详情页（%s）", x, y, DETAIL_ACTIVITY_SUFFIX)
+        if not wait_for_detail(driver, wait_timeout):
+            failed += 1
+            LOG.warning(
+                "goodsId=%s 在%.1f秒内未进入商品详情页，跳过并恢复搜索页",
+                goods_id,
+                wait_timeout,
+            )
+            return_to_search_page(driver, adb, wait_timeout)
+            continue
+        visited += 1
+        LOG.info("已进入商品详情页（%s），累计成功访问%d个商品", DETAIL_ACTIVITY_SUFFIX, visited)
+        if detail_seconds > 0:
+            time.sleep(detail_seconds)
+        return_to_search_page(driver, adb, wait_timeout)
+        LOG.info("已返回拼多多搜索页，继续下一个商品")
+    return visited, failed
+
+
 def return_to_home(driver, timeout: float, max_attempts: int = 3) -> bool:
     """返回可能先关闭活动弹窗，因此允许少量、受控的BACK重试。"""
     for attempt in range(1, max_attempts + 1):
@@ -449,14 +974,30 @@ def build_parser() -> argparse.ArgumentParser:
     """创建命令行参数解析器。"""
     parser = argparse.ArgumentParser(
         description=(
-            "循环点击拼多多首页商品，进入详情后返回，"
-            "再向上滑动浏览新商品。"
+            "按 goodsId 列表逐个访问拼多多商品详情页；未提供 goodsId 时，"
+            "循环点击首页商品、进入详情后返回并上滑浏览新商品。"
+        ),
+        epilog=(
+            "goodsId 输入优先级：命令行 --goods-ids > 环境变量 PDD_GOODS_IDS > 配置文件。\n"
+            f"默认读取脚本同目录的 {DEFAULT_CONFIG_NAME} 的 goods_ids 字段；"
+            "goods_ids 为空或未提供时保持首页循环浏览。"
         ),
     )
     parser.add_argument(
         "--server",
         default="http://127.0.0.1:4723",
         help="Appium Server地址",
+    )
+    parser.add_argument(
+        "--config",
+        help=f"goodsId JSON 配置文件路径（默认：{DEFAULT_CONFIG_PATH}）",
+    )
+    parser.add_argument(
+        "--goods-ids",
+        help=(
+            "goodsId 列表，支持中英文逗号、空格、换行分隔；"
+            "提供后逐个打开对应商品详情页（覆盖环境变量与配置文件）"
+        ),
     )
     parser.add_argument(
         "--udid",
@@ -470,8 +1011,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help=(
-            "最多成功访问多少个商品；以进入NewPageActivity为准，"
-            "0表示一直运行，默认0"
+            "最多成功访问多少个商品；以进入NewPageActivity为准。"
+            "首页循环模式0表示一直运行，goodsId模式0表示处理全部，默认0"
         ),
     )
     parser.add_argument(
@@ -530,8 +1071,39 @@ def main(argv: Iterable[str] | None = None) -> int:
     udid: str | None = None
     try:
         udid = resolve_target_udid(args.udid)
+        goods_inputs = resolve_goods_inputs(config=args.config, goods_ids=args.goods_ids)
         LOG.info("连接 Android 设备，Appium Server：%s", args.server)
         driver = create_driver(args.server, udid)
+        if goods_inputs.goods_ids:
+            goods_ids = list(goods_inputs.goods_ids)
+            if args.max_products > 0 and len(goods_ids) > args.max_products:
+                LOG.info(
+                    "goodsId 共%d个，按 --max-products=%d 截取前%d个",
+                    len(goods_ids),
+                    args.max_products,
+                    args.max_products,
+                )
+                goods_ids = goods_ids[: args.max_products]
+            LOG.info(
+                "按 goodsId 列表访问商详，共%d个（输入来源：%s）",
+                len(goods_ids),
+                goods_inputs.source,
+            )
+            adb = AdbClient(find_adb(), udid)
+            visited, failed = browse_goods(
+                driver,
+                adb,
+                goods_ids,
+                detail_seconds=args.detail_seconds,
+                wait_timeout=args.wait_timeout,
+            )
+            LOG.info(
+                "运行完成，成功访问%d个商品，失败%d个",
+                visited,
+                failed,
+            )
+            return 0 if failed == 0 else 1
+        LOG.info("未提供 goodsId，按拼多多首页信息流循环浏览")
         count = browse(
             driver,
             max_products=args.max_products,
@@ -544,6 +1116,12 @@ def main(argv: Iterable[str] | None = None) -> int:
     except KeyboardInterrupt:
         LOG.info("收到停止信号，安全停止")
         return 130
+    except InputError as exc:
+        identifiers = collect_device_identifiers()
+        if udid:
+            identifiers.append(udid)
+        LOG.error("配置错误：%s", redact_device_ids(str(exc), identifiers))
+        return 2
     except Exception as exc:
         identifiers = collect_device_identifiers()
         if udid:

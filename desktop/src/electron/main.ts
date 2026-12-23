@@ -111,7 +111,7 @@ import {
   type UploadLogsResult,
 } from "../shared/contract";
 import { buildDiagnosticPayload, type DiagnosticLogFile } from "../shared/diagnostics";
-import { clipboardWatchTarget } from "../shared/clipboard-watch";
+import { clipboardWatchTarget, iosClipboardTarget } from "../shared/clipboard-watch";
 import {
   QR_CLIPBOARD_MAX_BYTES,
   QR_CLIPBOARD_PNG_PREFIX,
@@ -809,6 +809,144 @@ async function ensureClipboardWatchForManualPaste(): Promise<string | null> {
   const run = clipboardWatchChain.then(() => ensureClipboardWatch({ force: true, strict: true }));
   clipboardWatchChain = run.then(() => undefined, () => undefined);
   return run;
+}
+
+/**
+ * 未投屏时的 iPhone 剪贴板常驻会话（仅服务手动粘贴）。
+ *
+ * 与 Android 的后台双向同步不同：iPhone 会话预热后只做健康确认，绝不在后台读取
+ * 手机剪贴板或改写电脑剪贴板；只有用户按 Cmd(Ctrl)+V 才写入文字并触发 Cmd+V。
+ * 投屏（含启动中）、切换设备、通道切换、退出应用时立即释放，避免与投屏控制抢会话。
+ */
+let iosClipboardReadyKey: string | null = null;
+let iosClipboardRetryAt = 0;
+let iosClipboardBackoffMs = 10_000;
+let iosClipboardEpoch = 0;
+let iosClipboardEnsureInFlight = 0;
+let iosClipboardLastHealthCheckAt = 0;
+let iosClipboardChain: Promise<void> = Promise.resolve();
+let iosClipboardManualChain: Promise<void> = Promise.resolve();
+
+function desiredIosClipboardDevice(): string | null {
+  return iosClipboardTarget(lastDevicesSnapshot, {
+    mirrorActive: activeMirrorContext !== null || mirrorStartedAt !== null,
+    sidecarRunning: sidecar?.isRunning === true,
+    quitting,
+  });
+}
+
+/** 释放常驻会话；force 用于「本地未记下 ready、但 ensure 可能已在 sidecar 建连」的路径。 */
+function stopIosClipboardSession(force = false): void {
+  const hadSession = iosClipboardReadyKey !== null;
+  const pending = iosClipboardEnsureInFlight > 0;
+  iosClipboardEpoch += 1;
+  iosClipboardReadyKey = null;
+  if (!hadSession && !force && !pending) return;
+  if (sidecar === null || !sidecar.isRunning) return;
+  void sidecar.request(SIDECAR_METHODS.iosClipboardStop, {}, 5_000).catch(() => undefined);
+}
+
+function resetIosClipboardSessionLocal(): void {
+  // sidecar 进程已消失，无需向旧进程发 stop；本地代次递增让在飞回调失效，重启后重建。
+  iosClipboardEpoch += 1;
+  iosClipboardReadyKey = null;
+}
+
+async function ensureIosClipboardSession(options: { force?: boolean; strict?: boolean } = {}): Promise<boolean> {
+  const force = options.force === true;
+  const strict = options.strict === true;
+  const desired = desiredIosClipboardDevice();
+  if (desired === null) {
+    if (iosClipboardReadyKey !== null || iosClipboardEnsureInFlight > 0) stopIosClipboardSession();
+    return false;
+  }
+  if (!force && Date.now() < iosClipboardRetryAt) return false;
+  // 已就绪会话只在 15 秒健康检查间隔到期后向 sidecar 确认一次；确认只读 sidecar 内存状态，不访问手机。
+  if (!force && iosClipboardReadyKey === desired && Date.now() - iosClipboardLastHealthCheckAt < 15_000) {
+    return true;
+  }
+  const epoch = iosClipboardEpoch;
+  iosClipboardEnsureInFlight += 1;
+  try {
+    const raw = await requireSidecar().request<unknown>(
+      SIDECAR_METHODS.iosClipboardEnsure,
+      { deviceKey: desired },
+      22_000,
+    );
+    if (epoch !== iosClipboardEpoch || desiredIosClipboardDevice() !== desired) {
+      stopIosClipboardSession(true);
+      if (strict) {
+        throw new Error(
+          activeMirrorContext !== null || mirrorStartedAt !== null
+            ? "投屏期间请在投屏窗口粘贴文字。"
+            : "设备已切换，请重新粘贴文字。",
+        );
+      }
+      return false;
+    }
+    const record = isRecord(raw) ? raw : {};
+    if (record.ready === true) {
+      iosClipboardReadyKey = desired;
+      iosClipboardLastHealthCheckAt = Date.now();
+      iosClipboardRetryAt = 0;
+      iosClipboardBackoffMs = 10_000;
+      return true;
+    }
+    iosClipboardReadyKey = null;
+    // 未挂开发者镜像、未开开发者模式、iOS<27、手机锁屏或刚投屏结束的 aux 流未释放都会走到这里：
+    // 指数退避（20s → 60s 封顶），避免每 3 秒重开一次 CoreDevice 子进程；手动粘贴用 force 绕过。
+    iosClipboardBackoffMs = Math.min(Math.max(iosClipboardBackoffMs * 2, 20_000), 60_000);
+    iosClipboardRetryAt = Date.now() + iosClipboardBackoffMs;
+    if (strict) {
+      const message = typeof record.message === "string" && record.message
+        ? record.message
+        : "iPhone USB 剪贴板尚未就绪，请稍后重试。";
+      throw new Error(message);
+    }
+    return false;
+  } catch (error) {
+    iosClipboardReadyKey = null;
+    iosClipboardBackoffMs = Math.min(Math.max(iosClipboardBackoffMs * 2, 20_000), 60_000);
+    iosClipboardRetryAt = Date.now() + iosClipboardBackoffMs;
+    if (strict) {
+      throw error instanceof Error ? error : new Error("iPhone USB 剪贴板尚未就绪，请稍后重试。");
+    }
+    return false;
+  } finally {
+    iosClipboardEnsureInFlight -= 1;
+  }
+}
+
+function scheduleIosClipboardCheck(): void {
+  const desired = desiredIosClipboardDevice();
+  if (desired === null) {
+    if (iosClipboardReadyKey !== null || iosClipboardEnsureInFlight > 0) stopIosClipboardSession();
+    else iosClipboardEpoch += 1;
+    return;
+  }
+  iosClipboardChain = iosClipboardChain.then(() => ensureIosClipboardSession()).then(() => undefined, () => undefined);
+}
+
+/** 未投屏 iPhone 粘贴：主进程读系统剪贴板纯文本，确保常驻会话后经 sidecar 写手机并触发 Cmd+V。 */
+async function handlePasteToIosWithoutMirror(deviceKey: string): Promise<void> {
+  const text = await readSystemClipboardText();
+  if (text === null || !text) throw new Error("电脑剪贴板没有可粘贴的纯文本。");
+  checkedClipboardText(text);
+  if (activeMirrorContext !== null || mirrorStartedAt !== null) throw new Error("投屏期间请在投屏窗口粘贴文字。");
+  if (lastDevicesSnapshot?.activeKey !== deviceKey) throw new Error("设备已切换，请重新选择手机。");
+  const run = iosClipboardManualChain.then(async () => {
+    const ready = await ensureIosClipboardSession({ force: true, strict: true });
+    if (!ready) throw new Error("iPhone USB 剪贴板尚未就绪，请稍后重试。");
+    if (activeMirrorContext !== null || mirrorStartedAt !== null) throw new Error("投屏期间请在投屏窗口粘贴文字。");
+    if (lastDevicesSnapshot?.activeKey !== deviceKey) throw new Error("设备已切换，请重新选择手机。");
+    await requireSidecar().request(
+      SIDECAR_METHODS.iosClipboardPaste,
+      { deviceKey, text, paste: true },
+      20_000,
+    );
+  });
+  iosClipboardManualChain = run.then(() => undefined, () => undefined);
+  await run;
 }
 /** 已按哪组画面尺寸调整过投屏窗口；避免每次状态轮询都跟用户手动缩放打架。 */
 let mirrorWindowStreamKey: string | null = null;
@@ -1825,8 +1963,9 @@ function handleIpc(
 /** 主窗口的 listDevices / selectDevice 结果缓存，供控制台读取当前选中设备。 */
 function rememberDevicesSnapshot(snapshot: DevicesSnapshot): DevicesSnapshot {
   lastDevicesSnapshot = snapshot;
-  // 设备列表每次刷新后确认后台剪贴板同步的目标设备（异步排队，不阻塞本次请求）。
+  // 设备列表每次刷新后确认后台剪贴板会话的目标设备（异步排队，不阻塞本次请求）。
   scheduleClipboardWatchCheck();
+  scheduleIosClipboardCheck();
   return snapshot;
 }
 
@@ -2100,6 +2239,7 @@ function handleSidecarEvent(frame: SidecarEventFrame): void {
 
 /** sidecar 子进程意外退出：运行中的脚本不会继续存活，兜底为失败状态。 */
 function handleSidecarProcessGone(detail: string): void {
+  resetIosClipboardSessionLocal();
   // Python 权限/会话已丢失，不能保留一个看似可用的 MCP 监听。
   void mcpService?.close().catch(() => undefined);
   console.error("设备服务已中断（" + detail + "）。");
@@ -2532,15 +2672,17 @@ async function stopMirrorSession(): Promise<void> {
   mirrorStartedAt = null;
   mirrorFirstFrameLogged = false;
   const client = sidecar;
-  if (client === null || !client.isRunning) return;
-  const startedAt = Date.now();
-  try {
-    await client.request(SIDECAR_METHODS.mirrorStop);
-    if (hadSession) logPerformance("mirror-stop", "ms=" + (Date.now() - startedAt) + " ok=1");
-  } catch (error) {
-    if (hadSession) logPerformance("mirror-stop", "ms=" + (Date.now() - startedAt) + " ok=0");
-    console.error("停止投屏失败：" + describeError(error));
+  if (client !== null && client.isRunning) {
+    const startedAt = Date.now();
+    try {
+      await client.request(SIDECAR_METHODS.mirrorStop);
+      if (hadSession) logPerformance("mirror-stop", "ms=" + (Date.now() - startedAt) + " ok=1");
+    } catch (error) {
+      if (hadSession) logPerformance("mirror-stop", "ms=" + (Date.now() - startedAt) + " ok=0");
+      console.error("停止投屏失败：" + describeError(error));
+    }
   }
+  scheduleIosClipboardCheck();
 }
 
 function optionalMirrorControlTransport(value: unknown): MirrorControlTransport | undefined {
@@ -3073,8 +3215,9 @@ async function handleStartMirror(requestValue: unknown): Promise<MirrorSessionIn
   }
   // 统计耗时从确认弹窗之后开始算，避免人工点确认拉高建连延迟指标。
   const startedAt = Date.now();
-  // 投屏会话自带剪贴板同步；后台 watch 必须先让位，避免两条 scrcpy 会话抢设备。
+  // 投屏会话自带剪贴板同步；未投屏的后台剪贴板会话必须先让位，避免抢设备/控制通道。
   stopClipboardWatch();
+  stopIosClipboardSession();
   stopMirrorClipboard();
   mirrorTrackpad.stop();
   // 渲染层重试 start 时，先给上一段会话收尾，避免它的汇总被覆盖而丢失。
@@ -3112,6 +3255,7 @@ async function handleStartMirror(requestValue: unknown): Promise<MirrorSessionIn
     mirrorStartedAt = null;
     mirrorTrace = null;
     logPerformance("mirror-start", "ms=" + (Date.now() - startedAt) + " audio=" + (audio ? 1 : 0) + " prepare=" + (prepareImage ? 1 : 0) + " failed=1");
+    scheduleIosClipboardCheck();
     throw error;
   }
 }
@@ -3147,6 +3291,7 @@ async function handleMirrorStatus(): Promise<MirrorStatus> {
     stopMirrorClipboard();
     activeMirrorContext = null;
     activeMirrorControl = null;
+    scheduleIosClipboardCheck();
   } else {
     activeMirrorControl = status.control ?? null;
     if (status.deviceKind === "iphone" && !activeMirrorControl?.clipboard) stopMirrorClipboard();
@@ -3581,8 +3726,9 @@ async function handleListDevices(): Promise<DevicesSnapshot> {
 
 async function handleSelectDevice(deviceKey: unknown): Promise<DevicesSnapshot> {
   const key = expectNonEmptyString(deviceKey, "设备参数不正确。", MAX_ID_LENGTH);
-  // 切设备后后台同步必须换到新设备；先停掉旧会话，新会话由设备快照触发重建。
+  // 切设备后后台会话必须换到新设备；先停掉旧会话，新会话由设备快照触发重建。
   stopClipboardWatch();
+  stopIosClipboardSession();
   // 切设备后旧投屏画面不再有意义，先停止采集；投屏窗口会显示“已停止”。
   if (mirrorWindow !== null && !mirrorWindow.isDestroyed()) {
     await stopMirrorSession();
@@ -4914,11 +5060,11 @@ async function handleCaptureScreen(requestValue: unknown): Promise<{ ok: boolean
         screenCaptureInFlight = false;
     }
 }
-/** 未开启投屏时，把电脑剪贴板纯文本粘贴到当前 Android 手机（经控制-only 会话）。 */
+/** 未开启投屏时，把电脑剪贴板纯文本粘贴到当前 Android / iPhone 手机（经控制-only 会话）。 */
 async function handlePasteClipboardToDevice(requestValue: unknown): Promise<void> {
     const record = expectRecord(requestValue, "粘贴参数不正确。");
     const deviceKey = expectNonEmptyString(record.deviceKey, "粘贴参数不正确。", MAX_ID_LENGTH);
-    if (activeMirrorContext !== null)
+    if (activeMirrorContext !== null || mirrorStartedAt !== null)
         throw new Error("投屏期间请在投屏窗口粘贴文字。");
     const snapshot = lastDevicesSnapshot;
     if (snapshot === null || snapshot.activeKey === null)
@@ -4928,9 +5074,11 @@ async function handlePasteClipboardToDevice(requestValue: unknown): Promise<void
     const device = snapshot.devices.find((item) => item.key === deviceKey);
     if (device === undefined)
         throw new Error("该设备已经断开，请刷新设备列表。");
+    if (device.kind === "iphone" || device.kind === "wpd") {
+        await handlePasteToIosWithoutMirror(deviceKey);
+        return;
+    }
     if (device.kind !== "android") {
-        if (device.kind === "iphone")
-            throw new Error("iPhone 需先开启投屏后才能粘贴文字。");
         throw new Error("粘贴文字到手机目前仅支持 Android 与 iPhone 设备。");
     }
     if (desiredClipboardWatchDevice() !== deviceKey) {
@@ -6092,6 +6240,7 @@ async function shutdownAndExit(exitCode: number): Promise<void> {
       clipboardWatchTimer = null;
     }
     stopClipboardWatch();
+    stopIosClipboardSession();
     try { await mcpService?.close(); }
     catch { console.error("退出前停止 MCP 失败，设备服务退出时会继续清理。"); }
     // 先停止自动化脚本子进程，再关闭 sidecar；sidecar 的 shutdown 还会再兜底一次。
@@ -6154,8 +6303,11 @@ async function startApplication(): Promise<void> {
         registerIpcHandlers();
         ensureSidecar();
         if (clipboardWatchTimer === null) {
-            // 3 秒确认一次：设备在线且没有投屏会话时保持后台剪贴板同步。
-            clipboardWatchTimer = setInterval(() => scheduleClipboardWatchCheck(), 3_000);
+            // 3 秒确认一次：设备在线且没有投屏会话时保持后台剪贴板会话（Android 双向同步 / iPhone 手动粘贴预热）。
+            clipboardWatchTimer = setInterval(() => {
+                scheduleClipboardWatchCheck();
+                scheduleIosClipboardCheck();
+            }, 3_000);
         }
         await restoreMcpService();
         logPerformance("sidecar-spawn");

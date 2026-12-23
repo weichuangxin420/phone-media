@@ -186,6 +186,10 @@ export const SIDECAR_METHODS = {
   clipboardWatchRead: "clipboard.watch.read",
   clipboardWatchSet: "clipboard.watch.set",
   clipboardWatchStop: "clipboard.watch.stop",
+  /** 未投屏 iPhone 常驻剪贴板会话（仅手动粘贴写入，不做后台读取）：预热/健康检查、写入并粘贴、释放。 */
+  iosClipboardEnsure: "ios.clipboard.ensure",
+  iosClipboardPaste: "ios.clipboard.paste",
+  iosClipboardStop: "ios.clipboard.stop",
   mcpConfigure: "mcp.configure",
   mcpCapture: "mcp.capture",
   mcpInteract: "mcp.interact",
@@ -388,7 +392,7 @@ export interface CaptureScreenRequest {
   deviceKey: string;
 }
 
-/** 未开启投屏时，将电脑剪贴板纯文本粘贴到当前 Android 手机的请求。 */
+/** 未开启投屏时，将电脑剪贴板纯文本粘贴到当前 Android 或 iPhone 手机的请求（文字由主进程读取）。 */
 export interface PasteClipboardRequest {
   deviceKey: string;
 }

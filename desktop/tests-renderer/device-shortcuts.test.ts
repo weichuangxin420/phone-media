@@ -84,6 +84,41 @@ test("主进程只按 deviceKey 接收请求并读取系统剪贴板，不把文
   assert.match(writeRemote, /checkedClipboardText\(text\)/);
 });
 
+test("iPhone 未投屏 Cmd+V 走主进程读剪贴板与 ios.clipboard 常驻会话，不再提示需先投屏", () => {
+  assert.match(contractSource, /iosClipboardEnsure: "ios\.clipboard\.ensure"/);
+  assert.match(contractSource, /iosClipboardPaste: "ios\.clipboard\.paste"/);
+  assert.match(contractSource, /iosClipboardStop: "ios\.clipboard\.stop"/);
+  assert.doesNotMatch(appSource, /iPhone 需先开启投屏后才能粘贴文字。/);
+  assert.match(appSource, /device\.kind !== "android" && device\.kind !== "iphone" && device\.kind !== "wpd"/);
+
+  const handlerStart = mainSource.indexOf("async function handlePasteClipboardToDevice");
+  const handler = mainSource.slice(handlerStart, mainSource.indexOf("function validateApkPath", handlerStart));
+  assert.doesNotMatch(handler, /iPhone 需先开启投屏后才能粘贴文字。/);
+  assert.match(handler, /device\.kind === "iphone" \|\| device\.kind === "wpd"/);
+  assert.match(handler, /await handlePasteToIosWithoutMirror\(deviceKey\);/);
+
+  const iosStart = mainSource.indexOf("async function handlePasteToIosWithoutMirror");
+  const iosBody = mainSource.slice(iosStart, mainSource.indexOf("/** 已按哪组画面尺寸调整过投屏窗口", iosStart));
+  assert.match(iosBody, /readSystemClipboardText\(\)/);
+  assert.match(iosBody, /checkedClipboardText\(text\)/);
+  assert.doesNotMatch(iosBody, /record\.text/);
+  assert.match(iosBody, /ensureIosClipboardSession\(\{ force: true, strict: true \}\)/);
+  assert.match(iosBody, /SIDECAR_METHODS\.iosClipboardPaste/);
+  assert.match(iosBody, /\{ deviceKey, text, paste: true \}/);
+
+  // 生命周期互斥：开始投屏、停止投屏、切设备、sidecar 退出、应用退出都释放常驻会话。
+  const startMirror = mainSource.slice(mainSource.indexOf("async function handleStartMirror"), mainSource.indexOf("async function handleMirrorStatus"));
+  assert.match(startMirror, /stopIosClipboardSession\(\)/);
+  const selectDevice = mainSource.slice(mainSource.indexOf("async function handleSelectDevice"), mainSource.indexOf("async function handleSetIphoneChannel"));
+  assert.match(selectDevice, /stopIosClipboardSession\(\)/);
+  const shutdown = mainSource.slice(mainSource.indexOf("async function shutdownAndExit"), mainSource.indexOf("async function handleStartupFailure"));
+  assert.match(shutdown, /stopIosClipboardSession\(\)/);
+  const processGone = mainSource.slice(mainSource.indexOf("function handleSidecarProcessGone"), mainSource.indexOf("function handleSidecarProcessGone") + 400);
+  assert.match(processGone, /resetIosClipboardSessionLocal\(\)/);
+  assert.match(mainSource, /SIDECAR_METHODS\.iosClipboardEnsure/);
+  assert.match(mainSource, /SIDECAR_METHODS\.iosClipboardStop/);
+});
+
 test("主窗口快捷键接线：仅未投屏非输入非模态时触发 F3/Cmd+V", () => {
   assert.match(appSource, /import \{ deviceQuickShortcut, isEditableShortcutTarget \} from "\.\/deviceShortcuts"/);
   assert.match(appSource, /overlayOpen: settingsOpen \|\| qrToolOpen \|\| iosInstallTarget !== null \|\| previewRef\.current !== null/);

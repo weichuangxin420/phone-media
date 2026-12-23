@@ -1845,7 +1845,7 @@ export function App() {
     }
   }, [pushToast]);
 
-  /* 未投屏时的 Cmd(Ctrl)+V：文字由主进程读系统剪贴板并写入当前 Android 手机。 */
+  /* 未投屏时的 Cmd(Ctrl)+V：文字由主进程读系统剪贴板并写入当前 Android / iPhone 手机。 */
   const pasteClipboardShortcut = useCallback(async () => {
     if (pasteShortcutBusyRef.current) {
       return;
@@ -1855,13 +1855,8 @@ export function App() {
       pushToast("请先连接手机。", "info");
       return;
     }
-    if (device.kind !== "android") {
-      pushToast(
-        device.kind === "iphone"
-          ? "iPhone 需先开启投屏后才能粘贴文字。"
-          : "粘贴文字到手机目前仅支持 Android 与 iPhone 设备。",
-        "info",
-      );
+    if (device.kind !== "android" && device.kind !== "iphone" && device.kind !== "wpd") {
+      pushToast("粘贴文字到手机目前仅支持 Android 与 iPhone 设备。", "info");
       return;
     }
     const deviceKey = device.key;

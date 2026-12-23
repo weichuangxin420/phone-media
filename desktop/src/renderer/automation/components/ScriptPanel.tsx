@@ -2,11 +2,12 @@
 import { useId, type ChangeEvent } from "react";
 import type { AutomationScriptOption, AutomationState } from "../../../shared/contract";
 import type { AutomationBusy } from "../hooks/useAutomationSession";
-import { splitScriptPath, suffixHint } from "../format";
+import { GOODS_IDS_MAX_LENGTH, scriptSupportsGoodsInput, splitScriptPath, suffixHint } from "../format";
 import { PlayGlyph, ScriptGlyph, StopGlyph, WarningGlyph } from "./AutomationGlyphs";
 
 interface ScriptPanelProps {
   scriptPath: string | null;
+  goodsIds: string;
   scripts: AutomationScriptOption[];
   scriptsLoading: boolean;
   scriptsError: string | null;
@@ -16,6 +17,7 @@ interface ScriptPanelProps {
   suffixes: string[];
   error: string | null;
   onSelectScript: (path: string) => void;
+  onGoodsIdsChange: (value: string) => void;
   onReloadScripts: () => void;
   onRun: () => void;
   onStop: () => void;
@@ -24,6 +26,7 @@ interface ScriptPanelProps {
 
 export function ScriptPanel({
   scriptPath,
+  goodsIds,
   scripts,
   scriptsLoading,
   scriptsError,
@@ -33,6 +36,7 @@ export function ScriptPanel({
   suffixes,
   error,
   onSelectScript,
+  onGoodsIdsChange,
   onReloadScripts,
   onRun,
   onStop,
@@ -40,6 +44,8 @@ export function ScriptPanel({
 }: ScriptPanelProps) {
   const selectId = useId();
   const pickerNoteId = useId();
+  const goodsInputId = useId();
+  const goodsNoteId = useId();
   const device = state?.device ?? null;
   const supported = device?.supported === true;
   const isRunning = state?.status === "running";
@@ -60,6 +66,8 @@ export function ScriptPanel({
   const showReload = available && !scriptsLoading;
   const canRun = selectedInList && supported && available && !isRunning && !isStopping && !busyNow;
   const canStop = available && isRunning && !busyNow;
+  const goodsInputSupported = scriptSupportsGoodsInput(scriptPath) && script !== null;
+  const canEditGoods = available && !isRunning && !isStopping && !busyNow && script !== null;
 
   let placeholder = "请选择脚本";
   if (!available) placeholder = "脚本列表不可用";
@@ -73,6 +81,10 @@ export function ScriptPanel({
 
   const handleSelect = (event: ChangeEvent<HTMLSelectElement>) => {
     onSelectScript(event.target.value);
+  };
+
+  const handleGoodsChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    onGoodsIdsChange(event.target.value);
   };
 
   const runLabel = isRunning ? "运行中" : busy === "starting" ? "正在启动…" : "运行";
@@ -132,6 +144,31 @@ export function ScriptPanel({
         <p className="script-picker-note" id={pickerNoteId}>
           预设脚本目录 examples/automation 中暂无当前平台可用的脚本，可放入脚本后刷新。
         </p>
+      ) : null}
+      {goodsInputSupported ? (
+        <>
+          <div className="script-goods-row">
+            <label className="script-picker-label" htmlFor={goodsInputId}>
+              商品 goodsId
+            </label>
+            <textarea
+              id={goodsInputId}
+              className="script-goods-input"
+              value={goodsIds}
+              onChange={handleGoodsChange}
+              placeholder="可选：多个 goodsId 用逗号、空格或换行分隔"
+              rows={2}
+              maxLength={GOODS_IDS_MAX_LENGTH}
+              disabled={!canEditGoods}
+              spellCheck={false}
+              autoComplete="off"
+              aria-describedby={goodsNoteId}
+            />
+          </div>
+          <p className="script-goods-note" id={goodsNoteId}>
+            填写后通过 PDD_GOODS_IDS 传给脚本，覆盖配置文件里的 goods_ids；留空则使用配置文件。
+          </p>
+        </>
       ) : null}
       <div className="script-row">
         <div className={"script-file" + (script === null ? " is-empty" : "")}>

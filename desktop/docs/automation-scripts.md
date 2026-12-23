@@ -42,7 +42,7 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 
 ### 示例脚本 pdd_product_browser.py（仅 Android / Appium）
 
-- 两种模式：① goodsId 模式——读取同目录 `pdd_product_browser.config.json` 的 `goods_ids`（也支持 `--config` / `--goods-ids` / 环境变量 `PDD_PRODUCT_BROWSER_CONFIG` / `PDD_GOODS_IDS`，优先级命令行 > 环境变量 > 配置文件），按顺序在拼多多搜索框输入商品链接、点「搜索」并进入 `NewPageActivity`，停留后返回搜索页继续，`--max-products` >0 时只处理前 N 个；② `goods_ids` 为空或未提供时，循环点击拼多多首页商品进入详情、停留后返回首页，再向上滑动加载新商品。
+- 两种模式：① goodsId 模式——控制台选中本脚本或 `pdd_goods_ocr_search.py` 时显示「商品 goodsId」输入框，填写后经 `PDD_GOODS_IDS` 传给脚本；留空读取同目录 `pdd_product_browser.config.json` 的 `goods_ids`（也支持 `--config` / `--goods-ids` / 环境变量 `PDD_PRODUCT_BROWSER_CONFIG` / `PDD_GOODS_IDS`，优先级命令行 > 环境变量 > 配置文件；控制台输入相当于环境变量），按顺序在拼多多搜索框输入商品链接、点「搜索」并进入 `NewPageActivity`，停留后返回搜索页继续，`--max-products` >0 时只处理前 N 个；② `goods_ids` 为空或未提供时，循环点击拼多多首页商品进入详情、停留后返回首页，再向上滑动加载新商品。
 - goodsId 格式：中英文逗号、空格或换行分隔文本，或整数/数字字符串数组；只接受纯数字，去重保序。goodsId 模式会从拼多多首页（点击顶部搜索入口）、搜索页或商详页引导到搜索页；前台不是拼多多时尝试启动 App；仍无法进入搜索页时给出中文提示。
 - 前置（应用不自动安装/启动/下载）：真实 Android 已解锁并授权 USB 调试，拼多多已登录，本机有 `adb`；用户自行启动 Appium Server（`--server` 默认 `http://127.0.0.1:4723`）并安装 UiAutomator2 驱动；运行脚本的 Python 必须能导入 `appium`（Appium-Python-Client）与 `selenium`（应用自带 Python / Windows 包默认不含这些包，需自建虚拟环境或包装脚本；本目录不附带 `config.properties`，脚本不读取它）。旧版 Appium 0.48 + selenium 3.141 + urllib3 2.x 走 legacy 回退分支时，脚本会先将 `RemoteConnection` 连接超时显式设为 30 秒，避免默认 socket 哨兵对象导致池化连接报类型错误；该分支只验证到无 Server 时的 `Connection refused`。
 - 设备选择：`--udid` > 注入 `PHONE_DEVICE_SERIAL` > 注入 `ANDROID_SERIAL` > 自动发现唯一在线 Android；使用注入序列号时先执行 `adb -s <serial> get-state` 校验在线，离线报中文错误且不回退自动发现。`PHONE_DEVICE_PLATFORM` 非 `android`（如 `ios`）直接中文报错并以退出码 1 结束，不调用设备命令。

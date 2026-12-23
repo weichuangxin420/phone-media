@@ -519,6 +519,8 @@ export interface AutomationScriptOption {
 export interface AutomationRunRequest {
   scriptPath: string;
   deviceKey: string;
+  /** 可选：控制台输入的商品 goodsId 文本，主进程/侧车校验后经 PDD_GOODS_IDS 传给脚本。 */
+  goodsIds?: string;
 }
 
 export type AutomationStream = "stdout" | "stderr" | "system";

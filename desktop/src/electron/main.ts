@@ -209,6 +209,7 @@ const MAX_COPY_IMAGE_BYTES = 64 * 1024 * 1024;
 const MAX_ANNOTATED_IMAGE_DATA_URL_CHARS = 24 * 1024 * 1024;
 const ANNOTATED_IMAGE_DATA_URL_PREFIX = "data:image/png;base64,";
 const MAX_ID_LENGTH = 512;
+const AUTOMATION_MAX_GOODS_IDS_LENGTH = 8000;
 const SELF_CHECK_STARTED_AT = Date.now();
 
 /** 打包安装后允许追加到 PATH 的目录数量上限。 */
@@ -2410,7 +2411,19 @@ async function handleStartAutomation(requestValue: unknown): Promise<AutomationS
   const scriptPath = validateAutomationScriptPath(record.scriptPath);
   const deviceKey = expectNonEmptyString(record.deviceKey, "设备参数不正确。", MAX_ID_LENGTH);
   if (isAutomationActive()) throw new Error("已有自动化脚本正在运行，请先停止或等待结束。");
-  const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.automationRun, { scriptPath, deviceKey });
+  const goodsValue = record.goodsIds;
+  let goodsIds: string | undefined;
+  if (goodsValue !== undefined && goodsValue !== null) {
+    if (typeof goodsValue !== "string") throw new Error("goodsId 参数不正确。");
+    const trimmedGoods = goodsValue.trim();
+    if (trimmedGoods.length > AUTOMATION_MAX_GOODS_IDS_LENGTH) {
+      throw new Error("goodsId 输入过长，请删减后再运行。");
+    }
+    if (trimmedGoods.length > 0) goodsIds = trimmedGoods;
+  }
+  const runParams: { scriptPath: string; deviceKey: string; goodsIds?: string } = { scriptPath, deviceKey };
+  if (goodsIds !== undefined) runParams.goodsIds = goodsIds;
+  const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.automationRun, runParams);
   const state = normalizeAutomationState(raw);
   if (state === null) throw new Error("自动化脚本状态格式不正确。");
   automationFallbackSeq = 0;

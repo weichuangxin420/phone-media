@@ -173,6 +173,29 @@
   line-height: 1.45;
 }
 
+.mirror-automation-panel .script-goods-row {
+  width: 100%;
+  max-width: none;
+  gap: 7px;
+}
+
+.mirror-automation-panel .script-goods-row .script-picker-label {
+  padding-top: 5px;
+  font-size: 10px;
+}
+
+.mirror-automation-panel .script-goods-input {
+  min-height: 44px;
+  padding: 5px 8px;
+  font-size: 10.5px;
+}
+
+.mirror-automation-panel .script-goods-note {
+  margin: -3px 0 0;
+  font-size: 9.5px;
+  line-height: 1.45;
+}
+
 .mirror-automation-panel .script-row {
   flex-direction: column;
   align-items: stretch;

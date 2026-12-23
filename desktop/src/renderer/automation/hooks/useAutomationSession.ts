@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AutomationEvent,
+  AutomationRunRequest,
   AutomationScriptOption,
   AutomationState,
   EnvironmentInfo,
@@ -12,7 +13,7 @@ import {
   hasAutomationApi,
   sanitizeAutomationError,
 } from "../bridge";
-import { describeStatus, kindLabel, splitScriptPath } from "../format";
+import { describeStatus, kindLabel, scriptSupportsGoodsInput, splitScriptPath } from "../format";
 import { useLogStream, type LogStream } from "./useLogStream";
 
 const STATE_POLL_MS = 2000;
@@ -27,6 +28,7 @@ export interface AutomationSession {
   available: boolean;
   scriptPath: string | null;
   scriptName: string | null;
+  goodsIds: string;
   scripts: AutomationScriptOption[];
   scriptsLoading: boolean;
   scriptsError: string | null;
@@ -38,6 +40,7 @@ export interface AutomationSession {
   logs: LogStream;
   dismissError(): void;
   selectScript(path: string): void;
+  setGoodsIds(value: string): void;
   reloadScripts(): Promise<void>;
   runScript(): Promise<void>;
   stopScript(): Promise<void>;
@@ -52,6 +55,7 @@ export function useAutomationSession(): AutomationSession {
   const [environment, setEnvironment] = useState<EnvironmentInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [scriptPath, setScriptPath] = useState<string | null>(null);
+  const [goodsIds, setGoodsIdsState] = useState("");
   const [scripts, setScripts] = useState<AutomationScriptOption[]>([]);
   const [scriptsLoading, setScriptsLoading] = useState(available);
   const [scriptsError, setScriptsError] = useState<string | null>(null);
@@ -64,6 +68,7 @@ export function useAutomationSession(): AutomationSession {
   const stateRef = useRef<AutomationState | null>(null);
   const busyRef = useRef<AutomationBusy>(null);
   const scriptPathRef = useRef<string | null>(null);
+  const goodsIdsRef = useRef("");
   const scriptsRef = useRef<AutomationScriptOption[]>([]);
   const scriptsRequestRef = useRef(0);
   const logStream = useLogStream();
@@ -254,6 +259,12 @@ export function useAutomationSession(): AutomationSession {
     };
   }, [available, reloadScripts]);
 
+  const setGoodsIds = useCallback((value: string) => {
+    const next = value.slice(0, 8000);
+    goodsIdsRef.current = next;
+    setGoodsIdsState(next);
+  }, []);
+
   const selectScript = useCallback((path: string) => {
     if (busyRef.current !== null) return;
     const current = stateRef.current;
@@ -294,7 +305,12 @@ export function useAutomationSession(): AutomationSession {
       if (deviceKey === null || deviceKey.length === 0) {
         throw new Error("请先连接并选中 Android 或 iPhone。");
       }
-      const next = await automationBridge.start({ scriptPath: path, deviceKey });
+      const request: AutomationRunRequest = { scriptPath: path, deviceKey };
+      if (scriptSupportsGoodsInput(path)) {
+        const trimmedGoods = goodsIdsRef.current.trim();
+        if (trimmedGoods.length > 0) request.goodsIds = trimmedGoods;
+      }
+      const next = await automationBridge.start(request);
       applyState(next);
     } catch (caught) {
       setError(sanitizeAutomationError(caught));
@@ -358,6 +374,7 @@ export function useAutomationSession(): AutomationSession {
     available,
     scriptPath,
     scriptName: derivedScriptName,
+    goodsIds,
     scripts,
     scriptsLoading,
     scriptsError,
@@ -369,6 +386,7 @@ export function useAutomationSession(): AutomationSession {
     logs: logStream,
     dismissError,
     selectScript,
+    setGoodsIds,
     reloadScripts,
     runScript,
     stopScript,

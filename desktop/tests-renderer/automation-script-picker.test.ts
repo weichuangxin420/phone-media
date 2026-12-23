@@ -19,6 +19,7 @@ const automationPanel = read("src/renderer/automation/AutomationPanel.tsx");
 const automationCss = read("src/renderer/styles/automation.css");
 const panelCss = read("src/renderer/styles/automation-panel.css");
 const sharedModule = read("src/shared/automation-scripts.ts");
+const formatSource = read("src/renderer/automation/format.ts");
 
 test("契约与 preload 用 automationListScripts 替换旧的自动化脚本选择 API", () => {
   assert.match(contract, /automationListScripts: "pmd:automation-list-scripts"/);
@@ -99,6 +100,31 @@ test("ScriptPanel 用带 label 的 select 替代按钮并覆盖加载/空/错误
     assert.match(source, /onReloadScripts=\{/);
     assert.doesNotMatch(source, /onChoose|chooseScript/);
   }
+});
+
+test("拼多多示例脚本在控制台提供 goodsId 输入并仅通过 PDD_GOODS_IDS 传给脚本", () => {
+  assert.match(formatSource, /GOODS_INPUT_SCRIPT_NAMES = new Set\(\["pdd_goods_ocr_search\.py", "pdd_product_browser\.py"\]\)/);
+  assert.match(formatSource, /export function scriptSupportsGoodsInput\(path: string \| null\): boolean/);
+  assert.match(contract, /goodsIds\?: string;/);
+  assert.match(hook, /goodsIds: string;/);
+  assert.match(hook, /setGoodsIds\(value: string\): void;/);
+  assert.match(hook, /if \(scriptSupportsGoodsInput\(path\)\) \{[\s\S]*?request\.goodsIds = trimmedGoods;/);
+  assert.match(scriptPanel, /const goodsInputSupported = scriptSupportsGoodsInput\(scriptPath\) && script !== null;/);
+  assert.match(scriptPanel, /<label className="script-picker-label" htmlFor=\{goodsInputId\}>\s*商品 goodsId\s*<\/label>/);
+  assert.match(scriptPanel, /<textarea[\s\S]*?className="script-goods-input"[\s\S]*?maxLength=\{GOODS_IDS_MAX_LENGTH\}[\s\S]*?disabled=\{!canEditGoods\}/);
+  assert.match(scriptPanel, /通过 PDD_GOODS_IDS 传给脚本，覆盖配置文件里的 goods_ids；留空则使用配置文件/);
+  for (const source of [consoleWindow, automationPanel]) {
+    assert.match(source, /goodsIds=\{session\.goodsIds\}/);
+    assert.match(source, /onGoodsIdsChange=\{session\.setGoodsIds\}/);
+  }
+  assert.match(automationCss, /\.script-goods-input \{[^}]*min-height: 48px;/s);
+  assert.match(automationCss, /\.script-goods-input:focus-visible \{[^}]*outline: 1px solid var\(--accent\);/s);
+  assert.match(automationCss, /\.script-goods-input:disabled \{[^}]*cursor: not-allowed;/s);
+  assert.match(panelCss, /\.mirror-automation-panel \.script-goods-input \{[^}]*min-height: 44px;[^}]*font-size: 10\.5px;/s);
+  assert.match(mainSource, /AUTOMATION_MAX_GOODS_IDS_LENGTH = 8000/);
+  assert.match(mainSource, /runParams\.goodsIds = goodsIds;/);
+  assert.match(read("python/sidecar.py"), /extra_env = \{"PDD_GOODS_IDS": goods_text\} if goods_text else None/);
+  assert.match(read("../automation_backend.py"), /if extra_env:\s*env\.update\(extra_env\)/);
 });
 
 test("选择器样式含 focus-visible、禁用态与 420px 面板防溢出规则", () => {

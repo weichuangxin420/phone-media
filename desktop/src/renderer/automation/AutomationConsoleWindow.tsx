@@ -59,6 +59,7 @@ export function AutomationConsoleWindow() {
         <ConsoleHero state={session.state} environment={session.environment} loading={session.loading} />
         <ScriptPanel
           scriptPath={session.scriptPath}
+          goodsIds={session.goodsIds}
           scripts={session.scripts}
           scriptsLoading={session.scriptsLoading}
           scriptsError={session.scriptsError}
@@ -68,6 +69,7 @@ export function AutomationConsoleWindow() {
           suffixes={suffixes}
           error={session.error}
           onSelectScript={session.selectScript}
+          onGoodsIdsChange={session.setGoodsIds}
           onReloadScripts={() => {
             void session.reloadScripts();
           }}

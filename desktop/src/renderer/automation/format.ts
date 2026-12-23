@@ -96,6 +96,17 @@ export function splitScriptPath(path: string): { name: string; dir: string } {
   };
 }
 
+/** 商品 goodsId 输入框上限，与主进程/侧车校验保持一致。 */
+export const GOODS_IDS_MAX_LENGTH = 8000;
+
+const GOODS_INPUT_SCRIPT_NAMES = new Set(["pdd_goods_ocr_search.py", "pdd_product_browser.py"]);
+
+/** 仅拼多多示例脚本接受 UI 输入的 goodsId（通过 PDD_GOODS_IDS 注入）。 */
+export function scriptSupportsGoodsInput(path: string | null): boolean {
+  if (path === null || path.length === 0) return false;
+  return GOODS_INPUT_SCRIPT_NAMES.has(splitScriptPath(path).name);
+}
+
 /** 脚本后缀提示，用于面板底部说明。 */
 export function suffixHint(suffixes: string[]): string {
   if (suffixes.length === 0) return "支持 .py、.sh、.command 脚本";

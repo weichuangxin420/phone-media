@@ -514,6 +514,64 @@ body[data-platform="darwin"] .console-topbar {
   color: var(--danger);
 }
 
+.script-goods-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  max-width: 640px;
+}
+
+.script-goods-row .script-picker-label {
+  padding-top: 6px;
+}
+
+.script-goods-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  min-height: 48px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface-1);
+  color: var(--text-1);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.script-goods-input::placeholder {
+  color: var(--text-3);
+}
+
+.script-goods-input:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+}
+
+.script-goods-input:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+  border-color: var(--accent);
+}
+
+.script-goods-input:disabled {
+  opacity: 0.62;
+  color: var(--text-3);
+  background: var(--surface-2);
+  cursor: not-allowed;
+}
+
+.script-goods-note {
+  margin: -4px 0 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
 .script-row {
   display: flex;
   align-items: center;
@@ -1021,6 +1079,10 @@ body[data-platform="darwin"] .console-topbar {
   }
 
   .script-picker {
+    max-width: none;
+  }
+
+  .script-goods-row {
     max-width: none;
   }
 

@@ -751,6 +751,17 @@ class BuildScriptCommandTests(RunnerTestBase):
             if key in os.environ:
                 self.assertEqual(env.get(key), os.environ[key])
 
+    def test_extra_env_is_injected_for_script(self) -> None:
+        script = _write_script(self.root, "hello.py", "print('hello')\n")
+        validated = backend.validate_script_path(script)
+        command = backend.build_script_command(
+            validated,
+            ANDROID_DEVICE,
+            extra_env={"PDD_GOODS_IDS": "123,456"},
+        )
+        self.assertEqual(command.env.get("PDD_GOODS_IDS"), "123,456")
+        self.assertEqual(command.env.get("PHONE_DEVICE_PLATFORM"), "android")
+
     def test_working_directory_is_script_parent(self) -> None:
         scripts_dir = self.root / "自动化脚本"
         scripts_dir.mkdir()

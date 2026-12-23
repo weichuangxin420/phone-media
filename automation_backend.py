@@ -178,6 +178,7 @@ def build_script_command(
     device: AutomationDevice,
     *,
     platform_name: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> ScriptCommand:
     """为已校验的脚本构造命令行、工作目录和设备环境变量。"""
 
@@ -225,6 +226,8 @@ def build_script_command(
     helper = ocr_helper_path()
     if helper is not None and not env.get("PHONE_MEDIA_OCR"):
         env["PHONE_MEDIA_OCR"] = str(helper)
+    if extra_env:
+        env.update(extra_env)
     return ScriptCommand(argv=argv, cwd=script.parent, env=env)
 
 
@@ -665,6 +668,7 @@ class AutomationScriptRunner:
         device: AutomationDevice,
         *,
         platform_name: str | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> None:
         """校验并启动脚本；已有脚本运行时拒绝再次启动。"""
 
@@ -673,6 +677,7 @@ class AutomationScriptRunner:
             validated,
             device,
             platform_name=platform_name,
+            extra_env=extra_env,
         )
         with self._lock:
             current = self._process

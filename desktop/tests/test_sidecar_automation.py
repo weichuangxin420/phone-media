@@ -344,6 +344,12 @@ class SidecarAutomationValidationTests(unittest.TestCase):
             timeout=30.0,
         )
         self.assertEqual(response["error"]["message"], "设备参数不正确。")
+        response = self.harness.request(
+            "automation.run",
+            {"scriptPath": str(DEVICE_INFO_SCRIPT), "deviceKey": "unknown", "goodsIds": 123},
+            timeout=30.0,
+        )
+        self.assertEqual(response["error"]["message"], "goodsId 参数不正确。")
 
     def test_run_unknown_device_reports_chinese_error_without_events(self) -> None:
         response = self.harness.request(

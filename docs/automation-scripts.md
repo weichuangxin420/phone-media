@@ -257,7 +257,7 @@ iPhone 分支在当前无设备时按真实结果报错（`idevice_id -l` 检测
 [examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py) 与同目录 [pdd_goods_ocr_search.config.json](../examples/automation/pdd_goods_ocr_search.config.json) 按 goodsId 列表在拼多多 App 中逐个搜索商品链接，并用 OCR 匹配商品页文案；仅支持真实 Android，需要拼多多 App、可用的 ADB 与 macOS 的 `pmd-ocr` helper。
 
 - 输入：`goods_ids` 支持中英文逗号、空格、换行分隔的文本、单个整数或由数字字符串/整数组成的数组（只接受纯数字，去重保序）；`expected_text` 是预期文案。匹配前统一全半角并去掉空白和零宽字符，支持单行或相邻 OCR 行拼接。
-- 在控制台运行无需参数，默认读取同目录配置。覆盖优先级：命令行（`--goods-ids` / `--expected-text` / `--config`）> 环境变量（`PDD_GOODS_IDS` / `PDD_EXPECTED_TEXT` / `PDD_GOODS_OCR_CONFIG`）> 配置文件。其他参数：`--serial`、`--timeout`（默认 15 秒）、`--poll-interval`（默认 0.8 秒）、`--verbose`。
+- 在控制台运行默认读取同目录配置；桌面端控制台选中本脚本或 `pdd_product_browser.py` 时会显示「商品 goodsId」输入框，填写后经 `PDD_GOODS_IDS` 覆盖配置里的 `goods_ids`（`expected_text` 仍读配置），留空则使用配置。覆盖优先级：命令行（`--goods-ids` / `--expected-text` / `--config`）> 环境变量（`PDD_GOODS_IDS` / `PDD_EXPECTED_TEXT` / `PDD_GOODS_OCR_CONFIG`）> 配置文件（控制台输入相当于环境变量）。其他参数：`--serial`、`--timeout`（默认 15 秒）、`--poll-interval`（默认 0.8 秒）、`--verbose`。
 - 流程：运行前手机必须解锁并停在拼多多搜索页（搜索框可见）。脚本清空搜索框，写入并校验 `https://mobile.yangkeduo.com/goods.html?goods_id=<id>`，点击顶部「搜索」，等待商品页后截图并调用 OCR。命中立即停止并留在该商品页，后续 goodsId 不再检查；未命中按返回键回搜索页（最多 3 次）再检查下一条；全部未命中则停在搜索页并返回退出码 3。
 - 退出码：`0` 命中，`1` 运行/设备/界面/OCR 错误，`2` 输入/配置/平台错误，`3` 全部未命中，`130` 被中断。启动时会先预热 OCR（上限 45 秒）；之后每次 OCR 通常不到 1 秒。
 - 限制：只识别当前可见屏，不滚动页面；仅处理 Android 上的拼多多搜索页；OCR 可能漏识别；商品页发货文案会随商品和时间变化（同一条商品曾出现「本店近期1.8万人下单后次日送达」「本店近期4万人下单后隔日送达」「本店近期2.1万单仅2小时发货」），应选择稳定出现的预期文案。Windows 未验证。
@@ -273,7 +273,7 @@ iPhone 分支在当前无设备时按真实结果报错（`idevice_id -l` 检测
 
 [examples/automation/pdd_product_browser.py](../examples/automation/pdd_product_browser.py) 支持两种模式，**仅支持真实 Android**：
 
-- **goodsId 模式**：从脚本同目录的 [pdd_product_browser.config.json](../examples/automation/pdd_product_browser.config.json) 读取 `goods_ids`（也支持 `--config` / `--goods-ids` / 环境变量 `PDD_PRODUCT_BROWSER_CONFIG` / `PDD_GOODS_IDS`，优先级命令行 > 环境变量 > 配置文件）；按列表顺序在拼多多搜索框输入 `https://mobile.yangkeduo.com/goods.html?goods_id=<id>`，点击搜索并等待进入 `NewPageActivity`，停留 `--detail-seconds` 后返回搜索页继续下一个。脚本会从拼多多首页（点击顶部搜索入口）、搜索页或商详页引导到搜索页；前台不是拼多多时会尝试启动 App；`--max-products` > 0 时只处理前 N 个。
+- **goodsId 模式**：桌面端控制台选中本脚本或 `pdd_goods_ocr_search.py` 时会显示「商品 goodsId」输入框，填写后经环境变量 `PDD_GOODS_IDS` 传给脚本；留空时从脚本同目录的 [pdd_product_browser.config.json](../examples/automation/pdd_product_browser.config.json) 读取 `goods_ids`（也支持 `--config` / `--goods-ids` / 环境变量 `PDD_PRODUCT_BROWSER_CONFIG` / `PDD_GOODS_IDS`，优先级命令行 > 环境变量 > 配置文件；控制台输入相当于环境变量）；按列表顺序在拼多多搜索框输入 `https://mobile.yangkeduo.com/goods.html?goods_id=<id>`，点击搜索并等待进入 `NewPageActivity`，停留 `--detail-seconds` 后返回搜索页继续下一个。脚本会从拼多多首页（点击顶部搜索入口）、搜索页或商详页引导到搜索页；前台不是拼多多时会尝试启动 App；`--max-products` > 0 时只处理前 N 个。
 - **首页循环模式**：`goods_ids` 为空、默认配置文件不存在且未提供命令行/环境变量时，保持原行为——在 Appium 驱动下点击拼多多首页商品、停留后返回首页、再向上滑动加载新商品（默认 `--max-products 0` 持续运行）。
 
 2026-12-23 已随本机 0.1.52 本地构建打包替换安装版，并在隔离安装版 + 真实 Xiaomi 14 上验证：预设脚本下拉列出并选择该脚本、无 Appium Server 时 0.2 秒在连接阶段失败（退出码 1、日志 `Connection refused`、失败日志不含设备序列号）。**goodsId 模式的搜索/商详访问流程与真实 Appium Server 下的完整运行未测试（本轮按用户要求未做真机/界面测试），也未在 Windows 验证**。

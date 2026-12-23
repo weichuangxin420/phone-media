@@ -102,7 +102,7 @@ python device_info.py
 
 - `goods_ids`：拼多多 goodsId 列表。支持中英文逗号、空格、换行分隔的文本，也支持整数或由数字字符串/整数组成的数组；只接受纯数字，自动去重并保持顺序。
 - `expected_text`：期望在商品页出现的文案；比较时统一全半角并忽略空白/零宽字符，任一 OCR 行或相邻行拼接后包含即视为命中。示例「后天达」只是占位，请按实际页面文案修改。
-- 在应用控制台里不需要填写参数：选中脚本、点「运行」即可，脚本会读取同目录配置；运行前手机需解锁，拼多多 App 已打开并停在搜索输入页（搜索框可见）。
+- 在应用控制台里选中本脚本（或 `pdd_product_browser.py`）会显示「商品 goodsId」输入框：填写后经 `PDD_GOODS_IDS` 覆盖配置里的 `goods_ids`（仍读取配置里的 `expected_text`），留空则使用同目录配置；运行前手机需解锁，拼多多 App 已打开并停在搜索输入页（搜索框可见）。
 - 命令行可用 `--goods-ids`、`--expected-text`、`--config` 覆盖；对应的环境变量为 `PDD_GOODS_IDS`、`PDD_EXPECTED_TEXT`、`PDD_GOODS_OCR_CONFIG`。优先级：命令行 > 环境变量 > 配置文件。
 - 其他参数：`--serial`（或 `PHONE_DEVICE_SERIAL` / `ANDROID_SERIAL`，只连接一台授权设备时可省略）、`--timeout`（每条商品页点击搜索后等待 OCR 命中的最长秒数，默认 15）、`--poll-interval`（两次 OCR 之间的等待秒数，默认 0.8）、`--verbose`（输出每次 OCR 的全部识别行）。adb 查找顺序与 `device_info.py` 相同，也可用 `PHONE_MEDIA_ADB` 指定。
 - OCR 依赖 macOS 的 `pmd-ocr` helper。在 macOS 应用内运行且 helper 可用时，应用会自动注入 `PHONE_MEDIA_OCR`；手动运行时脚本会查找 `PHONE_MEDIA_OCR`、仓库 `desktop/native/pmd-ocr`、PATH 与安装版应用内的 helper。Windows 当前没有该 helper，未验证。
@@ -115,7 +115,7 @@ python device_info.py
 
 两种模式，仅支持**真实 Android**：
 
-- **goodsId 模式**：在脚本同目录的 `pdd_product_browser.config.json` 中填写 `goods_ids`；脚本会按顺序在拼多多搜索框输入每个商品链接，进入商品详情页（`NewPageActivity`），停留后返回搜索页继续下一个。也支持命令行 `--goods-ids "id1,id2"` / `--config 路径` 或环境变量 `PDD_GOODS_IDS` / `PDD_PRODUCT_BROWSER_CONFIG`（优先级：命令行 > 环境变量 > 配置文件）。
+- **goodsId 模式**：在应用控制台的「商品 goodsId」输入框中填写（选中本脚本或 `pdd_goods_ocr_search.py` 时显示；留空则读取同目录 `pdd_product_browser.config.json` 的 `goods_ids`）；脚本会按顺序在拼多多搜索框输入每个商品链接，进入商品详情页（`NewPageActivity`），停留后返回搜索页继续下一个。控制台输入通过环境变量 `PDD_GOODS_IDS` 传给脚本；也支持命令行 `--goods-ids "id1,id2"` / `--config 路径` 或环境变量 `PDD_GOODS_IDS` / `PDD_PRODUCT_BROWSER_CONFIG`（优先级：命令行 > 环境变量 > 配置文件，控制台输入相当于环境变量）。
 - **首页循环模式**：`goods_ids` 留空或未提供时，保持原行为——在 Appium 驱动下点击拼多多首页商品、停留详情后返回首页、再向上滑动加载新商品（默认持续运行到手动停止）。
 
 配置示例（默认文件 `pdd_product_browser.config.json`，`goods_ids` 留空即首页循环）：

@@ -41,6 +41,7 @@ import { isOfflineDevice, visibleDevices } from "./deviceVisibility";
 import { thumbnailCacheKey } from "./thumbnails";
 import { DEVICE_PENDING_TIMEOUT_MS, shouldShowDevicePending } from "./devicePending";
 import { deviceQuickShortcut, isEditableShortcutTarget } from "./deviceShortcuts";
+import { captureScreenFeedback } from "./captureFeedback";
 import {
   DEFAULT_PREFERENCES,
   loadPreferences,
@@ -1822,14 +1823,15 @@ export function App() {
     const deviceKey = device.key;
     screenShortcutBusyRef.current = true;
     try {
-      const result = await window.desktop.captureScreen({ deviceKey });
+      const result = await window.desktop.captureScreen({
+        deviceKey,
+        saveToGallery: preferences.screenshotToGallery,
+      });
       if (activeKeyRef.current !== deviceKey) {
         return;
       }
-      pushToast(
-        result.ok ? "屏幕截图已复制到剪贴板。" : "截图失败，请重试。",
-        result.ok ? "success" : "error",
-      );
+      const feedback = captureScreenFeedback(result);
+      pushToast(feedback.message, feedback.tone);
     } catch (error) {
       if (activeKeyRef.current !== deviceKey) {
         return;
@@ -1838,7 +1840,7 @@ export function App() {
     } finally {
       screenShortcutBusyRef.current = false;
     }
-  }, [pushToast]);
+  }, [preferences.screenshotToGallery, pushToast]);
 
   /* 未投屏时的 Cmd(Ctrl)+V：文字由主进程读系统剪贴板并写入当前 Android / iPhone 手机。 */
   const pasteClipboardShortcut = useCallback(async () => {

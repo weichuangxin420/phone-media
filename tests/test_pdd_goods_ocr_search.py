@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = PROJECT_ROOT / "examples" / "automation" / "pdd_goods_ocr_search.py"
@@ -315,6 +316,196 @@ class InputResolutionTests(unittest.TestCase):
         )
         self.assertEqual(inputs.expected_text, "后天达")
         self.assertEqual(inputs.config_path, pdd.DEFAULT_CONFIG_PATH)
+
+
+class ClipboardInputTests(unittest.TestCase):
+    def _edit_xml(self, text: str, *, focused: bool = True) -> str:
+        node = (
+            '<node index="0" text="' + text + '" class="android.widget.EditText" '
+            'package="com.xunmeng.pinduoduo" content-desc="搜索" clickable="true" '
+            f'focused="{"true" if focused else "false"}" bounds="[120,151][1034,260]" />'
+        )
+        return _hierarchy(node + SEARCH_BUTTON)
+
+    class FakeAdb:
+        def __init__(self, states):
+            self.states = list(states)
+            self.calls = []
+
+        def shell(self, *args):
+            self.calls.append(args)
+            return ""
+
+        def dump_ui(self):
+            if len(self.states) > 1:
+                return self.states.pop(0)
+            return self.states[0]
+
+    class FakePaster:
+        def __init__(self):
+            self.pasted = []
+
+        def paste(self, text: str):
+            self.pasted.append(text)
+
+    def test_type_goods_url_pastes_without_input_text(self):
+        url = "https://mobile.yangkeduo.com/goods.html?goods_id=1036716899861"
+        adb = self.FakeAdb([self._edit_xml("旧内容"), self._edit_xml(url)])
+        paster = self.FakePaster()
+        field = pdd.type_goods_url(adb, url, paster=paster)
+        self.assertEqual(field.text, url)
+        self.assertEqual(paster.pasted, [url])
+        self.assertIn(("input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A"), adb.calls)
+        self.assertIn(("input", "keyevent", "KEYCODE_DEL"), adb.calls)
+        self.assertFalse(any(call[:2] == ("input", "text") for call in adb.calls))
+
+    def test_type_goods_url_falls_back_to_per_char_delete_and_repastes(self):
+        url = "https://mobile.yangkeduo.com/goods.html?goods_id=991759644807"
+        adb = self.FakeAdb(
+            [
+                self._edit_xml("旧内容"),
+                self._edit_xml("旧内容" + url),
+                self._edit_xml(url),
+            ]
+        )
+        paster = self.FakePaster()
+        field = pdd.type_goods_url(adb, url, paster=paster)
+        self.assertEqual(field.text, url)
+        self.assertEqual(paster.pasted, [url, url])
+        self.assertIn(("input", "keyevent", "KEYCODE_MOVE_END"), adb.calls)
+        delete_calls = [call for call in adb.calls if call[:2] == ("input", "keyevent") and "KEYCODE_DEL" in call[2:]]
+        self.assertTrue(any(len(call) > 4 for call in delete_calls))
+        self.assertFalse(any(call[:2] == ("input", "text") for call in adb.calls))
+
+    def test_type_goods_url_reports_mismatch_and_does_not_use_input_text(self):
+        url = "https://mobile.yangkeduo.com/goods.html?goods_id=991759644807"
+        adb = self.FakeAdb(
+            [
+                self._edit_xml("旧内容"),
+                self._edit_xml("被输入法改写"),
+                self._edit_xml("仍被改写"),
+            ]
+        )
+        paster = self.FakePaster()
+        with self.assertRaisesRegex(pdd.AutomationError, "无法把商品链接粘贴"):
+            pdd.type_goods_url(adb, url, paster=paster)
+        self.assertEqual(paster.pasted, [url, url])
+        self.assertFalse(any(call[:2] == ("input", "text") for call in adb.calls))
+
+    def test_clipboard_paster_lifecycle_and_paste_flag(self):
+        created = []
+
+        class FakeWatch:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.started = False
+                self.stop_count = 0
+                self.clipboard_calls = []
+                created.append(self)
+
+            def start(self):
+                self.started = True
+
+            def set_clipboard(self, text: str, *, paste: bool = False):
+                self.clipboard_calls.append((text, paste))
+
+            def stop(self):
+                self.stop_count += 1
+
+        with mock.patch.object(pdd, "_load_clipboard_watch_class", return_value=FakeWatch):
+            paster = pdd.ClipboardPaster(serial="serial-demo", adb_path="/fake/adb")
+            paster.start()
+            paster.paste("https://example.test/goods")
+            paster.stop()
+            paster.stop()
+        self.assertEqual(len(created), 1)
+        watch = created[0]
+        self.assertEqual(watch.kwargs["identifier"], "serial-demo")
+        self.assertEqual(watch.kwargs["adb_path"], "/fake/adb")
+        self.assertEqual(watch.kwargs["session_id"], "pdd-ocr")
+        self.assertTrue(callable(watch.kwargs["log"]))
+        self.assertTrue(watch.started)
+        self.assertEqual(watch.clipboard_calls, [("https://example.test/goods", True)])
+        self.assertEqual(watch.stop_count, 1)
+
+    def test_clipboard_paster_wraps_start_and_paste_errors(self):
+        class FailingStartWatch:
+            def __init__(self, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("scrcpy-server.jar 不存在")
+
+            def stop(self):
+                pass
+
+        with mock.patch.object(pdd, "_load_clipboard_watch_class", return_value=FailingStartWatch):
+            paster = pdd.ClipboardPaster(serial="serial-demo", adb_path="/fake/adb")
+            with self.assertRaisesRegex(pdd.AutomationError, "无法启动 Android 剪贴板通道"):
+                paster.start()
+            with self.assertRaisesRegex(pdd.AutomationError, "尚未启动"):
+                paster.paste("x")
+
+        class FailingPasteWatch:
+            def __init__(self, **kwargs):
+                pass
+
+            def start(self):
+                pass
+
+            def set_clipboard(self, text: str, *, paste: bool = False):
+                raise RuntimeError("手机拒绝写入剪贴板")
+
+            def stop(self):
+                pass
+
+        with mock.patch.object(pdd, "_load_clipboard_watch_class", return_value=FailingPasteWatch):
+            paster = pdd.ClipboardPaster(serial="serial-demo", adb_path="/fake/adb")
+            paster.start()
+            with self.assertRaisesRegex(pdd.AutomationError, "无法通过剪贴板粘贴"):
+                paster.paste("x")
+            paster.stop()
+
+    def test_find_app_python_dir_discovers_packaged_and_dev_layouts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            script = root / "examples" / "automation" / "pdd_goods_ocr_search.py"
+            script.parent.mkdir(parents=True)
+            script.write_text("", encoding="utf-8")
+            packaged = root / "python"
+            packaged.mkdir()
+            (packaged / "android_clipboard_watch.py").write_text("", encoding="utf-8")
+            self.assertEqual(pdd.find_app_python_dir(script_file=script, env={}), packaged.resolve())
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            script = root / "examples" / "automation" / "pdd_goods_ocr_search.py"
+            script.parent.mkdir(parents=True)
+            script.write_text("", encoding="utf-8")
+            dev = root / "desktop" / "python"
+            dev.mkdir(parents=True)
+            (dev / "android_clipboard_watch.py").write_text("", encoding="utf-8")
+            self.assertEqual(pdd.find_app_python_dir(script_file=script, env={}), dev.resolve())
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            script = root / "examples" / "automation" / "pdd_goods_ocr_search.py"
+            script.parent.mkdir(parents=True)
+            script.write_text("", encoding="utf-8")
+            extra = root / "custom-python"
+            extra.mkdir()
+            (extra / "android_clipboard_watch.py").write_text("", encoding="utf-8")
+            self.assertEqual(
+                pdd.find_app_python_dir(script_file=script, env={"PHONE_MEDIA_PYTHON_DIR": str(extra)}),
+                extra.resolve(),
+            )
+            self.assertIsNone(pdd.find_app_python_dir(script_file=script, env={}))
+
+    def test_script_no_longer_contains_ocr_warmup_step(self):
+        source = SCRIPT_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("OCR_WARMUP_TIMEOUT", source)
+        self.assertNotIn("正在预热 OCR", source)
+        self.assertNotIn("OCR 预热完成", source)
 
 
 class ToolLocationTests(unittest.TestCase):

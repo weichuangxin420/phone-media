@@ -59,6 +59,11 @@ export interface AppPreferences {
    * USB 控制通道本身会在 iPhone 投屏时自动连接；关闭时仅查看画面。
    */
   iphoneMirrorControl: boolean;
+  /**
+   * F3 截图同时存入手机相册：默认关闭。开启后复制到电脑剪贴板的同时，
+   * 把同一张截图写入 Android 手机相册；iPhone 不支持写入时保留剪贴板并提示。
+   */
+  screenshotToGallery: boolean;
   /** 「传输文字」和诊断日志使用的后端域名（只含 origin）。 */
   textApiOrigin: string;
 }
@@ -75,6 +80,7 @@ export const DEFAULT_PREFERENCES: Readonly<AppPreferences> = Object.freeze({
   mirrorAudio: false,
   trackpadScroll: true,
   iphoneMirrorControl: true,
+  screenshotToGallery: false,
   textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
 });
 
@@ -162,6 +168,10 @@ export function normalizePreferences(value: unknown): AppPreferences {
       typeof source.iphoneMirrorControl === "boolean"
         ? source.iphoneMirrorControl
         : DEFAULT_PREFERENCES.iphoneMirrorControl,
+    screenshotToGallery:
+      typeof source.screenshotToGallery === "boolean"
+        ? source.screenshotToGallery
+        : DEFAULT_PREFERENCES.screenshotToGallery,
     textApiOrigin: resolveStoredTextApiOrigin(source.textApiOrigin),
   };
 }

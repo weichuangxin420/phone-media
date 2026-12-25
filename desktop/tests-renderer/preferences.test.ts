@@ -13,7 +13,7 @@ import {
   preferencesStorageKey,
 } from "../src/renderer/settings/preferences.ts";
 
-test("默认偏好：自动刷新、3 秒后备、标准密度、不静音、关闭实验功能、WPD 通道、开启触控板适配、开启 iPhone 投屏控制、投屏时隐藏首页", () => {
+test("默认偏好：自动刷新、3 秒后备、标准密度、不静音、关闭实验功能、WPD 通道、开启触控板适配、开启 iPhone 投屏控制、截图存相册默认关闭、投屏时隐藏首页", () => {
   assert.deepEqual({ ...DEFAULT_PREFERENCES }, {
     mediaPollIntervalMs: 3000,
     autoMediaRefresh: true,
@@ -26,6 +26,7 @@ test("默认偏好：自动刷新、3 秒后备、标准密度、不静音、关
     mirrorAudio: false,
     trackpadScroll: true,
     iphoneMirrorControl: true,
+    screenshotToGallery: false,
     textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
   });
   assert.deepEqual(MEDIA_POLL_OPTIONS, [3000, 5000, 10000]);
@@ -51,6 +52,7 @@ test("合法字段全部保留", () => {
       mirrorAudio: true,
       trackpadScroll: false,
       iphoneMirrorControl: true,
+      screenshotToGallery: true,
       textApiOrigin: "https://api.example.com:8443",
     }),
     {
@@ -65,6 +67,7 @@ test("合法字段全部保留", () => {
       mirrorAudio: true,
       trackpadScroll: false,
       iphoneMirrorControl: true,
+      screenshotToGallery: true,
       textApiOrigin: "https://api.example.com:8443",
     },
   );
@@ -99,6 +102,7 @@ test("逐字段校验：非法值只回退该字段", () => {
       mirrorAudio: false,
       trackpadScroll: true,
       iphoneMirrorControl: true,
+      screenshotToGallery: false,
       textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
     },
   );
@@ -150,6 +154,18 @@ test("触控板适配：缺省为开，只接受布尔值", () => {
   for (const value of ["false", 0, 1, null, [], {}]) {
     assert.equal(normalizePreferences({ trackpadScroll: value }).trackpadScroll, true);
   }
+});
+
+test("F3 截图存入手机相册：缺省关闭，只接受布尔值，旧数据缺失时回退关闭", () => {
+  assert.equal(normalizePreferences({}).screenshotToGallery, false);
+  assert.equal(normalizePreferences({ screenshotToGallery: true }).screenshotToGallery, true);
+  assert.equal(normalizePreferences({ screenshotToGallery: false }).screenshotToGallery, false);
+  for (const value of ["true", 0, 1, null, [], {}]) {
+    assert.equal(normalizePreferences({ screenshotToGallery: value }).screenshotToGallery, false);
+  }
+  // 只有其它旧字段的存储：必须回退为关闭。
+  assert.equal(parsePreferences(JSON.stringify({ trackpadScroll: false })).screenshotToGallery, false);
+  assert.equal(parsePreferences(JSON.stringify({ screenshotToGallery: true })).screenshotToGallery, true);
 });
 
 test("iPhone 连接通道：只接受 wpd/afc，非法值回退 wpd", () => {
@@ -219,6 +235,7 @@ test("JSON 往返：合法偏好不丢失", () => {
     mirrorAudio: true,
     trackpadScroll: false,
     iphoneMirrorControl: true,
+    screenshotToGallery: true,
     textApiOrigin: "http://127.0.0.1:8080",
   });
   assert.deepEqual(parsePreferences(stored), {
@@ -233,6 +250,7 @@ test("JSON 往返：合法偏好不丢失", () => {
     mirrorAudio: true,
     trackpadScroll: false,
     iphoneMirrorControl: true,
+    screenshotToGallery: true,
     textApiOrigin: "http://127.0.0.1:8080",
   });
 });

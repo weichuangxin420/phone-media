@@ -4,7 +4,7 @@
 流程（全部针对真实 Android 手机，不读取任何模拟数据）：
 1. 读取 goodsId 列表与预期文案（配置文件、环境变量或命令行参数）。
 2. 确认手机前台是拼多多搜索页，搜索输入框存在且已获得焦点。
-3. 依次输入 https://mobile.yangkeduo.com/goods.html?goods_id=<id>，点击搜索。
+3. 通过系统剪贴板粘贴 https://mobile.yangkeduo.com/goods.html?goods_id=<id>（不切换输入法），点击搜索。
 4. 对商品页截图调用应用提供的 OCR helper，判断是否出现预期文案。
 5. 命中即停止，手机停留在该商品页；未命中则按返回键回到搜索页继续下一个。
    全部 goodsId 都未命中时同样回到搜索页，并以退出码 3 结束。
@@ -31,6 +31,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -47,7 +48,6 @@ DEFAULT_CONFIG_NAME = "pdd_goods_ocr_search.config.json"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().with_name(DEFAULT_CONFIG_NAME)
 DEFAULT_RESULT_TIMEOUT = 15.0
 DEFAULT_POLL_INTERVAL = 0.8
-OCR_WARMUP_TIMEOUT = 45.0
 OCR_CALL_TIMEOUT = 30.0
 ADB_TIMEOUT = 25.0
 PAGE_CHANGE_TIMEOUT = 6.0
@@ -519,6 +519,102 @@ def find_ocr_helper(env: Mapping[str, str] | None = None) -> str | None:
     return None
 
 
+def find_app_python_dir(
+    script_file: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """查找随应用提供的 Android 剪贴板组件所在目录（含 android_clipboard_watch.py）。"""
+
+    environment = os.environ if env is None else env
+    script_path = (script_file or Path(__file__)).resolve()
+    script_dir = script_path.parent
+    app_root = script_dir.parents[1] if len(script_dir.parents) > 1 else script_dir.parent
+    candidates: list[Path] = []
+    configured = (environment.get("PHONE_MEDIA_PYTHON_DIR") or "").strip()
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    # 安装版/Windows 包：examples/automation 的上一级 resources/app 下是 python/；
+    # 开发态：仓库根目录下是 desktop/python/。
+    candidates.append(app_root / "python")
+    candidates.append(app_root / "desktop" / "python")
+    for candidate in candidates:
+        try:
+            if (candidate / "android_clipboard_watch.py").is_file():
+                return candidate.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _load_clipboard_watch_class() -> type:
+    """延迟加载应用自带的只读控制剪贴板通道，避免脚本导入时依赖桌面端模块。"""
+
+    python_dir = find_app_python_dir()
+    if python_dir is None:
+        raise AutomationError(
+            "未找到 Phone Media 的 Android 剪贴板组件（android_clipboard_watch.py）；"
+            "请从安装版应用或仓库 desktop/python 环境运行，或设置 PHONE_MEDIA_PYTHON_DIR。"
+        )
+    path_text = str(python_dir)
+    if path_text not in sys.path:
+        sys.path.insert(0, path_text)
+    try:
+        from android_clipboard_watch import AndroidClipboardWatch  # type: ignore[import-not-found]
+    except Exception as exc:  # noqa: BLE001 - 统一转成中文运行错误
+        detail = str(exc).strip().replace("\n", " ")[:200]
+        raise AutomationError(
+            f"加载 Android 剪贴板组件失败：{type(exc).__name__}：{detail or '无详细信息'}"
+        ) from exc
+    return AndroidClipboardWatch
+
+
+class ClipboardPaster:
+    """经 Phone Media 的只读控制剪贴板通道粘贴文字，不读取或切换系统输入法。"""
+
+    def __init__(self, *, serial: str, adb_path: str) -> None:
+        self._serial = serial
+        self._adb_path = adb_path
+        self._watch: object | None = None
+
+    def start(self) -> None:
+        watch_class = _load_clipboard_watch_class()
+        try:
+            watch = watch_class(
+                identifier=self._serial,
+                session_id="pdd-ocr",
+                adb_path=self._adb_path,
+                log=lambda _message: None,
+            )
+            watch.start()
+        except Exception as exc:  # noqa: BLE001 - 统一转成中文运行错误
+            detail = str(exc).strip().replace("\n", " ")[:200]
+            raise AutomationError(
+                f"无法启动 Android 剪贴板通道（不切换输入法粘贴需要它）：{detail or type(exc).__name__}"
+            ) from exc
+        self._watch = watch
+
+    def paste(self, text: str) -> None:
+        watch = self._watch
+        if watch is None:
+            raise AutomationError("Android 剪贴板通道尚未启动，无法粘贴商品链接。")
+        try:
+            watch.set_clipboard(text, paste=True)
+        except Exception as exc:  # noqa: BLE001 - 统一转成中文运行错误
+            detail = str(exc).strip().replace("\n", " ")[:200]
+            raise AutomationError(
+                f"无法通过剪贴板粘贴商品链接：{detail or type(exc).__name__}"
+            ) from exc
+
+    def stop(self) -> None:
+        watch, self._watch = self._watch, None
+        if watch is None:
+            return
+        try:
+            watch.stop()
+        except Exception:  # noqa: BLE001 - 清理阶段不掩盖原始错误
+            pass
+
+
 def run_ocr(helper_path: str, image_path: Path, *, timeout: float = OCR_CALL_TIMEOUT) -> OcrResult:
     """调用 pmd-ocr 识别截图，返回 items 与 helper 自报耗时。"""
 
@@ -738,33 +834,37 @@ def ensure_search_field(adb: AdbClient, *, timeout: float = PAGE_STATE_TIMEOUT) 
     )
 
 
-def type_goods_url(adb: AdbClient, url: str) -> SearchField:
-    """清空搜索框旧内容，输入链接，并通过界面结构校验写入结果。"""
+def type_goods_url(adb: AdbClient, url: str, *, paster: ClipboardPaster) -> SearchField:
+    """清空搜索框旧内容，通过剪贴板粘贴链接，并通过界面结构校验结果。"""
 
+    field = find_search_input(adb.dump_ui())
+    if field is None:
+        raise AutomationError("未找到拼多多搜索输入框，无法粘贴商品链接。")
+    field = _focus_search_field(adb, field)
     adb.shell("input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
     time.sleep(0.15)
     adb.shell("input", "keyevent", "KEYCODE_DEL")
     time.sleep(0.15)
-    adb.shell("input", "text", url)
-    time.sleep(0.45)
+    paster.paste(url)
+    time.sleep(0.35)
     field = find_search_input(adb.dump_ui())
     if field is not None and field.text == url:
         return field
-    # 某些输入法/Android 版本全选删除无效时，按当前内容长度逐字删除后再输入。
+    # 某些输入法/Android 版本全选删除无效时，按当前内容长度逐字删除后再粘贴。
     if field is None:
-        raise AutomationError("输入商品链接后未找到拼多多搜索输入框，脚本停止。")
+        raise AutomationError("粘贴商品链接后未找到拼多多搜索输入框，脚本停止。")
     current = field.text
     field = _focus_search_field(adb, field)
     adb.shell("input", "keyevent", "KEYCODE_MOVE_END")
-    delete_count = max(len(current) + 4, 8)
+    delete_count = min(max(len(current) + 4, 8), 200)
     adb.shell("input", "keyevent", *(["KEYCODE_DEL"] * delete_count))
     time.sleep(0.3)
-    adb.shell("input", "text", url)
-    time.sleep(0.45)
+    paster.paste(url)
+    time.sleep(0.35)
     field = find_search_input(adb.dump_ui())
     if field is None or field.text != url:
         shown = field.text[:80] if field is not None else "未找到输入框"
-        raise AutomationError(f"无法把商品链接写入拼多多搜索输入框（当前内容：「{shown}」）。")
+        raise AutomationError(f"无法把商品链接粘贴到拼多多搜索输入框（当前内容：「{shown}」）。")
     return field
 
 
@@ -820,6 +920,7 @@ def search_goods(
     adb: AdbClient,
     ocr_helper: str,
     *,
+    paster: ClipboardPaster,
     goods_id: str,
     index: int,
     total: int,
@@ -835,8 +936,8 @@ def search_goods(
     print(f"[{index}/{total}] goodsId={goods_id}", flush=True)
     print(f"  链接：{url}", flush=True)
     ensure_search_field(adb, timeout=3.0)
-    type_goods_url(adb, url)
-    print("  已清空搜索框旧内容并写入链接，界面结构校验一致。", flush=True)
+    type_goods_url(adb, url, paster=paster)
+    print("  已清空搜索框旧内容并通过剪贴板粘贴链接，界面结构校验一致。", flush=True)
     x, y = click_search_button(adb)
     clicked_at = time.monotonic()
     deadline = clicked_at + timeout
@@ -910,6 +1011,28 @@ def return_to_search_page(adb: AdbClient) -> SearchField:
 # ---------------------------------------------------------------------------
 # 命令行入口
 # ---------------------------------------------------------------------------
+
+
+def _raise_keyboard_interrupt(signum: int, frame: object) -> None:
+    """把停止信号转为 KeyboardInterrupt，确保 finally 能回收剪贴板通道。"""
+
+    raise KeyboardInterrupt
+
+
+def _install_sigterm_handler() -> object | None:
+    try:
+        return signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _restore_sigterm_handler(previous: object | None) -> None:
+    if previous is None:
+        return
+    try:
+        signal.signal(signal.SIGTERM, previous)  # type: ignore[arg-type]
+    except (AttributeError, OSError, ValueError):
+        pass
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -1008,60 +1131,62 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="pdd-goods-ocr-") as temporary_dir:
         screen_path = Path(temporary_dir) / "screen.png"
+        previous_sigterm = _install_sigterm_handler()
         try:
             ensure_search_field(adb, timeout=PAGE_STATE_TIMEOUT)
-            print("正在预热 OCR（首次加载 macOS Vision 可能需要十几秒）…", flush=True)
-            adb.screenshot_png(screen_path)
-            warm_started = time.monotonic()
-            warm = run_ocr(helper_path, screen_path, timeout=OCR_WARMUP_TIMEOUT)
-            warm_seconds = time.monotonic() - warm_started
-            print(f"OCR 预热完成：识别 {len(warm.items)} 行，用时 {warm_seconds:.1f} 秒。", flush=True)
-
-            for index, goods_id in enumerate(inputs.goods_ids, 1):
-                outcome = search_goods(
-                    adb,
-                    helper_path,
-                    goods_id=goods_id,
-                    index=index,
-                    total=len(inputs.goods_ids),
-                    expected_text=inputs.expected_text,
-                    timeout=args.timeout,
-                    poll_interval=args.poll_interval,
-                    verbose=args.verbose,
-                    screen_path=screen_path,
-                )
-                if outcome.matched and outcome.match is not None:
-                    print("", flush=True)
-                    print(
-                        f"成功：第 {index} 个 goodsId={goods_id} 的页面 OCR 找到预期文案"
-                        f"「{inputs.expected_text}」。",
-                        flush=True,
+            print("正在准备剪贴板粘贴通道（不切换输入法）…", flush=True)
+            paster = ClipboardPaster(serial=serial, adb_path=adb_path)
+            try:
+                paster.start()
+                print("剪贴板粘贴通道已就绪。", flush=True)
+                for index, goods_id in enumerate(inputs.goods_ids, 1):
+                    outcome = search_goods(
+                        adb,
+                        helper_path,
+                        paster=paster,
+                        goods_id=goods_id,
+                        index=index,
+                        total=len(inputs.goods_ids),
+                        expected_text=inputs.expected_text,
+                        timeout=args.timeout,
+                        poll_interval=args.poll_interval,
+                        verbose=args.verbose,
+                        screen_path=screen_path,
                     )
-                    print(f"命中片段：「{outcome.match.snippet[:160]}」", flush=True)
-                    print(f"链接：{build_goods_url(goods_id)}", flush=True)
-                    print(
-                        f"点击搜索后用时 {outcome.elapsed_seconds:.1f} 秒，共 OCR {outcome.attempts} 次。",
-                        flush=True,
-                    )
-                    print("已停止，后续 goodsId 不再检查；手机停留在该商品页面。", flush=True)
-                    return EXIT_OK
+                    if outcome.matched and outcome.match is not None:
+                        print("", flush=True)
+                        print(
+                            f"成功：第 {index} 个 goodsId={goods_id} 的页面 OCR 找到预期文案"
+                            f"「{inputs.expected_text}」。",
+                            flush=True,
+                        )
+                        print(f"命中片段：「{outcome.match.snippet[:160]}」", flush=True)
+                        print(f"链接：{build_goods_url(goods_id)}", flush=True)
+                        print(
+                            f"点击搜索后用时 {outcome.elapsed_seconds:.1f} 秒，共 OCR {outcome.attempts} 次。",
+                            flush=True,
+                        )
+                        print("已停止，后续 goodsId 不再检查；手机停留在该商品页面。", flush=True)
+                        return EXIT_OK
 
-                print(f"  未命中「{inputs.expected_text}」。", flush=True)
-                hints = ocr_hint_lines(outcome.items, inputs.expected_text)
-                if hints:
-                    print("  页面相关 OCR 文案：" + "；".join(f"「{line}」" for line in hints), flush=True)
-                else:
-                    print("  页面未识别到含发货/送达等关键词的文案；可加 --verbose 查看全部 OCR 文案。", flush=True)
-                if index < len(inputs.goods_ids):
-                    print("  返回搜索页，准备检查下一个 goodsId…", flush=True)
-                else:
-                    print("  已是最后一个 goodsId，返回搜索页后结束。", flush=True)
-                try:
-                    return_to_search_page(adb)
-                except AutomationError as exc:
-                    raise AutomationError(
-                        f"第 {index} 个 goodsId（{goods_id}）未命中后返回搜索页失败：{exc}"
-                    ) from exc
+                    print(f"  未命中「{inputs.expected_text}」。", flush=True)
+                    hints = ocr_hint_lines(outcome.items, inputs.expected_text)
+                    if hints:
+                        print("  页面相关 OCR 文案：" + "；".join(f"「{line}」" for line in hints), flush=True)
+                    else:
+                        print("  页面未识别到含发货/送达等关键词的文案；可加 --verbose 查看全部 OCR 文案。", flush=True)
+                    if index < len(inputs.goods_ids):
+                        print("  返回搜索页，准备检查下一个 goodsId…", flush=True)
+                    else:
+                        print("  已是最后一个 goodsId，返回搜索页后结束。", flush=True)
+                    try:
+                        return_to_search_page(adb)
+                    except AutomationError as exc:
+                        raise AutomationError(
+                            f"第 {index} 个 goodsId（{goods_id}）未命中后返回搜索页失败：{exc}"
+                        ) from exc
+            finally:
+                paster.stop()
 
             print("", flush=True)
             print(
@@ -1077,6 +1202,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         except KeyboardInterrupt:
             print("已取消。", flush=True)
             return 130
+        finally:
+            _restore_sigterm_handler(previous_sigterm)
 
 
 if __name__ == "__main__":

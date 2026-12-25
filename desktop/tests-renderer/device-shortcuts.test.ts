@@ -138,11 +138,14 @@ test("主窗口快捷键接线：仅未投屏非输入非模态时触发 F3/Cmd+
   assert.match(appSource, /mirrorActive: mirrorOnRef\.current/);
   assert.match(appSource, /void captureScreenShortcut\(\)/);
   assert.match(appSource, /void pasteClipboardShortcut\(\)/);
-  assert.match(appSource, /window\.desktop\.captureScreen\(\{ deviceKey \}\)/);
+  const f3Start = appSource.indexOf("const captureScreenShortcut = useCallback");
+  const f3Body = appSource.slice(f3Start, appSource.indexOf("const pasteClipboardShortcut", f3Start));
+  assert.match(f3Body, /window\.desktop\.captureScreen\(\{\s*deviceKey,\s*saveToGallery: preferences\.screenshotToGallery,\s*\}\)/);
   assert.match(appSource, /device\.kind !== "android" && device\.kind !== "iphone" && device\.kind !== "wpd"/);
   assert.doesNotMatch(appSource, /iPhone 需先开启投屏后才能使用 F3 截屏/);
   assert.match(appSource, /window\.desktop\.pasteClipboardToDevice\(\{ deviceKey \}\)/);
-  assert.match(appSource, /"屏幕截图已复制到剪贴板。"/);
+  assert.match(appSource, /import \{ captureScreenFeedback \} from "\.\/captureFeedback"/);
+  assert.match(f3Body, /captureScreenFeedback\(result\)/);
   assert.match(appSource, /"电脑文字已粘贴到手机。"/);
   const deps = appSource.slice(appSource.indexOf("/* 键盘交互 */"), appSource.indexOf("/* 供 --self-check"));
   assert.match(deps, /captureScreenShortcut/);

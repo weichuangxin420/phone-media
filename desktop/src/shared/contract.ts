@@ -159,6 +159,8 @@ export const SIDECAR_METHODS = {
   mediaCopySource: "media.copy-source",
   /** Android 当前屏幕截图：返回有界 PNG 临时文件 + 预览令牌。 */
   deviceCaptureScreen: "device.capture-screen",
+  /** 把 device.capture-screen 刚生成的同一张 PNG 存入 Android 手机相册；由主进程在写剪贴板后调用。 */
+  deviceCaptureScreenSaveGallery: "device.capture-screen.save-gallery",
   /** 非阻塞 APK 安装：立即返回 started，结果通过 apk.event 推送。 */
   apkInstall: "apk.install",
   /** 取消正在进行的 APK 安装；空闲时返回 cancelled=false。 */
@@ -321,6 +323,17 @@ export interface CopyResult {
   ok: boolean;
 }
 
+/** 截图存入手机相册的结果；error 为中文原因，不含设备标识或文件名。 */
+export interface CaptureGalleryResult {
+  saved: boolean;
+  error?: string;
+}
+
+/** 截图结果：ok 表示图片已写入电脑剪贴板；仅在请求保存相册时带 gallery。 */
+export interface CaptureScreenResult extends CopyResult {
+  gallery?: CaptureGalleryResult;
+}
+
 /** 复制标注图请求：PNG data URL，主进程校验前缀、长度与可解码性。 */
 export interface CopyAnnotatedImageRequest {
   dataUrl: string;
@@ -393,6 +406,8 @@ export interface VideoCopyRequest {
 /** 复制 Android 当前屏幕请求。 */
 export interface CaptureScreenRequest {
   deviceKey: string;
+  /** 是否把同一张截图同时存入手机相册；省略或 false 时保持原行为。 */
+  saveToGallery?: boolean;
 }
 
 /** 未开启投屏时，将电脑剪贴板纯文本粘贴到当前 Android 或 iPhone 手机的请求（文字由主进程读取）。 */
@@ -939,8 +954,8 @@ export interface DesktopBridge {
   onMcpState(listener: (state: McpState) => void): () => void;
   /** 复制当前单选/预览视频的完整原文件到系统剪贴板；失败时 reject 中文错误。 */
   copyVideo(request: VideoCopyRequest): Promise<CopyResult>;
-  /** 复制当前 Android 屏幕截图到系统剪贴板；失败时 reject 中文错误。 */
-  captureScreen(request: CaptureScreenRequest): Promise<CopyResult>;
+  /** 复制当前 Android / iPhone 屏幕截图到系统剪贴板；失败时 reject 中文错误。saveToGallery 开启时返回相册结果。 */
+  captureScreen(request: CaptureScreenRequest): Promise<CaptureScreenResult>;
   /** 未开启投屏时，将电脑剪贴板纯文本粘贴到当前 Android 手机；文字由主进程读取。 */
   pasteClipboardToDevice(request: PasteClipboardRequest): Promise<void>;
   /** 复制 iPhone 投屏窗口当前帧到系统剪贴板；失败时 reject 中文错误。 */

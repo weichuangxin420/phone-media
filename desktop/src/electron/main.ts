@@ -75,6 +75,8 @@ import {
   type IosAppInstallEvent,
   type AutomationState,
   type AutomationStatus,
+  type CaptureGalleryResult,
+  type CaptureScreenResult,
   type CopyResult,
   type DeviceInfo,
   type DeviceKind,
@@ -5007,10 +5009,39 @@ function isPngImageBytes(bytes: Buffer): boolean {
     const height = bytes.readUInt32BE(20);
     return width > 0 && height > 0 && width <= 20000 && height <= 20000;
 }
-/** 复制当前 Android / iPhone 屏幕：sidecar 真实截图 -> 主进程写图片剪贴板。 */
-async function handleCaptureScreen(requestValue: unknown): Promise<{ ok: boolean }> {
+/** 相册失败原因只接受中文短句；底层 adb 输出可能含标识，不能直接透传。 */
+function captureGalleryErrorText(error: unknown): string {
+    const message = describeError(error).replace(/^Error:\s*/u, "").trim();
+    if (/[\u4e00-\u9fff]/u.test(message))
+        return message.slice(0, 200);
+    return "保存到手机相册失败，请稍后重试。";
+}
+/**
+ * 剪贴板写入成功后再把同一张截图（预览令牌指向的 PNG）存入 Android 手机相册。
+ * 独立于剪贴板流程：任何失败都只返回 gallery 状态，不推翻已成功的剪贴板结果。
+ */
+async function saveCapturedScreenToGallery(deviceKey: string, kind: DeviceKind | undefined, isIosTarget: boolean, token: string): Promise<CaptureGalleryResult> {
+    if (isIosTarget)
+        return { saved: false, error: "iPhone 不支持写入手机相册。" };
+    if (kind !== "android")
+        return { saved: false, error: "当前设备不支持将截图存入手机相册。" };
+    try {
+        const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.deviceCaptureScreenSaveGallery, { deviceKey, token, saveToGallery: true }, 40_000);
+        if (!isRecord(raw) || raw.saved !== true)
+            return { saved: false, error: "手机相册未确认收录截图，请稍后重试。" };
+        return { saved: true };
+    }
+    catch (error) {
+        return { saved: false, error: captureGalleryErrorText(error) };
+    }
+}
+/** 复制当前 Android / iPhone 屏幕：sidecar 真实截图 -> 主进程写图片剪贴板；可选把同一 PNG 存入手机相册。 */
+async function handleCaptureScreen(requestValue: unknown): Promise<CaptureScreenResult> {
     const record = expectRecord(requestValue, "截图参数不正确。");
     const deviceKey = expectNonEmptyString(record.deviceKey, "截图参数不正确。", MAX_ID_LENGTH);
+    if ("saveToGallery" in record && typeof record.saveToGallery !== "boolean")
+        throw new Error("截图保存选项不正确。");
+    const saveToGallery = record.saveToGallery === true;
     if (screenCaptureInFlight)
         throw new Error("正在获取屏幕截图，请稍候。");
     screenCaptureInFlight = true;
@@ -5029,6 +5060,7 @@ async function handleCaptureScreen(requestValue: unknown): Promise<{ ok: boolean
                 await releaseSidecarPreviewToken(raw.token);
             throw error;
         }
+        let gallery: CaptureGalleryResult | undefined;
         try {
             let fileSize = 0;
             try {
@@ -5057,11 +5089,13 @@ async function handleCaptureScreen(requestValue: unknown): Promise<{ ok: boolean
                 throw new Error("截图解码失败，请重试。");
             const pngBlob = new Blob([new Uint8Array(fileBytes)], { type: "image/png" });
             await clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+            if (saveToGallery)
+                gallery = await saveCapturedScreenToGallery(deviceKey, targetDevice?.kind, isIosTarget, capture.token);
         }
         finally {
             await releaseSidecarPreviewToken(capture.token);
         }
-        return { ok: true };
+        return gallery === undefined ? { ok: true } : { ok: true, gallery };
     }
     finally {
         screenCaptureInFlight = false;

@@ -22,6 +22,7 @@ import {
   type AutomationScriptOption,
   type AutomationState,
   type CaptureScreenRequest,
+  type CaptureScreenResult,
   type CopyAnnotatedImageRequest,
   type CopyMirrorFrameRequest,
   type CopyResult,
@@ -153,8 +154,8 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.downloadUpdate, request) as Promise<UpdateDownloadResult>,
   copyVideo: (request: VideoCopyRequest): Promise<CopyResult> =>
     ipcRenderer.invoke(IPC.copyVideo, request) as Promise<CopyResult>,
-  captureScreen: (request: CaptureScreenRequest): Promise<CopyResult> =>
-    ipcRenderer.invoke(IPC.captureScreen, request) as Promise<CopyResult>,
+  captureScreen: (request: CaptureScreenRequest): Promise<CaptureScreenResult> =>
+    ipcRenderer.invoke(IPC.captureScreen, request) as Promise<CaptureScreenResult>,
   pasteClipboardToDevice: (request: PasteClipboardRequest): Promise<void> =>
     ipcRenderer.invoke(IPC.pasteClipboardToDevice, request) as Promise<void>,
   copyMirrorFrame: (request: CopyMirrorFrameRequest): Promise<CopyResult> =>

@@ -104,6 +104,7 @@ class ContractCapabilityTests(unittest.TestCase):
         for method in (
             "media.copy-source",
             "device.capture-screen",
+            "device.capture-screen.save-gallery",
             "apk.install",
             "apk.cancel",
             "mirror.clipboard.get",
@@ -118,6 +119,10 @@ class ContractCapabilityTests(unittest.TestCase):
         self.assertEqual(sidecar.MIRROR_INPUT_ERROR_EVENT, "mirror.input-error")
         self.assertIn('mirrorWarning: "mirror.warning"', contract)
         self.assertEqual(sidecar.MIRROR_WARNING_EVENT, "mirror.warning")
+        self.assertIn('deviceCaptureScreenSaveGallery: "device.capture-screen.save-gallery"', contract)
+        self.assertIn("saveToGallery?: boolean;", contract)
+        self.assertIn("export interface CaptureGalleryResult", contract)
+        self.assertIn("captureScreen(request: CaptureScreenRequest): Promise<CaptureScreenResult>;", contract)
 
     def test_preload_exposes_new_capabilities(self) -> None:
         preload = PRELOAD_PATH.read_text(encoding="utf-8")
@@ -211,6 +216,16 @@ class FakeAndroidProvider:
         self.released: list[str] = []
         self.screen_image = Image.new("RGB", (64, 48), (12, 34, 56))
         self.video_path: Path | None = None
+        # 截图存入相册的真实 adb 命令由测试桩记录；默认返回失败，避免误以为成功。
+        self.adb_calls: list[tuple[list[str], str | None, int]] = []
+        self.adb_responder = None
+
+    def _run_adb(self, arguments, *, serial=None, timeout=30):  # noqa: ANN001
+        args = list(arguments)
+        self.adb_calls.append((args, serial, timeout))
+        if callable(self.adb_responder):
+            return self.adb_responder(args, serial)
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
 
     # -- 设备信息 --
     def supports_apk_install(self) -> bool:
@@ -295,6 +310,8 @@ class _InProcessCapabilityCase(unittest.TestCase):
         self.video_path = self.temp_path / "sample-video.mp4"
         self.video_path.write_bytes(b"\x00" * 4096)
         self.fake.video_path = self.video_path
+        self._saved_gallery_interval = sidecar.ANDROID_GALLERY_VERIFY_INTERVAL_SECONDS
+        sidecar.ANDROID_GALLERY_VERIFY_INTERVAL_SECONDS = 0.0
 
     def tearDown(self) -> None:
         self._finish_active_install()
@@ -306,6 +323,7 @@ class _InProcessCapabilityCase(unittest.TestCase):
         sidecar._PREVIEWS.update(self._saved_previews)
         self._reset_apk_state()
         sidecar._STOP.clear()
+        sidecar.ANDROID_GALLERY_VERIFY_INTERVAL_SECONDS = self._saved_gallery_interval
         self._temp_dir.cleanup()
 
     def _reset_apk_state(self) -> None:
@@ -438,6 +456,325 @@ class _InProcessCapabilityCase(unittest.TestCase):
         sidecar.handle_media_release_preview({"token": result["token"]})
         self.assertNotIn(result["token"], sidecar._PREVIEWS)
         self.assertFalse(png_path.exists())
+
+    # ---------- Android 截图存入手机相册 ----------
+
+    def _capture_screen_preview(self) -> dict:
+        return sidecar.handle_device_capture_screen({"deviceKey": self.fake.key})
+
+    def _save_gallery(self, token: str, **extra) -> dict:
+        params = {"deviceKey": self.fake.key, "token": token, "saveToGallery": True}
+        params.update(extra)
+        return sidecar.handle_device_capture_screen_save_gallery(params)
+
+    def test_gallery_save_option_and_token_validation_never_calls_adb(self) -> None:
+        result = self._capture_screen_preview()
+        token = result["token"]
+        try:
+            for params in (
+                {"deviceKey": self.fake.key, "token": token},
+                {"deviceKey": self.fake.key, "token": token, "saveToGallery": "true"},
+                {"deviceKey": self.fake.key, "token": token, "saveToGallery": 1},
+                {"deviceKey": self.fake.key, "token": token, "saveToGallery": None},
+            ):
+                with self.assertRaises(RuntimeError) as raised:
+                    sidecar.handle_device_capture_screen_save_gallery(params)
+                self.assertEqual(str(raised.exception), "保存相册选项不正确。")
+            skipped = sidecar.handle_device_capture_screen_save_gallery(
+                {"deviceKey": self.fake.key, "token": token, "saveToGallery": False}
+            )
+            self.assertEqual(skipped, {"ok": True, "saved": False, "skipped": True})
+            for bad in ({}, {"token": ""}, {"token": "bad token"}, {"token": 123}, {"token": "x" * 129}):
+                params = {"deviceKey": self.fake.key, "saveToGallery": True, **bad}
+                with self.assertRaises(RuntimeError) as raised:
+                    sidecar.handle_device_capture_screen_save_gallery(params)
+                self.assertEqual(str(raised.exception), "截图保存参数不正确。")
+            with self.assertRaises(RuntimeError) as raised:
+                self._save_gallery("unknown-token-value")
+            self.assertEqual(str(raised.exception), "截图已失效，请重新截图。")
+            with self.assertRaises(RuntimeError) as raised:
+                sidecar.handle_device_capture_screen_save_gallery(
+                    {"deviceKey": "android:other-device", "token": token, "saveToGallery": True}
+                )
+            self.assertEqual(str(raised.exception), "设备已切换，请重新截图。")
+            self.assertEqual(self.fake.adb_calls, [])
+        finally:
+            sidecar.handle_media_release_preview({"token": token})
+
+    def test_gallery_save_rejects_unsupported_device_and_non_capture_preview(self) -> None:
+        self.fake.supports_screen = False
+        with self.assertRaises(RuntimeError) as raised:
+            self._save_gallery("some-token")
+        self.assertEqual(str(raised.exception), "当前设备不支持把截图存入手机相册。")
+        self.fake.supports_screen = True
+        with sidecar._PREVIEWS_LOCK:
+            sidecar._PREVIEWS["media-token-123"] = {
+                "token": "media-token-123",
+                "path": self.video_path,
+                "source": None,
+                "cleanup": False,
+            }
+        try:
+            with self.assertRaises(RuntimeError) as raised:
+                self._save_gallery("media-token-123")
+            self.assertEqual(str(raised.exception), "截图已失效，请重新截图。")
+        finally:
+            sidecar.handle_media_release_preview({"token": "media-token-123"})
+        result = self._capture_screen_preview()
+        token = result["token"]
+        sidecar.handle_media_release_preview({"token": token})
+        with self.assertRaises(RuntimeError) as raised:
+            self._save_gallery(token)
+        self.assertEqual(str(raised.exception), "截图已失效，请重新截图。")
+        self.assertEqual(self.fake.adb_calls, [])
+
+    def test_gallery_save_pushes_broadcasts_and_verifies_mediastore_size(self) -> None:
+        result = self._capture_screen_preview()
+        token = result["token"]
+        png_path = Path(result["path"])
+        size = int(result["size"])
+        state = {"remote": ""}
+
+        def responder(args, serial):  # noqa: ANN001
+            if args[0] == "shell" and args[1] == "mkdir -p /sdcard/Pictures/PhoneMedia":
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if args[0] == "push":
+                state["remote"] = args[2]
+                return SimpleNamespace(returncode=0, stdout="1 file pushed", stderr="")
+            if args[0] == "shell" and args[1].startswith(
+                "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://"
+            ):
+                return SimpleNamespace(returncode=0, stdout="Broadcast completed: result=0", stderr="")
+            if args[0] == "shell" and args[1].startswith(
+                "content query --uri content://media/external/images/media"
+            ):
+                filename = state["remote"].rsplit("/", 1)[-1]
+                self.assertIn(filename, args[1])
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="Row: 0, _id=88, _size=%d, _data=/storage/emulated/0/Pictures/PhoneMedia/%s\n"
+                    % (size, filename),
+                    stderr="",
+                )
+            raise AssertionError("unexpected adb call: " + repr(args))
+
+        self.fake.adb_responder = responder
+        try:
+            outcome = self._save_gallery(token)
+        finally:
+            sidecar.handle_media_release_preview({"token": token})
+        self.assertEqual(outcome, {"ok": True, "saved": True})
+        args_list = [entry[0] for entry in self.fake.adb_calls]
+        self.assertEqual({entry[1] for entry in self.fake.adb_calls}, {"TEST-SERIAL-0001"})
+        self.assertEqual(len(args_list), 4)
+        self.assertEqual(args_list[0], ["shell", "mkdir -p /sdcard/Pictures/PhoneMedia"])
+        self.assertEqual(args_list[1][0], "push")
+        self.assertEqual(args_list[1][1], str(png_path))
+        remote = args_list[1][2]
+        self.assertRegex(
+            remote,
+            r"^/sdcard/Pictures/PhoneMedia/pmd-screenshot-\d{8}-\d{6}-[0-9a-f]{8}\.png$",
+        )
+        self.assertEqual(
+            args_list[2],
+            ["shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://" + remote],
+        )
+        filename = remote.rsplit("/", 1)[-1]
+        self.assertEqual(
+            args_list[3],
+            [
+                "shell",
+                "content query --uri content://media/external/images/media --projection _id:_size:_data "
+                + "--where \"_display_name='" + filename + "'\"",
+            ],
+        )
+
+    def test_gallery_save_requires_mediastore_row_and_cleans_remote_file(self) -> None:
+        result = self._capture_screen_preview()
+        token = result["token"]
+        state = {"remote": ""}
+
+        def responder(args, serial):  # noqa: ANN001
+            if args[0] == "shell" and args[1].startswith("mkdir -p "):
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if args[0] == "push":
+                state["remote"] = args[2]
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if args[0] == "shell" and args[1].startswith("content query "):
+                return SimpleNamespace(returncode=0, stdout="No result found.\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        self.fake.adb_responder = responder
+        try:
+            with self.assertRaises(RuntimeError) as raised:
+                self._save_gallery(token)
+        finally:
+            sidecar.handle_media_release_preview({"token": token})
+        self.assertEqual(str(raised.exception), "手机相册未收录刚保存的截图，请稍后重试。")
+        self.assertNotIn("TEST-SERIAL-0001", str(raised.exception))
+        args_list = [entry[0] for entry in self.fake.adb_calls]
+        queries = [a for a in args_list if a[0] == "shell" and a[1].startswith("content query ")]
+        self.assertEqual(len(queries), 3 * sidecar.ANDROID_GALLERY_VERIFY_ATTEMPTS)
+        self.assertIn(
+            ["shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://" + state["remote"]],
+            args_list,
+        )
+        self.assertIn(
+            ["shell", "content call --uri content://media --method scan_file --arg " + state["remote"]],
+            args_list,
+        )
+        self.assertIn(
+            ["shell", "cmd media_scanner scan-file " + state["remote"]],
+            args_list,
+        )
+        self.assertEqual(args_list[-1], ["shell", "rm -f " + state["remote"]])
+
+    def test_gallery_save_falls_back_when_broadcast_not_indexed(self) -> None:
+        result = self._capture_screen_preview()
+        token = result["token"]
+        size = int(result["size"])
+        state = {"remote": "", "content_call": False}
+
+        def responder(args, serial):  # noqa: ANN001
+            if args[0] == "push":
+                state["remote"] = args[2]
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if args[0] == "shell" and args[1].startswith("mkdir -p "):
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if args[0] == "shell" and args[1].startswith(
+                "content call --uri content://media --method scan_file --arg "
+            ):
+                self.assertIn(state["remote"], args[1])
+                state["content_call"] = True
+                return SimpleNamespace(returncode=0, stdout="Result: Bundle[{scan_result=1}]", stderr="")
+            if args[0] == "shell" and args[1].startswith("content query "):
+                filename = state["remote"].rsplit("/", 1)[-1]
+                row_size = size if state["content_call"] else 1
+                row_id = 90 if state["content_call"] else 9
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="Row: 0, _id=%d, _size=%d, _data=/storage/emulated/0/Pictures/PhoneMedia/%s\n"
+                    % (row_id, row_size, filename),
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        self.fake.adb_responder = responder
+        try:
+            outcome = self._save_gallery(token)
+        finally:
+            sidecar.handle_media_release_preview({"token": token})
+        self.assertEqual(outcome, {"ok": True, "saved": True})
+        args_list = [entry[0] for entry in self.fake.adb_calls]
+        content_call = [
+            "shell",
+            "content call --uri content://media --method scan_file --arg " + state["remote"],
+        ]
+        first_content_index = args_list.index(content_call)
+        queries_before = [
+            a for a in args_list[:first_content_index]
+            if a[0] == "shell" and a[1].startswith("content query ")
+        ]
+        # 广播后只查到尺寸不匹配的记录，必须继续等待重试并回退到 scan_file。
+        self.assertEqual(len(queries_before), sidecar.ANDROID_GALLERY_VERIFY_ATTEMPTS)
+        first_after = args_list[first_content_index + 1]
+        self.assertTrue(first_after[1].startswith("content query "))
+        self.assertEqual(args_list[-1], first_after)
+
+    def test_gallery_save_rechecks_device_after_indexing(self) -> None:
+        result = self._capture_screen_preview()
+        token = result["token"]
+        size = int(result["size"])
+        state = {"remote": ""}
+
+        def responder(args, serial):  # noqa: ANN001
+            if args[0] == "push":
+                state["remote"] = args[2]
+                # 模拟保存期间切换设备：保存后复核必须失败，且不能谎报成功。
+                self.fake.key = "android:other-device"
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if args[0] == "shell" and args[1].startswith("mkdir -p "):
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if args[0] == "shell" and args[1].startswith("content query "):
+                filename = state["remote"].rsplit("/", 1)[-1]
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="Row: 0, _id=5, _size=%d, _data=/storage/emulated/0/Pictures/PhoneMedia/%s\n"
+                    % (size, filename),
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        self.fake.adb_responder = responder
+        try:
+            with self.assertRaises(RuntimeError) as raised:
+                sidecar.handle_device_capture_screen_save_gallery(
+                    {"deviceKey": "android:test-device", "token": token, "saveToGallery": True}
+                )
+        finally:
+            sidecar.handle_media_release_preview({"token": token})
+        self.assertEqual(str(raised.exception), "保存期间设备已切换或断开，请回到原手机相册确认。")
+        args_list = [entry[0] for entry in self.fake.adb_calls]
+        self.assertFalse(any(a[0] == "shell" and a[1].startswith("rm -f ") for a in args_list))
+
+    def test_gallery_save_push_failure_stops_without_cleanup(self) -> None:
+        result = self._capture_screen_preview()
+        token = result["token"]
+        png_path = Path(result["path"])
+
+        def responder(args, serial):  # noqa: ANN001
+            if args[0] == "shell" and args[1].startswith("mkdir -p "):
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if args[0] == "push":
+                return SimpleNamespace(returncode=1, stdout="", stderr="adb: error: failed to copy")
+            raise AssertionError("push failure must stop the save flow")
+
+        self.fake.adb_responder = responder
+        try:
+            with self.assertRaises(RuntimeError) as raised:
+                self._save_gallery(token)
+        finally:
+            sidecar.handle_media_release_preview({"token": token})
+        self.assertEqual(str(raised.exception), "无法把截图写入手机相册目录。")
+        args_list = [entry[0] for entry in self.fake.adb_calls]
+        self.assertEqual(len(args_list), 2)
+        self.assertEqual(args_list[0], ["shell", "mkdir -p /sdcard/Pictures/PhoneMedia"])
+        self.assertEqual(args_list[1][0], "push")
+        self.assertEqual(args_list[1][1], str(png_path))
+        self.assertFalse(any("rm -f" in " ".join(a) for a in args_list))
+
+    def test_media_store_verification_requires_id_size_and_matching_path(self) -> None:
+        verified = sidecar._media_store_has_gallery_file
+        self.assertFalse(verified("No result found.", "a.png", 10))
+        self.assertFalse(
+            verified(
+                "Row: 0, _id=0, _size=10, _data=/storage/emulated/0/Pictures/PhoneMedia/a.png",
+                "a.png",
+                10,
+            )
+        )
+        self.assertFalse(
+            verified(
+                "Row: 0, _id=5, _size=9, _data=/storage/emulated/0/Pictures/PhoneMedia/a.png",
+                "a.png",
+                10,
+            )
+        )
+        self.assertFalse(
+            verified(
+                "Row: 0, _id=5, _size=10, _data=/storage/emulated/0/Pictures/PhoneMedia/b.png",
+                "a.png",
+                10,
+            )
+        )
+        self.assertFalse(verified("Row: 0, _id=5, _data=/storage/emulated/0/Pictures/PhoneMedia/a.png", "a.png", 10))
+        self.assertTrue(
+            verified(
+                "Row: 0, _id=5, _size=10, _data=/storage/emulated/0/Pictures/PhoneMedia/a.png",
+                "a.png",
+                10,
+            )
+        )
 
     # ---------- APK 安装 ----------
 

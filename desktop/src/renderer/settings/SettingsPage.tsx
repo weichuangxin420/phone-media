@@ -693,6 +693,34 @@ export function SettingsPage({
                 </button>
               </div>
             ) : null}
+
+            <div className="settings-row">
+              <div className="settings-label">
+                <span className="settings-label-text">F3 截图同时存入手机相册</span>
+                <span className="settings-help">
+                  默认关闭。开启后按 F3 或点击投屏窗口截屏，会在把截图复制到电脑剪贴板的同时，
+                  把同一张截图保存到 Android 手机相册；iPhone 暂不支持写入相册，会保留剪贴板并提示。
+                  关闭时不会向手机写入截图或操作相册。
+                </span>
+              </div>
+              <button
+                type="button"
+                className="settings-switch"
+                role="switch"
+                aria-checked={preferences.screenshotToGallery}
+                aria-label="F3 截图同时存入手机相册"
+                onClick={() =>
+                  onChange({ screenshotToGallery: !preferences.screenshotToGallery })
+                }
+              >
+                <span className="settings-switch-track" aria-hidden="true">
+                  <span className="settings-switch-thumb" />
+                </span>
+                <span className="settings-switch-state">
+                  {preferences.screenshotToGallery ? "已开启" : "已关闭"}
+                </span>
+              </button>
+            </div>
           </section>
 
           <section className="settings-group settings-group-experimental" aria-labelledby="settings-experimental-title">

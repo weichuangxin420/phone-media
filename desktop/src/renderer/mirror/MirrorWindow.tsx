@@ -56,6 +56,11 @@ import {
   type AppPreferences,
 } from "../settings/preferences";
 import { SettingsPage } from "../settings/SettingsPage";
+import {
+  CAPTURE_GALLERY_UNSUPPORTED_IPHONE_MESSAGE,
+  captureGalleryUnsupported,
+  captureScreenFeedback,
+} from "../captureFeedback";
 import { installMirrorPerf, type MirrorPerfSampler } from "./perf";
 import { MIRROR_RENDER_WINDOW_MS, MirrorRenderWindow } from "./metrics";
 import {
@@ -1673,26 +1678,28 @@ export function MirrorWindow() {
           return;
         }
         const result = await window.desktop.copyMirrorFrame({ dataUrl });
-        if (result.ok) {
-          showToast("屏幕截图已复制到剪贴板。");
-        } else {
-          showToast("截图失败，请重试。", "error");
-        }
+        /* 投屏窗口的 iPhone 截图取自画布帧；iPhone 不能写相册，开启设置时明确提示而不伪造成功。 */
+        const feedback = captureScreenFeedback(
+          result.ok && preferences.screenshotToGallery
+            ? captureGalleryUnsupported(CAPTURE_GALLERY_UNSUPPORTED_IPHONE_MESSAGE)
+            : result,
+        );
+        showToast(feedback.message, feedback.tone === "error" ? "error" : "info");
         return;
       }
-      const result = await window.desktop.captureScreen({ deviceKey });
-      if (result.ok) {
-        showToast("屏幕截图已复制到剪贴板。");
-      } else {
-        showToast("截图失败，请重试。", "error");
-      }
+      const result = await window.desktop.captureScreen({
+        deviceKey,
+        saveToGallery: preferences.screenshotToGallery,
+      });
+      const feedback = captureScreenFeedback(result);
+      showToast(feedback.message, feedback.tone === "error" ? "error" : "info");
     } catch (captureError) {
       showToast(errorMessage(captureError, "截屏失败。"), "error");
     } finally {
       capturingRef.current = false;
       setCapturing(false);
     }
-  }, [showToast]);
+  }, [preferences.screenshotToGallery, showToast]);
 
   const dismissCompletedRecording = useCallback(() => {
     if (recordingActionBusyRef.current !== null) {

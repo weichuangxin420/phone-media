@@ -2762,6 +2762,9 @@ def handle_device_capture_screen(params: dict) -> dict:
         raise RuntimeError("Android 截图为空。")
     if len(png) > MAX_SCREENSHOT_BYTES:
         raise RuntimeError("截图数据超过 20 MB，已拒绝处理。")
+    active_after_capture = _active_device_key()
+    if active_after_capture is not None and active_after_capture != device_key:
+        raise RuntimeError("设备已切换，请重新截图。")
     token = secrets.token_urlsafe(18)
     try:
         PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
@@ -2769,7 +2772,16 @@ def handle_device_capture_screen(params: dict) -> dict:
         target.write_bytes(png)
     except OSError as exc:
         raise RuntimeError("无法保存当前屏幕截图。") from exc
-    _register_preview({"token": token, "path": target, "source": None, "cleanup": True})
+    _register_preview(
+        {
+            "token": token,
+            "path": target,
+            "source": None,
+            "cleanup": True,
+            "kind": "screen_capture",
+            "device_key": device_key,
+        }
+    )
     return {
         "token": token,
         "path": str(target),
@@ -2777,6 +2789,256 @@ def handle_device_capture_screen(params: dict) -> dict:
         "height": height,
         "size": len(png),
     }
+
+
+# ---------- Android 截图存入手机相册 ----------
+# 截图先由主进程写入电脑剪贴板，再按同一张预览 PNG 调用这里。只通过真实 adb
+# 推送到公共 Pictures 目录、触发 MediaStore 扫描并查询确认，绝不伪造成功。
+
+ANDROID_SCREENSHOT_GALLERY_DIR = "/sdcard/Pictures/PhoneMedia"
+ANDROID_GALLERY_ADB_TIMEOUT_SECONDS = 20
+ANDROID_GALLERY_VERIFY_ATTEMPTS = 4
+ANDROID_GALLERY_VERIFY_INTERVAL_SECONDS = 0.25
+
+
+def _android_gallery_serial(provider: object, device_key: str) -> str:
+    """取当前 Android 设备的序列号；仅用于 adb -s，绝不写日志或错误文案。"""
+    getter = getattr(provider, "active_device_identifier", None)
+    if callable(getter):
+        try:
+            serial = getter()
+        except Exception:  # noqa: BLE001 - 由后续兜底或报错处理
+            serial = None
+        if isinstance(serial, str) and serial.strip():
+            return serial.strip()
+    target = getattr(provider, "active", None) or provider
+    serial = getattr(target, "target_serial", None)
+    if isinstance(serial, str) and serial.strip():
+        return serial.strip()
+    prefix, separator, tail = device_key.partition(":")
+    if separator and prefix == "android" and tail.strip():
+        return tail.strip()
+    raise RuntimeError("未找到 Android 设备，无法将截图存入手机相册。")
+
+
+def _run_gallery_adb(
+    provider: object,
+    serial: str,
+    arguments: list[str],
+    *,
+    timeout: int = ANDROID_GALLERY_ADB_TIMEOUT_SECONDS,
+) -> object:
+    """复用 Android Provider 的 adb 执行器（含路径与超时）；测试可注入同名方法。"""
+    target = getattr(provider, "active", None) or provider
+    runner = getattr(target, "_run_adb", None)
+    if callable(runner):
+        return runner(arguments, serial=serial, timeout=timeout)
+    runner = getattr(provider, "_run_adb", None)
+    if callable(runner):
+        return runner(arguments, serial=serial, timeout=timeout)
+    adb_path = _resolve_adb_path()
+    if not adb_path:
+        raise RuntimeError("未找到 ADB，无法将截图存入手机相册。")
+    creationflags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if host_platform.system() == "Windows"
+        else 0
+    )
+    try:
+        return subprocess.run(
+            [adb_path, "-s", serial, *arguments],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            creationflags=creationflags,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("写入手机相册超时，请检查手机后重试。") from exc
+    except OSError as exc:
+        raise RuntimeError("无法启动 ADB，将截图存入手机相册失败。") from exc
+
+
+def _media_store_has_gallery_file(
+    stdout: str,
+    filename: str,
+    expected_size: int,
+) -> bool:
+    """只认可 MediaStore 查询返回的 _id、_size 与 _data 同时匹配的记录。"""
+    for line in (stdout or "").splitlines():
+        if filename not in line:
+            continue
+        id_match = re.search(r"\b_id=(\d+)", line)
+        size_match = re.search(r"\b_size=(\d+)", line)
+        data_match = re.search(r"\b_data=([^,\r\n]+)", line)
+        if id_match is None or size_match is None:
+            continue
+        if int(id_match.group(1)) <= 0 or int(size_match.group(1)) != expected_size:
+            continue
+        if data_match is not None:
+            value = data_match.group(1).strip().strip("'\"")
+            if not value.endswith("/" + filename):
+                continue
+        return True
+    return False
+
+
+def _verify_gallery_file(
+    provider: object,
+    serial: str,
+    filename: str,
+    expected_size: int,
+) -> bool:
+    where = "\"_display_name='" + filename + "'\""
+    # content 命令的 --projection 用冒号分隔列名（不是逗号）。
+    command = (
+        "content query --uri content://media/external/images/media "
+        "--projection _id:_size:_data --where " + where
+    )
+    try:
+        result = _run_gallery_adb(provider, serial, ["shell", command])
+    except Exception:  # noqa: BLE001 - 查询失败按未入库处理，后续继续重试/回退
+        return False
+    if getattr(result, "returncode", 1) != 0:
+        return False
+    stdout = getattr(result, "stdout", "") or ""
+    return _media_store_has_gallery_file(stdout, filename, expected_size)
+
+
+def _remove_gallery_file(provider: object, serial: str, remote_path: str) -> None:
+    try:
+        _run_gallery_adb(provider, serial, ["shell", "rm -f " + remote_path], timeout=10)
+    except Exception:  # noqa: BLE001 - 清理失败不覆盖原始错误
+        pass
+
+
+def _save_android_screenshot_to_gallery(
+    provider: object,
+    device_key: str,
+    source_path: Path,
+    expected_size: int,
+) -> None:
+    """把已截好的 PNG 推到 /sdcard/Pictures/PhoneMedia 并确认 MediaStore 收录。"""
+    serial = _android_gallery_serial(provider, device_key)
+    filename = (
+        "pmd-screenshot-"
+        + time.strftime("%Y%m%d-%H%M%S")
+        + "-"
+        + secrets.token_hex(4)
+        + ".png"
+    )
+    remote_path = ANDROID_SCREENSHOT_GALLERY_DIR + "/" + filename
+    pushed = False
+    verified = False
+    try:
+        mkdir = _run_gallery_adb(
+            provider,
+            serial,
+            ["shell", "mkdir -p " + ANDROID_SCREENSHOT_GALLERY_DIR],
+        )
+        if getattr(mkdir, "returncode", 1) != 0:
+            raise RuntimeError("无法在手机相册目录创建截图文件。")
+        push = _run_gallery_adb(
+            provider,
+            serial,
+            ["push", str(source_path), remote_path],
+            timeout=30,
+        )
+        if getattr(push, "returncode", 1) != 0:
+            raise RuntimeError("无法把截图写入手机相册目录。")
+        pushed = True
+        # 实测 Xiaomi 14 Android 16：push + 媒体扫描广播可被 MediaStore 收录。
+        # 广播在部分新系统可能被忽略，因此再依次尝试 MediaProvider 与 scanner 入口；
+        # 每次扫描后都查询确认，只有确认入库才返回成功。
+        triggers = (
+            "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://" + remote_path,
+            "content call --uri content://media --method scan_file --arg " + remote_path,
+            "cmd media_scanner scan-file " + remote_path,
+        )
+        for trigger in triggers:
+            try:
+                _run_gallery_adb(provider, serial, ["shell", trigger])
+            except Exception:  # noqa: BLE001 - 入口不可用时继续调用后续扫描方式
+                pass
+            for attempt in range(ANDROID_GALLERY_VERIFY_ATTEMPTS):
+                if _verify_gallery_file(provider, serial, filename, expected_size):
+                    verified = True
+                    break
+                if attempt + 1 < ANDROID_GALLERY_VERIFY_ATTEMPTS:
+                    time.sleep(ANDROID_GALLERY_VERIFY_INTERVAL_SECONDS)
+            if verified:
+                break
+        if not verified:
+            raise RuntimeError("手机相册未收录刚保存的截图，请稍后重试。")
+    except Exception:
+        if pushed and not verified:
+            _remove_gallery_file(provider, serial, remote_path)
+        raise
+
+
+def handle_device_capture_screen_save_gallery(params: dict) -> dict:
+    """把同一张截图预览 PNG 存入当前 Android 手机相册；保存前后都核对设备。"""
+    device_key = params.get("deviceKey")
+    if not isinstance(device_key, str) or not device_key:
+        raise RuntimeError("截图保存参数不正确。")
+    if "saveToGallery" not in params or not isinstance(params.get("saveToGallery"), bool):
+        raise RuntimeError("保存相册选项不正确。")
+    if params.get("saveToGallery") is not True:
+        return {"ok": True, "saved": False, "skipped": True}
+    token = params.get("token")
+    if not isinstance(token, str) or not token or len(token) > 128 or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+        raise RuntimeError("截图保存参数不正确。")
+    provider = _provider()
+    if not provider.supports_screen_capture():
+        raise RuntimeError("当前设备不支持把截图存入手机相册。")
+    if _active_device_key() != device_key:
+        raise RuntimeError("设备已切换，请重新截图。")
+    with _PREVIEWS_LOCK:
+        entry = _PREVIEWS.get(token)
+    if (
+        not isinstance(entry, dict)
+        or entry.get("kind") != "screen_capture"
+        or entry.get("device_key") != device_key
+    ):
+        raise RuntimeError("截图已失效，请重新截图。")
+    source_path = entry.get("path")
+    if not isinstance(source_path, Path):
+        raise RuntimeError("截图已失效，请重新截图。")
+    try:
+        inside_preview = source_path.parent == PREVIEW_DIR
+        file_size = source_path.stat().st_size
+    except OSError:
+        raise RuntimeError("截图文件不可用，请重新截图。") from None
+    if (
+        not inside_preview
+        or source_path.suffix != ".png"
+        or file_size <= 0
+        or file_size > MAX_SCREENSHOT_BYTES
+    ):
+        raise RuntimeError("截图文件不可用，请重新截图。")
+    try:
+        with source_path.open("rb") as handle:
+            header = handle.read(24)
+    except OSError:
+        raise RuntimeError("截图文件不可用，请重新截图。") from None
+    if len(header) < 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
+        raise RuntimeError("截图文件不可用，请重新截图。")
+    started_at = time.perf_counter()
+    try:
+        _save_android_screenshot_to_gallery(provider, device_key, source_path, file_size)
+    except Exception as exc:
+        _log("screenshot gallery failed reason=" + type(exc).__name__)
+        raise
+    if _active_device_key() != device_key:
+        raise RuntimeError("保存期间设备已切换或断开，请回到原手机相册确认。")
+    _log(
+        "screenshot gallery saved bytes=%d ms=%.1f device=%s"
+        % (file_size, (time.perf_counter() - started_at) * 1000.0, _device_tag(device_key))
+    )
+    return {"ok": True, "saved": True}
 
 
 def _emit_apk_event(status: str, error: str | None = None) -> None:
@@ -5255,7 +5517,16 @@ def handle_ios_screenshot_capture(params: dict) -> dict:
         target.write_bytes(png)
     except OSError as exc:
         raise RuntimeError("无法保存 iPhone 屏幕截图。") from exc
-    _register_preview({"token": token, "path": target, "source": None, "cleanup": True})
+    _register_preview(
+        {
+            "token": token,
+            "path": target,
+            "source": None,
+            "cleanup": True,
+            "kind": "screen_capture",
+            "device_key": key,
+        }
+    )
     _log(
         "ios.screenshot capture bytes=%d ms=%.1f device=%s"
         % (len(png), (time.perf_counter() - started_at) * 1000.0, _device_tag(key))
@@ -5315,6 +5586,7 @@ HANDLERS = {
     "media.release-preview": handle_media_release_preview,
     "media.copy-source": handle_media_copy_source,
     "device.capture-screen": handle_device_capture_screen,
+    "device.capture-screen.save-gallery": handle_device_capture_screen_save_gallery,
     "apk.install": handle_apk_install,
     "apk.cancel": handle_apk_cancel,
     "ios.app.install": handle_ios_app_install,

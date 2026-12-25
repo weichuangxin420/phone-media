@@ -6,7 +6,7 @@
 
 相关文件：
 
-- 示例脚本：[examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py)（本目录仅保留的示例；仅支持真实 Android，使用 adb、`uiautomator dump` 与 macOS 的 `pmd-ocr` helper；脚本只用 Python 标准库，Windows 未验证）
+- 示例脚本：[examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py)（本目录仅保留的示例；仅支持真实 Android，使用 adb、`uiautomator dump`、macOS 的 `pmd-ocr` helper 与应用自带的只读控制剪贴板组件粘贴链接（不切换输入法）；脚本逻辑用 Python 标准库，Windows 未验证）
 - 拼多多示例配置：[examples/automation/pdd_goods_ocr_search.config.json](../examples/automation/pdd_goods_ocr_search.config.json)
 - 示例说明：[examples/automation/README.md](../examples/automation/README.md)
 - 实现模块：`automation_backend.py`（脚本校验、环境变量与子进程执行，不含界面代码）；桌面端预设目录列表与启动路径校验在 `desktop/src/shared/automation-scripts.ts`（主进程 IPC `automationListScripts`）
@@ -220,20 +220,26 @@ py -3 -m venv .venv
 
 ## 示例脚本 pdd_goods_ocr_search.py（拼多多商品链接 + OCR）
 
-[examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py) 与同目录 [pdd_goods_ocr_search.config.json](../examples/automation/pdd_goods_ocr_search.config.json) 按 goodsId 列表在拼多多 App 中逐个搜索商品链接，并用 OCR 匹配商品页文案；仅支持真实 Android，需要拼多多 App、可用的 ADB 与 macOS 的 `pmd-ocr` helper。
+[examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py) 与同目录 [pdd_goods_ocr_search.config.json](../examples/automation/pdd_goods_ocr_search.config.json) 按 goodsId 列表在拼多多 App 中逐个搜索商品链接，并用 OCR 匹配商品页文案；仅支持真实 Android，需要拼多多 App、可用的 ADB、macOS 的 `pmd-ocr` helper，以及 Phone Media 自带的 Android 只读控制剪贴板组件（`python/android_clipboard_watch.py` 与 `native/scrcpy-server.jar`，用系统剪贴板粘贴链接、不切换输入法，会把当前链接写入手机剪贴板；不依赖 Appium/Selenium）。
 
 - 输入：`goods_ids` 支持中英文逗号、空格、换行分隔的文本、单个整数或由数字字符串/整数组成的数组（只接受纯数字，去重保序）；`expected_text` 是预期文案。匹配前统一全半角并去掉空白和零宽字符，支持单行或相邻 OCR 行拼接。
 - 在控制台运行默认读取同目录配置；桌面端控制台选中本脚本后会显示「商品 goodsId」与「OCR 目标」两个输入框（留空使用配置，填写后分别经 `PDD_GOODS_IDS` / `PDD_EXPECTED_TEXT` 覆盖配置里的 `goods_ids` / `expected_text`）。覆盖优先级：命令行（`--goods-ids` / `--expected-text` / `--config`）> 环境变量（`PDD_GOODS_IDS` / `PDD_EXPECTED_TEXT` / `PDD_GOODS_OCR_CONFIG`）> 配置文件（控制台输入相当于环境变量）。其他参数：`--serial`、`--timeout`（默认 15 秒）、`--poll-interval`（默认 0.8 秒）、`--verbose`。
-- 流程：运行前手机必须解锁并停在拼多多搜索页（搜索框可见）。脚本清空搜索框，写入并校验 `https://mobile.yangkeduo.com/goods.html?goods_id=<id>`，点击顶部「搜索」，等待商品页后截图并调用 OCR。命中立即停止并留在该商品页，后续 goodsId 不再检查；未命中按返回键回搜索页（最多 3 次）再检查下一条；全部未命中则停在搜索页并返回退出码 3。
-- 退出码：`0` 命中，`1` 运行/设备/界面/OCR 错误，`2` 输入/配置/平台错误，`3` 全部未命中，`130` 被中断。启动时会先预热 OCR（上限 45 秒）；之后每次 OCR 通常不到 1 秒。
+- 流程：运行前手机必须解锁并停在拼多多搜索页（搜索框可见）。脚本清空搜索框旧内容，通过控制-only 剪贴板通道粘贴并校验 `https://mobile.yangkeduo.com/goods.html?goods_id=<id>`（不切换输入法，避免中文输入法改写链接），点击顶部「搜索」，等待商品页后截图并调用 OCR。命中立即停止并留在该商品页，后续 goodsId 不再检查；未命中按返回键回搜索页（最多 3 次）再检查下一条；全部未命中则停在搜索页并返回退出码 3。
+- 退出码：`0` 命中，`1` 运行/设备/界面/OCR 错误，`2` 输入/配置/平台错误，`3` 全部未命中，`130` 被中断。启动时不再单独预热 OCR（省去一次额外截图与 OCR 调用）；每个商品页直接截图 OCR，首次 OCR 可能稍慢。
 - 限制：只识别当前可见屏，不滚动页面；仅处理 Android 上的拼多多搜索页；OCR 可能漏识别；商品页发货文案会随商品和时间变化（同一条商品曾出现「本店近期1.8万人下单后次日送达」「本店近期4万人下单后隔日送达」「本店近期2.1万单仅2小时发货」），应选择稳定出现的预期文案。Windows 未验证。
-- 自动化测试：`tests/test_pdd_goods_ocr_search.py` 30 项（输入/配置、OCR 匹配与提示、界面结构判定、主流程命中/未命中返回/退出码等；不连接真实设备）。2026-12-25 精简控制台并新增 OCR 目标输入后，根测试为 **282 OK (skipped=17)**（已删除历史 `pdd_product_browser` 单测）。
+- 自动化测试：`tests/test_pdd_goods_ocr_search.py` **37 项**（输入/配置、OCR 匹配与提示、界面结构判定、剪贴板粘贴/降级/错误与组件目录查找等；不连接真实设备）。2026-12-25 精简控制台、新增 OCR 目标输入、修复搜索框剪贴板粘贴并移除 OCR 预热后，根测试为 **289 OK (skipped=17)**（已删除历史 `pdd_product_browser` 单测）。
 
 **真实设备验证（2026-12-21，macOS 0.1.52 安装版 + Xiaomi 14 / Android 16，1200×2670）**：
 
 - 命令行两组各 2 个 goodsId：预期「本店近期」时第 1 条 OCR 第 1 次命中即停止（退出码 0）；预期「预计7小时内发货」时第 1 条 7 次 OCR 未命中后返回搜索页，第 2 条命中并停止（退出码 0）；预期「隔日送达」时均未命中并回到搜索页（退出码 3）；非法 goodsId 输入返回退出码 2。
 - 隔离安装版控制台：默认配置 3 个示例 goodsId +「后天达」全部未命中，逐条返回搜索页，控制台显示「失败 · 退出码 3 · 耗时 1 分 25 秒」；用 `PDD_GOODS_OCR_CONFIG` 指向 2 个 goodsId +「本店近期」的配置，第 1 条命中，控制台显示「完成 · 退出码 0 · 耗时 18 秒」。两次 console error/warning 均为 0。控制台通过 `window.desktop.startAutomation` IPC 启动（当时版本尚未改下拉选择器）；2026-12-25 已按用户要求只保留本脚本并精简控制台，新增 OCR 目标输入，隔离安装版 CDP 冒烟验证字段与布局，但未重跑真机 OCR 完整流程。
 - 3 个示例 goodsId 在验证时均未出现「后天达」，示例配置以全部未命中（退出码 3）结束；命中路径由页面实际出现的其他文案验证。测试后手机已回到拼多多搜索页。证据：`desktop/artifacts/manual-test/pdd-goods-ocr-20261221/report.md`（ignored，不提交）。
+
+**真实设备验证（2026-12-25，剪贴板粘贴与移除 OCR 预热；Xiaomi 14 / Android 16，1200×2670，搜狗中文九宫格输入法保持默认未切换）**：
+
+- 旧实现经 `adb shell input text` 输入链接时被中文输入法改写；改为 `AndroidClipboardWatch` 控制-only 剪贴板通道（`set_clipboard(url, paste=True)`）后，搜索框内容与 `https://mobile.yangkeduo.com/goods.html?goods_id=991759644807` 完全一致；清空旧内容后粘贴另一条 goodsId 也原样保留。
+- 移除启动阶段的 OCR 预热截图与辅助 OCR 调用后，命令行实跑 1 个 goodsId + 预期「发货」：商品页打开后第 1 次 OCR 命中「未发货秒退」，退出码 0，点击搜索后 6.6 秒；输出无「OCR 预热」步骤，剪贴板通道停止后输入法仍为原搜狗输入法。打包后的隔离安装版控制台也以同一 goodsId/预期文案运行并退出码 0（无预热日志，日志确认经剪贴板粘贴链接，商品页首次 OCR 命中「未发货秒退」），见 [desktop/docs/automation-scripts.md](../desktop/docs/automation-scripts.md) G 层。
+- 限制：本轮仅用真实 Xiaomi 14 / Android 16 验证单个 goodsId 的输入、搜索与首次 OCR 命中及默认配置链路未重测全部 20 个 goodsId；未验证 Windows、其他机型与 iPhone；已打包入本机 0.1.52 构建，线上发布包未更新。
 
 ## 应用内端到端验证（历史）
 

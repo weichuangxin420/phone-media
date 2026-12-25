@@ -521,6 +521,8 @@ export interface AutomationRunRequest {
   deviceKey: string;
   /** 可选：控制台输入的商品 goodsId 文本，主进程/侧车校验后经 PDD_GOODS_IDS 传给脚本。 */
   goodsIds?: string;
+  /** 可选：控制台输入的 OCR 目标文案，主进程/侧车校验后经 PDD_EXPECTED_TEXT 传给脚本。 */
+  expectedText?: string;
 }
 
 export type AutomationStream = "stdout" | "stderr" | "system";

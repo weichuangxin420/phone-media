@@ -90,11 +90,8 @@ REQUIRED_STAGING_FILES = (
     "resources/app/python/ios_quicktime_worker.py",
     "resources/app/python/ios_quicktime_protocol.py",
     "resources/app/python/ios_quicktime_runtime.py",
-    "resources/app/examples/automation/device_info.py",
-    "resources/app/examples/automation/verify_real_device.py",
     "resources/app/examples/automation/pdd_goods_ocr_search.py",
     "resources/app/examples/automation/pdd_goods_ocr_search.config.json",
-    "resources/app/examples/automation/pdd_product_browser.py",
     "resources/app/vendor/ios-quicktime/runtime.json",
     "resources/app/vendor/ios-quicktime/quicktime-NOTICE.txt",
     "resources/app/vendor/ios-quicktime/usb/core.py",
@@ -234,11 +231,8 @@ def run_python_script(script: Path, *args: str) -> None:
 
 
 AUTOMATION_EXAMPLE_FILES = (
-    "device_info.py",
-    "verify_real_device.py",
     "pdd_goods_ocr_search.py",
     "pdd_goods_ocr_search.config.json",
-    "pdd_product_browser.py",
 )
 
 

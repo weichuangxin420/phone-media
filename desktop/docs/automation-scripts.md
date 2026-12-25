@@ -1,6 +1,6 @@
 # 自动化脚本控制台（desktop/）
 
-TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台：先在主窗口「设置」→「实验功能」打开「显示实验入口」，再点主窗口顶栏或投屏窗口右侧 Dock 底部的「自动化脚本」入口；投屏窗口存在时控制台嵌入投屏窗口右侧 420px 面板，无投屏时打开独立窗口。对**当前选中的真实 Android / iPhone** 从预设目录 `examples/automation` 的下拉列表选择脚本并运行，流式展示输出，支持停止、关闭控制台与退出应用时的进程清理。入口默认隐藏；已移除系统原生文件选择框与路径输入框。
+TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台：先在主窗口「设置」→「实验功能」打开「显示实验入口」，再点主窗口顶栏或投屏窗口右侧 Dock 底部的「自动化脚本」入口；投屏窗口存在时控制台嵌入投屏窗口右侧 420px 面板，无投屏时打开独立窗口。对**当前选中的真实 Android / iPhone** 从预设目录 `examples/automation` 的下拉列表选择脚本并运行，流式展示输出，支持停止、关闭控制台与退出应用时的进程清理。入口默认隐藏；已移除系统原生文件选择框与路径输入框。预设目录当前只保留 `pdd_goods_ocr_search.py`（及配置）；控制台精简为「选择脚本」、脚本输入（「商品 goodsId」/「OCR 目标」）、运行/停止与日志区，已移除重复脚本文件卡片、顶部说明和底部提示文案。
 
 它复用仓库根目录的 `automation_backend.py`（后缀校验、`PHONE_DEVICE_*` 环境变量、独立进程组/整树停止、有界输出），与 Tk 主应用的「自动化脚本」是同一套后端语义；区别在宿主与界面实现（见第 9 节）。共享能力边界、示例脚本与 Tk 版验证见根目录 [docs/automation-scripts.md](../../docs/automation-scripts.md)。
 
@@ -37,18 +37,15 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 
 - 脚本列表由主进程 IPC `automationListScripts` 通过共享模块 `desktop/src/shared/automation-scripts.ts` 读取预设目录：只列顶层的普通文件，忽略以 `.` 开头的隐藏文件、子目录和符号链接；后缀按平台过滤、不区分大小写；按文件名码位排序、最多 200 项。列表项为 `{path, name}`，其中 `path` 为 realpath 规范路径。
 - 启动脚本前主进程再次校验：路径必须为非空绝对路径、≤4096 字符、无 NUL、后缀受支持；`lstat` 拒绝符号链接与非普通文件；`realpath` 必须位于预设目录内（拒绝 `..` 穿越与同前缀兄弟目录）；目录缺失/不可读、文件不存在、目录外、符号链接各有中文错误。sidecar 仍复用 `automation_backend` 的后缀与脚本文件校验。
-- 渲染层脚本选择器（`ScriptPanel.tsx`）：带 `label` 的原生 `<select>` 下拉列表 + 刷新/重试小按钮，无「选择…」按钮、无路径输入框、不调用系统文件选择框。列表不可用「脚本列表不可用」，读取中「正在读取脚本列表…」，失败「脚本列表读取失败」（错误 `role="alert"`、按钮文案「重试」），空目录「暂无可选脚本」，当前选择不在列表「当前脚本不在预设列表中」，默认「请选择脚本」；列表不可用、加载、错误、空列表、运行/停止/busy 时选择框禁用；刷新按钮加载中隐藏、运行/停止/busy 时禁用；已选脚本标签为「预设」。
+- 渲染层脚本选择器（`ScriptPanel.tsx`）：带 `label` 的原生 `<select>` 下拉列表 + 刷新/重试小按钮，无「选择…」按钮、无路径输入框、不调用系统文件选择框。列表不可用「脚本列表不可用」，读取中「正在读取脚本列表…」，失败「脚本列表读取失败」（错误 `role="alert"`、按钮文案「重试」），空目录「暂无可选脚本」，当前选择不在列表「当前脚本不在预设列表中」，默认「请选择脚本」；列表不可用、加载、错误、空列表、运行/停止/busy 时选择框禁用；刷新按钮加载中隐藏、运行/停止/busy 时禁用。面板不再显示重复的脚本文件卡片（名称/路径/「预设」标签）、顶部「支持 .py…」说明、底部「脚本来自预设目录…」说明，也不再显示输入框下的解释段落；`AutomationConsoleWindow` 与嵌入的 `AutomationPanel` 均传递 `goodsIds` / `expectedText` 输入状态。
 - 安装版（`.app`）中的 Python 解释器来自打包时写入的 `Contents/Resources/app/runtime.json`（`pythonPath`）；开发模式使用启动 sidecar 的 `sys.executable`。
 
-### 示例脚本 pdd_product_browser.py（仅 Android / Appium）
+### 示例脚本 pdd_goods_ocr_search.py（仅 Android / OCR，当前唯一示例）
 
-- 两种模式：① goodsId 模式——控制台选中本脚本或 `pdd_goods_ocr_search.py` 时显示「商品 goodsId」输入框，填写后经 `PDD_GOODS_IDS` 传给脚本；留空读取同目录 `pdd_product_browser.config.json` 的 `goods_ids`（也支持 `--config` / `--goods-ids` / 环境变量 `PDD_PRODUCT_BROWSER_CONFIG` / `PDD_GOODS_IDS`，优先级命令行 > 环境变量 > 配置文件；控制台输入相当于环境变量），按顺序在拼多多搜索框输入商品链接、点「搜索」并进入 `NewPageActivity`，停留后返回搜索页继续，`--max-products` >0 时只处理前 N 个；② `goods_ids` 为空或未提供时，循环点击拼多多首页商品进入详情、停留后返回首页，再向上滑动加载新商品。
-- goodsId 格式：中英文逗号、空格或换行分隔文本，或整数/数字字符串数组；只接受纯数字，去重保序。goodsId 模式会从拼多多首页（点击顶部搜索入口）、搜索页或商详页引导到搜索页；前台不是拼多多时尝试启动 App；仍无法进入搜索页时给出中文提示。
-- 前置（应用不自动安装/启动/下载）：真实 Android 已解锁并授权 USB 调试，拼多多已登录，本机有 `adb`；用户自行启动 Appium Server（`--server` 默认 `http://127.0.0.1:4723`）并安装 UiAutomator2 驱动；运行脚本的 Python 必须能导入 `appium`（Appium-Python-Client）与 `selenium`（应用自带 Python / Windows 包默认不含这些包，需自建虚拟环境或包装脚本；本目录不附带 `config.properties`，脚本不读取它）。旧版 Appium 0.48 + selenium 3.141 + urllib3 2.x 走 legacy 回退分支时，脚本会先将 `RemoteConnection` 连接超时显式设为 30 秒，避免默认 socket 哨兵对象导致池化连接报类型错误；该分支只验证到无 Server 时的 `Connection refused`。
-- 设备选择：`--udid` > 注入 `PHONE_DEVICE_SERIAL` > 注入 `ANDROID_SERIAL` > 自动发现唯一在线 Android；使用注入序列号时先执行 `adb -s <serial> get-state` 校验在线，离线报中文错误且不回退自动发现。`PHONE_DEVICE_PLATFORM` 非 `android`（如 `ios`）直接中文报错并以退出码 1 结束，不调用设备命令。
-- 参数：`--config`、`--goods-ids`、`--max-products`（默认 `0`；首页循环模式为持续循环，goodsId 模式为最大处理数量、0 表示全部）、`--detail-seconds` 0.5、`--wait-timeout` 6、`--scroll-pause` 1.5（实际等待不低于 1.5 秒）；负数由 argparse 以退出码 2 拒绝。
-- 退出码：`0` 正常完成（goodsId 模式全部成功或首页循环正常结束）、`1` 运行/设备/Appium/界面错误或 goodsId 模式有商品失败（记录后继续后续）、`2` goodsId 配置/参数错误、`130` 中断/停止信号。异常日志对注入的序列号与选中 `--udid` 脱敏；发现多台设备只报数量、不列序列号。
-- 测试与验证状态：`tests/test_pdd_product_browser.py` 20 项离线单测（缺 `appium`/`selenium` 时整类跳过，新增 goodsId 解析/优先级/错误返回用例）；2026-12-23 隔离安装版 + 真实 Xiaomi 14 曾验证预设下拉选择并点击运行，无 Appium Server 时 0.2 秒连接失败、退出码 1、日志 `Connection refused` 且失败日志不含序列号；**goodsId 模式与真实 Appium Server 下完整流程按用户要求未测试，也未在 Windows 验证**。
+- 在拼多多 App 搜索框逐条打开商品链接并截图，调用 macOS 的 `pmd-ocr` helper 检查当前可见屏是否包含目标文案；命中即停止并留在商品页，未命中按返回键回搜索页继续。
+- 控制台选中本脚本后显示两个输入：**商品 goodsId**（多行 `textarea`，rows=3，maxLength 8000；多个用逗号、空格或换行分隔，纯数字、去重保序）与 **OCR 目标**（单行 `input`，maxLength 1000，例如「后天达」）；留空则读取同目录 `pdd_goods_ocr_search.config.json` 的 `goods_ids` / `expected_text`。
+- 输入通过 `AutomationRunRequest.goodsIds?` / `expectedText?` 传到主进程（校验字符串、trim、≤8000 / ≤1000 字符），再传给 sidecar（同样校验）；侧车仅在非空时分别将 `PDD_GOODS_IDS` / `PDD_EXPECTED_TEXT` 注入脚本环境（`automation_backend.build_script_command` / `AutomationScriptRunner.start` 的可选 `extra_env`）。脚本原有优先级：命令行 > 环境变量 > 配置文件；控制台输入等价于环境变量。
+- 依赖与退出码：真实 Android 已解锁并授权 USB 调试、拼多多停在搜索页（搜索框可见）；脚本只用 Python 标准库、adb 与 `uiautomator dump`，不依赖 Appium/Selenium；OCR 依赖 macOS `pmd-ocr`。退出码 0 命中、1 运行/设备/界面/OCR 错误、2 输入/配置/平台错误、3 全部未命中、130 中断。详见根目录 [docs/automation-scripts.md](../../docs/automation-scripts.md) 与 [examples/automation/README.md](../../examples/automation/README.md)。
 
 ## 4. 环境变量、解释器与工作目录
 
@@ -141,7 +138,9 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 | 结束后的设备显示 | 不在运行即显示当前选中设备 | 当前实现仍显示该轮固定设备（待 shell 评估是否对齐） |
 | 已验证宿主 | Windows（Android 真机）、macOS（iPhone/Android 真机） | macOS（iPhone 真机；安装版 E2E 16 项检查通过；2026-12-21 投屏共窗面板在隔离开发版 + 真实 Xiaomi 14 上 21/21 通过；2026-12-23 预设目录下拉选择器随本地 0.1.52 构建替换安装版，隔离安装版 + 真实 Xiaomi 14 独立控制台 19/19、投屏共窗面板 8/8，见第 10 节 E 层） |
 
-## 10. 验证状态（2026-10-23；2026-12-21、2026-12-23 补充）
+## 10. 验证状态（2026-10-23；2026-12-21、2026-12-23、2026-12-25 补充）
+
+> 2026-12-25 起预设目录只保留 `pdd_goods_ocr_search.py`；以下 A–E 层历史记录中出现的 `device_info.py`、`verify_real_device.py`、`pdd_product_browser.py` 均已于该日删除。控制台同日进一步精简并新增「OCR 目标」输入，隔离安装版 CDP 冒烟验证（字段显示/输入、无重复卡片与说明、420px 无横向溢出）；本轮未重跑真机完整流程。
 
 ### A 层：sidecar 自动化测试（已完成）
 
@@ -190,6 +189,16 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
   - 投屏共窗（CDP 9382，独立 runtime，真实 Xiaomi 14，**8/8**）：开启实验功能并打开空闲独立控制台后开启投屏，空闲控制台并入投屏窗（`automationPages=0`、窗口 980、右侧面板 420、真实 native H.264 画面）；共享面板下拉列出同一批 4 个脚本、label/刷新/不溢出；选中并运行 `device_info.py` 完成（运行中 select/运行/刷新禁用、停止可用），界面恢复可用；正常关闭投屏窗后 sidecar 日志 `mirror.stop done ... stopped=True`、无残留 scrcpy/Electron/sidecar，console error 0。报告与截图见 `artifacts/manual-test/script-picker-20261223/`。
 - 限制：`pdd_product_browser.py` 未在真实 Appium Server/UiAutomator2 下完整循环浏览（仅验证安装版下拉启动与无 Server 时连接失败，旧客户端兼容补丁也只验证到连接拒绝阶段；含真实 `--udid`/环境序列号在线校验与滑动返回未在 Appium 会话验证）；Windows 打包复制/安装版与真实 iPhone/其他 Android 未验证；线上 0.1.52 发布包仍为 2026-12-17 原构建（不含本改动），仅本机安装版已替换；旧安装版备份 `/tmp/Phone Media-0.1.52-before-script-picker-20261223.app`。
 
+### F 层：控制台精简、只保留 OCR 脚本与 OCR 目标输入（2026-12-25）
+
+- 按用户要求：预设目录只保留 `pdd_goods_ocr_search.py`（及配置），删除 `pdd_product_browser.py`、`pdd_product_browser.config.json`、`device_info.py`、`verify_real_device.py` 与 `tests/test_pdd_product_browser.py`；`package_macos_app.sh`、`package_windows_stage.py`、`package_windows_app.sh` 及 `desktop/tests/test_package_windows_stage.py`、`desktop/tests/test_sidecar_automation.py` 同步收紧。
+- 控制台精简：`ScriptPanel.tsx` 移除重复的脚本文件卡片（名称/路径/「预设」标签）、顶部「支持 .py…」说明、底部「脚本来自预设目录…」说明；输入区去掉 goodsId 下方的解释段落，goodsId 改为 3 行紧凑且无 resize 手柄的 textarea，新增「OCR 目标」单行 input（maxLength 1000，placeholder「如：后天达」）；两个输入标签固定宽度以保证输入框左对齐，保留刷新、运行/停止、错误与空列表提示。
+- 接线：`AutomationRunRequest.goodsIds?` 与新增 `expectedText?` 经 preload IPC → 主进程（校验字符串、trim、≤8000 / ≤1000 字符，中文错误）→ sidecar（同校验，非空才写入 `extra_env` 的 `PDD_GOODS_IDS` / `PDD_EXPECTED_TEXT`）→ `automation_backend.build_script_command` / `AutomationScriptRunner.start` 的可选 `extra_env`；仅选中 `pdd_goods_ocr_search.py` 时显示并发送两个输入，留空使用同目录配置。
+- 离线验证：`npm run typecheck` rc=0；`npm run build` 通过（`index-Bi4fybd_.js`、`index-CzuM-UqO.css`）；`npm run test:renderer` **393/393**；根 `tests` **282 OK (skipped=17)**；`desktop/tests` **873 OK (skipped=12)**；`py_compile`、`bash -n`、`git diff --check` 通过。
+- 安装版：0.1.52 本地构建重新打包并替换 `/Applications/Phone Media.app`，`codesign --verify --deep --strict` 通过、`.pyc` 0、`examples/automation` 仅含 `README.md`、`pdd_goods_ocr_search.py`、`pdd_goods_ocr_search.config.json`；发布 DMG 已恢复并校验原始 sha256 `ec2a0046…`；旧安装版备份 `/tmp/Phone Media-0.1.52-before-ocr-cleanup-20261225.app`；包内 backend `28854307…`、sidecar `a13751ae…`、main `23de91b4…`、preload `654f7a11…`、renderer JS `71c0028c…`、CSS `040dfd43…`；正常应用已重启（无远程调试）。
+- 隔离安装版 CDP 冒烟（全新 `PMD_ARTIFACTS_DIR`，无真机操作）：下拉仅含「请选择脚本」与 `pdd_goods_ocr_search.py`；选中后标签为「选择脚本」「商品 goodsId」「OCR 目标」，goodsId textarea rows=3/maxLength=8000/placeholder「多个用逗号、空格或换行分隔」，OCR 目标 input type=text/maxLength=1000/placeholder「如：后天达」；无 `.script-file` / `.panel-caption` / `.script-hint` / `.script-goods-note` / `.script-row`，console error 0；输入 `991759644807,1036716899861,1017136735339` 与「后天达」后值保持；980px 与 420px 视口均无横向溢出，420px 下两行标签宽 92、输入 x=132 对齐；截图 `/tmp/pmd-ocr-cleanup-final-wide.png`、`/tmp/pmd-ocr-cleanup-final-420.png`（临时，不提交）。
+- 限制：本轮未在真实设备上重跑 OCR 搜索链路，也未做输入注入后的真实脚本端到端；Windows 与其他机型未验证；线上 0.1.52 发布包仍为 2026-12-17 构建，仅本机安装版替换。
+
 ### 未验证（不要当成已完成）
 
 - Windows 宿主与 `.bat/.cmd/.ps1`、`taskkill /T /F` 整树停止路径：代码复用 `automation_backend` 且仅 POSIX 路径在 macOS 实测，Windows 需在 Windows 构建机上跑；
@@ -201,28 +210,21 @@ TypeScript 桌面前端（Electron + React）的「自动化脚本」控制台�
 ## 11. 复现与测试入口
 
 ```bash
-# 自动化 sidecar 测试（真实 iPhone 在线时 16 项全跑；无设备时真实设备用例自动跳过）
+# 自动化 sidecar 测试（真实 iPhone 在线时真实设备用例执行；无设备时跳过）
 cd desktop && python3 -m unittest discover -s tests
 
 # 只跑自动化测试
 cd desktop && python3 -m unittest discover -s tests -p 'test_sidecar_automation.py'
 
-# 手工验证脚本：在控制台「选择脚本」下拉列表选择 device_info.py 运行（脚本须位于预设目录 examples/automation）
-# （会在日志中出现真实设备平台、UDID、机型标识、iOS 版本，均来自真实 libimobiledevice 命令）
-
 # 拼多多商品链接 + OCR 示例脚本的单测（不连接设备）
 python3 -m unittest tests.test_pdd_goods_ocr_search
 
-# 预设脚本列表/路径校验与选择器接线测试（无需设备）
+# 预设脚本列表/路径校验、选择器与输入框接线测试（无需设备）
 cd desktop && node --test tests-renderer/automation-scripts.test.ts tests-renderer/automation-script-picker.test.ts
-
-# pdd_product_browser.py 离线单测（缺 appium/selenium 时跳过）
-python3 -m unittest tests.test_pdd_product_browser
+cd desktop && npm run test:renderer
 
 # 真机手工运行前：解锁手机，在拼多多 App 打开搜索页；控制台「选择脚本」下拉列表选择
-# pdd_goods_ocr_search.py，编辑同目录 pdd_goods_ocr_search.config.json 后点运行
-# pdd_product_browser.py：编辑同目录 pdd_product_browser.config.json 的 goods_ids，
-# 另需自行启动 Appium Server/UiAutomator2 并准备可导入 appium/selenium 的 Python
+# pdd_goods_ocr_search.py；可直接在「商品 goodsId」「OCR 目标」输入框填写（留空使用同目录配置）后点运行
 ```
 
 ## 12. 隐私边界
@@ -231,4 +233,4 @@ python3 -m unittest tests.test_pdd_product_browser
 - 脚本输出只存在于控制台内存与用户可见界面，不落盘、不上传；
 - 自动化事件与 sidecar 日志只记录平台、脚本后缀、成败、退出码、耗时；
 - E2E 产物默认脱敏（设备 ID 替换为「<设备 ID 已隐藏>」，截图避开脚本打印设备 ID 的行）；
-- 桌面端脚本列表 IPC 只接受控制台窗口 sender，只返回预设目录内脚本的名称与路径，不读取设备信息；`pdd_product_browser.py` 的异常日志对注入的设备序列号与选中 `--udid` 脱敏，自动发现歧义只报数量。
+- 桌面端脚本列表 IPC 只接受控制台窗口 sender，只返回预设目录内脚本的名称与路径，不读取设备信息；控制台输入的 goodsId / OCR 目标仅通过本次脚本子进程环境变量传递，不写入状态、事件或日志。

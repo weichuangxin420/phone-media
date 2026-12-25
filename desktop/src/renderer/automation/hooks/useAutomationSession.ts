@@ -13,7 +13,15 @@ import {
   hasAutomationApi,
   sanitizeAutomationError,
 } from "../bridge";
-import { describeStatus, kindLabel, scriptSupportsGoodsInput, splitScriptPath } from "../format";
+import {
+  describeStatus,
+  EXPECTED_TEXT_MAX_LENGTH,
+  GOODS_IDS_MAX_LENGTH,
+  kindLabel,
+  scriptSupportsExpectedTextInput,
+  scriptSupportsGoodsInput,
+  splitScriptPath,
+} from "../format";
 import { useLogStream, type LogStream } from "./useLogStream";
 
 const STATE_POLL_MS = 2000;
@@ -29,6 +37,7 @@ export interface AutomationSession {
   scriptPath: string | null;
   scriptName: string | null;
   goodsIds: string;
+  expectedText: string;
   scripts: AutomationScriptOption[];
   scriptsLoading: boolean;
   scriptsError: string | null;
@@ -41,6 +50,7 @@ export interface AutomationSession {
   dismissError(): void;
   selectScript(path: string): void;
   setGoodsIds(value: string): void;
+  setExpectedText(value: string): void;
   reloadScripts(): Promise<void>;
   runScript(): Promise<void>;
   stopScript(): Promise<void>;
@@ -56,6 +66,7 @@ export function useAutomationSession(): AutomationSession {
   const [loading, setLoading] = useState(true);
   const [scriptPath, setScriptPath] = useState<string | null>(null);
   const [goodsIds, setGoodsIdsState] = useState("");
+  const [expectedText, setExpectedTextState] = useState("");
   const [scripts, setScripts] = useState<AutomationScriptOption[]>([]);
   const [scriptsLoading, setScriptsLoading] = useState(available);
   const [scriptsError, setScriptsError] = useState<string | null>(null);
@@ -69,6 +80,7 @@ export function useAutomationSession(): AutomationSession {
   const busyRef = useRef<AutomationBusy>(null);
   const scriptPathRef = useRef<string | null>(null);
   const goodsIdsRef = useRef("");
+  const expectedTextRef = useRef("");
   const scriptsRef = useRef<AutomationScriptOption[]>([]);
   const scriptsRequestRef = useRef(0);
   const logStream = useLogStream();
@@ -260,9 +272,15 @@ export function useAutomationSession(): AutomationSession {
   }, [available, reloadScripts]);
 
   const setGoodsIds = useCallback((value: string) => {
-    const next = value.slice(0, 8000);
+    const next = value.slice(0, GOODS_IDS_MAX_LENGTH);
     goodsIdsRef.current = next;
     setGoodsIdsState(next);
+  }, []);
+
+  const setExpectedText = useCallback((value: string) => {
+    const next = value.slice(0, EXPECTED_TEXT_MAX_LENGTH);
+    expectedTextRef.current = next;
+    setExpectedTextState(next);
   }, []);
 
   const selectScript = useCallback((path: string) => {
@@ -309,6 +327,10 @@ export function useAutomationSession(): AutomationSession {
       if (scriptSupportsGoodsInput(path)) {
         const trimmedGoods = goodsIdsRef.current.trim();
         if (trimmedGoods.length > 0) request.goodsIds = trimmedGoods;
+      }
+      if (scriptSupportsExpectedTextInput(path)) {
+        const trimmedExpected = expectedTextRef.current.trim();
+        if (trimmedExpected.length > 0) request.expectedText = trimmedExpected;
       }
       const next = await automationBridge.start(request);
       applyState(next);
@@ -375,6 +397,7 @@ export function useAutomationSession(): AutomationSession {
     scriptPath,
     scriptName: derivedScriptName,
     goodsIds,
+    expectedText,
     scripts,
     scriptsLoading,
     scriptsError,
@@ -387,6 +410,7 @@ export function useAutomationSession(): AutomationSession {
     dismissError,
     selectScript,
     setGoodsIds,
+    setExpectedText,
     reloadScripts,
     runScript,
     stopScript,

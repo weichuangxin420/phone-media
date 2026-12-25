@@ -30,7 +30,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SIDECAR_PATH = REPO_ROOT / "desktop" / "python" / "sidecar.py"
 CONTRACT_PATH = REPO_ROOT / "desktop" / "src" / "shared" / "contract.ts"
-DEVICE_INFO_SCRIPT = REPO_ROOT / "examples" / "automation" / "device_info.py"
+EXAMPLE_SCRIPT = REPO_ROOT / "examples" / "automation" / "pdd_goods_ocr_search.py"
 
 sys.path.insert(0, str(REPO_ROOT / "desktop" / "python"))
 sys.path.insert(0, str(REPO_ROOT))
@@ -340,21 +340,27 @@ class SidecarAutomationValidationTests(unittest.TestCase):
         self.assertEqual(response["error"]["message"], "脚本参数不正确。")
         response = self.harness.request(
             "automation.run",
-            {"scriptPath": str(DEVICE_INFO_SCRIPT), "deviceKey": 123},
+            {"scriptPath": str(EXAMPLE_SCRIPT), "deviceKey": 123},
             timeout=30.0,
         )
         self.assertEqual(response["error"]["message"], "设备参数不正确。")
         response = self.harness.request(
             "automation.run",
-            {"scriptPath": str(DEVICE_INFO_SCRIPT), "deviceKey": "unknown", "goodsIds": 123},
+            {"scriptPath": str(EXAMPLE_SCRIPT), "deviceKey": "unknown", "goodsIds": 123},
             timeout=30.0,
         )
         self.assertEqual(response["error"]["message"], "goodsId 参数不正确。")
+        response = self.harness.request(
+            "automation.run",
+            {"scriptPath": str(EXAMPLE_SCRIPT), "deviceKey": "unknown", "expectedText": 123},
+            timeout=30.0,
+        )
+        self.assertEqual(response["error"]["message"], "OCR 目标参数不正确。")
 
     def test_run_unknown_device_reports_chinese_error_without_events(self) -> None:
         response = self.harness.request(
             "automation.run",
-            {"scriptPath": str(DEVICE_INFO_SCRIPT), "deviceKey": "not-a-real-device-key"},
+            {"scriptPath": str(EXAMPLE_SCRIPT), "deviceKey": "not-a-real-device-key"},
             timeout=120.0,
         )
         self.assertNotIn("result", response)
@@ -662,25 +668,6 @@ for index in range(1, 2001):
         # 后端待取缓冲有界：收到的数据行 + 丢弃行数必须等于脚本实际输出的总行数。
         self.assertEqual(len(data_lines) + dropped, 2000)
         self.assertIn("flood line 2000", data_lines)
-
-    def test_real_device_info_script_reports_real_device(self) -> None:
-        self.assertTrue(DEVICE_INFO_SCRIPT.is_file(), "device_info.py 示例脚本不存在。")
-        self._start_run(DEVICE_INFO_SCRIPT)
-        state = self._wait_terminal(timeout=180.0)
-        logs = self._log_text_lines()
-        self.assertEqual(state["status"], "succeeded")
-        self.assertEqual(state["exitCode"], 0)
-        self.assertIn("== 自动化脚本目标设备 ==", logs)
-        self.assertIn("完成：以上信息均来自真实命令输出。", logs)
-        expected_platform_line = "平台（PHONE_DEVICE_PLATFORM）: " + self._expected_platform()
-        self.assertIn(expected_platform_line, logs)
-        if self.device["kind"] == "iphone":
-            self.assertIn("-- 真实 libimobiledevice 查询 --", logs)
-            self.assertTrue(any(line.startswith("机型标识") for line in logs))
-            self.assertTrue(any(line.startswith("iOS 版本") for line in logs))
-        else:
-            self.assertIn("-- 真实 adb 查询 --", logs)
-        self._assert_no_device_identifier()
 
 
 class SidecarAutomationShutdownTests(_RealDeviceCase):

@@ -757,9 +757,10 @@ class BuildScriptCommandTests(RunnerTestBase):
         command = backend.build_script_command(
             validated,
             ANDROID_DEVICE,
-            extra_env={"PDD_GOODS_IDS": "123,456"},
+            extra_env={"PDD_GOODS_IDS": "123,456", "PDD_EXPECTED_TEXT": "后天达"},
         )
         self.assertEqual(command.env.get("PDD_GOODS_IDS"), "123,456")
+        self.assertEqual(command.env.get("PDD_EXPECTED_TEXT"), "后天达")
         self.assertEqual(command.env.get("PHONE_DEVICE_PLATFORM"), "android")
 
     def test_working_directory_is_script_parent(self) -> None:

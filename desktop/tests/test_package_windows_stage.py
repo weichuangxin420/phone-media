@@ -126,7 +126,7 @@ class PackageWindowsNativeTests(unittest.TestCase):
             self.assertFalse((dst / "__pycache__").exists())
             self.assertFalse((dst / "stale.pyc").exists())
 
-            (src / "pdd_product_browser.py").unlink()
+            (src / "pdd_goods_ocr_search.py").unlink()
             with self.assertRaises(SystemExit):
                 stage.copy_automation_examples(root, app_dir)
 

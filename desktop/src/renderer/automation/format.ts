@@ -99,16 +99,22 @@ export function splitScriptPath(path: string): { name: string; dir: string } {
 /** 商品 goodsId 输入框上限，与主进程/侧车校验保持一致。 */
 export const GOODS_IDS_MAX_LENGTH = 8000;
 
-const GOODS_INPUT_SCRIPT_NAMES = new Set(["pdd_goods_ocr_search.py", "pdd_product_browser.py"]);
+/** OCR 目标输入框上限，与主进程/侧车校验保持一致。 */
+export const EXPECTED_TEXT_MAX_LENGTH = 1000;
 
-/** 仅拼多多示例脚本接受 UI 输入的 goodsId（通过 PDD_GOODS_IDS 注入）。 */
-export function scriptSupportsGoodsInput(path: string | null): boolean {
+const PDD_OCR_SCRIPT_NAME = "pdd_goods_ocr_search.py";
+
+function isPddOcrScript(path: string | null): boolean {
   if (path === null || path.length === 0) return false;
-  return GOODS_INPUT_SCRIPT_NAMES.has(splitScriptPath(path).name);
+  return splitScriptPath(path).name === PDD_OCR_SCRIPT_NAME;
 }
 
-/** 脚本后缀提示，用于面板底部说明。 */
-export function suffixHint(suffixes: string[]): string {
-  if (suffixes.length === 0) return "支持 .py、.sh、.command 脚本";
-  return "支持 " + suffixes.join("、") + " 脚本";
+/** 拼多多 OCR 示例脚本接受控制台 goodsId 输入（通过 PDD_GOODS_IDS 注入）。 */
+export function scriptSupportsGoodsInput(path: string | null): boolean {
+  return isPddOcrScript(path);
+}
+
+/** 拼多多 OCR 示例脚本接受控制台 OCR 目标输入（通过 PDD_EXPECTED_TEXT 注入）。 */
+export function scriptSupportsExpectedTextInput(path: string | null): boolean {
+  return isPddOcrScript(path);
 }

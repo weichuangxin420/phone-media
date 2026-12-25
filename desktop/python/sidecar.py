@@ -115,6 +115,7 @@ AUTOMATION_MONITOR_INTERVAL_SECONDS = 0.01
 # 这里放大到 2048 行作为排空线程的突发余量，仍是有界内存。
 AUTOMATION_MAX_PENDING_LINES = 2048
 AUTOMATION_MAX_GOODS_IDS_LENGTH = 8000
+AUTOMATION_MAX_EXPECTED_TEXT_LENGTH = 1000
 AUTOMATION_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "stopped"})
 
 # _provider() 持有 _APP_LOCK 时会再次调用 _load_app()，必须使用可重入锁，
@@ -3698,6 +3699,15 @@ def handle_automation_run(params: dict) -> dict:
             raise RuntimeError("goodsId 输入过长，请删减后再运行。")
     else:
         goods_text = ""
+    expected_value = params.get("expectedText")
+    if expected_value is not None:
+        if not isinstance(expected_value, str):
+            raise RuntimeError("OCR 目标参数不正确。")
+        expected_text = expected_value.strip()
+        if len(expected_text) > AUTOMATION_MAX_EXPECTED_TEXT_LENGTH:
+            raise RuntimeError("OCR 目标输入过长，请删减后再运行。")
+    else:
+        expected_text = ""
 
     backend = _automation_backend()
     script_path = backend.validate_script_path(Path(script_value.strip()))
@@ -3710,8 +3720,12 @@ def handle_automation_run(params: dict) -> dict:
             max_pending_lines=AUTOMATION_MAX_PENDING_LINES
         )
         started_at = time.time()
-        extra_env = {"PDD_GOODS_IDS": goods_text} if goods_text else None
-        runner.start(script_path, device, extra_env=extra_env)
+        extra_env: dict[str, str] = {}
+        if goods_text:
+            extra_env["PDD_GOODS_IDS"] = goods_text
+        if expected_text:
+            extra_env["PDD_EXPECTED_TEXT"] = expected_text
+        runner.start(script_path, device, extra_env=extra_env or None)
         context = {
             "device": device_payload,
             "script_path": str(script_path),

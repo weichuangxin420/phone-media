@@ -89,8 +89,7 @@ test("ScriptPanel 用带 label 的 select 替代按钮并覆盖加载/空/错误
   assert.match(scriptPanel, /scriptsError !== null \? "重试" : "刷新"/);
   assert.match(scriptPanel, /const showReload = available && !scriptsLoading;/);
   assert.match(scriptPanel, /const canSelect =\s*available &&\s*!isRunning &&\s*!isStopping &&\s*!busyNow &&\s*!scriptsLoading &&\s*scriptsError === null &&\s*scripts\.length > 0;/);
-  assert.match(scriptPanel, /<span className="script-file-tag">预设<\/span>/);
-  assert.match(scriptPanel, /脚本来自预设目录 examples\/automation/);
+  assert.doesNotMatch(scriptPanel, /script-file|script-row|script-hint|panel-caption|脚本来自预设目录/);
   assert.doesNotMatch(scriptPanel, /选择脚本…|onChoose|LOCAL/);
   for (const source of [consoleWindow, automationPanel]) {
     assert.match(source, /scripts=\{session\.scripts\}/);
@@ -98,32 +97,47 @@ test("ScriptPanel 用带 label 的 select 替代按钮并覆盖加载/空/错误
     assert.match(source, /scriptsError=\{session\.scriptsError\}/);
     assert.match(source, /onSelectScript=\{session\.selectScript\}/);
     assert.match(source, /onReloadScripts=\{/);
-    assert.doesNotMatch(source, /onChoose|chooseScript/);
+    assert.doesNotMatch(source, /onChoose|chooseScript|suffixes=/);
   }
 });
 
-test("拼多多示例脚本在控制台提供 goodsId 输入并仅通过 PDD_GOODS_IDS 传给脚本", () => {
-  assert.match(formatSource, /GOODS_INPUT_SCRIPT_NAMES = new Set\(\["pdd_goods_ocr_search\.py", "pdd_product_browser\.py"\]\)/);
+test("控制台为拼多多 OCR 脚本提供 goodsId 与 OCR 目标输入并精简多余 UI", () => {
+  assert.match(formatSource, /const PDD_OCR_SCRIPT_NAME = "pdd_goods_ocr_search\.py";/);
   assert.match(formatSource, /export function scriptSupportsGoodsInput\(path: string \| null\): boolean/);
+  assert.match(formatSource, /export function scriptSupportsExpectedTextInput\(path: string \| null\): boolean/);
   assert.match(contract, /goodsIds\?: string;/);
+  assert.match(contract, /expectedText\?: string;/);
   assert.match(hook, /goodsIds: string;/);
+  assert.match(hook, /expectedText: string;/);
   assert.match(hook, /setGoodsIds\(value: string\): void;/);
+  assert.match(hook, /setExpectedText\(value: string\): void;/);
   assert.match(hook, /if \(scriptSupportsGoodsInput\(path\)\) \{[\s\S]*?request\.goodsIds = trimmedGoods;/);
-  assert.match(scriptPanel, /const goodsInputSupported = scriptSupportsGoodsInput\(scriptPath\) && script !== null;/);
+  assert.match(hook, /if \(scriptSupportsExpectedTextInput\(path\)\) \{[\s\S]*?request\.expectedText = trimmedExpected;/);
+  assert.match(scriptPanel, /const goodsInputSupported = scriptSelected && scriptSupportsGoodsInput\(scriptPath\);/);
+  assert.match(scriptPanel, /const expectedTextSupported = scriptSelected && scriptSupportsExpectedTextInput\(scriptPath\);/);
   assert.match(scriptPanel, /<label className="script-picker-label" htmlFor=\{goodsInputId\}>\s*商品 goodsId\s*<\/label>/);
-  assert.match(scriptPanel, /<textarea[\s\S]*?className="script-goods-input"[\s\S]*?maxLength=\{GOODS_IDS_MAX_LENGTH\}[\s\S]*?disabled=\{!canEditGoods\}/);
-  assert.match(scriptPanel, /通过 PDD_GOODS_IDS 传给脚本，覆盖配置文件里的 goods_ids；留空则使用配置文件/);
+  assert.match(scriptPanel, /<textarea[\s\S]*?className="script-option-input script-option-textarea"[\s\S]*?rows=\{3\}[\s\S]*?maxLength=\{GOODS_IDS_MAX_LENGTH\}[\s\S]*?disabled=\{!canEditInputs\}/);
+  assert.match(scriptPanel, /<label className="script-picker-label" htmlFor=\{expectedTextInputId\}>\s*OCR 目标\s*<\/label>/);
+  assert.match(scriptPanel, /<input[\s\S]*?className="script-option-input"[\s\S]*?placeholder="如：后天达"[\s\S]*?maxLength=\{EXPECTED_TEXT_MAX_LENGTH\}[\s\S]*?disabled=\{!canEditInputs\}/);
+  assert.doesNotMatch(scriptPanel, /script-goods-note|填写后通过 PDD_GOODS_IDS 传给脚本/);
   for (const source of [consoleWindow, automationPanel]) {
     assert.match(source, /goodsIds=\{session\.goodsIds\}/);
+    assert.match(source, /expectedText=\{session\.expectedText\}/);
     assert.match(source, /onGoodsIdsChange=\{session\.setGoodsIds\}/);
+    assert.match(source, /onExpectedTextChange=\{session\.setExpectedText\}/);
   }
-  assert.match(automationCss, /\.script-goods-input \{[^}]*min-height: 48px;/s);
-  assert.match(automationCss, /\.script-goods-input:focus-visible \{[^}]*outline: 1px solid var\(--accent\);/s);
-  assert.match(automationCss, /\.script-goods-input:disabled \{[^}]*cursor: not-allowed;/s);
-  assert.match(panelCss, /\.mirror-automation-panel \.script-goods-input \{[^}]*min-height: 44px;[^}]*font-size: 10\.5px;/s);
+  assert.match(automationCss, /\.script-option-input \{[^}]*height: 32px;/s);
+  assert.match(automationCss, /textarea\.script-option-input \{[^}]*min-height: 66px;[^}]*resize: none;/s);
+  assert.match(automationCss, /\.script-option-input:focus-visible \{[^}]*outline: 1px solid var\(--accent\);/s);
+  assert.match(automationCss, /\.script-option-input:disabled \{[^}]*cursor: not-allowed;/s);
+  assert.match(panelCss, /\.mirror-automation-panel textarea\.script-option-input \{[^}]*min-height: 56px;[^}]*font-size: 10\.5px;/s);
   assert.match(mainSource, /AUTOMATION_MAX_GOODS_IDS_LENGTH = 8000/);
+  assert.match(mainSource, /AUTOMATION_MAX_EXPECTED_TEXT_LENGTH = 1000/);
   assert.match(mainSource, /runParams\.goodsIds = goodsIds;/);
-  assert.match(read("python/sidecar.py"), /extra_env = \{"PDD_GOODS_IDS": goods_text\} if goods_text else None/);
+  assert.match(mainSource, /runParams\.expectedText = expectedText;/);
+  const sidecarSource = read("python/sidecar.py");
+  assert.match(sidecarSource, /extra_env\["PDD_GOODS_IDS"\] = goods_text/);
+  assert.match(sidecarSource, /extra_env\["PDD_EXPECTED_TEXT"\] = expected_text/);
   assert.match(read("../automation_backend.py"), /if extra_env:\s*env\.update\(extra_env\)/);
 });
 

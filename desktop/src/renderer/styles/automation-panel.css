@@ -137,10 +137,6 @@
   gap: 8px;
 }
 
-.mirror-automation-panel .panel-caption {
-  flex: 1 1 0;
-}
-
 .mirror-automation-panel .script-picker {
   width: 100%;
   max-width: none;
@@ -173,39 +169,34 @@
   line-height: 1.45;
 }
 
-.mirror-automation-panel .script-goods-row {
+.mirror-automation-panel .script-options {
   width: 100%;
   max-width: none;
+  gap: 6px;
+}
+
+.mirror-automation-panel .script-option-row {
   gap: 7px;
 }
 
-.mirror-automation-panel .script-goods-row .script-picker-label {
+.mirror-automation-panel .script-option-row .script-picker-label {
+  flex: none;
+  width: 86px;
   padding-top: 5px;
   font-size: 10px;
 }
 
-.mirror-automation-panel .script-goods-input {
-  min-height: 44px;
+.mirror-automation-panel .script-option-input {
+  height: 30px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.mirror-automation-panel textarea.script-option-input {
+  min-height: 56px;
   padding: 5px 8px;
   font-size: 10.5px;
-}
-
-.mirror-automation-panel .script-goods-note {
-  margin: -3px 0 0;
-  font-size: 9.5px;
-  line-height: 1.45;
-}
-
-.mirror-automation-panel .script-row {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 8px;
-}
-
-.mirror-automation-panel .script-file {
-  flex: none;
-  width: 100%;
-  min-width: 0;
+  line-height: 1.4;
 }
 
 .mirror-automation-panel .script-actions {
@@ -240,14 +231,6 @@
   align-items: flex-start;
   font-size: 10px;
   line-height: 1.45;
-}
-
-.mirror-automation-panel .script-hint {
-  font-size: 9.5px;
-  line-height: 1.5;
-  white-space: normal;
-  overflow: visible;
-  text-overflow: clip;
 }
 
 .mirror-automation-panel .console-error {

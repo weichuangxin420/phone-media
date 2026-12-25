@@ -210,6 +210,7 @@ const MAX_ANNOTATED_IMAGE_DATA_URL_CHARS = 24 * 1024 * 1024;
 const ANNOTATED_IMAGE_DATA_URL_PREFIX = "data:image/png;base64,";
 const MAX_ID_LENGTH = 512;
 const AUTOMATION_MAX_GOODS_IDS_LENGTH = 8000;
+const AUTOMATION_MAX_EXPECTED_TEXT_LENGTH = 1000;
 const SELF_CHECK_STARTED_AT = Date.now();
 
 /** 打包安装后允许追加到 PATH 的目录数量上限。 */
@@ -2421,8 +2422,24 @@ async function handleStartAutomation(requestValue: unknown): Promise<AutomationS
     }
     if (trimmedGoods.length > 0) goodsIds = trimmedGoods;
   }
-  const runParams: { scriptPath: string; deviceKey: string; goodsIds?: string } = { scriptPath, deviceKey };
+  const expectedValue = record.expectedText;
+  let expectedText: string | undefined;
+  if (expectedValue !== undefined && expectedValue !== null) {
+    if (typeof expectedValue !== "string") throw new Error("OCR 目标参数不正确。");
+    const trimmedExpected = expectedValue.trim();
+    if (trimmedExpected.length > AUTOMATION_MAX_EXPECTED_TEXT_LENGTH) {
+      throw new Error("OCR 目标输入过长，请删减后再运行。");
+    }
+    if (trimmedExpected.length > 0) expectedText = trimmedExpected;
+  }
+  const runParams: {
+    scriptPath: string;
+    deviceKey: string;
+    goodsIds?: string;
+    expectedText?: string;
+  } = { scriptPath, deviceKey };
   if (goodsIds !== undefined) runParams.goodsIds = goodsIds;
+  if (expectedText !== undefined) runParams.expectedText = expectedText;
   const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.automationRun, runParams);
   const state = normalizeAutomationState(raw);
   if (state === null) throw new Error("自动化脚本状态格式不正确。");

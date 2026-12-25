@@ -1,6 +1,5 @@
 /** 自动化脚本控制台窗口根组件：单页 ?panel=automation 分流后挂载。 */
 import { useEffect } from "react";
-import { automationSuffixes } from "./bridge";
 import { useAutomationSession } from "./hooks/useAutomationSession";
 import { ConsoleHeader } from "./components/ConsoleHeader";
 import { ConsoleHero } from "./components/ConsoleHero";
@@ -50,7 +49,6 @@ export function AutomationConsoleWindow() {
   }, [closeRequested, cancelClose, requestClose, runScript]);
 
   const running = session.state?.status === "running" || session.state?.status === "stopping";
-  const suffixes = automationSuffixes(session.environment);
 
   return (
     <div className="console-shell">
@@ -60,16 +58,17 @@ export function AutomationConsoleWindow() {
         <ScriptPanel
           scriptPath={session.scriptPath}
           goodsIds={session.goodsIds}
+          expectedText={session.expectedText}
           scripts={session.scripts}
           scriptsLoading={session.scriptsLoading}
           scriptsError={session.scriptsError}
           state={session.state}
           busy={session.busy}
           available={session.available}
-          suffixes={suffixes}
           error={session.error}
           onSelectScript={session.selectScript}
           onGoodsIdsChange={session.setGoodsIds}
+          onExpectedTextChange={session.setExpectedText}
           onReloadScripts={() => {
             void session.reloadScripts();
           }}

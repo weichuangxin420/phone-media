@@ -6,7 +6,6 @@
  */
 import { useEffect, useState } from "react";
 import { CloseIcon } from "../mirror/MirrorIcons";
-import { automationSuffixes } from "./bridge";
 import { useAutomationSession } from "./hooks/useAutomationSession";
 import { ScriptPanel } from "./components/ScriptPanel";
 import { LogPanel } from "./components/LogPanel";
@@ -38,7 +37,6 @@ export function AutomationPanel({
   const running = session.state?.status === "running" || session.state?.status === "stopping";
   const status = describeStatus(session.state, now);
   const device = session.state?.device ?? null;
-  const suffixes = automationSuffixes(session.environment);
 
   useEffect(() => {
     if (session.state?.status !== "running") return;
@@ -127,16 +125,17 @@ export function AutomationPanel({
           <ScriptPanel
             scriptPath={session.scriptPath}
             goodsIds={session.goodsIds}
+            expectedText={session.expectedText}
             scripts={session.scripts}
             scriptsLoading={session.scriptsLoading}
             scriptsError={session.scriptsError}
             state={session.state}
             busy={session.busy}
             available={session.available}
-            suffixes={suffixes}
             error={session.error}
             onSelectScript={session.selectScript}
             onGoodsIdsChange={session.setGoodsIds}
+            onExpectedTextChange={session.setExpectedText}
             onReloadScripts={() => {
               void session.reloadScripts();
             }}

@@ -91,10 +91,12 @@ class _FakeProcess:
         pid: int = 424242,
         returncode: int = 0,
         stdout: object | None = None,
+        stdin: object | None = None,
         alive: bool = False,
     ) -> None:
         self.pid = pid
         self.stdout = stdout
+        self.stdin = stdin if stdin is not None else io.StringIO()
         self._returncode = None if alive else returncode
         self.signals: list[int] = []
         self.terminated = False
@@ -261,6 +263,10 @@ class ModuleContractTests(unittest.TestCase):
         self.assertEqual(backend.MAX_OUTPUT_LINE_CHARS, 4000)
         self.assertEqual(backend.DEFAULT_MAX_PENDING_LINES, 400)
         self.assertEqual(backend.STOP_GRACE_SECONDS, 3.0)
+        self.assertEqual(backend.NEXT_SIGNAL_MARKER, "@@PMD_NEXT@@")
+        self.assertEqual(backend.NEXT_SIGNAL_COMMAND, "next")
+        for name in ("NEXT_SIGNAL_MARKER", "NEXT_SIGNAL_COMMAND"):
+            self.assertIn(name, backend.__all__)
 
     def test_automation_device_rejects_unknown_platform(self) -> None:
         for platform_name in ("harmonyos", "", "ANDROID", "windows"):
@@ -726,6 +732,7 @@ class BuildScriptCommandTests(RunnerTestBase):
         self.assertEqual(env["ANDROID_SERIAL"], ANDROID_DEVICE.identifier)
         self.assertEqual(env["PYTHONUNBUFFERED"], "1")
         self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(env["PHONE_MEDIA_AUTOMATION_CONTROL"], "1")
         if "PHONE_DEVICE_UDID" not in os.environ:
             self.assertNotIn("PHONE_DEVICE_UDID", env)
 
@@ -740,6 +747,7 @@ class BuildScriptCommandTests(RunnerTestBase):
         self.assertEqual(env["PHONE_DEVICE_NAME"], IOS_DEVICE.name)
         self.assertEqual(env["PHONE_DEVICE_UDID"], IOS_DEVICE.identifier)
         self.assertEqual(env["UDID"], IOS_DEVICE.identifier)
+        self.assertEqual(env["PHONE_MEDIA_AUTOMATION_CONTROL"], "1")
         if "PHONE_DEVICE_SERIAL" not in os.environ:
             self.assertNotIn("PHONE_DEVICE_SERIAL", env)
 
@@ -762,6 +770,40 @@ class BuildScriptCommandTests(RunnerTestBase):
         self.assertEqual(command.env.get("PDD_GOODS_IDS"), "123,456")
         self.assertEqual(command.env.get("PDD_EXPECTED_TEXT"), "后天达")
         self.assertEqual(command.env.get("PHONE_DEVICE_PLATFORM"), "android")
+        self.assertEqual(command.env.get("PHONE_MEDIA_AUTOMATION_CONTROL"), "1")
+
+    def test_control_flag_cannot_be_disabled_by_extra_env(self) -> None:
+        script = _write_script(self.root, "hello.py", "print('hello')\n")
+        validated = backend.validate_script_path(script)
+        command = backend.build_script_command(
+            validated,
+            ANDROID_DEVICE,
+            extra_env={
+                "PHONE_MEDIA_AUTOMATION_CONTROL": "0",
+                "PDD_EXPECTED_TEXT": "保留",
+            },
+        )
+        self.assertEqual(command.env["PHONE_MEDIA_AUTOMATION_CONTROL"], "1")
+        self.assertEqual(command.env["PDD_EXPECTED_TEXT"], "保留")
+        self.assertEqual(command.env["PHONE_DEVICE_PLATFORM"], "android")
+
+    def test_spawn_script_uses_writable_stdin_pipe(self) -> None:
+        script = _write_script(self.root, "hello.py", "print('hello')\n")
+        validated = backend.validate_script_path(script)
+        command = backend.build_script_command(validated, ANDROID_DEVICE)
+        fake_process = mock.Mock()
+        with mock.patch.object(
+            backend.subprocess, "Popen", return_value=fake_process
+        ) as popen:
+            returned = backend._spawn_script(command)
+
+        self.assertIs(returned, fake_process)
+        kwargs = popen.call_args.kwargs
+        self.assertIs(kwargs["stdin"], subprocess.PIPE)
+        self.assertIs(kwargs["stdout"], subprocess.PIPE)
+        self.assertIs(kwargs["stderr"], subprocess.STDOUT)
+        self.assertTrue(kwargs["text"])
+        self.assertEqual(kwargs["encoding"], "utf-8")
 
     def test_working_directory_is_script_parent(self) -> None:
         scripts_dir = self.root / "自动化脚本"
@@ -1218,6 +1260,7 @@ class AutomationScriptRunnerTests(RunnerTestBase):
                 "UDID",
                 "PYTHONUNBUFFERED",
                 "PYTHONIOENCODING",
+                "PHONE_MEDIA_AUTOMATION_CONTROL",
             ]
             print(json.dumps({key: os.environ.get(key, "") for key in keys}), flush=True)
             """,
@@ -1232,6 +1275,7 @@ class AutomationScriptRunnerTests(RunnerTestBase):
             "UDID",
             "PYTHONUNBUFFERED",
             "PYTHONIOENCODING",
+            "PHONE_MEDIA_AUTOMATION_CONTROL",
         )
         cases = (
             (
@@ -1244,6 +1288,7 @@ class AutomationScriptRunnerTests(RunnerTestBase):
                     "ANDROID_SERIAL": ANDROID_DEVICE.identifier,
                     "PYTHONUNBUFFERED": "1",
                     "PYTHONIOENCODING": "utf-8",
+                    "PHONE_MEDIA_AUTOMATION_CONTROL": "1",
                 },
             ),
             (
@@ -1256,6 +1301,7 @@ class AutomationScriptRunnerTests(RunnerTestBase):
                     "UDID": IOS_DEVICE.identifier,
                     "PYTHONUNBUFFERED": "1",
                     "PYTHONIOENCODING": "utf-8",
+                    "PHONE_MEDIA_AUTOMATION_CONTROL": "1",
                 },
             ),
         )
@@ -1269,6 +1315,224 @@ class AutomationScriptRunnerTests(RunnerTestBase):
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(len(lines), 1)
                 self.assertEqual(json.loads(lines[0]), expected)
+
+
+class NextSignalTests(RunnerTestBase):
+    def test_marker_waits_for_next_and_continues(self) -> None:
+        script = _write_script(
+            self.root,
+            "next.py",
+            """
+            import sys
+            print("等待下一步：打开历史浏览", flush=True)
+            print("@@PMD_NEXT@@", flush=True)
+            print("@@PMD_NEXT@@", flush=True)
+            print("标记后的普通行", flush=True)
+            line = sys.stdin.readline()
+            print("继续：" + line.strip(), flush=True)
+            """,
+        )
+        runner = self._runner()
+        runner.start(script, ANDROID_DEVICE)
+        lines: list[str] = []
+
+        def ready() -> bool:
+            lines.extend(runner.drain_output())
+            return runner.awaiting_next and "标记后的普通行" in lines
+
+        self._wait_until(ready)
+        self.assertEqual(lines, ["等待下一步：打开历史浏览", "标记后的普通行"])
+        self.assertNotIn(backend.NEXT_SIGNAL_MARKER, lines)
+
+        self.assertTrue(runner.signal_next())
+        self.assertFalse(runner.awaiting_next)
+        # 同一轮等待状态已消费，重复 signal_next 不能重复写入。
+        self.assertFalse(runner.signal_next())
+
+        result = self._wait_for_result(runner)
+        lines.extend(runner.drain_output())
+        self.assertEqual(
+            lines,
+            ["等待下一步：打开历史浏览", "标记后的普通行", "继续：next"],
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(result.succeeded)
+        self.assertFalse(runner.awaiting_next)
+
+    def test_marker_exit_without_signal_clears_awaiting_next(self) -> None:
+        script = _write_script(
+            self.root,
+            "marker_exit.py",
+            """
+            print("@@PMD_NEXT@@", flush=True)
+            """,
+        )
+        runner = self._runner()
+        runner.start(script, ANDROID_DEVICE)
+        result, lines = self._collect_output(runner)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(lines, [])
+        self.assertFalse(runner.awaiting_next)
+
+    def test_stop_waiting_script_clears_state_and_closes_stdin(self) -> None:
+        script = _write_script(
+            self.root,
+            "wait_forever.py",
+            """
+            import sys
+            import time
+            print("@@PMD_NEXT@@", flush=True)
+            sys.stdin.readline()
+            time.sleep(30.0)
+            """,
+        )
+        runner = self._runner()
+        runner.start(script, ANDROID_DEVICE)
+        self._wait_until(lambda: runner.awaiting_next)
+        process = runner._process
+        self.assertIsNotNone(process)
+        assert process is not None
+        self.assertIsNotNone(process.stdin)
+        self.assertFalse(process.stdin.closed)
+
+        runner.stop()
+
+        self.assertFalse(runner.awaiting_next)
+        self.assertTrue(process.stdin.closed)
+        self.assertIsNone(runner._stdin)
+        result = runner.poll_result()
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertTrue(result.stopped)
+        self.assertFalse(runner.signal_next())
+
+    def test_signal_next_requires_running_awaiting_script(self) -> None:
+        idle = self._runner()
+        self.assertFalse(idle.awaiting_next)
+        self.assertFalse(idle.signal_next())
+
+        script = _write_script(
+            self.root,
+            "sleep.py",
+            """
+            import time
+            print("没有等待下一步", flush=True)
+            time.sleep(30.0)
+            """,
+        )
+        runner = self._runner()
+        runner.start(script, ANDROID_DEVICE)
+        try:
+            self._wait_for_output(runner)
+            self.assertTrue(runner.running)
+            self.assertFalse(runner.awaiting_next)
+            self.assertFalse(runner.signal_next())
+        finally:
+            runner.stop()
+        self.assertFalse(runner.awaiting_next)
+        self.assertFalse(runner.signal_next())
+
+    def test_signal_next_writes_next_command_once(self) -> None:
+        stdin = io.StringIO()
+        process = _FakeProcess(stdin=stdin, alive=True)
+        runner = self._runner()
+        runner._process = process  # type: ignore[assignment]
+        runner._generation = 1
+        runner._stdin = stdin
+        runner._awaiting_next = True
+
+        self.assertTrue(runner.signal_next())
+        self.assertEqual(stdin.getvalue(), "next\n")
+        self.assertFalse(runner.awaiting_next)
+        self.assertFalse(runner.signal_next())
+        self.assertEqual(stdin.getvalue(), "next\n")
+
+    def test_signal_next_write_failure_is_contained(self) -> None:
+        class _BrokenStdin:
+            def __init__(self, error: Exception) -> None:
+                self.error = error
+                self.closed = False
+                self.writes: list[str] = []
+
+            def write(self, text: str) -> int:
+                self.writes.append(text)
+                raise self.error
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+        errors: tuple[Exception, ...] = (
+            BrokenPipeError("closed"),
+            OSError("write failed"),
+            ValueError("I/O operation on closed file"),
+        )
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                stdin = _BrokenStdin(error)
+                process = _FakeProcess(stdin=stdin, alive=True)
+                runner = self._runner()
+                runner._process = process  # type: ignore[assignment]
+                runner._generation = 1
+                runner._stdin = stdin
+                runner._awaiting_next = True
+
+                self.assertFalse(runner.signal_next())
+                self.assertFalse(runner.awaiting_next)
+                self.assertIsNone(runner._stdin)
+                self.assertTrue(stdin.closed)
+                self.assertEqual(stdin.writes, ["next\n"])
+
+    def test_signal_next_flush_failure_is_contained(self) -> None:
+        class _FlushFailsStdin:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def write(self, text: str) -> int:
+                return len(text)
+
+            def flush(self) -> None:
+                raise BrokenPipeError("flush failed")
+
+            def close(self) -> None:
+                self.closed = True
+
+        stdin = _FlushFailsStdin()
+        process = _FakeProcess(stdin=stdin, alive=True)
+        runner = self._runner()
+        runner._process = process  # type: ignore[assignment]
+        runner._generation = 1
+        runner._stdin = stdin
+        runner._awaiting_next = True
+
+        self.assertFalse(runner.signal_next())
+        self.assertFalse(runner.awaiting_next)
+        self.assertTrue(stdin.closed)
+
+    def test_reader_loop_intercepts_only_exact_marker_lines(self) -> None:
+        stream = io.StringIO(
+            "之前\n@@PMD_NEXT@@\n@@PMD_NEXT@@ extra\n前缀 @@PMD_NEXT@@ 后缀\n之后\n"
+        )
+        process = _FakeProcess(stdout=stream)
+        runner = self._runner()
+        runner._process = process  # type: ignore[assignment]
+        runner._generation = 1
+
+        runner._reader_loop(
+            process,  # type: ignore[arg-type]
+            1,
+            "fake.py",
+            ANDROID_DEVICE,
+            time.time(),
+        )
+
+        self.assertEqual(
+            runner.drain_output(),
+            ["之前", "@@PMD_NEXT@@ extra", "前缀 @@PMD_NEXT@@ 后缀", "之后"],
+        )
+        self.assertFalse(runner.awaiting_next)
 
 
 if __name__ == "__main__":

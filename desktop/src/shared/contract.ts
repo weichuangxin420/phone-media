@@ -51,6 +51,7 @@ export const IPC = {
   automationListScripts: "pmd:automation-list-scripts",
   automationRun: "pmd:automation-run",
   automationStop: "pmd:automation-stop",
+  automationNext: "pmd:automation-next",
   automationGetState: "pmd:automation-state",
   automationCloseConsole: "pmd:automation-close-console",
   /** 主进程 -> 渲染层的事件推送通道（ipcRenderer.on，不是 invoke）。 */
@@ -171,6 +172,8 @@ export const SIDECAR_METHODS = {
   iosAppCancel: "ios.app.cancel",
   automationRun: "automation.run",
   automationStop: "automation.stop",
+  /** 通知已打印 @@PMD_NEXT@@ 并等待 stdin 的脚本继续下一步。 */
+  automationNext: "automation.next",
   /** 投屏：只启动画面采集与本地 MJPEG 服务，不注入控制。 */
   mirrorStart: "mirror.start",
   mirrorStop: "mirror.stop",
@@ -520,6 +523,8 @@ export interface AutomationState {
   startedAt: number | null;
   finishedAt: number | null;
   error: string | null;
+  /** 脚本已输出 @@PMD_NEXT@@ 并正在等待「下一步」信号。 */
+  awaitingNext: boolean;
 }
 
 /** 预设脚本目录中的可选脚本（路径仅用于本地展示与启动，不写入日志）。 */
@@ -933,6 +938,8 @@ export interface DesktopBridge {
   startAutomation(request: AutomationRunRequest): Promise<AutomationState>;
   /** 请求停止正在运行的脚本；立即返回 stopping 状态，最终状态通过事件推送。 */
   stopAutomation(): Promise<AutomationState>;
+  /** 通知正在等待下一步的脚本继续；未在等待时 reject 中文错误。 */
+  signalAutomationNext(): Promise<AutomationState>;
   /** 关闭控制台窗口；force=true 表示用户已确认停止并关闭。 */
   closeAutomationConsole(force: boolean): Promise<void>;
   /** 订阅自动化事件（日志 / 状态 / 关闭确认）；返回退订函数。 */

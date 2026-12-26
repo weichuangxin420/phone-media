@@ -46,6 +46,8 @@ const METHOD_TIMEOUTS: Readonly<Record<string, number>> = {
   [SIDECAR_METHODS.automationRun]: 30_000,
   // 停止要等待脚本进程组退出（SIGTERM 后最多再等 SIGKILL），留足余量。
   [SIDECAR_METHODS.automationStop]: 20_000,
+  // 只向已等待的脚本 stdin 写入一行 next，正常应立即返回；留出锁等待余量。
+  [SIDECAR_METHODS.automationNext]: 10_000,
   // 首次 iPhone 采集：helper 允许 60 秒授权等待 + 设备发现 + 20 秒首帧。
   // 外层 RPC 不能在默认 30 秒先放弃等待，留下仍在启动的后台会话。
   [SIDECAR_METHODS.mirrorStart]: 100_000,

@@ -23,6 +23,7 @@ export function hasAutomationApi(): boolean {
     typeof api.listAutomationScripts === "function" &&
     typeof api.startAutomation === "function" &&
     typeof api.stopAutomation === "function" &&
+    typeof api.signalAutomationNext === "function" &&
     typeof api.onAutomationEvent === "function"
   );
 }
@@ -75,6 +76,13 @@ export const automationBridge = {
       throw new Error(AUTOMATION_UNAVAILABLE_MESSAGE);
     }
     return await window.desktop.stopAutomation();
+  },
+
+  async signalNext(): Promise<AutomationState> {
+    if (!hasAutomationApi()) {
+      throw new Error(AUTOMATION_UNAVAILABLE_MESSAGE);
+    }
+    return await window.desktop.signalAutomationNext();
   },
 
   async close(force: boolean): Promise<void> {

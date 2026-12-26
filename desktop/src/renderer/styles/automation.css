@@ -587,6 +587,31 @@ textarea.script-option-input {
   opacity: 0.45;
 }
 
+.console-next-button {
+  min-width: 92px;
+  justify-content: center;
+  color: var(--text-2);
+}
+
+.console-next-button:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+.console-next-button:not(:disabled):hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.console-next-button:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.console-next-button:disabled {
+  opacity: 0.4;
+}
+
 .console-stop-button {
   color: var(--text-2);
 }
@@ -1239,6 +1264,10 @@ textarea.script-option-input {
 }
 
 .console-run-button {
+  min-width: 84px;
+}
+
+.console-next-button {
   min-width: 84px;
 }
 

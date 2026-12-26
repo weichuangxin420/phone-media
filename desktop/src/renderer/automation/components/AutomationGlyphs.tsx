@@ -46,6 +46,22 @@ export function StopGlyph() {
   );
 }
 
+/** 「下一步」：右箭头 + 竖线，表示继续到下一步/下一节点。 */
+export function NextGlyph() {
+  return (
+    <svg className="console-glyph" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <path
+        d="M3.2 8h6.2M6.8 4.6 10.2 8l-3.4 3.4M12.2 4.4v7.2"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={1.6}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 export function ScriptGlyph() {
   return (
     <Glyph>

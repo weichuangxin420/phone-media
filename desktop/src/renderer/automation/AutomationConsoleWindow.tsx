@@ -78,6 +78,9 @@ export function AutomationConsoleWindow() {
           onStop={() => {
             void session.stopScript();
           }}
+          onNext={() => {
+            void session.signalNext();
+          }}
           onDismissError={session.dismissError}
         />
         <LogPanel logs={session.logs} running={running} />

@@ -28,6 +28,8 @@ __all__ = [
     "MAX_OUTPUT_LINE_CHARS",
     "DEFAULT_MAX_PENDING_LINES",
     "STOP_GRACE_SECONDS",
+    "NEXT_SIGNAL_MARKER",
+    "NEXT_SIGNAL_COMMAND",
     "AutomationDevice",
     "ScriptCommand",
     "ScriptRunResult",
@@ -44,6 +46,10 @@ MAX_OUTPUT_LINE_CHARS = 4000
 DEFAULT_MAX_PENDING_LINES = 400
 # 停止脚本时先等待多久再强制结束。
 STOP_GRACE_SECONDS = 3.0
+# 脚本请求用户推进下一步时输出的精确控制行；不会进入输出队列或日志。
+NEXT_SIGNAL_MARKER = "@@PMD_NEXT@@"
+# 用户点击「下一步」时写入脚本 stdin 的继续指令。
+NEXT_SIGNAL_COMMAND = "next"
 
 _ANDROID_PLATFORM = "android"
 _IOS_PLATFORM = "ios"
@@ -214,6 +220,7 @@ def build_script_command(
             "PHONE_DEVICE_NAME": device.name,
             "PYTHONUNBUFFERED": "1",
             "PYTHONIOENCODING": _OUTPUT_ENCODING,
+            "PHONE_MEDIA_AUTOMATION_CONTROL": "1",
         }
     )
     if device.platform == _ANDROID_PLATFORM:
@@ -228,6 +235,8 @@ def build_script_command(
         env["PHONE_MEDIA_OCR"] = str(helper)
     if extra_env:
         env.update(extra_env)
+    # 自动化控制协议开关必须始终为 1，extra_env 也不能覆盖它。
+    env["PHONE_MEDIA_AUTOMATION_CONTROL"] = "1"
     return ScriptCommand(argv=argv, cwd=script.parent, env=env)
 
 
@@ -235,7 +244,9 @@ def _spawn_script(command: ScriptCommand) -> subprocess.Popen[str]:
     """启动脚本子进程；POSIX 下建立独立进程组，便于停止整个脚本树。"""
 
     options: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
+        # stdin 保持可写管道：脚本打印 NEXT_SIGNAL_MARKER 后从 stdin 读取
+        # 一行，runner 通过 signal_next() 写入 NEXT_SIGNAL_COMMAND。
+        "stdin": subprocess.PIPE,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
         "text": True,
@@ -630,6 +641,8 @@ class AutomationScriptRunner:
         self._generation = 0
         self._process_tree_cleaned = False
         self._windows_job: _WindowsJob | None = None
+        self._awaiting_next = False
+        self._stdin: Any | None = None
 
     @property
     def running(self) -> bool:
@@ -662,6 +675,12 @@ class AutomationScriptRunner:
         with self._lock:
             return self._dropped_output_lines
 
+    @property
+    def awaiting_next(self) -> bool:
+        """脚本是否已输出 NEXT_SIGNAL_MARKER 并正在等待下一步信号。"""
+        with self._lock:
+            return self._awaiting_next
+
     def start(
         self,
         script_path: Path,
@@ -693,6 +712,8 @@ class AutomationScriptRunner:
             self._generation += 1
             generation = self._generation
             self._process = process
+            self._stdin = process.stdin
+            self._awaiting_next = False
             self._device = device
             self._script_path = validated
             self._started_at = started_at
@@ -724,6 +745,48 @@ class AutomationScriptRunner:
             self._pending.clear()
         return lines
 
+    def signal_next(self) -> bool:
+        """通知等待中的脚本继续下一步。
+
+        仅当脚本仍在运行且已输出 NEXT_SIGNAL_MARKER 时，才向 stdin 写入
+        NEXT_SIGNAL_COMMAND 并刷新。写入成功返回 True；未在等待或管道已
+        关闭/写入失败时返回 False，且不会抛出未捕获异常（由调用方转成
+        中文提示）。任何失败都会清掉等待状态，避免界面卡在等待中。
+        """
+
+        with self._lock:
+            process = self._process
+            stdin = self._stdin
+            if (
+                not self._awaiting_next
+                or process is None
+                or process.poll() is not None
+            ):
+                return False
+            if stdin is None:
+                self._awaiting_next = False
+                return False
+            try:
+                stdin.write(NEXT_SIGNAL_COMMAND + "\n")
+                stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                self._awaiting_next = False
+                self._close_stdin_locked()
+                return False
+            self._awaiting_next = False
+            return True
+
+    def _close_stdin_locked(self) -> None:
+        """在持有锁时关闭脚本 stdin；关闭失败不影响停止/收尾流程。"""
+
+        stdin = self._stdin
+        self._stdin = None
+        if stdin is not None:
+            try:
+                stdin.close()
+            except (OSError, ValueError):
+                pass
+
     def poll_result(self) -> ScriptRunResult | None:
         """脚本结束后返回结果；运行中返回 None，可重复调用。"""
 
@@ -739,6 +802,8 @@ class AutomationScriptRunner:
 
         grace = max(0.0, float(timeout))
         with self._lock:
+            self._awaiting_next = False
+            self._close_stdin_locked()
             process = self._process
             if process is None:
                 job = self._windows_job
@@ -830,6 +895,10 @@ class AutomationScriptRunner:
                     with self._lock:
                         if generation != self._generation:
                             break
+                        if line == NEXT_SIGNAL_MARKER:
+                            # 控制行只切换等待状态，不进入输出队列/日志。
+                            self._awaiting_next = True
+                            continue
                         if (
                             self._pending.maxlen is not None
                             and len(self._pending) == self._pending.maxlen
@@ -868,6 +937,15 @@ class AutomationScriptRunner:
             if generation == self._generation and process is self._process:
                 job = self._windows_job
                 self._windows_job = None
+                self._awaiting_next = False
+                self._close_stdin_locked()
+            else:
+                stale_stdin = getattr(process, "stdin", None)
+                if stale_stdin is not None:
+                    try:
+                        stale_stdin.close()
+                    except (OSError, ValueError):
+                        pass
         if job is not None:
             # 根进程已结束且输出已关闭；关闭 Job 会一并结束它遗留的
             # 后台子进程，避免脚本进程树继续驻留。
@@ -902,6 +980,7 @@ class AutomationScriptRunner:
             returncode = process.poll()
             if returncode is None:
                 return
+            self._awaiting_next = False
             device = self._device
             script_path = self._script_path
             started_at = self._started_at

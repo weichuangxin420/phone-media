@@ -27,7 +27,7 @@ import { useLogStream, type LogStream } from "./useLogStream";
 const STATE_POLL_MS = 2000;
 const STATE_POLL_HIDDEN_MS = 6000;
 
-export type AutomationBusy = "starting" | "stopping" | null;
+export type AutomationBusy = "starting" | "stopping" | "next" | null;
 
 export interface AutomationSession {
   state: AutomationState | null;
@@ -54,6 +54,7 @@ export interface AutomationSession {
   reloadScripts(): Promise<void>;
   runScript(): Promise<void>;
   stopScript(): Promise<void>;
+  signalNext(): Promise<void>;
   requestClose(): void;
   cancelClose(): void;
   confirmClose(): Promise<void>;
@@ -77,6 +78,7 @@ export function useAutomationSession(): AutomationSession {
   const [closeError, setCloseError] = useState<string | null>(null);
 
   const stateRef = useRef<AutomationState | null>(null);
+  const stateEventVersionRef = useRef(0);
   const busyRef = useRef<AutomationBusy>(null);
   const scriptPathRef = useRef<string | null>(null);
   const goodsIdsRef = useRef("");
@@ -143,6 +145,7 @@ export function useAutomationSession(): AutomationSession {
       if (event.type === "log") {
         appendLog(event);
       } else if (event.type === "state") {
+        stateEventVersionRef.current += 1;
         applyState(event.state);
       } else {
         setCloseRequested(true);
@@ -358,6 +361,48 @@ export function useAutomationSession(): AutomationSession {
     }
   }, [applyState, changeBusy]);
 
+  /** 仅当脚本已打印下一步标记并在等待、且当前没有其它操作时发送继续信号。 */
+  const signalNext = useCallback(async () => {
+    const current = stateRef.current;
+    if (
+      busyRef.current !== null ||
+      current === null ||
+      current.status !== "running" ||
+      current.awaitingNext !== true
+    ) {
+      return;
+    }
+    const eventVersionBefore = stateEventVersionRef.current;
+    changeBusy("next");
+    setError(null);
+    try {
+      const next = await automationBridge.signalNext();
+      const currentNow = stateRef.current;
+      const hasNewerEvent = stateEventVersionRef.current !== eventVersionBefore;
+      // 脚本可能在收到 next 后立刻打印下一个 marker 或退出；若事件已把状态
+      // 推进到新的等待周期/终态，不能用这次请求返回的旧快照把它覆盖回去。
+      const newerWaiting =
+        currentNow !== null &&
+        currentNow.status === "running" &&
+        currentNow.awaitingNext === true &&
+        next.status === "running" &&
+        next.awaitingNext === false;
+      const newerTerminal =
+        currentNow !== null &&
+        (currentNow.status === "succeeded" ||
+          currentNow.status === "failed" ||
+          currentNow.status === "stopped") &&
+        (next.status === "running" || next.status === "stopping");
+      if (!(hasNewerEvent && (newerWaiting || newerTerminal))) {
+        applyState(next);
+      }
+    } catch (caught) {
+      setError(sanitizeAutomationError(caught));
+    } finally {
+      changeBusy(null);
+    }
+  }, [applyState, changeBusy]);
+
   const requestClose = useCallback(() => {
     void automationBridge.close(false).catch((caught) => {
       setError(sanitizeAutomationError(caught));
@@ -414,6 +459,7 @@ export function useAutomationSession(): AutomationSession {
     reloadScripts,
     runScript,
     stopScript,
+    signalNext,
     requestClose,
     cancelClose,
     confirmClose,

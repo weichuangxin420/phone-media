@@ -2,11 +2,12 @@
 
 本应用可以在本机运行用户自己的自动化脚本，并把当前选中的手机作为目标设备传给脚本。本文档说明功能边界、脚本类型、环境变量、自定义 Python 环境、日志与停止行为、安全边界和当前真实验证状态。
 
-> 前端差异：本文档主体描述 Tk 主应用（`app.py`）的自动化控制台。`desktop/`（Electron）控制台已改为从预设目录 `examples/automation` 的**下拉列表**选择脚本（安装版读取应用包内 `examples/automation`），**不再弹出系统原生文件选择框，也没有手动路径输入框**；只列出顶层、当前平台后缀、非隐藏的普通文件（忽略子目录/符号链接，按名称排序，最多 200 项），启动时再用 realpath 校验脚本位于预设目录内、非符号链接、长度 ≤4096；空列表/读取失败/选择不在列表有中文状态与刷新/重试；选中 `pdd_goods_ocr_search.py` 时另有「商品 goodsId」「OCR 目标」输入框（留空使用配置），面板已精简去掉重复脚本文件卡片与说明文案。详见 [`desktop/docs/automation-scripts.md`](../desktop/docs/automation-scripts.md)。下文“选择…”按钮、路径输入框及原生选择框的说明属于 Tk 主应用。
+> 前端差异：本文档主体描述 Tk 主应用（`app.py`）的自动化控制台。`desktop/`（Electron）控制台已改为从预设目录 `examples/automation` 的**下拉列表**选择脚本（安装版读取应用包内 `examples/automation`），**不再弹出系统原生文件选择框，也没有手动路径输入框**；只列出顶层、当前平台后缀、非隐藏的普通文件（忽略子目录/符号链接，按名称排序，最多 200 项），启动时再用 realpath 校验脚本位于预设目录内、非符号链接、长度 ≤4096；空列表/读取失败/选择不在列表有中文状态与刷新/重试；预设目录现保留两个示例脚本 `pdd_goods_ocr_search.py` 与 `pdd_multilang_history_visit.py`，选中 OCR 脚本时另有「商品 goodsId」「OCR 目标」输入框（留空使用配置），面板已精简去掉重复脚本文件卡片与说明文案。桌面端控制台另有「下一步」按钮：脚本等待时状态显示「等待下一步」，点击按钮后脚本继续；详见下文「下一步信号协议」与 [`desktop/docs/automation-scripts.md`](../desktop/docs/automation-scripts.md)。下文“选择…”按钮、路径输入框及原生选择框的说明属于 Tk 主应用（Tk 控制台无「下一步」按钮，遇等待时自动继续）。
 
 相关文件：
 
-- 示例脚本：[examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py)（本目录仅保留的示例；仅支持真实 Android，使用 adb、`uiautomator dump`、macOS 的 `pmd-ocr` helper 与应用自带的只读控制剪贴板组件粘贴链接（不切换输入法）；脚本逻辑用 Python 标准库，Windows 未验证）
+- 示例脚本 1：[examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py)（按 goodsId 逐个搜索商品链接并 OCR 匹配文案；仅支持真实 Android，使用 adb、`uiautomator dump`、macOS 的 `pmd-ocr` helper 与应用自带的只读控制剪贴板组件粘贴链接（不切换输入法）；脚本逻辑用 Python 标准库，Windows 未验证）
+- 示例脚本 2：[examples/automation/pdd_multilang_history_visit.py](../examples/automation/pdd_multilang_history_visit.py)（中文 → 老挝语 ภาษาไทย → 蒙古语 Монгол，依次访问历史浏览第一个商品；仅支持真实 Android，使用 adb / `uiautomator dump`，纯 Python 标准库；Windows 未验证）
 - 拼多多示例配置：[examples/automation/pdd_goods_ocr_search.config.json](../examples/automation/pdd_goods_ocr_search.config.json)
 - 示例说明：[examples/automation/README.md](../examples/automation/README.md)
 - 实现模块：`automation_backend.py`（脚本校验、环境变量与子进程执行，不含界面代码）；桌面端预设目录列表与启动路径校验在 `desktop/src/shared/automation-scripts.ts`（主进程 IPC `automationListScripts`）
@@ -17,14 +18,16 @@
 2. 点击主窗口顶栏右侧的“自动化脚本”按钮（或投屏窗口右侧 44px Dock 底部的“自动化脚本”按钮）：投屏窗口存在时，脚本控制台嵌入投屏窗口右侧 420px 面板，投屏画面保留在左侧，不另开窗口；无投屏时回退独立的脚本控制台窗口（不阻塞主窗口）。
 3. 点击“选择…”选择本地脚本（也可以直接在输入框输入或粘贴脚本绝对路径），然后点“运行”。桌面端（`desktop/`）无“选择…”与路径输入框，改为从“选择脚本”下拉列表中选择预设目录 `examples/automation` 中的脚本（见上及桌面端文档）。
 4. 运行开始时，应用把当前选中的设备固定为本次目标；运行期间在设备列表切换设备不会改变已注入的目标设备。控制台右上角会显示“运行目标：Android · 设备名”。
-5. 脚本的输出以流式方式显示在“运行日志”里；窗口同时显示“运行中 · N 秒”、“完成 · 退出码 0 · 耗时”、“失败 · 退出码 N”、“已停止”等状态。
-6. 同一时间只运行一个脚本；运行期间“选择…”、路径输入框和“运行”按钮不可用，只保留“停止”。
+5. 脚本的输出以流式方式显示在“运行日志”里；窗口同时显示“运行中 · N 秒”、“等待下一步 · 已运行 N 秒”（桌面端）、“完成 · 退出码 0 · 耗时”、“失败 · 退出码 N”、“已停止”等状态。
+6. 同一时间只运行一个脚本；运行期间“选择…”、路径输入框和“运行”按钮不可用，“停止”始终可用；桌面端只在“等待下一步”时允许点击“下一步”，发送期间按钮显示“正在继续…”并暂时禁用。
 7. “停止”会终止脚本进程（macOS / Linux 下连同脚本所在的进程组，Windows 的差异见“输出、日志上限与停止行为”）；关闭控制台窗口时如果脚本仍在运行，会先询问是否停止（投屏共窗模式下关闭投屏窗口同样会先询问，确认后先停止脚本再关闭窗口），退出应用时会强制停止。
 8. 脚本输出只显示在控制台窗口，不写入应用的内存诊断日志（`memory.jsonl`）。与自动化脚本相关的事件只记录平台、脚本后缀、成功/停止、退出码、耗时和子进程 PID，不记录脚本输出和设备 ID。
 
+「下一步」信号（2026-12-26）：桌面端控制台新增 `awaitingNext` 状态与「下一步」按钮。脚本按约定打印 `等待下一步：…` 与控制标记 `@@PMD_NEXT@@` 后阻塞读取 stdin；后端拦截该标记（不进入日志或事件）并上报等待状态，用户每点一次「下一步」，后端向脚本 stdin 写入一行 `next`，脚本执行一个用户步骤。页面加载、OCR 重试、页面跳转等步骤内部的条件轮询仍自动等待。协议细节见下文「下一步信号协议」；Tk 控制台没有按钮，检测到等待时自动发送继续信号。
+
 投屏共窗模式的行为边界：打开投屏时，只有从未运行过脚本（`idle`）的独立控制台会并入投屏窗口并初始展开；运行中或已有结束结果（`succeeded`/`failed`/`stopped`）的独立控制台不会强制关闭，避免丢失日志与结果。收起面板不中断脚本；全屏时面板是右侧覆盖抽屉；面板内 `Esc` 只收起面板，不发送 Android 返回键。实验功能开关只控制入口显隐，关闭不会关闭已展开的面板或已打开的控制台，也不会中断脚本。
 
-控制台没有脚本参数输入框；需要把配置传给脚本时，请让脚本读取自己的配置文件、环境变量或固定的相对路径。
+Tk 控制台没有脚本参数输入框；桌面端控制台只为 `pdd_goods_ocr_search.py` 提供「商品 goodsId」「OCR 目标」两个输入框（经 `PDD_GOODS_IDS` / `PDD_EXPECTED_TEXT` 传入）。需要把其它配置传给脚本时，请让脚本读取自己的配置文件、环境变量或固定的相对路径。
 
 桌面端脚本来源与安全限制：仅允许预设目录 `examples/automation`（开发态仓库根目录；安装版为 `Resources/app/examples/automation`）内的普通文件。控制台脚本列表读取该目录顶层文件（忽略 `.` 开头隐藏文件、子目录与符号链接，后缀按宿主平台过滤且不区分大小写，按文件名排序，最多 200 项；空目录、目录缺失或不可读给出中文错误）。启动脚本时主进程再次校验：必须为绝对路径、长度不超过 4096、无 NUL、后缀受支持、`lstat` 为普通文件且不是符号链接、`realpath` 位于预设目录内（拒绝 `..` 穿越及同前缀兄弟目录）。自动发现或外部路径无法绕过该限制；启动后 sidecar 仍复用 `automation_backend` 的后缀/脚本校验。
 
@@ -68,7 +71,7 @@
   - Windows 便携包：包内的 `runtime\python.exe`，不依赖系统安装的 Python。
 - 包装脚本由系统 shell / `cmd.exe` / PowerShell 解释执行，包装脚本里可以调用任意自己的解释器，例如 `.venv/bin/python` 或 `.venv\Scripts\python.exe`。
 - 应用会继承自己进程的环境变量（PATH、ANDROID_HOME、PHONE_MEDIA_ADB 等）并追加下列注入变量。脚本应通过环境变量读取目标设备，不要假设应用会把设备 ID 拼进命令行参数。
-- 脚本不会收到命令行参数；标准输入（stdin）被关闭，脚本不能交互式读取输入。需要参数时请让脚本读配置文件或环境变量。
+- 脚本不会收到命令行参数。需要参数时请让脚本读配置文件或环境变量。标准输入（stdin）是应用建立的可写文本管道，用于「下一步」信号：后端固定注入 `PHONE_MEDIA_AUTOMATION_CONTROL=1`；不使用该协议的脚本可忽略 stdin，不要依赖读到 EOF。
 
 ## 环境变量
 
@@ -109,6 +112,17 @@ else:
 - **adb**：应用自己通过 `PHONE_MEDIA_ADB`、应用目录 / 便携包根目录的 `platform-tools` 目录、PATH 和 Android SDK 环境变量查找 adb。脚本不一定会继承到“应用找到的 adb 路径”，需要自己调用 adb 时，请按同样的顺序查找，或在启动应用前设置 `PHONE_MEDIA_ADB`（该变量会继承给脚本）。
 - **libimobiledevice**：iPhone 脚本需要 `idevice_id` / `ideviceinfo` 等真实工具。macOS 上通常位于 `/opt/homebrew/bin` 并在 PATH 中；从应用内运行时，也应检查运行解释器所在便携目录的 `bin` 目录。Windows 便携包内同样带有这些工具，但 Windows 上的 iPhone 通过 WPD 通道显示，当前不提供脚本执行。
 - **macOS OCR helper**：`PHONE_MEDIA_OCR` 只在 macOS 且 helper 可用时注入，指向安装版 `Contents/Resources/app/native/pmd-ocr` 或开发态 `desktop/native/pmd-ocr`。helper 支持从 stdin 或 `--image <png>` 读取截图，输出包含 `items` 的 JSON；未注入时脚本不应伪造 OCR 结果。Windows 当前不会注入该变量。示例脚本 `pdd_goods_ocr_search.py` 也会按 `PHONE_MEDIA_OCR`、仓库 `desktop/native/pmd-ocr`、PATH 与安装版应用路径查找 helper。
+
+## 下一步信号协议（2026-12-26）
+
+桌面端自动化控制台提供「下一步」按钮，把用户步骤的推进权交给用户；不打印控制标记的旧脚本行为不变，仍连续运行。
+
+- **注入**：`automation_backend.build_script_command` 固定注入 `PHONE_MEDIA_AUTOMATION_CONTROL=1`（`extra_env` 不可覆盖）；`AutomationScriptRunner` 用 UTF-8 文本管道作为脚本 stdin。
+- **脚本约定**：每个用户步骤前打印一行 `等待下一步：<说明>`，再打印一行精确的 `@@PMD_NEXT@@`（`NEXT_SIGNAL_MARKER`），然后阻塞读取一行 stdin；收到 `next` 才执行该步骤。页面加载、界面跳转、OCR 重试等属于步骤内部的条件轮询，保留自动等待，不使用固定延时推进用户步骤。
+- **后端**：读取输出时按去掉 CR/LF 后的整行精确匹配 marker；marker 不进入待取输出缓冲、控制台日志或事件，marker 前后的普通行照常输出。`AutomationScriptRunner.awaiting_next` 表示是否在等待；`signal_next()` 只在运行中且等待时向 stdin 写入 `next\n` 并 flush，成功清除等待并返回 True；写入失败时清除等待并返回 False。运行结束、停止或脚本退出会复位 `awaiting_next` 并关闭 stdin；重复等待会再次置 true。
+- **桌面端**：`AutomationState.awaitingNext: boolean`（旧 sidecar 缺省 false）；sidecar 方法 `automation.next`，IPC `pmd:automation-next`（`DesktopBridge.signalAutomationNext()`）。只有 `status=running`、`awaitingNext=true` 且没有其它操作进行中时「下一步」按钮可点；等待时状态栏显示「等待下一步 · 已运行 N 秒」（warning 色）。独立控制台窗口与投屏共窗 420px 面板都是「运行 / 下一步 / 停止」三个按钮；发送中「下一步」显示「正在继续…」并禁用。非等待状态调用返回「当前没有等待继续的自动化脚本。」；写入失败返回「向脚本发送继续信号失败，请重新运行脚本。」。渲染层用状态事件版本防护忽略发送期间到达的旧快照，避免快速进入下一次等待时界面回退。
+- **Tk 与手动运行**：Tk 控制台（`app.py`）没有「下一步」按钮，轮询发现 `awaiting_next` 时自动调用 `signal_next()` 继续。手动终端运行示例脚本时，未注入 `PHONE_MEDIA_AUTOMATION_CONTROL` 时 TTY 按 Enter 继续、非交互 stdin 自动继续；也可以自行设置该变量并逐行向 stdin 写 `next` 模拟控制台。
+- **测试**：`tests/test_automation_backend.py`（marker 拦截且不入日志、awaiting_next / signal_next、结束/停止复位、stdin 关闭、注入变量不可覆盖）、`desktop/tests/test_sidecar_automation.py`（`automation.next` 状态校验与真实等待子进程推进）、`desktop/tests-renderer/automation-script-picker.test.ts`（「下一步」按钮禁用条件、状态文案与两个宿主的接线）。
 
 ## 自定义虚拟环境与第三方库
 
@@ -218,6 +232,27 @@ py -3 -m venv .venv
 - `facebook-wda` 依赖 WebDriverAgent 与完整 Xcode；当前机器只有 Command Line Tools，且未连接 iPhone，因此不能用于本轮验证。
 - 以上只是工具链现状，不代表已经完成 iOS 自动化脚本的真机验证。
 
+## 示例脚本 pdd_multilang_history_visit.py（中文 → 老挝语 → 蒙古语）
+
+[examples/automation/pdd_multilang_history_visit.py](../examples/automation/pdd_multilang_history_visit.py) 在真实 Android 手机的拼多多 App 中，从任意拼多多页面开始依次完成三个阶段：
+
+1. 若当前不是中文界面，先进入个人中心 → 设置 →「国家与地区/语言/币种」→ 语言选择 `中文` → 确定，切换到中文界面；随后进入个人中心 →「历史浏览」→ 打开日期分组下的第一个商品。
+2. 切到老挝：在地区页选国家/地区 `老挝`、语言 `ภาษาไทย`（App 语言列表第 3 项；按用户确认，老挝语取 Thai，**不是**列表第 4 项 `ภาษาลาว`）→ 确定；进入个人中心 → 历史浏览 → 打开第一个商品。
+3. 切到蒙古语：泰语界面的国家/地区列表只显示一项且无法滚动（App 当前版本限制），所以先在地区页切到 `English`；再在 English 界面选 `Mongolia` 与 `Монгол` → 确定；进入个人中心 → 历史浏览 → 打开第一个商品。脚本结束并停留在蒙古语商品详情页。
+
+- 「历史浏览第一个商品」= 历史浏览页面中日期分组（今天 / วันนี้ / Өнөөдөр）下方的第一条商品行，点击其图片区域；不是页面顶部的横向推荐卡片，也不点列表其他商品。
+- 页面状态、语言和国家/地区行文本按 uiautomator XML 识别（中/英/泰/蒙标签映射）；语言与国家/地区选择器没有无障碍节点时按校准坐标选择（1200×2670 实测），并在地区页读取行文本复核。
+- 仅 Android，需要真实设备、可用的 adb、`uiautomator dump` 与已登录的拼多多；只用 Python 标准库和 adb/uiautomator，不需要 OCR helper、剪贴板组件或 Appium。`--serial` 可指定设备，默认取 `PHONE_DEVICE_SERIAL` / `ANDROID_SERIAL`；控制台不需要任何额外输入。
+- 所有用户步骤通过 `NextStepper` 等待「下一步」信号：控制台模式（`PHONE_MEDIA_AUTOMATION_CONTROL=1`）打印提示与 `@@PMD_NEXT@@` 后读 stdin；手动终端 TTY 下按 Enter；非交互 stdin 自动继续；控制台 stdin 断开（EOF）报中文错误。页面加载、确认结果、界面切换等内部条件轮询保留自动等待。
+- 退出码：`0` 完成；`1` 设备 / adb / 界面操作错误；`2` 参数或平台错误。
+- 限制：坐标按 1200×2670 的小米 14 / Android 16 校准，其他分辨率、系统字体或显示缩放可能需要重新校准；依赖拼多多当前版本的语言与地区列表；iPhone、Windows 与其它 Android 机型未验证；未登录、语言列表缺项等场景以中文错误退出。
+- 自动化测试：`tests/test_pdd_multilang_history_visit.py` **16 项**（NextStepper、页面分类、地区页解析、入口等；不访问设备）。
+
+**真实设备验证（2026-12-26，Xiaomi 14 / Android 16，1200×2670）**：
+
+- 非交互命令行自动推进（初始为蒙古语商品详情页）：完整跑通中文 → 老挝语 → 蒙古语三阶段，退出码 0，共等待 28 次，三阶段分别打开同一历史浏览第一个商品并打印商品标题；手机停留在蒙古语商品详情页。
+- 隔离安装版控制台内（真实界面操作）：选择 `pdd_multilang_history_visit.py` → 点「运行」；脚本每次打印「等待下一步：…」并显示「等待下一步」状态时点「下一步」，28 次等待 / 28 次点击全部生效，终态「完成 · 退出码 0 · 耗时 3 分 44 秒」，日志含三阶段商品标题，`@@PMD_NEXT@@` 未出现在日志或事件中，console error/exception 0。另从中文个人中心起再次经控制台运行：23 次等待 / 23 次点击全部通过，终态「完成 · 退出码 0 · 耗时 3 分 0 秒」，最终日志 67 行含 23 条等待提示、无 marker，手机最终停在蒙古语商品详情页。验证见 [desktop/docs/automation-scripts.md](../desktop/docs/automation-scripts.md) H 层。
+
 ## 示例脚本 pdd_goods_ocr_search.py（拼多多商品链接 + OCR）
 
 [examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py) 与同目录 [pdd_goods_ocr_search.config.json](../examples/automation/pdd_goods_ocr_search.config.json) 按 goodsId 列表在拼多多 App 中逐个搜索商品链接，并用 OCR 匹配商品页文案；仅支持真实 Android，需要拼多多 App、可用的 ADB、macOS 的 `pmd-ocr` helper，以及 Phone Media 自带的 Android 只读控制剪贴板组件（`python/android_clipboard_watch.py` 与 `native/scrcpy-server.jar`，用系统剪贴板粘贴链接、不切换输入法，会把当前链接写入手机剪贴板；不依赖 Appium/Selenium）。
@@ -227,7 +262,7 @@ py -3 -m venv .venv
 - 流程：运行前手机必须解锁并停在拼多多搜索页（搜索框可见）。脚本清空搜索框旧内容，通过控制-only 剪贴板通道粘贴并校验 `https://mobile.yangkeduo.com/goods.html?goods_id=<id>`（不切换输入法，避免中文输入法改写链接），点击顶部「搜索」，等待商品页后截图并调用 OCR。命中立即停止并留在该商品页，后续 goodsId 不再检查；未命中按返回键回搜索页（最多 3 次）再检查下一条；全部未命中则停在搜索页并返回退出码 3。
 - 退出码：`0` 命中，`1` 运行/设备/界面/OCR 错误，`2` 输入/配置/平台错误，`3` 全部未命中，`130` 被中断。启动时不再单独预热 OCR（省去一次额外截图与 OCR 调用）；每个商品页直接截图 OCR，首次 OCR 可能稍慢。
 - 限制：只识别当前可见屏，不滚动页面；仅处理 Android 上的拼多多搜索页；OCR 可能漏识别；商品页发货文案会随商品和时间变化（同一条商品曾出现「本店近期1.8万人下单后次日送达」「本店近期4万人下单后隔日送达」「本店近期2.1万单仅2小时发货」），应选择稳定出现的预期文案。Windows 未验证。
-- 自动化测试：`tests/test_pdd_goods_ocr_search.py` **37 项**（输入/配置、OCR 匹配与提示、界面结构判定、剪贴板粘贴/降级/错误与组件目录查找等；不连接真实设备）。2026-12-25 精简控制台、新增 OCR 目标输入、修复搜索框剪贴板粘贴并移除 OCR 预热后，根测试为 **289 OK (skipped=17)**（已删除历史 `pdd_product_browser` 单测）。
+- 自动化测试：`tests/test_pdd_goods_ocr_search.py` **42 项**（输入/配置、OCR 匹配与提示、界面结构判定、剪贴板粘贴/降级/错误、组件目录查找与 NextStepper 步进等；不连接真实设备）。2026-12-25 精简控制台、新增 OCR 目标输入、修复搜索框剪贴板粘贴并移除 OCR 预热后，根测试为 **289 OK (skipped=17)**（已删除历史 `pdd_product_browser` 单测）；2026-12-26 新增下一步信号与脚本2后根 `tests` **320 OK (skipped=17)**、`desktop/tests` **889 OK (skipped=12)**、renderer **405/405**。
 
 **真实设备验证（2026-12-21，macOS 0.1.52 安装版 + Xiaomi 14 / Android 16，1200×2670）**：
 
@@ -241,6 +276,10 @@ py -3 -m venv .venv
 - 移除启动阶段的 OCR 预热截图与辅助 OCR 调用后，命令行实跑 1 个 goodsId + 预期「发货」：商品页打开后第 1 次 OCR 命中「未发货秒退」，退出码 0，点击搜索后 6.6 秒；输出无「OCR 预热」步骤，剪贴板通道停止后输入法仍为原搜狗输入法。打包后的隔离安装版控制台也以同一 goodsId/预期文案运行并退出码 0（无预热日志，日志确认经剪贴板粘贴链接，商品页首次 OCR 命中「未发货秒退」），见 [desktop/docs/automation-scripts.md](../desktop/docs/automation-scripts.md) G 层。
 - 限制：本轮仅用真实 Xiaomi 14 / Android 16 验证单个 goodsId 的输入、搜索与首次 OCR 命中及默认配置链路未重测全部 20 个 goodsId；未验证 Windows、其他机型与 iPhone；已打包入本机 0.1.52 构建，线上发布包未更新。
 
+**真实设备验证（2026-12-26，控制台「下一步」步进）**：
+
+- 隔离安装版（0.1.52 本地构建，真实 Xiaomi 14 / Android 16，中文界面并停在拼多多搜索页）：控制台选择 `pdd_goods_ocr_search.py`，输入 goodsId `991759644807`、OCR 目标「发货」并点「运行」；在「等待下一步：检查手机是否停在拼多多搜索页…」与「等待下一步：输入第 1/1 个商品链接并点击搜索…」两处各点一次「下一步」，脚本自动完成剪贴板粘贴、搜索、页面加载与 OCR 轮询，首次 OCR 命中「快速发货」，终态「完成 · 退出码 0 · 耗时 35 秒」；日志与事件中无 `@@PMD_NEXT@@`，console error 0。证据见 [desktop/docs/automation-scripts.md](../desktop/docs/automation-scripts.md) H 层。
+
 ## 应用内端到端验证（历史）
 
 2026-10-23 曾在 macOS + 真实 Android（Xiaomi 23127PN0CC / Android 16）上用当时的 `verify_real_device.py` 完成 Tk 控制台 42 项检查（真实设备发现、环境变量注入、流式输出/退出码、停止/关闭清理、日志上限、控件禁用与内存日志），其中运行的是当时的 `device_info.py`；这两个示例/验证脚本已于 2026-12-25 按用户要求删除，历史证据仍见 `desktop/artifacts/` 与 Git 历史。本轮保留的 `pdd_goods_ocr_search.py` 与桌面端下拉控制台的验证状态见下表。
@@ -249,7 +288,8 @@ py -3 -m venv .venv
 
 | 验证项 | 状态 | 说明 |
 | --- | --- | --- |
-| 示例脚本 PDD 商品搜索 + OCR（真实 Android / 隔离安装版控制台） | 已通过（2026-12-21；2026-12-25 控制台改版后未重跑真机） | 真实 Xiaomi 14 / Android 16：命中即停、未命中返回搜索页继续、全部未命中退出码 3、非法输入退出码 2；默认配置 3 个示例 ID 全未命中，`PDD_GOODS_OCR_CONFIG` 覆盖配置首条命中；Windows 及其它机型未验证。2026-12-25 只保留本脚本、精简控制台并新增 OCR 目标输入，离线测试与隔离安装版 CDP 冒烟通过，未重跑真机完整流程 |
+| 示例脚本 PDD 商品搜索 + OCR（真实 Android / 隔离安装版控制台） | 已通过（2026-12-21；2026-12-26「下一步」步进控制台真机通过） | 真实 Xiaomi 14 / Android 16：命中即停、未命中返回搜索页继续、全部未命中退出码 3、非法输入退出码 2；默认配置 3 个示例 ID 全未命中，`PDD_GOODS_OCR_CONFIG` 覆盖配置首条命中；Windows 及其它机型未验证。2026-12-25 只保留本脚本、精简控制台并新增 OCR 目标输入。2026-12-26 隔离安装版控制台：2 个「下一步」门控各点一次，首次 OCR 命中「快速发货」，退出码 0、耗时 35 秒、console error 0 |
+| 示例脚本 pdd_multilang_history_visit.py（真实 Android / 隔离安装版控制台） | 已通过（2026-12-26） | 真实 Xiaomi 14 / Android 16（1200×2670）：命令行自动推进与隔离安装版控制台点击「下一步」均完整跑通中文 → 老挝语 ภาษาไทย → 蒙古语 Монгол 三阶段并退出码 0；控制台从蒙古语商品详情页起 28 次等待 / 28 次点击，终态完成 · 耗时 3 分 44 秒；从中文个人中心起 23 次等待 / 23 次点击，终态完成 · 耗时 3 分 0 秒；iPhone、Windows、其它机型未验证 |
 | 环境变量缺失 / 平台值非法 | 已通过（2026-10-23） | 返回退出码 2 并输出中文错误，不执行设备命令 |
 | 应用内运行、环境变量注入、流式输出、退出码、重复运行 | 已通过（2026-10-23，真实 Android，历史脚本） | 当时的 `verify_real_device.py` 42 项检查全通过；脚本已于 2026-12-25 删除，输出与独立 adb 对照一致 |
 | 停止语义（根进程 + 子进程进程组清理） | 已通过（2026-10-23，macOS） | 运行中点“停止”后状态为“已停止”，根进程与子进程均退出、无残留；Windows 停止语义未验证 |
@@ -260,7 +300,7 @@ py -3 -m venv .venv
 | iOS 真机自动化（Appium XCUITest、facebook-wda 等） | 未验证 | 无 iPhone、无完整 Xcode/WDA，工具链也不完整 |
 | WPD / HarmonyOS 脚本执行 | 不适用 | 产品不提供该能力 |
 
-结论：**2026-12-25 起示例目录只保留 `pdd_goods_ocr_search.py`，桌面端控制台精简为单一脚本 + goodsId/OCR 目标输入（已移除重复脚本卡片与说明文案）。** OCR 脚本已于 2026-12-21 在真实 Xiaomi 14 安装版验证过搜索/返回/命中/退出码；2026-12-25 改版后的离线测试与隔离安装版界面冒烟通过，但未重跑真机 OCR 完整流程。历史 Tk 端到端验证（2026-10-23）仍有效，相关旧示例脚本已删除。尚未验证：iPhone 真机自动化、Windows 主机与便携包（含 Windows 停止子树路径）、Appium/XCUITest 等 UI 自动化链路。
+结论：**2026-12-26 起示例目录保留 `pdd_goods_ocr_search.py`（+配置）与 `pdd_multilang_history_visit.py`；桌面端控制台新增「下一步」按钮，两个示例脚本的用户步骤均由下一步信号推进，页面加载/OCR 重试等内部轮询保持自动。** 两者已在隔离安装版 0.1.52 + 真实 Xiaomi 14 上经控制台逐次点击「下一步」跑通（见上表与 [desktop/docs/automation-scripts.md](../desktop/docs/automation-scripts.md) H 层）。历史 Tk 端到端验证（2026-10-23）仍有效，相关旧示例脚本已删除；Tk 控制台没有按钮，检测到等待时自动继续。尚未验证：iPhone 真机自动化、Windows 主机与便携包（含 Windows 停止子树路径）、Appium/XCUITest 等 UI 自动化链路。
 
 ## 常见问题
 

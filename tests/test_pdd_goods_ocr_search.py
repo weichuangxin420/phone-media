@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -506,6 +507,56 @@ class ClipboardInputTests(unittest.TestCase):
         self.assertNotIn("OCR_WARMUP_TIMEOUT", source)
         self.assertNotIn("正在预热 OCR", source)
         self.assertNotIn("OCR 预热完成", source)
+
+
+class NextStepTests(unittest.TestCase):
+    def test_control_mode_prints_marker_and_waits_for_stdin_signal(self):
+        stdin = io.StringIO("next\n")
+        stdout = io.StringIO()
+        stepper = pdd.NextStepper(env={"PHONE_MEDIA_AUTOMATION_CONTROL": "1"}, stdin=stdin, stdout=stdout)
+        stepper.wait("输入第 1 个商品链接并点击搜索")
+        self.assertEqual(
+            stdout.getvalue().splitlines(),
+            ["等待下一步：输入第 1 个商品链接并点击搜索", "@@PMD_NEXT@@"],
+        )
+        self.assertEqual(stepper.count, 1)
+        self.assertEqual(stdin.tell(), len("next\n"))
+
+    def test_control_mode_eof_raises_automation_error(self):
+        stepper = pdd.NextStepper(env={"PHONE_MEDIA_AUTOMATION_CONTROL": "1"}, stdin=io.StringIO(""), stdout=io.StringIO())
+        with self.assertRaises(pdd.AutomationError):
+            stepper.wait("输入第 1 个商品链接并点击搜索")
+
+    def test_non_tty_manual_mode_auto_advances_without_output(self):
+        stdout = io.StringIO()
+        stepper = pdd.NextStepper(env={}, stdin=io.StringIO(""), stdout=stdout)
+        stepper.wait("输入第 1 个商品链接并点击搜索")
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stepper.count, 1)
+
+    def test_tty_manual_mode_waits_for_enter(self):
+        class FakeTty:
+            def __init__(self, text: str) -> None:
+                self._stream = io.StringIO(text)
+
+            def isatty(self) -> bool:
+                return True
+
+            def readline(self) -> str:
+                return self._stream.readline()
+
+        stdout = io.StringIO()
+        stepper = pdd.NextStepper(env={}, stdin=FakeTty("\n"), stdout=stdout)
+        stepper.wait("输入第 1 个商品链接并点击搜索")
+        self.assertIn("等待下一步：输入第 1 个商品链接并点击搜索（按 Enter 继续）", stdout.getvalue())
+
+    def test_signal_marker_constant_and_gates(self):
+        self.assertEqual(pdd.NEXT_SIGNAL_MARKER, "@@PMD_NEXT@@")
+        source = SCRIPT_PATH.read_text(encoding="utf-8")
+        self.assertIn("PHONE_MEDIA_AUTOMATION_CONTROL", source)
+        self.assertIn("stepper.wait(\"检查手机是否停在拼多多搜索页（顶部搜索输入框可见）\")", source)
+        self.assertIn("stepper.wait(\"返回搜索页并结束\")", source)
+        self.assertGreaterEqual(source.count(".wait("), 4)
 
 
 class ToolLocationTests(unittest.TestCase):

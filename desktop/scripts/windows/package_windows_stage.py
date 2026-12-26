@@ -92,6 +92,7 @@ REQUIRED_STAGING_FILES = (
     "resources/app/python/ios_quicktime_runtime.py",
     "resources/app/examples/automation/pdd_goods_ocr_search.py",
     "resources/app/examples/automation/pdd_goods_ocr_search.config.json",
+    "resources/app/examples/automation/pdd_multilang_history_visit.py",
     "resources/app/vendor/ios-quicktime/runtime.json",
     "resources/app/vendor/ios-quicktime/quicktime-NOTICE.txt",
     "resources/app/vendor/ios-quicktime/usb/core.py",
@@ -233,6 +234,7 @@ def run_python_script(script: Path, *args: str) -> None:
 AUTOMATION_EXAMPLE_FILES = (
     "pdd_goods_ocr_search.py",
     "pdd_goods_ocr_search.config.json",
+    "pdd_multilang_history_visit.py",
 )
 
 

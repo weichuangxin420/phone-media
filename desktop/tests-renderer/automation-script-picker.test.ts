@@ -4,6 +4,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { describeStatus } from "../src/renderer/automation/format.ts";
+import type { AutomationState } from "../src/shared/contract.ts";
 
 const read = (relative: string): string =>
   readFileSync(new URL("../" + relative, import.meta.url), "utf8");
@@ -154,4 +156,99 @@ test("选择器样式含 focus-visible、禁用态与 420px 面板防溢出规�
   assert.match(panelCss, /\.mirror-automation-panel \.script-select \{[^}]*height: 30px;[^}]*font-size: 11px;/s);
   assert.match(panelCss, /\.mirror-automation-panel \.script-picker-reload \{[^}]*height: 30px;/s);
   assert.match(panelCss, /\.mirror-automation-panel \.script-picker-note \{[^}]*font-size: 9\.5px;/s);
+});
+
+test("下一步信号：契约、IPC、preload 与 sidecar 客户端一致", () => {
+  assert.match(contract, /automationNext: "pmd:automation-next"/);
+  assert.match(contract, /automationNext: "automation\.next"/);
+  assert.match(contract, /awaitingNext: boolean;/);
+  assert.match(contract, /signalAutomationNext\(\): Promise<AutomationState>;/);
+  assert.match(preload, /signalAutomationNext: \(\): Promise<AutomationState> =>\s*ipcRenderer\.invoke\(IPC\.automationNext\) as Promise<AutomationState>/);
+  const sidecarClient = read("src/electron/sidecar.ts");
+  assert.match(sidecarClient, /\[SIDECAR_METHODS\.automationNext\]: 10_000/);
+  assert.match(mainSource, /function createIdleAutomationState\(\): AutomationState \{[^}]*error: null,\s*awaitingNext: false,/s);
+  assert.match(mainSource, /awaitingNext: raw\.awaitingNext === true/);
+  assert.match(mainSource, /function handleSignalAutomationNext\(\): Promise<AutomationState> \{[\s\S]*?SIDECAR_METHODS\.automationNext[\s\S]*?setAutomationState\(state\);/);
+  assert.match(mainSource, /handleIpc\(IPC\.automationNext, \(event\) => invokeWithChineseError\("发送下一步失败。", async \(\) => \{\s*assertAutomationConsoleSender\(event\);\s*return handleSignalAutomationNext\(\);/s);
+  assert.match(mainSource, /当前没有等待继续的自动化脚本。/);
+  assert.match(mainSource, /status: "failed", error: message, finishedAt: Date\.now\(\), awaitingNext: false/);
+  assert.match(mainSource, /status: "failed",\s*error: "设备服务已中断，正在运行的脚本已结束。",\s*finishedAt: Date\.now\(\),\s*awaitingNext: false,/s);
+  assert.match(read("python/sidecar.py"), /"automation\.next": handle_automation_next/);
+  assert.match(read("../automation_backend.py"), /NEXT_SIGNAL_MARKER = "@@PMD_NEXT@@"/);
+  assert.match(read("../automation_backend.py"), /NEXT_SIGNAL_COMMAND = "next"/);
+});
+
+test("下一步信号：bridge/hook 只在 running + awaitingNext 时发送并保护并发", () => {
+  assert.match(bridge, /typeof api\.signalAutomationNext === "function"/);
+  assert.match(bridge, /async signalNext\(\): Promise<AutomationState> \{/);
+  assert.match(bridge, /window\.desktop\.signalAutomationNext\(\)/);
+  assert.match(hook, /export type AutomationBusy = "starting" \| "stopping" \| "next" \| null;/);
+  assert.match(hook, /signalNext\(\): Promise<void>;/);
+  assert.match(
+    hook,
+    /const signalNext = useCallback\(async \(\) => \{[\s\S]*?busyRef\.current !== null \|\|[\s\S]*?current === null \|\|[\s\S]*?current\.status !== "running" \|\|[\s\S]*?current\.awaitingNext !== true[\s\S]*?changeBusy\("next"\);[\s\S]*?setError\(null\);[\s\S]*?await automationBridge\.signalNext\(\);[\s\S]*?applyState\(next\);[\s\S]*?setError\(sanitizeAutomationError\(caught\)\);[\s\S]*?changeBusy\(null\);[\s\S]*?\}, \[applyState, changeBusy\]\);/s,
+  );
+  assert.match(hook, /\n    signalNext,\n/);
+});
+
+test("下一步按钮、图标与状态接线，420px 面板三按钮不溢出", () => {
+  assert.match(hook, /stateEventVersionRef\.current !== eventVersionBefore/);
+  assert.match(hook, /hasNewerEvent && \(newerWaiting \|\| newerTerminal\)/);
+  const glyphs = read("src/renderer/automation/components/AutomationGlyphs.tsx");
+  assert.match(glyphs, /export function NextGlyph\(\)/);
+  assert.match(scriptPanel, /import \{ NextGlyph, PlayGlyph, StopGlyph, WarningGlyph \} from "\.\/AutomationGlyphs";/);
+  assert.match(scriptPanel, /onNext: \(\) => void;/);
+  assert.match(scriptPanel, /const canNext =\s*state\?\.status === "running" && state\.awaitingNext === true && busy === null;/);
+  assert.match(scriptPanel, /const nextLabel = busy === "next" \? "正在继续…" : "下一步";/);
+  assert.match(scriptPanel, /<button\s*type="button"\s*className="button console-next-button"\s*onClick=\{onNext\}\s*disabled=\{!canNext\}/);
+  assert.match(scriptPanel, /<NextGlyph \/>\s*\{nextLabel\}/);
+  for (const source of [consoleWindow, automationPanel]) {
+    assert.match(source, /onNext=\{\(\) => \{\s*void session\.signalNext\(\);\s*\}\}/);
+  }
+  assert.match(automationCss, /\.console-next-button \{[^}]*min-width: 92px;[^}]*justify-content: center;/s);
+  assert.match(automationCss, /\.console-next-button:not\(:disabled\) \{[^}]*border-color: var\(--accent\);[^}]*color: var\(--accent-strong\);/s);
+  assert.match(automationCss, /\.console-next-button:not\(:disabled\):hover \{[^}]*border-color: var\(--accent\);[^}]*background: var\(--accent-soft\);/s);
+  assert.match(automationCss, /\.console-next-button:focus-visible \{[^}]*outline: 1px solid var\(--accent\);/s);
+  assert.match(automationCss, /\.console-next-button:disabled \{[^}]*opacity: 0\.4;/s);
+  assert.match(panelCss, /\.mirror-automation-panel \.console-run-button,\s*\.mirror-automation-panel \.console-next-button \{\s*min-width: 0;\s*flex: 1 1 64px;\s*\}/);
+  assert.match(panelCss, /\.mirror-automation-panel \.script-actions \{[^}]*flex-wrap: wrap;[^}]*gap: 6px;/s);
+  assert.match(panelCss, /\.mirror-automation-panel \.script-actions \.button \{[^}]*min-width: 0;[^}]*white-space: nowrap;/s);
+});
+
+test("describeStatus：运行中等待下一步显示 warning 与已运行时长", () => {
+  const base: AutomationState = {
+    status: "running",
+    device: null,
+    scriptPath: null,
+    scriptName: null,
+    exitCode: null,
+    startedAt: 1_000,
+    finishedAt: null,
+    error: null,
+    awaitingNext: false,
+  };
+  assert.deepEqual(describeStatus(base, 4_000), {
+    label: "运行中",
+    tone: "running",
+    detail: "已运行 3.0 秒",
+  });
+  assert.deepEqual(
+    describeStatus({ ...base, startedAt: 0 }, 0),
+    { label: "运行中", tone: "running", detail: "已运行 0.0 秒" },
+  );
+  assert.deepEqual(
+    describeStatus({ ...base, awaitingNext: true }, 4_000),
+    { label: "等待下一步", tone: "warning", detail: "已运行 3.0 秒" },
+  );
+  assert.deepEqual(
+    describeStatus({ ...base, awaitingNext: true, startedAt: null }, 4_000),
+    { label: "等待下一步", tone: "warning", detail: null },
+  );
+  assert.deepEqual(
+    describeStatus(
+      { ...base, awaitingNext: false, status: "succeeded", exitCode: 0, finishedAt: 4_000 },
+      4_000,
+    ),
+    { label: "完成", tone: "success", detail: "退出码 0 · 耗时 3.0 秒" },
+  );
 });

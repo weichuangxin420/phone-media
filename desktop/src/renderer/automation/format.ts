@@ -68,6 +68,9 @@ export function describeStatus(state: AutomationState | null, now: number): Stat
     case "running": {
       const elapsed =
         state.startedAt === null ? null : "已运行 " + formatSeconds((now - state.startedAt) / 1000);
+      if (state.awaitingNext) {
+        return { label: "等待下一步", tone: "warning", detail: elapsed };
+      }
       return { label: "运行中", tone: "running", detail: elapsed };
     }
     case "stopping":

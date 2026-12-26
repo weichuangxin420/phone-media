@@ -9,6 +9,14 @@
 5. 命中即停止，手机停留在该商品页；未命中则按返回键回到搜索页继续下一个。
    全部 goodsId 都未命中时同样回到搜索页，并以退出码 3 结束。
 
+步进方式：
+- 在 Phone Media 自动化控制台运行时（后端注入 PHONE_MEDIA_AUTOMATION_CONTROL=1），每个
+  用户步骤开始前打印「等待下一步：…」和一行控制标记 @@PMD_NEXT@@，然后等待控制台
+  「下一步」按钮信号；收到信号才执行该步骤。
+- 直接在终端运行时：TTY 下按 Enter 继续；非交互 stdin（重定向/CI）自动继续。
+- 页面跳转、返回搜索页与 OCR 重试属于步骤内部的条件轮询，保留自动等待，不使用固定
+  间隔推进用户步骤。
+
 由桌面应用的“自动化脚本”控制台运行时没有 stdin 和参数输入框，默认从脚本同目录的
 pdd_goods_ocr_search.config.json 读取 goods_ids 与 expected_text，因此直接编辑该
 文件即可；也支持 --goods-ids/--expected-text 或环境变量 PDD_GOODS_IDS /
@@ -44,6 +52,7 @@ from pathlib import Path
 
 GOODS_URL_PREFIX = "https://mobile.yangkeduo.com/goods.html?goods_id="
 PDD_PACKAGE = "com.xunmeng.pinduoduo"
+NEXT_SIGNAL_MARKER = "@@PMD_NEXT@@"
 DEFAULT_CONFIG_NAME = "pdd_goods_ocr_search.config.json"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().with_name(DEFAULT_CONFIG_NAME)
 DEFAULT_RESULT_TIMEOUT = 15.0
@@ -77,6 +86,49 @@ class InputError(ValueError):
 
 class AutomationError(RuntimeError):
     """真实设备、工具或界面状态导致流程无法继续。"""
+
+
+class NextStepper:
+    """按「下一步」信号推进步骤。
+
+    控制台模式：打印提示与 @@PMD_NEXT@@ 后等待 stdin 的一行输入；EOF 表示控制台已断开。
+    手动终端模式：TTY 时等待 Enter；非交互 stdin 时自动继续，避免 CI/旧测试阻塞。
+    """
+
+    def __init__(
+        self,
+        *,
+        env: Mapping[str, str] | None = None,
+        stdin: object | None = None,
+        stdout: object | None = None,
+    ) -> None:
+        environment = os.environ if env is None else env
+        self.control_mode = (environment.get("PHONE_MEDIA_AUTOMATION_CONTROL") or "").strip() == "1"
+        self.stdin = sys.stdin if stdin is None else stdin
+        self.stdout = sys.stdout if stdout is None else stdout
+        self.count = 0
+
+    def _stdin_is_tty(self) -> bool:
+        try:
+            return bool(self.stdin.isatty())  # type: ignore[attr-defined]
+        except (AttributeError, ValueError):
+            return False
+
+    def wait(self, prompt: str) -> None:
+        self.count += 1
+        if self.control_mode:
+            print(f"等待下一步：{prompt}", file=self.stdout, flush=True)
+            print(NEXT_SIGNAL_MARKER, file=self.stdout, flush=True)
+            line = self.stdin.readline()  # type: ignore[attr-defined]
+            if line == "":
+                raise AutomationError("控制台连接已断开，无法继续等待下一步信号。")
+            return
+        if not self._stdin_is_tty():
+            return
+        print(f"等待下一步：{prompt}（按 Enter 继续）", file=self.stdout, flush=True)
+        line = self.stdin.readline()  # type: ignore[attr-defined]
+        if line == "":
+            raise AutomationError("标准输入已结束，无法继续等待下一步确认。")
 
 
 @dataclass(frozen=True)
@@ -1129,10 +1181,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"ADB：{adb_path}", flush=True)
     print(f"OCR：{helper_path}", flush=True)
 
+    stepper = NextStepper()
     with tempfile.TemporaryDirectory(prefix="pdd-goods-ocr-") as temporary_dir:
         screen_path = Path(temporary_dir) / "screen.png"
         previous_sigterm = _install_sigterm_handler()
         try:
+            stepper.wait("检查手机是否停在拼多多搜索页（顶部搜索输入框可见）")
             ensure_search_field(adb, timeout=PAGE_STATE_TIMEOUT)
             print("正在准备剪贴板粘贴通道（不切换输入法）…", flush=True)
             paster = ClipboardPaster(serial=serial, adb_path=adb_path)
@@ -1140,6 +1194,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 paster.start()
                 print("剪贴板粘贴通道已就绪。", flush=True)
                 for index, goods_id in enumerate(inputs.goods_ids, 1):
+                    stepper.wait(
+                        f"输入第 {index}/{len(inputs.goods_ids)} 个商品链接并点击搜索"
+                        f"（goodsId={goods_id}）"
+                    )
                     outcome = search_goods(
                         adb,
                         helper_path,
@@ -1176,8 +1234,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     else:
                         print("  页面未识别到含发货/送达等关键词的文案；可加 --verbose 查看全部 OCR 文案。", flush=True)
                     if index < len(inputs.goods_ids):
+                        stepper.wait("返回搜索页，准备检查下一个 goodsId")
                         print("  返回搜索页，准备检查下一个 goodsId…", flush=True)
                     else:
+                        stepper.wait("返回搜索页并结束")
                         print("  已是最后一个 goodsId，返回搜索页后结束。", flush=True)
                     try:
                         return_to_search_page(adb)

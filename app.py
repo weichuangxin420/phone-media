@@ -7729,6 +7729,10 @@ class AutomationConsoleWindow:
             self._append_log_lines(
                 [f"…已省略 {skipped} 行输出（界面日志最多保留 {AUTOMATION_LOG_MAX_LINES} 行）"]
             )
+        # Tk 控制台没有「下一步」按钮：脚本请求等待下一步时自动发信号继续，保持原有的连续运行体验。
+        # 桌面端（desktop/）控制台由用户点击「下一步」按钮逐步推进。
+        if self.runner.running and self.runner.awaiting_next:
+            self.runner.signal_next()
         result = self.runner.poll_result()
         if result is not None:
             self._finish_run(result)

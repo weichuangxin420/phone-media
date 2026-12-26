@@ -8,7 +8,7 @@ import {
   scriptSupportsExpectedTextInput,
   scriptSupportsGoodsInput,
 } from "../format";
-import { PlayGlyph, StopGlyph, WarningGlyph } from "./AutomationGlyphs";
+import { NextGlyph, PlayGlyph, StopGlyph, WarningGlyph } from "./AutomationGlyphs";
 
 interface ScriptPanelProps {
   scriptPath: string | null;
@@ -27,6 +27,7 @@ interface ScriptPanelProps {
   onReloadScripts: () => void;
   onRun: () => void;
   onStop: () => void;
+  onNext: () => void;
   onDismissError: () => void;
 }
 
@@ -47,6 +48,7 @@ export function ScriptPanel({
   onReloadScripts,
   onRun,
   onStop,
+  onNext,
   onDismissError,
 }: ScriptPanelProps) {
   const selectId = useId();
@@ -73,6 +75,8 @@ export function ScriptPanel({
   const showReload = available && !scriptsLoading;
   const canRun = selectedInList && supported && available && !isRunning && !isStopping && !busyNow;
   const canStop = available && isRunning && !busyNow;
+  const canNext =
+    state?.status === "running" && state.awaitingNext === true && busy === null;
   const goodsInputSupported = scriptSelected && scriptSupportsGoodsInput(scriptPath);
   const expectedTextSupported = scriptSelected && scriptSupportsExpectedTextInput(scriptPath);
   const canEditInputs = available && !isRunning && !isStopping && !busyNow && scriptSelected;
@@ -102,6 +106,7 @@ export function ScriptPanel({
 
   const runLabel = isRunning ? "运行中" : busy === "starting" ? "正在启动…" : "运行";
   const stopLabel = busy === "stopping" || isStopping ? "正在停止…" : "停止";
+  const nextLabel = busy === "next" ? "正在继续…" : "下一步";
 
   return (
     <section className="console-panel script-panel" aria-labelledby="automation-script-heading">
@@ -201,6 +206,16 @@ export function ScriptPanel({
         <button type="button" className="button button-primary console-run-button" onClick={onRun} disabled={!canRun}>
           <PlayGlyph />
           {runLabel}
+        </button>
+        <button
+          type="button"
+          className="button console-next-button"
+          onClick={onNext}
+          disabled={!canNext}
+          title="通知等待中的脚本继续下一步"
+        >
+          <NextGlyph />
+          {nextLabel}
         </button>
         <button type="button" className="button console-stop-button" onClick={onStop} disabled={!canStop}>
           <StopGlyph />

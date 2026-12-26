@@ -26,6 +26,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SIDECAR_PATH = REPO_ROOT / "desktop" / "python" / "sidecar.py"
@@ -282,6 +283,11 @@ class SidecarAutomationValidationTests(unittest.TestCase):
         self.assertNotIn("error", response)
         self.assertEqual(response["result"]["protocol"], 21)
 
+    def test_next_signal_method_is_registered_and_whitelisted(self) -> None:
+        self.assertIn("automation.next", sidecar.HANDLERS)
+        self.assertIn("automation.next", sidecar._CONTROL_METHODS)
+        self.assertIs(sidecar.HANDLERS["automation.next"], sidecar.handle_automation_next)
+
     def test_contract_sidecar_methods_are_all_registered(self) -> None:
         text = CONTRACT_PATH.read_text(encoding="utf-8")
         block = text.split("SIDECAR_METHODS = {", 1)[1].split("} as const", 1)[0]
@@ -297,6 +303,15 @@ class SidecarAutomationValidationTests(unittest.TestCase):
         self.assertEqual(state["status"], "idle")
         self.assertIsNone(state["device"])
         self.assertIsNone(state["exitCode"])
+        self.assertIs(state["awaitingNext"], False)
+
+    def test_next_when_idle_returns_chinese_error(self) -> None:
+        response = self.harness.request("automation.next", timeout=30.0)
+        self.assertNotIn("result", response)
+        self.assertEqual(
+            response["error"]["message"], "当前没有等待继续的自动化脚本。"
+        )
+        self.assertEqual(self.harness.automation_events(), [])
 
     def test_run_rejects_missing_script_file(self) -> None:
         response = self.harness.request(
@@ -366,6 +381,301 @@ class SidecarAutomationValidationTests(unittest.TestCase):
         self.assertNotIn("result", response)
         self.assertEqual(response["error"]["message"], UNKNOWN_DEVICE_MESSAGE)
         self.assertEqual(self.harness.automation_events(), [])
+
+
+
+class SidecarAutomationNextSignalTests(unittest.TestCase):
+    """进程内用临时脚本真实运行「下一步」信号，不依赖真实手机。"""
+
+    def setUp(self) -> None:
+        self._events: list[dict] = []
+        self._events_lock = threading.Lock()
+        self._cursor = 0
+        self._frames_patch = mock.patch.object(
+            sidecar, "_write_frame", side_effect=self._record_frame
+        )
+        self._frames_patch.start()
+        self.addCleanup(self._frames_patch.stop)
+        self._device_patch = mock.patch.object(
+            sidecar,
+            "_resolve_automation_device",
+            return_value=(
+                automation_backend.AutomationDevice(
+                    platform="android",
+                    identifier="TEST-SERIAL-0001",
+                    name="测试 Android 手机",
+                ),
+                {"name": "测试 Android 手机", "kind": "android", "supported": True},
+            ),
+        )
+        self._device_patch.start()
+        self.addCleanup(self._device_patch.stop)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name).resolve()
+        self._reset_automation_state()
+        self._automation_lock = sidecar._automation_lock
+        self.addCleanup(self._stop_and_reset_automation)
+        sidecar._automation_state = None
+
+    def _record_frame(self, frame: dict) -> None:
+        with self._events_lock:
+            self._events.append(frame)
+
+    def _reset_automation_state(self) -> None:
+        sidecar._automation_runner = None
+        sidecar._automation_context = None
+        sidecar._automation_state = None
+        sidecar._automation_monitor_thread = None
+        sidecar._automation_monitor_stop.set()
+
+    def _stop_and_reset_automation(self) -> None:
+        with self._automation_lock:
+            runner = sidecar._automation_runner
+            monitor = sidecar._automation_monitor_thread
+            self._reset_automation_state()
+        if runner is not None:
+            runner.stop()
+        if monitor is not None and monitor is not threading.current_thread():
+            monitor.join(timeout=2.0)
+
+    def _start(self, name: str, body: str) -> dict:
+        script = _write_script(self.directory, name, body)
+        return sidecar.handle_automation_run(
+            {"scriptPath": str(script), "deviceKey": "android:TEST"}
+        )
+
+    def _snapshot_events(self) -> list[dict]:
+        with self._events_lock:
+            return list(self._events)
+
+    def _wait_event(self, predicate, timeout: float = 15.0, description: str = "") -> dict:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            frames = self._snapshot_events()
+            while self._cursor < len(frames):
+                frame = frames[self._cursor]
+                self._cursor += 1
+                if predicate(frame):
+                    return frame
+            time.sleep(0.02)
+        self.fail("等待自动化事件超时：" + (description or repr(predicate)))
+
+    def _wait_state(self, status: str, awaiting_next: bool, timeout: float = 15.0) -> dict:
+        frame = self._wait_event(
+            lambda item: item.get("event") == sidecar.AUTOMATION_STATE_EVENT
+            and (item.get("data") or {}).get("status") == status
+            and (item.get("data") or {}).get("awaitingNext") is awaiting_next,
+            timeout=timeout,
+            description="状态 " + status + " awaitingNext=" + str(awaiting_next),
+        )
+        return frame["data"]
+
+    def _wait_log(self, line: str, timeout: float = 15.0) -> dict:
+        return self._wait_event(
+            lambda item: item.get("event") == sidecar.AUTOMATION_LOG_EVENT
+            and (item.get("data") or {}).get("line") == line,
+            timeout=timeout,
+            description="脚本输出行 " + line,
+        )
+
+    def _log_lines(self) -> list[str]:
+        return [
+            str((frame.get("data") or {}).get("line", ""))
+            for frame in self._snapshot_events()
+            if frame.get("event") == sidecar.AUTOMATION_LOG_EVENT
+        ]
+
+    def _assert_all_state_events_have_awaiting_flag(self) -> None:
+        states = [
+            frame["data"]
+            for frame in self._snapshot_events()
+            if frame.get("event") == sidecar.AUTOMATION_STATE_EVENT
+        ]
+        self.assertTrue(states)
+        for state in states:
+            self.assertIn("awaitingNext", state)
+            self.assertIsInstance(state["awaitingNext"], bool)
+
+    def test_marker_waits_for_next_then_script_continues(self) -> None:
+        state = self._start(
+            "next_probe.py",
+            """
+import sys
+
+print("等待下一步：打开历史浏览", flush=True)
+print("@@PMD_NEXT@@", flush=True)
+line = sys.stdin.readline().strip()
+print("收到继续：" + line, flush=True)
+""",
+        )
+        self.assertEqual(state["status"], "running")
+        self.assertIs(state["awaitingNext"], False)
+
+        self._wait_log("等待下一步：打开历史浏览")
+        waiting_state = self._wait_state("running", True)
+        self.assertEqual(waiting_state["scriptName"], "next_probe.py")
+        self.assertEqual(waiting_state["device"]["kind"], "android")
+
+        # marker 是控制行：不进入 automation.log。
+        marker_logs = [
+            line
+            for line in self._log_lines()
+            if automation_backend.NEXT_SIGNAL_MARKER in line
+        ]
+        self.assertEqual(marker_logs, [])
+
+        result = sidecar.handle_automation_next({})
+        self.assertEqual(result["status"], "running")
+        self.assertIs(result["awaitingNext"], False)
+        self.assertEqual(result["scriptName"], "next_probe.py")
+
+        self._wait_log("收到继续：next")
+        terminal = self._wait_state("succeeded", False)
+        self.assertEqual(terminal["exitCode"], 0)
+        self.assertIs(terminal["awaitingNext"], False)
+        self.assertIsNone(terminal["error"])
+
+        logs = self._log_lines()
+        self.assertEqual(
+            logs,
+            ["等待下一步：打开历史浏览", "收到继续：next"],
+        )
+        self.assertFalse(
+            any(
+                automation_backend.NEXT_SIGNAL_MARKER in line
+                for line in logs
+            ),
+            "marker 不应出现在 automation.log。",
+        )
+        self._assert_all_state_events_have_awaiting_flag()
+        # 终态后再次调用应返回中文错误，而不是写已关闭的管道。
+        with self.assertRaisesRegex(
+            RuntimeError, "当前没有等待继续的自动化脚本。"
+        ):
+            sidecar.handle_automation_next({})
+
+    def test_multiple_next_rounds_resync_awaiting_flag(self) -> None:
+        state = self._start(
+            "multi_next_probe.py",
+            """
+import sys
+
+for index in (1, 2):
+    print("等待第 " + str(index) + " 步", flush=True)
+    print("@@PMD_NEXT@@", flush=True)
+    line = sys.stdin.readline().strip()
+    print("继续第 " + str(index) + " 步：" + line, flush=True)
+""",
+        )
+        self.assertIs(state["awaitingNext"], False)
+
+        self._wait_log("等待第 1 步")
+        self._wait_state("running", True)
+        first = sidecar.handle_automation_next({})
+        self.assertIs(first["awaitingNext"], False)
+
+        # 第一次继续后脚本马上打印第二个 marker：monitor 必须把状态重新置 true。
+        self._wait_log("继续第 1 步：next")
+        second_waiting = self._wait_state("running", True)
+        self.assertEqual(second_waiting["scriptName"], "multi_next_probe.py")
+
+        second = sidecar.handle_automation_next({})
+        self.assertIs(second["awaitingNext"], False)
+        self._wait_log("继续第 2 步：next")
+        terminal = self._wait_state("succeeded", False)
+        self.assertIs(terminal["awaitingNext"], False)
+
+        logs = self._log_lines()
+        self.assertEqual(
+            logs,
+            [
+                "等待第 1 步",
+                "继续第 1 步：next",
+                "等待第 2 步",
+                "继续第 2 步：next",
+            ],
+        )
+        self.assertFalse(
+            any(automation_backend.NEXT_SIGNAL_MARKER in line for line in logs)
+        )
+        states = [
+            frame["data"]
+            for frame in self._snapshot_events()
+            if frame.get("event") == sidecar.AUTOMATION_STATE_EVENT
+        ]
+        self.assertGreaterEqual(
+            sum(1 for item in states if item.get("awaitingNext") is True), 2
+        )
+        self._assert_all_state_events_have_awaiting_flag()
+
+    def test_next_without_waiting_returns_chinese_error(self) -> None:
+        with self.assertRaisesRegex(
+            RuntimeError, "当前没有等待继续的自动化脚本。"
+        ):
+            sidecar.handle_automation_next({})
+
+        self._start(
+            "no_wait_probe.py",
+            """
+import time
+
+print("运行中但没有等待下一步", flush=True)
+time.sleep(30.0)
+""",
+        )
+        self._wait_log("运行中但没有等待下一步")
+        with self.assertRaisesRegex(
+            RuntimeError, "当前没有等待继续的自动化脚本。"
+        ) as raised:
+            sidecar.handle_automation_next({})
+        self.assertEqual(
+            str(raised.exception), "当前没有等待继续的自动化脚本。"
+        )
+
+        stop_state = sidecar.handle_automation_stop({})
+        self.assertIn(stop_state["status"], ("stopping", "stopped"))
+        self.assertIs(stop_state["awaitingNext"], False)
+        terminal = self._wait_state("stopped", False)
+        self.assertIs(terminal["awaitingNext"], False)
+        with self.assertRaisesRegex(
+            RuntimeError, "当前没有等待继续的自动化脚本。"
+        ):
+            sidecar.handle_automation_next({})
+
+    def test_stop_clears_awaiting_next(self) -> None:
+        self._start(
+            "wait_stop_probe.py",
+            """
+import sys
+import time
+
+print("@@PMD_NEXT@@", flush=True)
+sys.stdin.readline()
+time.sleep(30.0)
+""",
+        )
+        self._wait_state("running", True)
+        stop_state = sidecar.handle_automation_stop({})
+        self.assertIn(stop_state["status"], ("stopping", "stopped"))
+        self.assertIs(stop_state["awaitingNext"], False)
+        terminal = self._wait_state("stopped", False)
+        self.assertIs(terminal["awaitingNext"], False)
+        self.assertIsNone(terminal["error"])
+        self._assert_all_state_events_have_awaiting_flag()
+
+    def test_marker_then_quick_exit_ends_not_awaiting(self) -> None:
+        self._start(
+            "quick_exit_probe.py",
+            """
+print("打印一步后立即退出", flush=True)
+print("@@PMD_NEXT@@", flush=True)
+""",
+        )
+        terminal = self._wait_state("succeeded", False)
+        self.assertIs(terminal["awaitingNext"], False)
+        self.assertEqual(terminal["exitCode"], 0)
+        self.assertEqual(self._log_lines(), ["打印一步后立即退出"])
 
 
 class _RealDeviceCase(unittest.TestCase):
@@ -466,6 +776,7 @@ print(json.dumps({key: os.environ.get(key) for key in (
     "UDID",
     "PYTHONUNBUFFERED",
     "PYTHONIOENCODING",
+    "PHONE_MEDIA_AUTOMATION_CONTROL",
 )}, ensure_ascii=False), flush=True)
 print("CWD=" + os.getcwd(), flush=True)
 print("PYTHON_EXECUTABLE=" + sys.executable, flush=True)
@@ -531,6 +842,7 @@ print("PROBE_DONE", flush=True)
         self.assertEqual(values.get("PHONE_DEVICE_NAME"), str(self.device["name"]))
         self.assertEqual(values.get("PYTHONUNBUFFERED"), "1")
         self.assertEqual(values.get("PYTHONIOENCODING"), "utf-8")
+        self.assertEqual(values.get("PHONE_MEDIA_AUTOMATION_CONTROL"), "1")
         if self.device["kind"] == "iphone":
             self.assertEqual(values.get("PHONE_DEVICE_UDID"), str(self.device["identifier"]))
             self.assertEqual(values.get("UDID"), str(self.device["identifier"]))
@@ -668,6 +980,51 @@ for index in range(1, 2001):
         # 后端待取缓冲有界：收到的数据行 + 丢弃行数必须等于脚本实际输出的总行数。
         self.assertEqual(len(data_lines) + dropped, 2000)
         self.assertIn("flood line 2000", data_lines)
+
+
+    def test_next_signal_continues_waiting_script(self) -> None:
+        probe = """
+import sys
+
+print("WAIT_NEXT_PROBE", flush=True)
+print("@@PMD_NEXT@@", flush=True)
+line = sys.stdin.readline().strip()
+print("GOT_NEXT=" + line, flush=True)
+print("NEXT_PROBE_DONE", flush=True)
+"""
+        with tempfile.TemporaryDirectory() as raw_directory:
+            script = _write_script(
+                Path(raw_directory).resolve(), "next_real_probe.py", probe
+            )
+            start_state = self._start_run(script)
+            started_at = start_state.get("startedAt")
+            self.assertIs(start_state.get("awaitingNext"), False)
+            self._wait_log(lambda value: value == "WAIT_NEXT_PROBE")
+            waiting = self.harness.wait_frame(
+                lambda item: item.get("event") == sidecar.AUTOMATION_STATE_EVENT
+                and (item.get("data") or {}).get("status") == "running"
+                and (item.get("data") or {}).get("awaitingNext") is True
+                and (item.get("data") or {}).get("startedAt") == started_at,
+                timeout=60.0,
+                description="真实脚本等待下一步状态",
+            )
+            self.assertIs(waiting["data"]["awaitingNext"], True)
+            response = self.harness.request("automation.next", timeout=30.0)
+            self.assertNotIn("error", response)
+            self.assertIs(response["result"]["awaitingNext"], False)
+            state = self._wait_terminal(timeout=60.0)
+        self.assertEqual(state["status"], "succeeded")
+        self.assertEqual(state["exitCode"], 0)
+        self.assertIs(state["awaitingNext"], False)
+        logs = self._log_text_lines()
+        self.assertIn("WAIT_NEXT_PROBE", logs)
+        self.assertIn("GOT_NEXT=next", logs)
+        self.assertIn("NEXT_PROBE_DONE", logs)
+        self.assertFalse(
+            any(automation_backend.NEXT_SIGNAL_MARKER in line for line in logs),
+            "marker 不应出现在 automation.log。",
+        )
+        self._assert_no_device_identifier()
 
 
 class SidecarAutomationShutdownTests(_RealDeviceCase):

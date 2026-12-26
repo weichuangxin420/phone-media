@@ -131,6 +131,8 @@ const bridge: DesktopBridge = {
     ipcRenderer.invoke(IPC.automationRun, request) as Promise<AutomationState>,
   stopAutomation: (): Promise<AutomationState> =>
     ipcRenderer.invoke(IPC.automationStop) as Promise<AutomationState>,
+  signalAutomationNext: (): Promise<AutomationState> =>
+    ipcRenderer.invoke(IPC.automationNext) as Promise<AutomationState>,
   closeAutomationConsole: (force: boolean): Promise<void> =>
     ipcRenderer.invoke(IPC.automationCloseConsole, force) as Promise<void>,
   onAutomationEvent: (listener: (event: AutomationEvent) => void): (() => void) => {

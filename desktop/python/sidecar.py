@@ -194,6 +194,7 @@ _CONTROL_METHODS = frozenset(
         "ios.app.cancel",
         "automation.run",
         "automation.stop",
+        "automation.next",
         "mirror.stop",
         "mirror.status",
         "mirror.record.start",
@@ -3772,6 +3773,7 @@ def _automation_state_payload(
     started_at: float | None = None,
     finished_at: float | None = None,
     error: str | None = None,
+    awaiting_next: bool = False,
 ) -> dict:
     return {
         "status": status,
@@ -3782,6 +3784,8 @@ def _automation_state_payload(
         "startedAt": int(started_at * 1000) if started_at is not None else None,
         "finishedAt": int(finished_at * 1000) if finished_at is not None else None,
         "error": error,
+        # 脚本是否已打印 @@PMD_NEXT@@ 并正在等待「下一步」信号。
+        "awaitingNext": bool(awaiting_next),
     }
 
 
@@ -3874,6 +3878,31 @@ def _finish_automation(runner, result) -> None:
     _emit_automation_event(AUTOMATION_STATE_EVENT, state)
 
 
+def _sync_automation_awaiting(runner) -> dict | None:
+    """把 runner.awaiting_next 同步进状态；有变化时返回新状态供广播。
+
+    必须与 handle_automation_next / 停止收尾共用 _automation_lock：等待
+    信号被消费后 script 可能马上打印下一个 marker，每轮比较当前状态与
+    runner.awaiting_next 才能及时把 UI 从 false 切回 true，同时不会用旧
+    快照覆盖 handler 刚广播的 false。
+    """
+
+    global _automation_state
+    with _automation_lock:
+        if runner is not _automation_runner:
+            return None
+        current = _automation_state
+        if current is None or current.get("status") != "running":
+            return None
+        awaiting = bool(getattr(runner, "awaiting_next", False))
+        if bool(current.get("awaitingNext", False)) == awaiting:
+            return None
+        updated = dict(current)
+        updated["awaitingNext"] = awaiting
+        _automation_state = updated
+        return updated
+
+
 def _automation_monitor_loop(runner) -> None:
     global _automation_runner, _automation_state
     try:
@@ -3884,8 +3913,13 @@ def _automation_monitor_loop(runner) -> None:
                 emitted = True
             result = runner.poll_result()
             if result is None:
+                # 等待状态每轮都与 runner 实际状态对齐；marker 由后端拦截，
+                # 不进入输出队列，这里只广播状态变化。
+                awaiting_state = _sync_automation_awaiting(runner)
+                if awaiting_state is not None:
+                    _emit_automation_event(AUTOMATION_STATE_EVENT, awaiting_state)
                 # 有输出时立即继续排空；没有新行才短暂休眠。
-                if not emitted:
+                if not emitted and awaiting_state is None:
                     time.sleep(AUTOMATION_MONITOR_INTERVAL_SECONDS)
                 continue
             # 进程已结束：结果写入前可能还有尾部输出，再取一次避免漏行。
@@ -4034,6 +4068,7 @@ def handle_automation_stop(params: dict) -> dict:
         )
         state["status"] = "stopping"
         state["error"] = None
+        state["awaitingNext"] = False
         _automation_state = state
     _emit_automation_event(AUTOMATION_STATE_EVENT, state)
     try:
@@ -4043,6 +4078,36 @@ def handle_automation_stop(params: dict) -> dict:
     _wait_automation_terminal(runner, timeout=2.0)
     with _automation_lock:
         return _automation_state or state
+
+
+def handle_automation_next(params: dict) -> dict:
+    """通知正在等待下一步的脚本继续；返回最新状态。"""
+
+    global _automation_state
+    with _automation_lock:
+        runner = _automation_runner
+        current = _automation_state
+        if (
+            runner is None
+            or current is None
+            or current.get("status") != "running"
+            or not current.get("awaitingNext")
+            or not getattr(runner, "awaiting_next", False)
+        ):
+            raise RuntimeError("当前没有等待继续的自动化脚本。")
+        signalled = runner.signal_next()
+        updated = dict(current)
+        updated["awaitingNext"] = False
+        _automation_state = updated
+        error = (
+            None
+            if signalled
+            else "向脚本发送继续信号失败，请重新运行脚本。"
+        )
+    _emit_automation_event(AUTOMATION_STATE_EVENT, updated)
+    if error is not None:
+        raise RuntimeError(error)
+    return updated
 
 
 def _resolve_adb_path() -> str | None:
@@ -5593,6 +5658,7 @@ HANDLERS = {
     "ios.app.cancel": handle_ios_app_cancel,
     "automation.run": handle_automation_run,
     "automation.stop": handle_automation_stop,
+    "automation.next": handle_automation_next,
     "mirror.start": handle_mirror_start,
     "mirror.stop": handle_mirror_stop,
     "mirror.status": handle_mirror_status,

@@ -215,7 +215,8 @@
   white-space: nowrap;
 }
 
-.mirror-automation-panel .console-run-button {
+.mirror-automation-panel .console-run-button,
+.mirror-automation-panel .console-next-button {
   min-width: 0;
   flex: 1 1 64px;
 }

@@ -1882,6 +1882,7 @@ function createIdleAutomationState(): AutomationState {
     startedAt: null,
     finishedAt: null,
     error: null,
+    awaitingNext: false,
   };
 }
 
@@ -2053,6 +2054,8 @@ function normalizeAutomationState(raw: unknown): AutomationState | null {
     finishedAt: toOptionalTimestamp(raw.finishedAt),
     error:
       typeof raw.error === "string" && raw.error.trim().length > 0 ? raw.error.trim().slice(0, 300) : null,
+    // 旧 sidecar 没有该字段时默认为 false，保持向后兼容。
+    awaitingNext: raw.awaitingNext === true,
   };
 }
 
@@ -2109,7 +2112,7 @@ function handleSidecarAutomationEvent(frame: SidecarEventFrame): void {
         : "自动化脚本执行出错。";
     console.error("自动化脚本事件错误：" + message);
     if (isAutomationActive()) {
-      setAutomationState({ ...automationState, status: "failed", error: message, finishedAt: Date.now() });
+      setAutomationState({ ...automationState, status: "failed", error: message, finishedAt: Date.now(), awaitingNext: false });
     }
   }
 }
@@ -2257,6 +2260,7 @@ function handleSidecarProcessGone(detail: string): void {
       status: "failed",
       error: "设备服务已中断，正在运行的脚本已结束。",
       finishedAt: Date.now(),
+      awaitingNext: false,
     });
   }
   if (apkInstallActive) {
@@ -2456,6 +2460,19 @@ async function handleStopAutomation(): Promise<AutomationState> {
   const raw = await client.request<unknown>(SIDECAR_METHODS.automationStop);
   const state = normalizeAutomationState(raw);
   if (state === null) return automationStateForRenderer();
+  setAutomationState(state);
+  return state;
+}
+
+/** 通知等待中的脚本继续下一步；失败时由 sidecar 返回中文错误。 */
+async function handleSignalAutomationNext(): Promise<AutomationState> {
+  const client = sidecar;
+  if (!isAutomationActive() || client === null || !client.isRunning) {
+    throw new Error("当前没有等待继续的自动化脚本。");
+  }
+  const raw = await client.request<unknown>(SIDECAR_METHODS.automationNext);
+  const state = normalizeAutomationState(raw);
+  if (state === null) throw new Error("自动化脚本状态格式不正确。");
   setAutomationState(state);
   return state;
 }
@@ -5606,6 +5623,10 @@ function registerIpcHandlers() {
     handleIpc(IPC.automationStop, (event) => invokeWithChineseError("停止自动化脚本失败。", async () => {
         assertAutomationConsoleSender(event);
         return handleStopAutomation();
+    }));
+    handleIpc(IPC.automationNext, (event) => invokeWithChineseError("发送下一步失败。", async () => {
+        assertAutomationConsoleSender(event);
+        return handleSignalAutomationNext();
     }));
     handleIpc(IPC.automationCloseConsole, (event, force) => invokeWithChineseError("关闭控制台失败。", async () => {
         assertAutomationConsoleSender(event);

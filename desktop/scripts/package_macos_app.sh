@@ -137,7 +137,7 @@ mkdir -p "$APP_DIR/examples/automation"
 ditto "$REPO_ROOT/examples/automation" "$APP_DIR/examples/automation"
 find "$APP_DIR/examples/automation" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 find "$APP_DIR/examples/automation" \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
-for example_file in pdd_goods_ocr_search.py pdd_goods_ocr_search.config.json; do
+for example_file in pdd_goods_ocr_search.py pdd_goods_ocr_search.config.json pdd_multilang_history_visit.py; do
   [ -s "$APP_DIR/examples/automation/$example_file" ] || fail "应用包缺少预设脚本：examples/automation/$example_file"
 done
 ditto "$BUILD_DIR/native" "$APP_DIR/native"

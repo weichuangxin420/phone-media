@@ -422,6 +422,8 @@ Section "安装" SecInstall
       !insertmacro RunUsbSetup Install
       ${If} $0 == "0"
         DetailPrint "已通过 netmuxd 识别 iPhone。"
+      ${ElseIf} $0 == "14"
+        DetailPrint "连接服务已更新，已保留原 iPhone 的驱动绑定，待接回后检查。"
       ${ElseIf} $0 == "10"
         DetailPrint "组件已安装，等待连接一台兼容的 iPhone 后自动绑定。"
       ${Else}

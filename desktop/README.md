@@ -227,7 +227,7 @@ sidecar ──> automation_backend.py ──> 脚本子进程（独立进程组 
 
 ### Windows 安装器的 iPhone USB 连接驱动（0.1.53，未发布线上）
 
-首次交互安装默认勾选 libusb0 + netmuxd 0.4.4 和登录启动，允许分别取消，升级时读取上次交互选择。关闭驱动选项会保留已有绑定。静默安装默认保留现状，需明确传 `/EnableIosUsbStack` 才启用，`/NoIosUsbLogin` 可取消登录启动。安装和恢复需要管理员权限。请先退出 Apple 设备和 iTunes。接管后 Apple 设备、iTunes、系统导入照片可能无法工作。未连接时会等待之后接入一台支持的手机，卸载时请保持原手机连接。
+首次交互安装默认勾选 libusb0 + netmuxd 0.4.4 和登录启动，允许分别取消，升级时读取上次交互选择。关闭驱动选项会保留已有绑定。静默安装默认保留现状，需明确传 `/EnableIosUsbStack` 才启用，`/NoIosUsbLogin` 可取消登录启动。安装和恢复需要管理员权限。请先退出 Apple 设备和 iTunes。接管后 Apple 设备、iTunes、系统导入照片可能无法工作。首次安装未接手机时会等待接入一台支持的手机。升级时若先前已绑定的手机离线，会保留原记录，不为新手机安排绑定。卸载时请保持原手机连接。
 
 「设置 → 检查 iPhone 驱动」只读核对 USB 绑定、端口进程与当前手机标识，不执行修复，不验证相册读取或投屏，不显示设备编号。原有的 Apple USB 驱动包路径仍可查看。详见 [Windows 驱动说明](docs/windows-usbmuxd-libusb.md)。
 

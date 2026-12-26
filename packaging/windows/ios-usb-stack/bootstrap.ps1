@@ -59,7 +59,8 @@ try {
                 if ($previous.userSid -ne $UserSid) { exit 12 }
                 if ($previous.instance) {
                     $phones = @(Get-CimInstance Win32_PnPEntity -Filter "DeviceID like '%VID_05AC%'" | Where-Object DeviceID -match '^USB\\VID_05AC&PID_12A8\\[0-9a-fA-F-]{12,48}$')
-                    if ($phones.Count -ne 1 -or $previous.instance -ne $phones[0].DeviceID) { exit 2 }
+                    if ($phones.Count -gt 1 -or ($phones.Count -and $previous.instance -ne $phones[0].DeviceID)) { exit 2 }
+                    if (!$phones.Count -and $previous.phase -ne 'ready') { exit 2 }
                 }
             }
             if (Get-Process AppleDevices,iTunes -ErrorAction SilentlyContinue) { exit 3 }

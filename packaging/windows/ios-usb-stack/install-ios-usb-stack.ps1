@@ -47,7 +47,9 @@ try {
     $phones = @(Get-Phones)
     if ($phones.Count -gt 1) { exit 2 }
     if ($Deferred -and !$phones.Count) { exit 0 }
-    if ($state -and $state.phase -ne 'waiting' -and (!$phones.Count -or $phones[0].DeviceID -ne $state.instance)) { exit 2 }
+    # Upgrade without the original phone: retain its identity and never queue a new binding.
+    $offlineUpgrade = !$phones.Count -and $state -and $state.phase -eq 'ready'
+    if (!$offlineUpgrade -and $state -and $state.phase -ne 'waiting' -and (!$phones.Count -or $phones[0].DeviceID -ne $state.instance)) { exit 2 }
     if ($phones.Count -and $phones[0].Service -notin 'usbccgp','libusb0') { exit 4 }
     foreach ($listener in Get-Listeners) {
         $owner = Get-Process -Id $listener.OwningProcess
@@ -70,6 +72,18 @@ try {
     Save-Record $state
     if (!$Deferred) { Register-StackTasks $state }
     if (!(Get-StackTask $TaskName)) { throw 'Task unavailable' }
+    if ($offlineUpgrade) {
+        if (!(Test-Path "$Root\enabled")) { exit 7 }
+        Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+        for ($i=0;$i -lt 20;$i++) {
+            Start-Sleep -Milliseconds 500
+            $listeners = @(Get-Listeners)
+            if (!$listeners.Count) { continue }
+            if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1' -or (Get-Process -Id $listeners[0].OwningProcess).Path -ne $Exe) { exit 3 }
+            exit 14
+        }
+        exit 6
+    }
     if (!$phones.Count) {
         New-Item -ItemType File -Path "$Root\waiting" -Force | Out-Null
         exit 10

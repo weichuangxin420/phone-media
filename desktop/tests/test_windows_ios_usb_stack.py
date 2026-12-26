@@ -147,6 +147,13 @@ class WindowsIosUsbStackTests(unittest.TestCase):
         self.assertNotIn("idevice_id.exe", script)
         self.assertIn("setup.lock", script)
 
+    def test_offline_upgrade_retains_previous_phone_without_rebinding(self) -> None:
+        script = (STACK_SRC / "install-ios-usb-stack.ps1").read_text()
+        self.assertIn("$offlineUpgrade = !$phones.Count -and $state -and $state.phase -eq 'ready'", script)
+        self.assertIn("if ($State.phase -eq 'waiting')", script)
+        self.assertLess(script.index("exit 14"), script.index("wdi-simple.exe"))
+        self.assertIn('$0 == "14"', (REPO_ROOT / "desktop/scripts/windows/installer.nsi").read_text())
+
     def test_wait_and_bind_require_one_matching_device(self) -> None:
         script = (STACK_SRC / "install-ios-usb-stack.ps1").read_text()
         self.assertIn("if ($phones.Count -gt 1) { exit 2 }", script)

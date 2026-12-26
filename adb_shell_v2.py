@@ -19,6 +19,7 @@ import posixpath
 import re
 import secrets
 import shlex
+import shutil
 import socket
 import struct
 import subprocess
@@ -52,10 +53,25 @@ _WINDOWS_NAMES = frozenset({"nt", "win32", "windows"})
 _DEVICE_UNAVAILABLE_MARKERS = (
     "offline",
     "unauthorized",
-    "not found",
+    "still authorizing",
     "no devices",
     "no device",
     "device not found",
+)
+_DEVICE_NOT_FOUND_RE = re.compile(r"\bdevice\b[^\r\n]*\bnot found\b", re.IGNORECASE)
+
+_HIGH_PRIORITY_INSTALL_ERROR_MARKERS = (
+    "failure [",
+    "install_failed_",
+    "install_parse_failed_",
+    "install_canceled_by_user",
+)
+_LOW_PRIORITY_INSTALL_ERROR_MARKERS = (
+    "error:",
+    "exception",
+    "unknown option",
+    "not found",
+    "can't find service",
 )
 
 # 业务/系统级安装失败绝不能回退到临时文件安装，否则会掩盖真实原因或加剧空间不足。
@@ -73,8 +89,7 @@ _NON_FALLBACK_INSTALL_MARKERS = (
 # 仅在明确确认系统不支持 ``cmd package install -r -S`` 时才允许回退方案 B。
 _TEMP_FALLBACK_INSTALL_MARKERS = (
     "cmd: not found",
-    "inaccessible or not found",
-    "can't find service: package",
+    "cmd: inaccessible or not found",
     "unknown option",
     "unknown argument",
     "invalid option",
@@ -141,6 +156,10 @@ class AdbTransportError(AdbShellV2Error):
     """ADB Server 连接或 Shell V2 帧传输错误。"""
 
 
+class _AdbServiceRejectedError(AdbTransportError):
+    """ADB Server 明确返回 FAIL 拒绝服务请求（与协议损坏/连接断开区分）。"""
+
+
 class AdbShellCommandError(AdbShellV2Error):
     """远端 Shell 命令执行失败（保留退出码与截断后的输出）。"""
 
@@ -176,7 +195,7 @@ class CancelHandle:
         self._cancel_event = cancel_event
         self._lock = threading.Lock()
         self._cancelled = False
-        self._sock: socket.socket | None = None
+        self._sockets: set[socket.socket] = set()
 
     @property
     def is_cancelled(self) -> bool:
@@ -199,24 +218,31 @@ class CancelHandle:
                 self._cancelled = True
                 close_now = True
             else:
-                self._sock = sock
+                self._sockets.add(sock)
         if close_now:
             _close_socket_quietly(sock)
             raise AdbOperationCancelled("操作已取消。")
 
     def detach(self, sock: socket.socket) -> None:
         with self._lock:
-            if self._sock is sock:
-                self._sock = None
+            self._sockets.discard(sock)
+
+    def close_sockets(self) -> None:
+        """仅关闭当前登记的 Socket（例如超时清理），不置位取消标记或外部 Event。"""
+        with self._lock:
+            sockets = list(self._sockets)
+            self._sockets.clear()
+        for sock in sockets:
+            _close_socket_quietly(sock)
 
     def cancel(self) -> None:
         with self._lock:
             self._cancelled = True
-            sock = self._sock
-            self._sock = None
+            sockets = list(self._sockets)
+            self._sockets.clear()
         if self._cancel_event is not None:
             self._cancel_event.set()
-        if sock is not None:
+        for sock in sockets:
             _close_socket_quietly(sock)
 
 
@@ -233,7 +259,29 @@ def _close_socket_quietly(sock: socket.socket) -> None:
 
 def _is_device_unavailable_message(message: str) -> bool:
     text = (message or "").lower()
-    return any(marker in text for marker in _DEVICE_UNAVAILABLE_MARKERS)
+    if any(marker in text for marker in _DEVICE_UNAVAILABLE_MARKERS):
+        return True
+    return _DEVICE_NOT_FOUND_RE.search(text) is not None
+
+
+def _extract_install_error(stdout: str, stderr: str) -> str:
+    """优先提取高置信 Failure/错误行，避免被 Performing Streamed Install 或低优先级警告覆盖。"""
+    stderr_lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    stdout_lines = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
+    for markers in (_HIGH_PRIORITY_INSTALL_ERROR_MARKERS, _LOW_PRIORITY_INSTALL_ERROR_MARKERS):
+        for lines in (stderr_lines, stdout_lines):
+            for line in reversed(lines):
+                lower = line.lower()
+                if any(marker in lower for marker in markers):
+                    return line
+    if stderr_lines:
+        return stderr_lines[-1]
+    filtered_stdout = [
+        line for line in stdout_lines if line.lower() != "performing streamed install"
+    ]
+    if filtered_stdout:
+        return filtered_stdout[-1]
+    return stdout_lines[-1] if stdout_lines else ""
 
 
 def _remaining_timeout(deadline: float, cancel_handle: CancelHandle) -> float:
@@ -299,6 +347,8 @@ def _validate_remote_path(remote_path: str) -> str:
         raise ValueError("远端路径不合法，必须是以 / 开头的单行绝对路径。")
     if remote_path.endswith("/"):
         raise ValueError("远端路径必须是文件路径，不能以 / 结尾。")
+    if posixpath.basename(remote_path) in {".", ".."}:
+        raise ValueError("远端路径不能指向目录 . 或 ..。")
     return remote_path
 
 
@@ -343,25 +393,53 @@ class ShellV2Client:
         self.timeout = float(timeout)
         self.adb_path = adb_path
 
+    def _resolve_adb_executable(self) -> str | None:
+        if not self.adb_path:
+            return None
+        if Path(self.adb_path).is_file():
+            return self.adb_path
+        return shutil.which(self.adb_path)
+
     def _start_adb_server(self, deadline: float, cancel_handle: CancelHandle) -> bool:
-        if not self.adb_path or not Path(self.adb_path).is_file():
+        executable = self._resolve_adb_executable()
+        if not executable:
             return False
         remaining = min(10.0, _remaining_timeout(deadline, cancel_handle))
         creationflags = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         )
         try:
-            result = subprocess.run(
-                [self.adb_path, "start-server"],
+            proc = subprocess.Popen(
+                [executable, "start-server"],
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=remaining,
-                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 creationflags=creationflags,
             )
-            return result.returncode == 0
-        except (OSError, subprocess.SubprocessError):
+        except OSError:
             return False
+        end = time.monotonic() + remaining
+        try:
+            while proc.poll() is None:
+                cancel_handle.check()
+                if time.monotonic() >= end:
+                    raise TimeoutError("启动 ADB Server 超时。")
+                time.sleep(0.05)
+            return proc.returncode == 0
+        except BaseException as exc:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if isinstance(exc, Exception) and not isinstance(
+                exc, (AdbOperationCancelled, TimeoutError)
+            ):
+                return False
+            raise
 
     def _connect(
         self,
@@ -452,6 +530,8 @@ class ShellV2Client:
         service: str,
         deadline: float,
         cancel_handle: CancelHandle,
+        *,
+        classify_unavailable: bool = True,
     ) -> None:
         payload = service.encode("utf-8")
         if len(payload) > 0xFFFF:
@@ -473,9 +553,9 @@ class ShellV2Client:
                 raise AdbTransportError(f"ADB 错误响应过长：{length}")
             error_bytes = self._read_exact(sock, length, deadline, cancel_handle)
             message = error_bytes.decode("utf-8", errors="replace")
-            if _is_device_unavailable_message(message):
+            if classify_unavailable and _is_device_unavailable_message(message):
                 raise AdbDeviceUnavailableError(message or "Android 设备不可用。")
-            raise AdbTransportError(message or "ADB 服务请求被拒绝。")
+            raise _AdbServiceRejectedError(message or "ADB 服务请求被拒绝。")
         raise AdbTransportError(f"ADB 响应异常：{status!r}")
 
     def _send_frame(
@@ -540,6 +620,7 @@ class ShellV2Client:
         cancel_event: threading.Event | None = None,
         cancel_handle: CancelHandle | None = None,
         on_progress: Callable[[int], None] | None = None,
+        allow_start_server: bool = True,
     ) -> ShellResult:
         """全双工执行 Shell V2 命令并可选流式写入 ``source`` 至远端 STDIN。"""
         if not isinstance(command, str) or not command:
@@ -568,17 +649,31 @@ class ShellV2Client:
         timed_out = False
 
         try:
-            sock = self._connect(deadline, handle)
+            sock = self._connect(
+                deadline,
+                handle,
+                allow_start_server=allow_start_server,
+            )
             handle.attach(sock)
             try:
                 self._request(sock, f"host:transport:{self.serial}", deadline, handle)
+            except TimeoutError:
+                raise
             except (EOFError, OSError) as exc:
                 raise AdbTransportError(f"选择 Android 设备失败：{exc}") from exc
             try:
-                self._request(sock, f"shell,v2,raw:{command}", deadline, handle)
-            except AdbDeviceUnavailableError:
+                self._request(
+                    sock,
+                    f"shell,v2,raw:{command}",
+                    deadline,
+                    handle,
+                    classify_unavailable=False,
+                )
+            except TimeoutError:
                 raise
-            except AdbTransportError as exc:
+            except _AdbServiceRejectedError as exc:
+                if _is_device_unavailable_message(str(exc)):
+                    raise AdbDeviceUnavailableError(str(exc)) from exc
                 supported = self._probe_supports_shell_v2(deadline, handle)
                 if supported is False:
                     raise AdbShellV2UnsupportedError(
@@ -636,42 +731,53 @@ class ShellV2Client:
                         if time.monotonic() >= deadline:
                             timed_out = True
                             break
-                        chunk = source.read(chunk_size)
+                        try:
+                            chunk = source.read(chunk_size)
+                        except OSError:
+                            # 本地文件 I/O 错误必须立即中断远端连接并抛出，不能当作
+                            # Socket BrokenPipe 等待远端退出直到 600 秒超时。
+                            handle.close_sockets()
+                            raise
                         if not chunk:
                             break
-                        if not self._send_frame(
-                            active_sock,
-                            SHELL_V2_STDIN,
-                            chunk,
-                            deadline,
-                            handle,
-                            stop_event=reader_done,
-                        ):
+                        try:
+                            sent_ok = self._send_frame(
+                                active_sock,
+                                SHELL_V2_STDIN,
+                                chunk,
+                                deadline,
+                                handle,
+                                stop_event=reader_done,
+                            )
+                        except OSError as exc:
+                            write_error = exc
+                            break
+                        if not sent_ok:
                             break
                         bytes_sent += len(chunk)
                         if on_progress is not None:
                             on_progress(bytes_sent)
-                if not timed_out and not reader_done.is_set():
+                if not timed_out and not reader_done.is_set() and write_error is None:
                     handle.check()
-                    self._send_frame(
-                        active_sock,
-                        SHELL_V2_CLOSE_STDIN,
-                        b"",
-                        deadline,
-                        handle,
-                        stop_event=reader_done,
-                    )
+                    try:
+                        self._send_frame(
+                            active_sock,
+                            SHELL_V2_CLOSE_STDIN,
+                            b"",
+                            deadline,
+                            handle,
+                            stop_event=reader_done,
+                        )
+                    except OSError as exc:
+                        write_error = exc
             except TimeoutError:
                 timed_out = True
             except AdbOperationCancelled:
                 handle.cancel()
-            except OSError as exc:
-                # 远端提前报错关闭时写端可能先遇到 BrokenPipe/ConnectionReset；
-                # 必须继续等待 reader 线程收齐已返回的 STDERR/EXIT，不能吞掉真实错误。
-                write_error = exc
 
             if timed_out:
-                handle.cancel()
+                # 超时只关闭当前连接唤醒 reader，绝不能置位调用方的 cancel_event。
+                handle.close_sockets()
             else:
                 while reader_thread.is_alive():
                     if handle.is_cancelled:
@@ -679,7 +785,7 @@ class ShellV2Client:
                         break
                     if time.monotonic() >= deadline:
                         timed_out = True
-                        handle.cancel()
+                        handle.close_sockets()
                         break
                     reader_thread.join(timeout=0.2)
 
@@ -687,7 +793,7 @@ class ShellV2Client:
                 reader_thread.join(timeout=1.0)
 
             exit_code = state["exit_code"]
-            if handle.is_cancelled and not timed_out:
+            if handle.is_cancelled:
                 raise AdbOperationCancelled("操作已取消。")
             if isinstance(exit_code, int):
                 return ShellResult(
@@ -727,6 +833,7 @@ class ShellV2Client:
         timeout: float | None = None,
         cancel_event: threading.Event | None = None,
         cancel_handle: CancelHandle | None = None,
+        allow_start_server: bool = True,
     ) -> ShellResult:
         """执行不带 STDIN 文件流的 Shell V2 命令。"""
         return self.stream_to_shell(
@@ -735,6 +842,7 @@ class ShellV2Client:
             timeout=timeout,
             cancel_event=cancel_event,
             cancel_handle=cancel_handle,
+            allow_start_server=allow_start_server,
         )
 
 
@@ -753,17 +861,35 @@ def _build_push_command(
         q_tmp = shlex.quote(tmp_path)
         steps = [f"cat > {q_tmp}"]
         if verify_size:
-            steps.append(f'[ "$(wc -c < {q_tmp})" -eq {expected_size} ]')
+            steps.append(
+                f'[ "$(stat -c %s {q_tmp} 2>/dev/null || wc -c < {q_tmp})" -eq {expected_size} ]'
+            )
         if mode is not None:
             steps.append(f"chmod {mode:04o} {q_tmp}")
         steps.append(f"mv -f {q_tmp} {q_dst}")
         return f'({(" && ".join(steps))}) || {{ rc=$?; rm -f {q_tmp}; exit "$rc"; }}'
     steps = [f"cat > {q_dst}"]
     if verify_size:
-        steps.append(f'[ "$(wc -c < {q_dst})" -eq {expected_size} ]')
+        steps.append(
+            f'[ "$(stat -c %s {q_dst} 2>/dev/null || wc -c < {q_dst})" -eq {expected_size} ]'
+        )
     if mode is not None:
         steps.append(f"chmod {mode:04o} {q_dst}")
     return " && ".join(steps)
+
+
+def _cleanup_remote_file(
+    client: ShellV2Client,
+    q_dst: str,
+) -> None:
+    try:
+        client.run_command(
+            f"rm -f {q_dst}",
+            timeout=CLEANUP_TIMEOUT_SECONDS,
+            allow_start_server=False,
+        )
+    except Exception:  # noqa: BLE001 - 清理失败不覆盖原始错误
+        pass
 
 
 def _verify_remote_sha256(
@@ -774,6 +900,7 @@ def _verify_remote_sha256(
     timeout: float,
     cancel_event: threading.Event | None,
     cancel_handle: CancelHandle | None,
+    cleanup_on_failure: bool = True,
 ) -> None:
     q_dst = shlex.quote(remote_path)
     command = (
@@ -781,15 +908,22 @@ def _verify_remote_sha256(
         f"sha256sum {q_dst}; "
         f"else echo {_NO_SHA256SUM_MARKER}; fi"
     )
-    result = client.run_command(
-        command,
-        timeout=timeout,
-        cancel_event=cancel_event,
-        cancel_handle=cancel_handle,
-    )
+    try:
+        result = client.run_command(
+            command,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            cancel_handle=cancel_handle,
+        )
+    except Exception:
+        if cleanup_on_failure:
+            _cleanup_remote_file(client, q_dst)
+        raise
     stdout = result.stdout.decode("utf-8", errors="replace").strip()
     stderr = result.stderr.decode("utf-8", errors="replace").strip()
     if result.exit_code != 0:
+        if cleanup_on_failure:
+            _cleanup_remote_file(client, q_dst)
         raise AdbShellCommandError(
             stderr or stdout or "远端 SHA-256 校验命令失败。",
             exit_code=result.exit_code,
@@ -805,13 +939,8 @@ def _verify_remote_sha256(
             remote_hash = match.group(1)
             break
     if remote_hash != expected_sha256.lower():
-        try:
-            client.run_command(
-                f"rm -f {q_dst}",
-                timeout=CLEANUP_TIMEOUT_SECONDS,
-            )
-        except Exception:  # noqa: BLE001 - 清理失败不覆盖校验错误
-            pass
+        if cleanup_on_failure:
+            _cleanup_remote_file(client, q_dst)
         raise AdbShellCommandError(
             "远端文件 SHA-256 校验不一致。",
             exit_code=1,
@@ -840,7 +969,9 @@ def push_file(
 ) -> int:
     """通过 Shell V2 ``cat`` 将本地文件原子推送到 Android 设备，返回写入字节数。"""
     remote_path = _validate_remote_path(remote_path)
-    if mode is not None and not (isinstance(mode, int) and 0 <= mode <= 0o7777):
+    if mode is not None and (
+        isinstance(mode, bool) or not isinstance(mode, int) or not (0 <= mode <= 0o7777)
+    ):
         raise ValueError("文件权限位 mode 必须在 0000 到 7777 之间。")
     source_path = Path(local_path)
     if not source_path.is_file():
@@ -928,6 +1059,7 @@ def _cleanup_remote_apk(
         target.run_command(
             f"rm -f {shlex.quote(remote_apk)}",
             timeout=CLEANUP_TIMEOUT_SECONDS,
+            allow_start_server=False,
         )
     except Exception:  # noqa: BLE001 - 清理失败不覆盖原始错误
         pass
@@ -989,7 +1121,7 @@ def install_apk(
         allow_temp_fallback
         and _should_fallback_to_temp_install(result.exit_code, stdout, stderr)
     ):
-        detail = _last_nonempty_line(stdout, stderr) or "ADB 未返回安装结果。"
+        detail = _extract_install_error(stdout, stderr) or "ADB 未返回安装结果。"
         raise AdbShellCommandError(
             detail,
             exit_code=result.exit_code,
@@ -1039,7 +1171,7 @@ def install_apk(
         return
     pm_stdout = pm_result.stdout.decode("utf-8", errors="replace")
     pm_stderr = pm_result.stderr.decode("utf-8", errors="replace")
-    detail = _last_nonempty_line(pm_stdout, pm_stderr) or "ADB 未返回安装结果。"
+    detail = _extract_install_error(pm_stdout, pm_stderr) or "ADB 未返回安装结果。"
     raise AdbShellCommandError(
         detail,
         exit_code=pm_result.exit_code,

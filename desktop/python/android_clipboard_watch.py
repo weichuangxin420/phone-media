@@ -159,9 +159,15 @@ class AndroidClipboardWatch:
             self._remote_jar = None
             raise
         except Exception as exc:  # noqa: BLE001 - 统一脱敏记录推送错误并转为中文提示
+            if type(exc).__name__ == "AdbOperationCancelled":
+                self._log("push cancelled transport=%s" % transport)
+                raise MirrorError("Android 剪贴板通道已停止。") from exc
+            detail = self._sanitize(str(exc)).replace("\r", "\\r").replace("\n", "\\n")
+            if len(detail) > 400:
+                detail = detail[:400] + "…"
             self._log(
                 "push failed transport=%s class=%s error=%s"
-                % (transport, type(exc).__name__, self._sanitize(str(exc)) or "-")
+                % (transport, type(exc).__name__, detail or "-")
             )
             raise MirrorError("无法准备 Android 剪贴板组件，请重新确认 USB 调试授权。") from exc
         forwarded = self._run_adb("forward", "tcp:0", f"localabstract:scrcpy_{scid:08x}")

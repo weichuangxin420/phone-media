@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -239,10 +240,7 @@ class AndroidApkCancelTests(unittest.TestCase):
         def fake_install(**kwargs):  # noqa: ANN001
             handle = kwargs["cancel_handle"]
             entered.set()
-            deadline = 5.0
-            import time
-
-            end = time.monotonic() + deadline
+            end = time.monotonic() + 5.0
             while time.monotonic() < end:
                 if handle.is_cancelled:
                     raise app.adb_shell_v2.AdbOperationCancelled("cancelled")
@@ -272,6 +270,43 @@ class AndroidApkCancelTests(unittest.TestCase):
         self.assertIsInstance(errors[0], app.ApkInstallCancelled)
         self.assertTrue(cancel_event.is_set())
         self.assertIsNone(self.provider.apk_install_cancel_hook)
+
+    def test_shell_v2_timeout_keeps_cancel_event_clear_and_sanitizes_serial(self) -> None:
+        cancel_event = threading.Event()
+        with (
+            mock.patch("app.adb_shell_v2.should_use_shell_v2", return_value=True),
+            mock.patch("app.adb_shell_v2.install_apk", side_effect=TimeoutError("timeout")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "超过 10 分钟"):
+                self._install(cancel_event=cancel_event)
+        self.assertFalse(cancel_event.is_set())
+
+        with (
+            mock.patch("app.adb_shell_v2.should_use_shell_v2", return_value=True),
+            mock.patch(
+                "app.adb_shell_v2.install_apk",
+                side_effect=app.adb_shell_v2.AdbShellCommandError(
+                    f"device {SERIAL} rejected", exit_code=1
+                ),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                self._install(cancel_event=threading.Event())
+        self.assertNotIn(SERIAL, str(ctx.exception))
+        self.assertIn("<设备>", str(ctx.exception))
+
+    def test_shell_v2_rejects_concurrent_install(self) -> None:
+        self.provider.apk_install_cancel_hook = lambda: None
+        try:
+            with (
+                mock.patch("app.adb_shell_v2.should_use_shell_v2", return_value=True),
+                mock.patch("app.adb_shell_v2.install_apk") as mock_install,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "已有 APK 正在安装"):
+                    self._install(cancel_event=threading.Event())
+            mock_install.assert_not_called()
+        finally:
+            self.provider.apk_install_cancel_hook = None
 
 
 if __name__ == "__main__":

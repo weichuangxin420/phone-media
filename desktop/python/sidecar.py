@@ -2956,7 +2956,9 @@ def _save_android_screenshot_to_gallery(
                     atomic=True,
                     verify_size=True,
                 )
-            except (adb_shell_v2.AdbShellV2Error, TimeoutError, OSError) as exc:
+            except TimeoutError as exc:
+                raise RuntimeError("写入手机相册超时，请检查手机后重试。") from exc
+            except (adb_shell_v2.AdbShellV2Error, OSError) as exc:
                 raise RuntimeError("无法把截图写入手机相册目录。") from exc
         else:
             push = _run_gallery_adb(

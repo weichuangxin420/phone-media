@@ -564,6 +564,7 @@ class AndroidVideoTests(unittest.TestCase):
             session._capture_video(Path("server.jar"))
         restart.assert_not_called()
         self.assertFalse(session._push_blocked)
+        self.assertIsNone(session._remote_jar)
         self.assertEqual(fail.call_args.kwargs["phase"], "android-push")
         self.assertFalse(any("device-secret" in line for line in logs))
 
@@ -585,6 +586,105 @@ class AndroidVideoTests(unittest.TestCase):
         restart2.assert_not_called()
         self.assertTrue(session2._push_blocked)
         self.assertIn("Shell V2", fail2.call_args.args[0])
+
+    def test_windows_shell_v2_command_error_skips_restart_and_timeout_retries(self):
+        logs = []
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
+        with (
+            patch("android_video.os.name", "nt"),
+            patch(
+                "android_video.push_file_via_shell_v2",
+                side_effect=adb_shell_v2.AdbShellCommandError("No space left", exit_code=1),
+            ),
+            patch.object(session, "_restart_adb_server") as restart,
+            patch.object(session, "_probe_adb_processes") as probe,
+        ):
+            with self.assertRaises(adb_shell_v2.AdbShellCommandError):
+                session._adb_push_server(Path("server.jar"))
+        restart.assert_not_called()
+        probe.assert_not_called()
+
+        session_timeout = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        with (
+            patch("android_video.os.name", "nt"),
+            patch("android_video.push_file_via_shell_v2", side_effect=TimeoutError("timed out")) as push_mock,
+            patch.object(session_timeout, "_probe_adb_processes", return_value=True),
+            patch.object(session_timeout, "_restart_adb_server") as restart_t,
+            patch.object(session_timeout, "_wait_for_adb_device", return_value=True),
+            patch.object(session_timeout, "_fail") as fail_t,
+            patch.object(session_timeout, "_cleanup_capture"),
+        ):
+            session_timeout._capture_video(Path("server.jar"))
+        self.assertEqual(push_mock.call_count, 2)
+        restart_t.assert_called_once()
+        self.assertFalse(session_timeout._stop.is_set())
+        self.assertTrue(session_timeout._push_blocked)
+        self.assertIsNotNone(session_timeout._remote_jar)
+        self.assertIn("推送超时", fail_t.call_args.args[0])
+        self.assertNotIn("WinError 未知", fail_t.call_args.args[0])
+
+    def test_start_raises_push_blocked_on_shell_v2_timeout_within_budget(self):
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret",
+        )
+        with (
+            patch("android_video.os.name", "nt"),
+            patch("android_video.scrcpy_server_path", return_value=Path("server.jar")),
+            patch.object(session, "_resolve_tool", return_value="adb.exe"),
+            patch.object(session, "_start_http_server"),
+            patch.object(session, "_probe_adb_processes", return_value=True),
+            patch("android_video.push_file_via_shell_v2", side_effect=TimeoutError("timed out")) as push_mock,
+            patch.object(session, "_restart_adb_server"),
+            patch.object(session, "_wait_for_adb_device", return_value=True),
+            patch.object(session, "_cleanup_capture"),
+            patch.object(session, "stop"),
+        ):
+            with self.assertRaises(AndroidPushBlockedError) as ctx:
+                session.start()
+        self.assertEqual(push_mock.call_count, 2)
+        self.assertLessEqual(push_mock.call_args_list[0].kwargs["timeout"], 5.0)
+        self.assertIn("推送超时", str(ctx.exception))
+
+    def test_clipboard_watch_cancel_and_multiline_log_sanitization(self):
+        logs = []
+        watch = AndroidClipboardWatch(
+            identifier="device-secret",
+            session_id="clip-cancel",
+            adb_path="adb.exe",
+            log=logs.append,
+        )
+        watch._adb = "adb.exe"
+        with (
+            patch("android_video.os.name", "nt"),
+            patch(
+                "android_clipboard_watch.push_file_via_shell_v2",
+                side_effect=adb_shell_v2.AdbOperationCancelled("cancelled"),
+            ),
+        ):
+            with self.assertRaisesRegex(MirrorError, "已停止"):
+                watch._open_session(Path("scrcpy-server.jar"))
+        self.assertTrue(any("push cancelled transport=shell_v2" in line for line in logs))
+
+        logs.clear()
+        with (
+            patch("android_video.os.name", "nt"),
+            patch(
+                "android_clipboard_watch.push_file_via_shell_v2",
+                side_effect=adb_shell_v2.AdbTransportError("device-secret\r\nline2"),
+            ),
+        ):
+            with self.assertRaises(MirrorError):
+                watch._open_session(Path("scrcpy-server.jar"))
+        self.assertTrue(any("<device>\\r\\nline2" in line for line in logs))
+        self.assertFalse(any("device-secret" in line for line in logs))
 
     def test_clipboard_watch_windows_default_uses_shell_v2(self):
         logs = []

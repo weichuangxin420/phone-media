@@ -213,9 +213,12 @@ class ShellV2TransportTests(unittest.TestCase):
                 raise ConnectionRefusedError("refused")
             return fake_connect(address, timeout=timeout)
 
-        def fake_run(cmd, **_kwargs):  # noqa: ANN001
-            calls.append(("run", cmd))
-            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        def fake_popen(cmd, **_kwargs):  # noqa: ANN001
+            calls.append(("popen", cmd))
+            proc = mock.Mock()
+            proc.poll.return_value = 0
+            proc.returncode = 0
+            return proc
 
         with tempfile.NamedTemporaryFile(delete=False) as tmp_adb:
             adb_path = tmp_adb.name
@@ -223,7 +226,7 @@ class ShellV2TransportTests(unittest.TestCase):
             client = ShellV2Client("ser-1", timeout=5.0, adb_path=adb_path)
             with (
                 mock.patch("adb_shell_v2.socket.create_connection", side_effect=flaky_connect),
-                mock.patch("adb_shell_v2.subprocess.run", side_effect=fake_run),
+                mock.patch("adb_shell_v2.subprocess.Popen", side_effect=fake_popen),
             ):
                 result = client.run_command("true")
         finally:
@@ -236,7 +239,7 @@ class ShellV2TransportTests(unittest.TestCase):
             calls,
             [
                 ("connect", ("127.0.0.1", 5037)),
-                ("run", [adb_path, "start-server"]),
+                ("popen", [adb_path, "start-server"]),
                 ("connect", ("127.0.0.1", 5037)),
             ],
         )
@@ -391,6 +394,7 @@ class PushAndInstallTests(unittest.TestCase):
             verify_size=True,
         )
         self.assertIn(".pmd-tmp-", cmd_tmp)
+        self.assertIn("stat -c %s ", cmd_tmp)
         self.assertIn("wc -c < ", cmd_tmp)
         self.assertIn("-eq 123", cmd_tmp)
         self.assertIn("chmod 0644 ", cmd_tmp)
@@ -409,8 +413,7 @@ class PushAndInstallTests(unittest.TestCase):
         self.assertIn("/sdcard/Pictures/PhoneMedia/.pmd-tmp-", cmd_sdcard)
 
         with self.assertRaises(ValueError):
-            _validate = adb_shell_v2._validate_remote_path
-            _validate("relative/path.jar")
+            adb_shell_v2._validate_remote_path("relative/path.jar")
         with self.assertRaises(ValueError):
             adb_shell_v2._validate_remote_path("/data/local/tmp/\nbad")
         with self.assertRaises(ValueError):
@@ -557,6 +560,130 @@ class PushAndInstallTests(unittest.TestCase):
                 install_apk(serial="ser-1", apk_path=apk, client=fake_client)
             self.assertTrue(commands[-1].startswith("rm -f /data/local/tmp/pmd-apk-"))
 
+    def test_timeout_does_not_set_caller_cancel_event(self) -> None:
+        release = threading.Event()
+
+        def handler(server_sock: socket.socket, _addr) -> None:  # noqa: ANN001
+            _recv_adb_request(server_sock)
+            server_sock.sendall(b"OKAY")
+            _recv_adb_request(server_sock)
+            server_sock.sendall(b"OKAY")
+            _recv_frame(server_sock)
+            release.wait(timeout=5.0)
+
+        fake_connect, threads = _make_fake_connect(handler)
+        cancel_event = threading.Event()
+        client = ShellV2Client("ser-1", timeout=0.2)
+        try:
+            with mock.patch("adb_shell_v2.socket.create_connection", side_effect=fake_connect):
+                with self.assertRaises(TimeoutError):
+                    client.run_command("sleep 10", cancel_event=cancel_event)
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(2.0)
+        self.assertFalse(cancel_event.is_set())
+
+    def test_request_stage_timeout_propagates_timeout_error(self) -> None:
+        def handler(server_sock: socket.socket, _addr) -> None:  # noqa: ANN001
+            _recv_adb_request(server_sock)
+            time.sleep(0.5)
+
+        fake_connect, threads = _make_fake_connect(handler)
+        client = ShellV2Client("ser-1", timeout=0.2)
+        with mock.patch("adb_shell_v2.socket.create_connection", side_effect=fake_connect):
+            with self.assertRaises(TimeoutError):
+                client.run_command("true")
+        for thread in threads:
+            thread.join(2.0)
+
+    def test_service_not_found_probes_shell_v2_features_instead_of_offline(self) -> None:
+        def handler(server_sock: socket.socket, _addr) -> None:  # noqa: ANN001
+            req = _recv_adb_request(server_sock)
+            if req.startswith("host:transport:"):
+                server_sock.sendall(b"OKAY")
+                _recv_adb_request(server_sock)
+                _send_adb_fail(server_sock, "service not found")
+            elif req == "host-serial:ser-1:features":
+                features = b"stat_v2,cmd"
+                server_sock.sendall(b"OKAY" + f"{len(features):04x}".encode("ascii") + features)
+            else:
+                raise AssertionError(f"unexpected request {req}")
+
+        fake_connect, threads = _make_fake_connect(handler)
+        client = ShellV2Client("ser-1", timeout=5.0)
+        with mock.patch("adb_shell_v2.socket.create_connection", side_effect=fake_connect):
+            with self.assertRaises(AdbShellV2UnsupportedError):
+                client.run_command("true")
+        for thread in threads:
+            thread.join(2.0)
+
+        def dev_not_found_handler(server_sock: socket.socket, _addr) -> None:  # noqa: ANN001
+            req = _recv_adb_request(server_sock)
+            server_sock.sendall(b"OKAY")
+            _recv_adb_request(server_sock)
+            _send_adb_fail(server_sock, "device 'ser-1' not found")
+
+        fake_dev, threads_dev = _make_fake_connect(dev_not_found_handler)
+        with mock.patch("adb_shell_v2.socket.create_connection", side_effect=fake_dev):
+            with self.assertRaises(AdbDeviceUnavailableError):
+                client.run_command("true")
+        for thread in threads_dev:
+            thread.join(2.0)
+
+    def test_install_apk_extracts_real_stderr_failure_over_streamed_banner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "demo.apk"
+            apk.write_bytes(b"PK\x03\x04demo")
+            fake_client = mock.Mock(spec=ShellV2Client)
+            fake_client.host = "127.0.0.1"
+            fake_client.port = 5037
+            fake_client.adb_path = None
+            fake_client.stream_to_shell.return_value = ShellResult(
+                1,
+                b"Performing Streamed Install\r\n",
+                b"Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]\r\n",
+            )
+            with self.assertRaisesRegex(
+                AdbShellCommandError, "INSTALL_FAILED_UPDATE_INCOMPATIBLE"
+            ):
+                install_apk(serial="ser-1", apk_path=apk, client=fake_client)
+            fake_client.run_command.assert_not_called()
+
+    def test_start_adb_server_resolves_path_command_and_honors_cancel(self) -> None:
+        client = ShellV2Client("ser-1", timeout=5.0, adb_path="adb.exe")
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = 0
+        fake_proc.returncode = 0
+        with (
+            mock.patch("adb_shell_v2.shutil.which", return_value="/fake/adb.exe") as which_mock,
+            mock.patch("adb_shell_v2.subprocess.Popen", return_value=fake_proc) as popen_mock,
+        ):
+            self.assertTrue(client._start_adb_server(time.monotonic() + 5.0, CancelHandle()))
+        which_mock.assert_called_once_with("adb.exe")
+        self.assertEqual(popen_mock.call_args.args[0], ["/fake/adb.exe", "start-server"])
+
+        slow_proc = mock.Mock()
+        slow_proc.poll.return_value = None
+        cancel_event = threading.Event()
+        handle = CancelHandle(cancel_event)
+
+        def trigger_cancel() -> None:
+            time.sleep(0.08)
+            handle.cancel()
+
+        canceller = threading.Thread(target=trigger_cancel, daemon=True)
+        canceller.start()
+        with (
+            mock.patch("adb_shell_v2.shutil.which", return_value="/fake/adb.exe"),
+            mock.patch("adb_shell_v2.subprocess.Popen", return_value=slow_proc),
+        ):
+            with self.assertRaises(AdbOperationCancelled):
+                client._start_adb_server(time.monotonic() + 5.0, handle)
+        canceller.join(2.0)
+        slow_proc.kill.assert_called_once()
+        slow_proc.wait.assert_called_once()
+
     def test_push_file_sha256_mismatch_removes_remote_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "a.apk"
@@ -591,6 +718,171 @@ class PushAndInstallTests(unittest.TestCase):
                     client=fake_client,
                 )
             self.assertEqual(commands[-1], "rm -f /data/local/tmp/a.apk")
+
+    def test_cancel_handle_multi_socket_close_and_post_cancel_attach(self) -> None:
+        s1a, s1b = socket.socketpair()
+        s2a, s2b = socket.socketpair()
+        s3a, s3b = socket.socketpair()
+        try:
+            event = threading.Event()
+            handle = CancelHandle(event)
+            handle.attach(s1a)
+            handle.attach(s2a)
+            handle.detach(s1a)
+            handle.close_sockets()
+            self.assertFalse(handle.is_cancelled)
+            self.assertFalse(event.is_set())
+            self.assertEqual(s2a.fileno(), -1)
+            self.assertNotEqual(s1a.fileno(), -1)
+
+            handle.attach(s1a)
+            handle.cancel()
+            self.assertTrue(handle.is_cancelled)
+            self.assertTrue(event.is_set())
+            self.assertEqual(s1a.fileno(), -1)
+
+            with self.assertRaises(AdbOperationCancelled):
+                handle.attach(s3a)
+            self.assertEqual(s3a.fileno(), -1)
+        finally:
+            for sock in (s1a, s1b, s2a, s2b, s3a, s3b):
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def test_local_source_read_oserror_aborts_immediately_without_timeout(self) -> None:
+        release = threading.Event()
+
+        def handler(server_sock: socket.socket, _addr) -> None:  # noqa: ANN001
+            _recv_adb_request(server_sock)
+            server_sock.sendall(b"OKAY")
+            _recv_adb_request(server_sock)
+            server_sock.sendall(b"OKAY")
+            release.wait(timeout=5.0)
+
+        class BrokenSource:
+            def read(self, _size: int = -1) -> bytes:
+                raise OSError(5, "USB drive removed")
+
+        fake_connect, threads = _make_fake_connect(handler)
+        client = ShellV2Client("ser-1", timeout=5.0)
+        started = time.monotonic()
+        try:
+            with mock.patch("adb_shell_v2.socket.create_connection", side_effect=fake_connect):
+                with self.assertRaisesRegex(OSError, "USB drive removed"):
+                    client.stream_to_shell("cat > /data/local/tmp/x", BrokenSource())  # type: ignore[arg-type]
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(2.0)
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_cleanup_calls_never_start_adb_server_and_sha256_failure_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "a.apk"
+            src.write_bytes(b"PK\x03\x04hello")
+            calls: list[tuple[str, object]] = []
+            fake_client = mock.Mock(spec=ShellV2Client)
+            fake_client.host = "127.0.0.1"
+            fake_client.port = 5037
+            fake_client.adb_path = "adb.exe"
+
+            def fake_stream(cmd, source, **_kwargs):  # noqa: ANN001
+                calls.append(("stream", cmd))
+                while source.read(16):
+                    pass
+                return ShellResult(0, b"", b"")
+
+            def fake_run(cmd, **kwargs):  # noqa: ANN001
+                calls.append(("run", (cmd, kwargs.get("allow_start_server", True))))
+                if "sha256sum" in cmd:
+                    return ShellResult(1, b"", b"I/O error\n")
+                return ShellResult(0, b"", b"")
+
+            fake_client.stream_to_shell.side_effect = fake_stream
+            fake_client.run_command.side_effect = fake_run
+
+            with self.assertRaisesRegex(AdbShellCommandError, "I/O error"):
+                push_file(
+                    serial="ser-1",
+                    local_path=src,
+                    remote_path="/data/local/tmp/a.apk",
+                    verify_sha256=True,
+                    client=fake_client,
+                )
+            self.assertEqual(calls[-1], ("run", ("rm -f /data/local/tmp/a.apk", False)))
+
+            # ConnectionRefusedError with allow_start_server=False must not invoke Popen.
+            real_client = ShellV2Client("ser-1", timeout=2.0, adb_path="adb.exe")
+            with (
+                mock.patch("adb_shell_v2.socket.create_connection", side_effect=ConnectionRefusedError("down")),
+                mock.patch("adb_shell_v2.subprocess.Popen") as popen_mock,
+            ):
+                with self.assertRaises(AdbTransportError):
+                    real_client.run_command("rm -f /data/local/tmp/a.apk", allow_start_server=False)
+            popen_mock.assert_not_called()
+
+    def test_start_adb_server_propagates_keyboard_interrupt(self) -> None:
+        client = ShellV2Client("ser-1", timeout=5.0, adb_path="adb.exe")
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        handle = CancelHandle()
+        with (
+            mock.patch("adb_shell_v2.shutil.which", return_value="/fake/adb.exe"),
+            mock.patch("adb_shell_v2.subprocess.Popen", return_value=proc),
+            mock.patch.object(handle, "check", side_effect=KeyboardInterrupt()),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                client._start_adb_server(time.monotonic() + 5.0, handle)
+
+    def test_extract_error_priority_and_tightened_fallback_and_validation(self) -> None:
+        # stderr 的低优先级 warning 不能覆盖 stdout 的 Failure [INSTALL_FAILED_*]。
+        err = adb_shell_v2._extract_install_error(
+            "Performing Streamed Install\nFailure [INSTALL_FAILED_VERSION_DOWNGRADE]\n",
+            "WARNING: linker: something not found\n",
+        )
+        self.assertEqual(err, "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]")
+
+        # 非 127 的裸 inaccessible or not found 与 binder service 异常不误回退。
+        self.assertFalse(
+            adb_shell_v2._should_fallback_to_temp_install(1, "Can't find service: package", "")
+        )
+        self.assertFalse(
+            adb_shell_v2._should_fallback_to_temp_install(1, "resource inaccessible or not found", "")
+        )
+        self.assertTrue(
+            adb_shell_v2._should_fallback_to_temp_install(1, "", "cmd: inaccessible or not found")
+        )
+
+        # mode=True 应被拒绝，末级 . 或 .. 路径应被拒绝。
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "x.bin"
+            src.write_bytes(b"abc")
+            with self.assertRaises(ValueError):
+                push_file(serial="ser-1", local_path=src, remote_path="/data/local/tmp/x.bin", mode=True)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                push_file(serial="ser-1", local_path=src, remote_path="/data/local/tmp/..")
+            with self.assertRaises(ValueError):
+                push_file(serial="ser-1", local_path=src, remote_path="/data/local/tmp/.")
+
+    def test_protocol_corruption_does_not_probe_shell_v2_features(self) -> None:
+        requests: list[str] = []
+
+        def bad_handler(server_sock: socket.socket, _addr) -> None:  # noqa: ANN001
+            requests.append(_recv_adb_request(server_sock))
+            server_sock.sendall(b"OKAY")
+            requests.append(_recv_adb_request(server_sock))
+            server_sock.sendall(b"XXXX")
+
+        fake_connect, threads = _make_fake_connect(bad_handler)
+        client = ShellV2Client("ser-1", timeout=5.0)
+        with mock.patch("adb_shell_v2.socket.create_connection", side_effect=fake_connect):
+            with self.assertRaisesRegex(AdbTransportError, "ADB 响应异常"):
+                client.run_command("true")
+        for thread in threads:
+            thread.join(2.0)
+        self.assertEqual(len(requests), 2)
 
 
 if __name__ == "__main__":

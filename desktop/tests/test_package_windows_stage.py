@@ -150,6 +150,9 @@ class PackageWindowsNativeTests(unittest.TestCase):
         self.assertIn("adb_shell_v2.py", portable)
         self.assertIn("adb_shell_v2.py", stage.ROOT_PROVIDERS)
         self.assertIn("resources/adb_shell_v2.py", stage.REQUIRED_STAGING_FILES)
+        import prune_windows_desktop_staging as prune  # noqa: PLC0415
+
+        self.assertIn("resources/adb_shell_v2.py", prune.REQUIRED_KEPT_FILES)
 
 
 if __name__ == "__main__":

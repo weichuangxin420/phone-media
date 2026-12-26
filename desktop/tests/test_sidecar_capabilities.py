@@ -807,6 +807,19 @@ class _InProcessCapabilityCase(unittest.TestCase):
                 [entry[0] for entry in self.fake.adb_calls],
                 [["shell", "mkdir -p /sdcard/Pictures/PhoneMedia"]],
             )
+
+            self.fake.adb_calls.clear()
+            with (
+                mock.patch.object(sidecar.adb_shell_v2, "should_use_shell_v2", return_value=True),
+                mock.patch.object(
+                    sidecar.adb_shell_v2,
+                    "push_file",
+                    side_effect=TimeoutError("timed out"),
+                ),
+            ):
+                with self.assertRaises(RuntimeError) as raised_timeout:
+                    self._save_gallery(token)
+            self.assertEqual(str(raised_timeout.exception), "写入手机相册超时，请检查手机后重试。")
         finally:
             sidecar.handle_media_release_preview({"token": token})
 

@@ -611,7 +611,7 @@ class AndroidVideoSession(H264StreamSession):
             message = str(exc) if isinstance(exc, MirrorError) else "Android 视频通道已断开，请重新连接。"
         self._fail(message, phase="android-" + stage, error_class=type(exc).__name__)
 
-    def _restart_adb_server(self) -> None:
+    def _restart_adb_server(self, *, deadline: float | None = None) -> None:
         """ADB 文件推送被 Windows 拒绝时，重启共享 adb server 后重试一次。
 
         现场日志出现 WinError 590（DebugActiveProcess 意外失败），常见原因是
@@ -623,8 +623,17 @@ class AndroidVideoSession(H264StreamSession):
             % (self._adb_server_port(), self._adb_server_state())
         )
         for command in ("kill-server", "start-server"):
+            if self._stop.is_set():
+                break
+            cmd_timeout = 10.0
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.5:
+                    self._log("capture adb recover command=%s skipped=budget" % command)
+                    break
+                cmd_timeout = min(4.0, remaining)
             try:
-                result = self._run_adb(command, timeout=10.0)
+                result = self._run_adb(command, timeout=cmd_timeout)
                 self._log(
                     "capture adb recover command=%s rc=%s output=%s"
                     % (command, result.returncode, self._adb_result_output(result))
@@ -648,8 +657,11 @@ class AndroidVideoSession(H264StreamSession):
         """
         deadline = time.monotonic() + max(0.5, timeout)
         while not self._stop.is_set() and time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                result = self._run_adb("get-state", timeout=2.0)
+                result = self._run_adb("get-state", timeout=min(2.0, max(0.2, remaining)))
             except (OSError, subprocess.SubprocessError):
                 result = None
             output = (
@@ -662,7 +674,13 @@ class AndroidVideoSession(H264StreamSession):
             self._stop.wait(0.5)
         return False
 
-    def _push_server_once(self, server: Path, *, use_shell_v2: bool | None = None) -> int:
+    def _push_server_once(
+        self,
+        server: Path,
+        *,
+        use_shell_v2: bool | None = None,
+        timeout: float = 10.0,
+    ) -> int:
         if not self._remote_jar:
             raise MirrorError("Android 投屏目标路径未初始化。")
         if use_shell_v2 is None:
@@ -672,7 +690,7 @@ class AndroidVideoSession(H264StreamSession):
                 serial=self.identifier,
                 local_path=server,
                 remote_path=self._remote_jar,
-                timeout=10.0,
+                timeout=timeout,
                 adb_path=self._adb,
                 cancel_event=self._stop,
             )
@@ -680,7 +698,7 @@ class AndroidVideoSession(H264StreamSession):
             serial=self.identifier,
             local_path=server,
             remote_path=self._remote_jar,
-            timeout=10.0,
+            timeout=timeout,
             adb_path=self._adb,
         )
 
@@ -688,18 +706,22 @@ class AndroidVideoSession(H264StreamSession):
         """推送 scrcpy server（Windows 默认 Shell V2，其余平台默认 adbutils）；首次连接/传输故障时重启 adb server 再试一次。"""
         use_shell_v2 = _use_shell_v2_push()
         transport = "shell_v2" if use_shell_v2 else "adbutils"
+        # 控制在 start() 的 15 秒首帧等待预算内，确保两次失败能触发兼容回退。
+        budget_deadline = time.monotonic() + 12.0 if use_shell_v2 else None
+        first_timeout = 5.0 if use_shell_v2 else 10.0
         try:
             server_bytes = server.stat().st_size
         except OSError:
             server_bytes = -1
         self._log(
             "capture adb push start attempt=1 transport=%s remoteJar=%s server=%s serverBytes=%s "
-            "timeout=10 port=%s state=%s"
+            "timeout=%g port=%s state=%s"
             % (
                 transport,
                 self._remote_jar or "-",
                 self._adb_log_value(server.name, 80),
                 server_bytes,
+                first_timeout,
                 self._adb_server_port(),
                 self._adb_server_state(),
             )
@@ -712,7 +734,9 @@ class AndroidVideoSession(H264StreamSession):
             *_adbutils_error_types(),
         )
         try:
-            pushed_bytes = self._push_server_once(server, use_shell_v2=use_shell_v2)
+            pushed_bytes = self._push_server_once(
+                server, use_shell_v2=use_shell_v2, timeout=first_timeout
+            )
             self._log(
                 "capture adb push done attempt=1 transport=%s remoteJar=%s pushedBytes=%s"
                 % (transport, self._remote_jar or "-", pushed_bytes)
@@ -731,12 +755,13 @@ class AndroidVideoSession(H264StreamSession):
                     self._adb_server_state(),
                 )
             )
-            if isinstance(
+            if self._stop.is_set() or isinstance(
                 exc,
                 (
                     adb_shell_v2.AdbOperationCancelled,
                     adb_shell_v2.AdbDeviceUnavailableError,
                     adb_shell_v2.AdbShellV2UnsupportedError,
+                    adb_shell_v2.AdbShellCommandError,
                 ),
             ):
                 raise
@@ -747,10 +772,7 @@ class AndroidVideoSession(H264StreamSession):
                     raise
             elif not (
                 use_shell_v2
-                and isinstance(
-                    exc,
-                    (adb_shell_v2.AdbTransportError, adb_shell_v2.AdbShellCommandError),
-                )
+                and isinstance(exc, (adb_shell_v2.AdbTransportError, TimeoutError))
             ) and not _is_adbutils_transport_error(exc):
                 raise
             adb_version_ok = self._probe_adb_processes()
@@ -764,11 +786,13 @@ class AndroidVideoSession(H264StreamSession):
                     "capture adb push blocked winerror=590 adbVersionOk=1 skipRecover=1"
                 )
                 raise
+            if self._stop.is_set():
+                raise
             if use_shell_v2 and isinstance(
                 exc,
                 (
                     adb_shell_v2.AdbTransportError,
-                    adb_shell_v2.AdbShellCommandError,
+                    TimeoutError,
                     OSError,
                     EOFError,
                 ),
@@ -778,11 +802,20 @@ class AndroidVideoSession(H264StreamSession):
                     % (type(exc).__name__, int(bool(adb_version_ok)))
                 )
                 try:
+                    self._restart_adb_server(deadline=budget_deadline)
+                except TypeError:
                     self._restart_adb_server()
                 except Exception:
                     pass
                 restarted = True
-                if not self._wait_for_adb_device(8.0):
+                wait_seconds = 8.0
+                if budget_deadline is not None:
+                    remaining_for_wait = budget_deadline - time.monotonic() - 1.5
+                    if remaining_for_wait <= 0.2:
+                        self._log("capture adb push retry skipped reason=budget")
+                        raise
+                    wait_seconds = min(8.0, remaining_for_wait)
+                if self._stop.is_set() or not self._wait_for_adb_device(wait_seconds):
                     self._log(
                         "capture adb push retry skipped reason=device-not-ready"
                     )
@@ -800,13 +833,24 @@ class AndroidVideoSession(H264StreamSession):
                 except Exception:
                     pass
                 restarted = True
-                if not self._wait_for_adb_device(8.0):
+                if self._stop.is_set() or not self._wait_for_adb_device(8.0):
                     self._log(
                         "capture adb push retry skipped reason=device-not-ready"
                     )
                     raise
             if not restarted:
+                if self._stop.is_set():
+                    raise
                 self._restart_adb_server()
+            if self._stop.is_set():
+                raise
+            retry_timeout = 10.0
+            if budget_deadline is not None:
+                remaining = budget_deadline - time.monotonic()
+                if remaining <= 0.5:
+                    self._log("capture adb push retry skipped reason=budget")
+                    raise
+                retry_timeout = min(5.0, remaining)
             self._log(
                 "capture adb push retry attempt=2 transport=%s remoteJar=%s server=%s port=%s state=%s"
                 % (
@@ -818,7 +862,9 @@ class AndroidVideoSession(H264StreamSession):
                 )
             )
             try:
-                pushed_bytes = self._push_server_once(server, use_shell_v2=use_shell_v2)
+                pushed_bytes = self._push_server_once(
+                    server, use_shell_v2=use_shell_v2, timeout=retry_timeout
+                )
                 self._log(
                     "capture adb push done attempt=2 transport=%s remoteJar=%s pushedBytes=%s"
                     % (transport, self._remote_jar or "-", pushed_bytes)
@@ -864,13 +910,22 @@ class AndroidVideoSession(H264StreamSession):
                     % (transport, self._adb_error_detail(exc))
                 )
                 if isinstance(exc, adb_shell_v2.AdbDeviceUnavailableError):
+                    self._remote_jar = None
                     raise MirrorError("无法准备 Android 投屏组件，请重新确认 USB 调试授权。") from exc
                 self._push_blocked = True
                 self._push_blocked_winerror = getattr(exc, "winerror", None)
-                self._remote_jar = None
                 if isinstance(exc, adb_shell_v2.AdbShellV2UnsupportedError):
+                    self._remote_jar = None
                     raise MirrorError("当前 Android 设备不支持 Shell V2 文件推送，正在尝试兼容投屏通道。") from exc
-                raise MirrorError("无法准备 Android 投屏组件，请重新确认 USB 调试授权。") from exc
+                raise MirrorError("无法推送 Android 投屏组件，正在尝试兼容投屏通道。") from exc
+            except TimeoutError as exc:
+                self._log(
+                    "capture adb stage=push transport=%s %s"
+                    % (transport, self._adb_error_detail(exc))
+                )
+                self._push_blocked = True
+                self._push_blocked_winerror = getattr(exc, "winerror", None)
+                raise MirrorError("Android 投屏组件推送超时，正在尝试兼容投屏通道。") from exc
             except OSError as exc:
                 winerror = getattr(exc, "winerror", None)
                 self._push_blocked = True
@@ -899,6 +954,7 @@ class AndroidVideoSession(H264StreamSession):
                     % (transport, self._adb_error_detail(exc))
                 )
                 if _adbutils_error_is_device_unavailable(exc):
+                    self._remote_jar = None
                     raise MirrorError("无法准备 Android 投屏组件，请重新确认 USB 调试授权。") from exc
                 # adbutils 在 Windows 上也可能被系统策略拦截（错误文本为空），
                 # 此时和 WinError 590 一样交给 MirrorManager 回退到只读投屏。

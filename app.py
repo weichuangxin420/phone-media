@@ -3486,17 +3486,16 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
                 adb_path = self.adb_path
                 if adb_path is None:
                     raise RuntimeError("未找到 ADB，无法安装 APK。")
-            cancelled_after_register = False
             handle = adb_shell_v2.CancelHandle(cancel_event)
             with self.apk_install_process_lock:
                 if cancel_event is not None and cancel_event.is_set():
                     raise ApkInstallCancelled()
+                if (
+                    getattr(self, "apk_install_cancel_hook", None) is not None
+                    or getattr(self, "apk_install_process", None) is not None
+                ):
+                    raise RuntimeError("已有 APK 正在安装，请稍候。")
                 self.apk_install_cancel_hook = handle.cancel
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled_after_register = True
-            if cancelled_after_register:
-                self._stop_apk_install()
-                raise ApkInstallCancelled()
             if cancel_event is not None and cancel_event.is_set():
                 self._stop_apk_install()
                 raise ApkInstallCancelled()
@@ -3519,11 +3518,12 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
                 raise RuntimeError("Android 安装失败：设备不支持 ADB Shell V2 传输。") from exc
             except adb_shell_v2.AdbDeviceUnavailableError as exc:
                 raise RuntimeError("Android 安装失败：设备已断开或未授权 USB 调试。") from exc
-            except adb_shell_v2.AdbShellCommandError as exc:
-                detail = str(exc).strip() or "ADB 未返回安装结果。"
-                raise RuntimeError(f"Android 安装失败：{detail}") from exc
+            except (OSError, ValueError) as exc:
+                raise RuntimeError("Android 安装失败：无法读取安装包。") from exc
             except adb_shell_v2.AdbShellV2Error as exc:
                 detail = str(exc).strip() or "ADB 未返回安装结果。"
+                if device.serial:
+                    detail = detail.replace(device.serial, "<设备>")
                 raise RuntimeError(f"Android 安装失败：{detail}") from exc
             finally:
                 with self.apk_install_process_lock:

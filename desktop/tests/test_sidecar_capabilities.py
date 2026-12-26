@@ -25,6 +25,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from PIL import Image
 
@@ -742,6 +743,72 @@ class _InProcessCapabilityCase(unittest.TestCase):
         self.assertEqual(args_list[1][0], "push")
         self.assertEqual(args_list[1][1], str(png_path))
         self.assertFalse(any("rm -f" in " ".join(a) for a in args_list))
+
+    def test_gallery_save_shell_v2_disables_chmod_and_handles_failure(self) -> None:
+        result = self._capture_screen_preview()
+        token = result["token"]
+        png_path = Path(result["path"])
+        size = int(result["size"])
+        state = {"remote": ""}
+
+        def responder(args, serial):  # noqa: ANN001
+            if args[0] == "shell" and args[1] == "mkdir -p /sdcard/Pictures/PhoneMedia":
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if args[0] == "push":
+                raise AssertionError("shell v2 path must not invoke adb push")
+            if args[0] == "shell" and args[1].startswith(
+                "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://"
+            ):
+                return SimpleNamespace(returncode=0, stdout="Broadcast completed: result=0", stderr="")
+            if args[0] == "shell" and args[1].startswith(
+                "content query --uri content://media/external/images/media"
+            ):
+                filename = state["remote"].rsplit("/", 1)[-1]
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="Row: 0, _id=99, _size=%d, _data=/storage/emulated/0/Pictures/PhoneMedia/%s\n"
+                    % (size, filename),
+                    stderr="",
+                )
+            raise AssertionError("unexpected adb call: " + repr(args))
+
+        def fake_push(**kwargs):  # noqa: ANN001
+            state["remote"] = kwargs["remote_path"]
+            self.assertEqual(kwargs["serial"], "TEST-SERIAL-0001")
+            self.assertEqual(kwargs["local_path"], png_path)
+            self.assertIsNone(kwargs["mode"])
+            self.assertTrue(kwargs["atomic"])
+            self.assertTrue(kwargs["verify_size"])
+            return size
+
+        self.fake.adb_responder = responder
+        try:
+            with (
+                mock.patch.object(sidecar.adb_shell_v2, "should_use_shell_v2", return_value=True),
+                mock.patch.object(sidecar.adb_shell_v2, "push_file", side_effect=fake_push) as push_mock,
+            ):
+                outcome = self._save_gallery(token)
+            self.assertEqual(outcome, {"ok": True, "saved": True})
+            push_mock.assert_called_once()
+
+            self.fake.adb_calls.clear()
+            with (
+                mock.patch.object(sidecar.adb_shell_v2, "should_use_shell_v2", return_value=True),
+                mock.patch.object(
+                    sidecar.adb_shell_v2,
+                    "push_file",
+                    side_effect=sidecar.adb_shell_v2.AdbTransportError("boom"),
+                ),
+            ):
+                with self.assertRaises(RuntimeError) as raised:
+                    self._save_gallery(token)
+            self.assertEqual(str(raised.exception), "无法把截图写入手机相册目录。")
+            self.assertEqual(
+                [entry[0] for entry in self.fake.adb_calls],
+                [["shell", "mkdir -p /sdcard/Pictures/PhoneMedia"]],
+            )
+        finally:
+            sidecar.handle_media_release_preview({"token": token})
 
     def test_media_store_verification_requires_id_size_and_matching_path(self) -> None:
         verified = sidecar._media_store_has_gallery_file

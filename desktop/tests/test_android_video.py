@@ -12,8 +12,10 @@ from android_clipboard_watch import AndroidClipboardWatch  # noqa: E402
 from android_video import (  # noqa: E402
     AndroidEncoderError, AndroidPushBlockedError, AndroidVideoSession, CONFIG_FLAG, KEY_FLAG,
     CLIENT_PACKETS, MAX_GOP_BYTES, _Client, capture_max_size, h264_dimensions,
-    is_scrcpy_encoder_failure, push_file_via_adbutils, scrcpy_server_path,
+    is_scrcpy_encoder_failure, push_file_via_adbutils, push_file_via_shell_v2,
+    scrcpy_server_path,
 )
+import adb_shell_v2  # noqa: E402
 from mirror import MirrorError, MirrorManager, MirrorSession, wait_for_android_adb_device
 
 # SPS/PPS only, from the real Android encoder. Contains no screen pixels/IDs.
@@ -432,6 +434,7 @@ class AndroidVideoTests(unittest.TestCase):
         )
         session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
         with (
+            patch.dict("os.environ", {"PMD_ANDROID_SHELL_V2": "0"}, clear=False),
             patch("android_video.os.name", "nt"),
             patch.object(session, "_probe_adb_processes", return_value=True) as probe,
             patch("android_video.push_file_via_adbutils", side_effect=fake_push),
@@ -461,6 +464,7 @@ class AndroidVideoTests(unittest.TestCase):
         )
         session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
         with (
+            patch.dict("os.environ", {"PMD_ANDROID_SHELL_V2": "0"}, clear=False),
             patch("android_video.os.name", "nt"),
             patch.object(session, "_probe_adb_processes", return_value=True) as probe,
             patch("android_video.push_file_via_adbutils", side_effect=fake_push),
@@ -493,6 +497,7 @@ class AndroidVideoTests(unittest.TestCase):
         )
         session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
         with (
+            patch.dict("os.environ", {"PMD_ANDROID_SHELL_V2": "0"}, clear=False),
             patch("android_video.os.name", "nt"),
             patch.object(session, "_probe_adb_processes", return_value=True),
             patch("android_video.push_file_via_adbutils", side_effect=fake_push),
@@ -505,6 +510,123 @@ class AndroidVideoTests(unittest.TestCase):
         restart.assert_called_once()
         wait.assert_called_once_with(8.0)
         self.assertTrue(any("retry skipped reason=device-not-ready" in line for line in logs))
+
+    def test_windows_default_uses_shell_v2_and_retries_transport_error(self):
+        logs = []
+        calls = []
+
+        def fake_push(**kwargs):
+            calls.append(("shell_v2", kwargs["serial"]))
+            if len(calls) == 1:
+                raise adb_shell_v2.AdbTransportError("connection reset")
+            return 90624
+
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        session._remote_jar = "/data/local/tmp/pmd-video-test.jar"
+        with (
+            patch("android_video.os.name", "nt"),
+            patch.object(session, "_probe_adb_processes", return_value=True) as probe,
+            patch("android_video.push_file_via_shell_v2", side_effect=fake_push),
+            patch("android_video.push_file_via_adbutils") as adbutils_push,
+            patch.object(session, "_restart_adb_server") as restart,
+            patch.object(session, "_wait_for_adb_device", return_value=True) as wait,
+        ):
+            pushed = session._adb_push_server(Path("server.jar"))
+        self.assertEqual(pushed, 90624)
+        self.assertEqual(len(calls), 2)
+        adbutils_push.assert_not_called()
+        probe.assert_called_once()
+        restart.assert_called_once()
+        wait.assert_called_once_with(8.0)
+        self.assertTrue(any("transport=shell_v2" in line for line in logs))
+        self.assertTrue(any("recover reason=shell_v2=AdbTransportError" in line for line in logs))
+        self.assertTrue(any("done attempt=2 transport=shell_v2" in line for line in logs))
+
+    def test_windows_shell_v2_unavailable_and_unsupported_error_handling(self):
+        logs = []
+        session = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        with (
+            patch("android_video.os.name", "nt"),
+            patch(
+                "android_video.push_file_via_shell_v2",
+                side_effect=adb_shell_v2.AdbDeviceUnavailableError("device-secret: offline"),
+            ),
+            patch.object(session, "_restart_adb_server") as restart,
+            patch.object(session, "_fail") as fail,
+            patch.object(session, "_cleanup_capture"),
+        ):
+            session._capture_video(Path("server.jar"))
+        restart.assert_not_called()
+        self.assertFalse(session._push_blocked)
+        self.assertEqual(fail.call_args.kwargs["phase"], "android-push")
+        self.assertFalse(any("device-secret" in line for line in logs))
+
+        session2 = AndroidVideoSession(
+            device_key="android:test", device_kind="android", device_name="test",
+            identifier="device-secret", log=logs.append,
+        )
+        with (
+            patch("android_video.os.name", "nt"),
+            patch(
+                "android_video.push_file_via_shell_v2",
+                side_effect=adb_shell_v2.AdbShellV2UnsupportedError("no shell_v2"),
+            ),
+            patch.object(session2, "_restart_adb_server") as restart2,
+            patch.object(session2, "_fail") as fail2,
+            patch.object(session2, "_cleanup_capture"),
+        ):
+            session2._capture_video(Path("server.jar"))
+        restart2.assert_not_called()
+        self.assertTrue(session2._push_blocked)
+        self.assertIn("Shell V2", fail2.call_args.args[0])
+
+    def test_clipboard_watch_windows_default_uses_shell_v2(self):
+        logs = []
+        watch = AndroidClipboardWatch(
+            identifier="device-secret",
+            session_id="clip-win",
+            adb_path="adb.exe",
+            log=logs.append,
+        )
+        watch._adb = "adb.exe"
+        fake_proc = Mock()
+        fake_proc.stdout = None
+        fake_channel = Mock()
+        with (
+            patch("android_video.os.name", "nt"),
+            patch("android_clipboard_watch.push_file_via_shell_v2", return_value=90624) as push_v2,
+            patch("android_clipboard_watch.push_file_via_adbutils") as push_old,
+            patch.object(watch, "_run_adb", return_value=subprocess.CompletedProcess([], 0, b"55123\n", b"")),
+            patch("android_clipboard_watch.subprocess.Popen", return_value=fake_proc),
+            patch.object(watch, "_connect_control", return_value=fake_channel),
+        ):
+            watch._open_session(Path("scrcpy-server.jar"))
+
+        push_v2.assert_called_once()
+        push_old.assert_not_called()
+        self.assertEqual(push_v2.call_args.kwargs["cancel_event"], watch._stop_event)
+        self.assertTrue(any("push done transport=shell_v2" in line for line in logs))
+        self.assertFalse(any("device-secret" in line for line in logs))
+
+    def test_push_file_via_shell_v2_delegates_atomic_0644(self):
+        with patch("android_video.adb_shell_v2.push_file", return_value=90624) as push:
+            pushed = push_file_via_shell_v2(
+                serial="xiaomi-14",
+                local_path=Path("scrcpy-server.jar"),
+                remote_path="/data/local/tmp/pmd-video-12345678.jar",
+                timeout=10.0,
+                adb_path="adb.exe",
+            )
+        self.assertEqual(pushed, 90624)
+        self.assertEqual(push.call_args.kwargs["mode"], 0o644)
+        self.assertTrue(push.call_args.kwargs["atomic"])
+        self.assertTrue(push.call_args.kwargs["verify_size"])
 
     def test_wait_for_adb_device_polls_until_device_state(self):
         session = AndroidVideoSession(

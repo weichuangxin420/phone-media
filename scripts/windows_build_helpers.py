@@ -150,6 +150,7 @@ def verify_package_layout(package: Path) -> None:
     """Reject a portable package that cannot import its WPD backend at startup."""
     required = (
         "app.py",
+        "adb_shell_v2.py",
         "automation_backend.py",
         "wpd_backend.py",
         "native/android-media-helper.jar",

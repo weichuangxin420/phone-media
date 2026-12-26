@@ -141,6 +141,16 @@ class PackageWindowsNativeTests(unittest.TestCase):
         self.assertRegex(macos, r"examples/automation.*__pycache__")
         self.assertRegex(windows, r"examples/automation.*__pycache__")
 
+    def test_shell_packages_include_adb_shell_v2(self) -> None:
+        macos = (REPO_ROOT / "desktop" / "scripts" / "package_macos_app.sh").read_text(encoding="utf-8")
+        windows = (REPO_ROOT / "desktop" / "scripts" / "package_windows_app.sh").read_text(encoding="utf-8")
+        portable = (REPO_ROOT / "scripts" / "build_windows_portable.sh").read_text(encoding="utf-8")
+        self.assertIn("adb_shell_v2.py", macos)
+        self.assertIn('check_required "resources/adb_shell_v2.py"', windows)
+        self.assertIn("adb_shell_v2.py", portable)
+        self.assertIn("adb_shell_v2.py", stage.ROOT_PROVIDERS)
+        self.assertIn("resources/adb_shell_v2.py", stage.REQUIRED_STAGING_FILES)
+
 
 if __name__ == "__main__":
     unittest.main()

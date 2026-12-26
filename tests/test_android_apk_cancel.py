@@ -176,6 +176,103 @@ class AndroidApkCancelTests(unittest.TestCase):
             cancel_event=cancel_event,
         )
 
+    def test_shell_v2_install_success_and_does_not_hold_adb_lock(self) -> None:
+        lock_free_during_install: list[bool] = []
+
+        def fake_install(**kwargs):  # noqa: ANN001
+            acquired = self.provider.adb_lock.acquire(blocking=False)
+            lock_free_during_install.append(acquired)
+            if acquired:
+                self.provider.adb_lock.release()
+            self.assertEqual(kwargs["serial"], SERIAL)
+            self.assertEqual(kwargs["apk_path"], self.apk_path.resolve())
+            self.assertTrue(kwargs["allow_temp_fallback"])
+
+        with (
+            mock.patch("app.adb_shell_v2.should_use_shell_v2", return_value=True),
+            mock.patch("app.adb_shell_v2.install_apk", side_effect=fake_install) as mock_install,
+            mock.patch("app.subprocess.Popen") as popen,
+        ):
+            self._install(cancel_event=threading.Event())
+
+        mock_install.assert_called_once()
+        popen.assert_not_called()
+        self.assertEqual(lock_free_during_install, [True])
+        self.assertIsNone(self.provider.apk_install_cancel_hook)
+
+    def test_shell_v2_install_error_mapping(self) -> None:
+        cases = (
+            (app.adb_shell_v2.AdbOperationCancelled("cancel"), app.ApkInstallCancelled, "安装已取消。"),
+            (TimeoutError("timeout"), RuntimeError, "超过 10 分钟"),
+            (
+                app.adb_shell_v2.AdbShellV2UnsupportedError("no shell_v2"),
+                RuntimeError,
+                "不支持 ADB Shell V2",
+            ),
+            (
+                app.adb_shell_v2.AdbDeviceUnavailableError("offline"),
+                RuntimeError,
+                "断开或未授权",
+            ),
+            (
+                app.adb_shell_v2.AdbShellCommandError(
+                    "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]", exit_code=1
+                ),
+                RuntimeError,
+                "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
+            ),
+        )
+        for error, expected_type, expected_text in cases:
+            with self.subTest(error=type(error).__name__):
+                with (
+                    mock.patch("app.adb_shell_v2.should_use_shell_v2", return_value=True),
+                    mock.patch("app.adb_shell_v2.install_apk", side_effect=error),
+                ):
+                    with self.assertRaisesRegex(expected_type, expected_text):
+                        self._install(cancel_event=threading.Event())
+                self.assertIsNone(self.provider.apk_install_cancel_hook)
+
+    def test_shell_v2_stop_apk_install_cancels_registered_handle(self) -> None:
+        entered = threading.Event()
+        cancel_event = threading.Event()
+
+        def fake_install(**kwargs):  # noqa: ANN001
+            handle = kwargs["cancel_handle"]
+            entered.set()
+            deadline = 5.0
+            import time
+
+            end = time.monotonic() + deadline
+            while time.monotonic() < end:
+                if handle.is_cancelled:
+                    raise app.adb_shell_v2.AdbOperationCancelled("cancelled")
+                time.sleep(0.01)
+            raise AssertionError("cancel handle was not cancelled")
+
+        errors: list[BaseException] = []
+
+        def run_install() -> None:
+            try:
+                self._install(cancel_event=cancel_event)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with (
+            mock.patch("app.adb_shell_v2.should_use_shell_v2", return_value=True),
+            mock.patch("app.adb_shell_v2.install_apk", side_effect=fake_install),
+        ):
+            thread = threading.Thread(target=run_install)
+            thread.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            self.provider._stop_apk_install()
+            thread.join(timeout=2.0)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], app.ApkInstallCancelled)
+        self.assertTrue(cancel_event.is_set())
+        self.assertIsNone(self.provider.apk_install_cancel_hook)
+
 
 if __name__ == "__main__":
     unittest.main()

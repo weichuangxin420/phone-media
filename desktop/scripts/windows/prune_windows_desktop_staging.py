@@ -44,6 +44,7 @@ PLATFORM_TOOLS_KEEP = (
 )
 REQUIRED_KEPT_FILES = (
     "resources/app.py",
+    "resources/adb_shell_v2.py",
     "resources/afc_backend.py",
     "resources/automation_backend.py",
     "resources/memory_diagnostics.py",

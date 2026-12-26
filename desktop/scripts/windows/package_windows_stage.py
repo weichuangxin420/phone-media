@@ -26,6 +26,7 @@ EXPECTED_ELECTRON_VERSION = "45.0.0"
 EXPECTED_PYMOBILEDEVICE3 = "11.52.1"
 ROOT_PROVIDERS = (
     "app.py",
+    "adb_shell_v2.py",
     "afc_backend.py",
     "automation_backend.py",
     "memory_diagnostics.py",
@@ -47,6 +48,7 @@ REQUIRED_STAGING_FILES = (
     "Phone Media.exe",
     "installer.ico",
     "resources/app.py",
+    "resources/adb_shell_v2.py",
     "resources/afc_backend.py",
     "resources/automation_backend.py",
     "resources/memory_diagnostics.py",

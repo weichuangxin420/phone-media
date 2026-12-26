@@ -184,7 +184,7 @@ cat > "$APP_DIR/package.json" <<EOF
 EOF
 
 # sidecar 的 REPO_ROOT = Resources，Provider 文件放在这里才能 import app。
-for provider_file in app.py afc_backend.py automation_backend.py memory_diagnostics.py wpd_backend.py; do
+for provider_file in app.py adb_shell_v2.py afc_backend.py automation_backend.py memory_diagnostics.py wpd_backend.py; do
   [ -f "$REPO_ROOT/$provider_file" ] || fail "缺少 Provider 文件：$provider_file"
   cp "$REPO_ROOT/$provider_file" "$APP_RES/$provider_file"
 done

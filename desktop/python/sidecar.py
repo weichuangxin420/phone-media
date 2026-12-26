@@ -61,6 +61,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import adb_shell_v2  # noqa: E402
+
 SIDECAR_PROTOCOL = 21
 # 64 KiB Unicode 原文经 JSON 转义最坏约 384 KiB；仍在协议入口设置硬上限。
 MAX_REQUEST_LINE_CHARS = 512 * 1024
@@ -2942,14 +2944,29 @@ def _save_android_screenshot_to_gallery(
         )
         if getattr(mkdir, "returncode", 1) != 0:
             raise RuntimeError("无法在手机相册目录创建截图文件。")
-        push = _run_gallery_adb(
-            provider,
-            serial,
-            ["push", str(source_path), remote_path],
-            timeout=30,
-        )
-        if getattr(push, "returncode", 1) != 0:
-            raise RuntimeError("无法把截图写入手机相册目录。")
+        if adb_shell_v2.should_use_shell_v2():
+            try:
+                adb_shell_v2.push_file(
+                    serial=serial,
+                    local_path=source_path,
+                    remote_path=remote_path,
+                    timeout=30.0,
+                    adb_path=_resolve_adb_path(),
+                    mode=None,
+                    atomic=True,
+                    verify_size=True,
+                )
+            except (adb_shell_v2.AdbShellV2Error, TimeoutError, OSError) as exc:
+                raise RuntimeError("无法把截图写入手机相册目录。") from exc
+        else:
+            push = _run_gallery_adb(
+                provider,
+                serial,
+                ["push", str(source_path), remote_path],
+                timeout=30,
+            )
+            if getattr(push, "returncode", 1) != 0:
+                raise RuntimeError("无法把截图写入手机相册目录。")
         pushed = True
         # 实测 Xiaomi 14 Android 16：push + 媒体扫描广播可被 MediaStore 收录。
         # 广播在部分新系统可能被忽略，因此再依次尝试 MediaProvider 与 scanner 入口；

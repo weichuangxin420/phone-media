@@ -128,6 +128,7 @@ python3 "$project_dir/scripts/windows_build_helpers.py" \
   install-wheels "$work_dir/wheels" "$package_dir"
 
 cp "$project_dir/app.py" "$package_dir/app.py"
+cp "$project_dir/adb_shell_v2.py" "$package_dir/adb_shell_v2.py"
 cp "$project_dir/launch_app.py" "$package_dir/launch_app.py"
 cp "$project_dir/afc_backend.py" "$package_dir/afc_backend.py"
 cp "$project_dir/automation_backend.py" "$package_dir/automation_backend.py"

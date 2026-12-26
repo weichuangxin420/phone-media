@@ -210,6 +210,7 @@ class WpdProgressiveTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "automation_backend.py"):
                 verify_package_layout(package)
             for name in (
+                "adb_shell_v2.py",
                 "automation_backend.py",
                 "wpd_backend.py",
                 "native/android-media-helper.jar",
@@ -231,6 +232,7 @@ class WpdProgressiveTests(unittest.TestCase):
             with self.subTest(builder=relative):
                 source = (project / relative).read_text(encoding="utf-8-sig")
                 self.assertIn("wpd_backend.py", source)
+                self.assertIn("adb_shell_v2.py", source)
                 self.assertIn("automation_backend.py", source)
                 self.assertIn("android-media-helper.jar", source)
                 self.assertIn("verify-layout", source)

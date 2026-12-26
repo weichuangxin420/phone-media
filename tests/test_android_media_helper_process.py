@@ -216,6 +216,48 @@ class AndroidMediaHelperProcessTests(unittest.TestCase):
         self.assertFalse(helper._starting)
         self.assertIsNotNone(pending.wait(timeout=2.0))
 
+    def test_shell_v2_push_used_for_helper_launch_and_handles_cancel_or_error(self) -> None:
+        log = self.root / "adb-v2.log"
+        with (
+            mock.patch.dict(os.environ, {"PMD_FAKE_ADB_LOG": str(log)}),
+            mock.patch("app.adb_shell_v2.should_use_shell_v2", return_value=True),
+            mock.patch("app.adb_shell_v2.push_file", return_value=1024) as push_mock,
+        ):
+            helper = self._helper()
+            self.assertTrue(helper.ensure("SERIAL", 5.0))
+            helper.close()
+        push_mock.assert_called_once()
+        kwargs = push_mock.call_args.kwargs
+        self.assertEqual(kwargs["serial"], "SERIAL")
+        self.assertEqual(kwargs["remote_path"], app._ANDROID_HELPER_REMOTE_JAR)
+        self.assertEqual(kwargs["mode"], 0o644)
+        self.assertTrue(kwargs["atomic"])
+        self.assertTrue(kwargs["verify_size"])
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertFalse(any("push" in line for line in lines))
+
+        with (
+            mock.patch("app.adb_shell_v2.should_use_shell_v2", return_value=True),
+            mock.patch(
+                "app.adb_shell_v2.push_file",
+                side_effect=app.adb_shell_v2.AdbTransportError("boom"),
+            ),
+        ):
+            helper2 = self._helper()
+            self.assertFalse(helper2.ensure("SERIAL", 5.0))
+            self.assertIsNone(helper2._process)
+
+        with (
+            mock.patch("app.adb_shell_v2.should_use_shell_v2", return_value=True),
+            mock.patch(
+                "app.adb_shell_v2.push_file",
+                side_effect=app.adb_shell_v2.AdbOperationCancelled("cancelled"),
+            ),
+        ):
+            helper3 = self._helper()
+            self.assertFalse(helper3.ensure("SERIAL", 5.0))
+            self.assertEqual(helper3._failure_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

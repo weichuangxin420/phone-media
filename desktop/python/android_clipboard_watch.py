@@ -21,7 +21,13 @@ from pathlib import Path
 from typing import Callable
 
 from android_control import AndroidControlChannel
-from android_video import SERVER_VERSION, push_file_via_adbutils, scrcpy_server_path
+from android_video import (
+    SERVER_VERSION,
+    _use_shell_v2_push,
+    push_file_via_adbutils,
+    push_file_via_shell_v2,
+    scrcpy_server_path,
+)
 from mirror import MirrorError, _CREATION_FLAGS, _terminate_processes
 
 CONNECT_DEADLINE_SECONDS = 10.0
@@ -59,6 +65,7 @@ class AndroidClipboardWatch:
         self._remote_jar: str | None = None
         self._channel: AndroidControlChannel | None = None
         self._stderr_tail: deque[str] = deque(maxlen=MAX_STDERR_LINES)
+        self._stop_event = threading.Event()
         self._started = False
         self._stopped = False
 
@@ -109,14 +116,26 @@ class AndroidClipboardWatch:
             if self._stopped:
                 return
             self._stopped = True
+        self._stop_event.set()
         self._cleanup()
         self._log("stop")
 
     # ---------- 内部 ----------
 
-    def _push_server(self, server: Path) -> int:
+    def _push_server(self, server: Path, *, use_shell_v2: bool | None = None) -> int:
         if not self._remote_jar:
             raise MirrorError("Android 剪贴板目标路径未初始化。")
+        if use_shell_v2 is None:
+            use_shell_v2 = _use_shell_v2_push()
+        if use_shell_v2:
+            return push_file_via_shell_v2(
+                serial=self.identifier,
+                local_path=server,
+                remote_path=self._remote_jar,
+                timeout=10.0,
+                adb_path=self._adb,
+                cancel_event=self._stop_event,
+            )
         return push_file_via_adbutils(
             serial=self.identifier,
             local_path=server,
@@ -128,19 +147,21 @@ class AndroidClipboardWatch:
     def _open_session(self, server: Path) -> None:
         scid = secrets.randbits(31)
         self._remote_jar = f"/data/local/tmp/pmd-clipboard-{scid:08x}.jar"
+        use_shell_v2 = _use_shell_v2_push()
+        transport = "shell_v2" if use_shell_v2 else "adbutils"
         try:
-            pushed_bytes = self._push_server(server)
+            pushed_bytes = self._push_server(server, use_shell_v2=use_shell_v2)
             self._log(
-                "push done transport=adbutils remoteJar=%s pushedBytes=%s"
-                % (self._remote_jar, pushed_bytes)
+                "push done transport=%s remoteJar=%s pushedBytes=%s"
+                % (transport, self._remote_jar, pushed_bytes)
             )
         except MirrorError:
             self._remote_jar = None
             raise
         except Exception as exc:  # noqa: BLE001 - 统一脱敏记录推送错误并转为中文提示
             self._log(
-                "push failed transport=adbutils class=%s error=%s"
-                % (type(exc).__name__, self._sanitize(str(exc)) or "-")
+                "push failed transport=%s class=%s error=%s"
+                % (transport, type(exc).__name__, self._sanitize(str(exc)) or "-")
             )
             raise MirrorError("无法准备 Android 剪贴板组件，请重新确认 USB 调试授权。") from exc
         forwarded = self._run_adb("forward", "tcp:0", f"localabstract:scrcpy_{scid:08x}")

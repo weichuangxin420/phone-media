@@ -277,7 +277,7 @@ if [ "$ACTUAL_ELECTRON_SHA256" != "$EXPECTED_ELECTRON_SHA256" ]; then
 fi
 
 [ -f "$REPO_ROOT/assets/app-icon.png" ] || fail "缺少 assets/app-icon.png"
-for provider in app.py afc_backend.py automation_backend.py memory_diagnostics.py wpd_backend.py; do
+for provider in app.py adb_shell_v2.py afc_backend.py automation_backend.py memory_diagnostics.py wpd_backend.py; do
   [ -f "$REPO_ROOT/$provider" ] || fail "仓库根缺少 Provider：$provider"
 done
 
@@ -435,7 +435,7 @@ for license in "$WINDOWS_RUNTIME/licenses/FFmpeg-LICENSE.txt" "$WINDOWS_RUNTIME/
   fi
 done
 
-for provider in app.py afc_backend.py automation_backend.py memory_diagnostics.py wpd_backend.py; do
+for provider in app.py adb_shell_v2.py afc_backend.py automation_backend.py memory_diagnostics.py wpd_backend.py; do
   cp "$REPO_ROOT/$provider" "$RESOURCES_DIR/$provider"
 done
 
@@ -531,6 +531,7 @@ check_present() {
 check_required "Phone Media.exe"
 check_required "installer.ico"
 check_required "resources/app.py"
+check_required "resources/adb_shell_v2.py"
 check_required "resources/afc_backend.py"
 check_required "resources/automation_backend.py"
 check_required "resources/memory_diagnostics.py"

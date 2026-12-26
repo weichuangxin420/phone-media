@@ -53,6 +53,7 @@ except ImportError:
     REFUSE_DROP = "refuse_drop"
     TkinterDnD = None
 
+import adb_shell_v2
 from afc_backend import AfcClient, AfcError, connected_device_ids, read_device_name
 from automation_backend import (
     AutomationDevice,
@@ -2090,14 +2091,33 @@ class _AndroidMediaHelper:
                 self._sdk_by_serial[serial] = sdk
         if sdk < _ANDROID_HELPER_MIN_SDK:
             raise _AndroidHelperUnsupported()
-        pushed = self._run_command(
-            [str(adb), "-s", serial, "push", str(jar), _ANDROID_HELPER_REMOTE_JAR],
-            timeout=10.0,
-            deadline=deadline,
-            cancel_event=cancel_event,
-        )
-        if pushed.returncode != 0:
-            raise RuntimeError("helper push failed")
+        if adb_shell_v2.should_use_shell_v2():
+            remaining = min(10.0, self._check_start(deadline, cancel_event))
+            try:
+                adb_shell_v2.push_file(
+                    serial=serial,
+                    local_path=jar,
+                    remote_path=_ANDROID_HELPER_REMOTE_JAR,
+                    timeout=remaining,
+                    adb_path=str(adb),
+                    mode=0o644,
+                    atomic=True,
+                    verify_size=True,
+                    cancel_event=cancel_event,
+                )
+            except adb_shell_v2.AdbOperationCancelled:
+                raise _AndroidHelperStartCancelled() from None
+            except (adb_shell_v2.AdbShellV2Error, TimeoutError, OSError) as exc:
+                raise RuntimeError("helper push failed") from exc
+        else:
+            pushed = self._run_command(
+                [str(adb), "-s", serial, "push", str(jar), _ANDROID_HELPER_REMOTE_JAR],
+                timeout=10.0,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+            if pushed.returncode != 0:
+                raise RuntimeError("helper push failed")
         self._check_start(deadline, cancel_event)
         token = secrets.token_urlsafe(24)
         command = [
@@ -2640,6 +2660,7 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
         self.name = device_name or "Android 手机"
         self.detail = "USB 调试已连接" if target_serial else "请连接手机并允许 USB 调试"
         self.apk_install_process: subprocess.Popen | None = None
+        self.apk_install_cancel_hook: Callable[[], None] | None = None
         self.apk_install_process_lock = threading.Lock()
         self.media_helper = _AndroidMediaHelper(self)
 
@@ -3459,6 +3480,56 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
         except OSError as exc:
             raise RuntimeError("无法读取 APK 安装包。") from exc
 
+        if adb_shell_v2.should_use_shell_v2():
+            with self.adb_lock:
+                device = self._authorized_device()
+                adb_path = self.adb_path
+                if adb_path is None:
+                    raise RuntimeError("未找到 ADB，无法安装 APK。")
+            cancelled_after_register = False
+            handle = adb_shell_v2.CancelHandle(cancel_event)
+            with self.apk_install_process_lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ApkInstallCancelled()
+                self.apk_install_cancel_hook = handle.cancel
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled_after_register = True
+            if cancelled_after_register:
+                self._stop_apk_install()
+                raise ApkInstallCancelled()
+            if cancel_event is not None and cancel_event.is_set():
+                self._stop_apk_install()
+                raise ApkInstallCancelled()
+            try:
+                adb_shell_v2.install_apk(
+                    serial=device.serial,
+                    apk_path=apk_path,
+                    timeout=600.0,
+                    adb_path=str(adb_path),
+                    allow_temp_fallback=True,
+                    cancel_event=cancel_event,
+                    cancel_handle=handle,
+                )
+                return
+            except adb_shell_v2.AdbOperationCancelled:
+                raise ApkInstallCancelled() from None
+            except TimeoutError as exc:
+                raise RuntimeError("APK 安装超过 10 分钟，已停止安装。") from exc
+            except adb_shell_v2.AdbShellV2UnsupportedError as exc:
+                raise RuntimeError("Android 安装失败：设备不支持 ADB Shell V2 传输。") from exc
+            except adb_shell_v2.AdbDeviceUnavailableError as exc:
+                raise RuntimeError("Android 安装失败：设备已断开或未授权 USB 调试。") from exc
+            except adb_shell_v2.AdbShellCommandError as exc:
+                detail = str(exc).strip() or "ADB 未返回安装结果。"
+                raise RuntimeError(f"Android 安装失败：{detail}") from exc
+            except adb_shell_v2.AdbShellV2Error as exc:
+                detail = str(exc).strip() or "ADB 未返回安装结果。"
+                raise RuntimeError(f"Android 安装失败：{detail}") from exc
+            finally:
+                with self.apk_install_process_lock:
+                    if self.apk_install_cancel_hook == handle.cancel:
+                        self.apk_install_cancel_hook = None
+
         with self.adb_lock:
             device = self._authorized_device()
             if self.adb_path is None:
@@ -3531,6 +3602,13 @@ class AndroidMediaProvider(BoundedDiskCacheMediaProvider):
         with self.apk_install_process_lock:
             process = self.apk_install_process
             self.apk_install_process = None
+            cancel_hook = getattr(self, "apk_install_cancel_hook", None)
+            self.apk_install_cancel_hook = None
+        if cancel_hook is not None:
+            try:
+                cancel_hook()
+            except Exception:
+                pass
         if process is None or process.poll() is not None:
             return
         process.terminate()

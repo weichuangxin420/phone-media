@@ -131,16 +131,22 @@ REQUIRED_STAGING_FILES = (
 
 IOS_USB_STACK_FILE_NAMES = (
     "wdi-simple.exe",
-    "usbmuxd.exe",
+    "netmuxd.exe",
+    "libusb0.dll",
+    "libusbK.dll",
+    "common.ps1",
+    "remove-legacy-stack.ps1",
+    "start-netmuxd.ps1",
+    "check-driver.ps1",
+    "setup.ps1",
+    "usb.nsh",
     "install-ios-usb-stack.ps1",
     "uninstall-ios-usb-stack.ps1",
-    "install-ios-usb-stack.cmd",
-    "uninstall-ios-usb-stack.cmd",
     "README.txt",
     "THIRD-PARTY-NOTICES.txt",
     "libwdi-COPYING.txt",
     "libwdi-COPYING.LESSER.txt",
-    "usbmuxd-LICENSE.txt",
+    "netmuxd-LICENSE.txt",
 )
 REQUIRED_STAGING_FILES += tuple(
     "resources/app/native/ios-usb-stack/" + name for name in IOS_USB_STACK_FILE_NAMES
@@ -606,7 +612,9 @@ def cmd_verify(args: argparse.Namespace) -> None:
     assert_pe(staging_dir / "Phone Media.exe")
     assert_pe(resources_dir / "hdc" / "hdc.exe")
     assert_pe(app_dir / "native" / "ios-usb-stack" / "wdi-simple.exe")
-    assert_pe(app_dir / "native" / "ios-usb-stack" / "usbmuxd.exe")
+    assert_pe(app_dir / "native" / "ios-usb-stack" / "netmuxd.exe")
+    assert_pe(app_dir / "native" / "ios-usb-stack" / "libusb0.dll")
+    assert_pe(app_dir / "native" / "ios-usb-stack" / "libusbK.dll")
     assert_pe(installer_path)
     run_python_script(
         desktop_dir / "scripts" / "prepare_windows_ios_usb_stack.py",

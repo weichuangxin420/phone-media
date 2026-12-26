@@ -174,6 +174,11 @@ class PruneWindowsStagingTests(unittest.TestCase):
         self.assertIn('prune_windows_desktop_staging.py" --verify-only "$STAGING_DIR"', sh_text)
         self.assertIn('prune_windows_desktop_staging.py', stage_text)
         self.assertIn('"--verify-only"', stage_text)
+        for name in ("netmuxd.exe", "libusb0.dll", "libusbK.dll", "setup.ps1", "check-driver.ps1"):
+            rel = "resources/app/native/ios-usb-stack/" + name
+            self.assertIn(rel, prune.REQUIRED_KEPT_FILES)
+            self.assertIn(rel, stage.REQUIRED_STAGING_FILES)
+            self.assertIn(f'check_required "{rel}"', sh_text)
         for rel in (
             "resources/app/platform-tools/AdbWinApi.dll",
             "resources/app/platform-tools/AdbWinUsbApi.dll",

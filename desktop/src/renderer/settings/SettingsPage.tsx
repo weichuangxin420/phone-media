@@ -98,6 +98,19 @@ export function SettingsPage({
   const dialogRef = useRef<HTMLElement | null>(null);
   const [originDraft, setOriginDraft] = useState(preferences.textApiOrigin);
   const [originError, setOriginError] = useState<string | null>(null);
+  const [checkingDriver, setCheckingDriver] = useState(false);
+  const [driverStatus, setDriverStatus] = useState("");
+  async function checkDriver() {
+    setCheckingDriver(true);
+    setDriverStatus("");
+    try {
+      setDriverStatus(await window.desktop.checkIphoneDriver());
+    } catch {
+      setDriverStatus("未能完成驱动检查，请稍后重试。");
+    } finally {
+      setCheckingDriver(false);
+    }
+  }
   const [uploading, setUploading] = useState(false);
   const [uploadState, setUploadState] = useState<{
     tone: "info" | "success" | "error";
@@ -432,7 +445,7 @@ export function SettingsPage({
                 <div className="settings-label">
                   <span className="settings-label-text">iPhone 连接通道</span>
                   <span className="settings-help">
-                    Windows 默认走 WPD；AFC 需要 Apple Mobile Device 支持。切换后约 2 秒生效。
+                    默认优先使用 WPD。安装 netmuxd 后可使用 AFC，切换后约 2 秒生效。
                   </span>
                 </div>
                 <div className="settings-segmented" role="group" aria-label="iPhone 连接通道">
@@ -450,6 +463,21 @@ export function SettingsPage({
                       </button>
                     );
                   })}
+                </div>
+              </div>
+            ) : null}
+
+            {environment?.platform === "win32" ? (
+              <div className="settings-row settings-row-field">
+                <div className="settings-label">
+                  <span className="settings-label-text">iPhone USB 连接</span>
+                  <span className="settings-help">检查驱动绑定、连接服务和设备识别情况。不会更改驱动或手机内容。</span>
+                </div>
+                <div className="settings-field settings-upload">
+                  <button type="button" className="settings-upload-button" disabled={checkingDriver} onClick={checkDriver}>
+                    {checkingDriver ? "正在检查…" : "检查 iPhone 驱动"}
+                  </button>
+                  <span className="settings-upload-state" role="status">{driverStatus}</span>
                 </div>
               </div>
             ) : null}

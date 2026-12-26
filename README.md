@@ -4,6 +4,8 @@
 
 通过 USB 读取真实 iPhone、Android、HarmonyOS 设备中的最近照片和视频，并可在本机对当前 Android 或 iPhone 进行投屏、控制与本地自动化。所有媒体处理都在电脑本地完成，不使用 mock 或演示数据，也不会上传媒体与文件名。
 
+> 桌面端源码 **0.1.53**（协议 21），Windows 安装器已改用 netmuxd。此版本未发布线上。
+
 > 已发布 Electron 桌面端 **0.1.52**（协议 21，2026-12-17）；线上发布源码为 0.1.52，Windows/x64 与 macOS/arm64 均已发布并通过线上验收；精简后的 Windows 桌面安装包未在 Windows 真机安装。本机 `/Applications/Phone Media.app` 已于 2026-12-22 晚用当前工作区源码（提交 `e254d54`，含 `09cbeba`、`0c4dfaa`）重新打包并替换为 **0.1.52 本地构建**（协议 21），包含 2026-12-18 iPhone 缺失开发者镜像的错误分类与恢复条、2026-12-20 图片放大模式顶部拖动窗口修复、最近商详 Monitor 小工具（2026-12-22 晚默认请求线上 Web 同域 `http://hanshousang-hss.test.net`）、投屏剪贴板自动同步修复与投屏窗顶栏拖动改造、Android 原生画质编码器失败自动降级 1080p、投屏窗口右侧 Dock 的「自动化脚本」入口与投屏共窗脚本面板、未开启投屏时主窗口 F3 截屏 / Cmd+V 粘贴到 Android；上述改动均未发布线上，线上 0.1.52 发布包不含这些改动，恢复条未点击、真实鼠标拖动未验收、真实 iPhone 剪贴板自动同步未验证。2026-12-22 晚在替换后的安装版 + 真实华为 BAH3-W09（Android 10）复验未投屏 Cmd+V/F3 **17/17**（真实备忘录收到电脑文字、F3 写入 1920×1600 PNG、输入框/设置弹层守卫、console error/warning 0；首次用户反馈不生效的原因为旧安装版未含 `0c4dfaa`），证据 `desktop/artifacts/manual-test/cmdv-installed-fix-20261222/report.md`。2026-12-23 又加入「iPhone 未投屏主窗口 Cmd/Ctrl+V 粘贴」与「iPhone 未投屏主窗口 F3 截屏」后重新打包替换安装版（仍为 0.1.52 本地构建、协议 21，未发布线上）：离线全量测试（renderer **377/377**、MCP **24/24**、`desktop/tests` **872 OK (skipped=12)**、根 `tests` **281 OK (skipped=17)**、typecheck/build）与新安装版隔离实例 + Xiaomi 14 非破坏性 Android 回归 **7/7** 已通过；iPhone 未投屏真机粘贴/截屏尚未验证（实现与打包时 USB 未连接 iPhone），见 `desktop/artifacts/manual-test/ios-nomirror-paste-20261223/report.md`。Python/Tk 桌面端 **0.7.0**。两套前端共用同一套真实设备 Provider，可安装在同一台机器上，但不要同时启动两个实例争抢同一台手机连接。2026-12-17 完成保留全部用户功能与运行环境的瘦身：项目目录 `du -sh` 约 12G→4.1G（-66%，其中 `desktop/artifacts` 11G→3.3G）；Windows 安装器 229,220,071→176,911,445 B（-22.8%），macOS DMG 157,326,098→133,995,702 B（-14.8%）；保留 adbutils、Apple USB 驱动包、iPhone USB 替代栈、CoreDevice、FFmpeg、HDC 与全部用户可见功能及必需运行环境，详见 [desktop/README.md](desktop/README.md) 与 `desktop/artifacts/release-0152-20261217/report.md`。
 
 ## 主要能力
@@ -29,7 +31,7 @@
 
 - Android：通过 USB/ADB 使用 MediaCodec → H.264，目标上限 60 fps，支持原生分辨率、1080p、720p 三档；原生画质启动遇到设备硬件编码器不支持时，会自动以 1080p 参数重试同一 scrcpy 通道并提示「设备编码器不支持当前画质，已自动降低画质（1080p）」，仍失败再回退 screenrecord/MJPEG（2026-12-21，华为 BAH3-W09 真机验证），设置页的画质偏好保持不变。投屏窗口可点击、滑动、滚动、输入中文、使用手机按键与剪贴板。投屏期间手机→电脑的纯文本剪贴板自动同步（≤64 KB），电脑剪贴板是图片/文件、不可读或超限时不会覆盖并给出可见提示，可手动取用手机文字；详见下方「投屏剪贴板」。
 - macOS iPhone 使用 AVFoundation/VideoToolbox 原生 USB 采集，首帧后连接 CoreDevice 控制。首次麦克风授权不阻塞画面。开发者模式已开但缺少开发者镜像时（常见于重启或系统升级后），画面正常但控制失败：投屏窗口顶栏下方会显示「画面正常，操作手机还需要开发者镜像」恢复条，一次确认后准备临时镜像并自动连上控制，重启后失效；「稍后」只隐藏当前会话。开发者模式未开、镜像已存在但服务未就绪会分别提示，不会统称缺镜像。CoreDevice 控制就绪且剪贴板可用后同样自动同步手机→电脑纯文本剪贴板；2026-12-20 修复了 iPhone 投屏未启动自动同步的问题，但当前在线 iPhone 为 iOS 16.7.16（不支持 CoreDevice 控制），真实 iPhone 尚未验证。
-- Windows 桌面端可以从默认 WPD 或 AFC 所选的 iPhone 启动 CoreDevice USB 投屏与控制。使用 iOS 27 或更高版本，先在 Windows 的「Apple 设备」中[连接并信任手机](https://support.apple.com/zh-cn/108643)，再手动开启开发者模式。投屏窗口显示「USB 可控制」后可用鼠标、滚轮、键盘和纯文本剪贴板。QuickTime 后备仅供查看。2026-12-15 经用户授权，在手工 libusb-win32 + 用户态 usbmuxd 驱动栈上验证了真实 Windows 11 + iPhone（iOS 27.2.1）的 H.264 画面（1216×2656，约 56–60 fps）和锁屏滑动；该栈需管理员且会停用 Apple Devices 正常通道。0.1.50 的 Windows 安装器已将其做成默认不勾选的可选实验组件（`/EnableIosUsbStack`）；final2 安装器已在 Windows 11 + 真实 iPhone 上验证任务迁移、UDID 与 H.264 画面/控制就绪，并完成卸载恢复 usbccgp；真机暴露的日志膨胀、UDID 校验过早和 `usb_driver\` 残留修复后，**final3 已于 2026-12-16 真机复测通过：fresh bind usbccgp→libusb0、UDID SUCCESS、日志量正常、卸载恢复 usbccgp + WUDFWpdMtp**，详见 [Windows iPhone USB 替代驱动栈](desktop/docs/windows-usbmuxd-libusb.md)。随后深度 CR 修复了 P1-2、P2-1～P2-4（P2-4 为明确部分状态 + 非零退出，非自动回滚）、P3-1～P3-4，P3-5 按含 iPad 的 Apple WPD 文档化；重新构建的 CR 版安装器（229,184,630 B，SHA-256 `79a00dee…`）仅完成 Windows 11 无手机实测（`/S` exit 0、无手机 `/EnableIosUsbStack` exit 2 且不创建 ProgramData 栈目录或任务、`/S` 卸载 exit 0 清干净），**尚未在 CR 后再用真实 iPhone 复测**。P1-1 仍未修：UAC 前脚本位于用户可写安装目录，需签名 helper/可信入口，当前仅限受控环境。2026-12-16 最终 0.1.50 发布安装器（229,199,802 B，SHA-256 `852fac3d…`）在清理后源码上重新交叉构建并已发布线上；CR 后未再真机复测。[使用步骤和验证范围](desktop/README.md#windows-控制-iphone)
+- Windows 版 0.1.53 的交互安装默认勾选 **iPhone USB 连接驱动** 和 **登录启动**。使用 libusb0 + netmuxd 时无需 AppleKmdfFilter，但 Apple 设备、iTunes、系统照片导入可能不可用。要保留原通道，请取消勾选。请先关闭 Apple 设备和 iTunes，连接并解锁一台 iPhone。首次连接需确认信任，投屏和控制需 iOS 27+、开发者模式及开发者镜像。可在「设置 → 检查 iPhone 驱动」只读检查连接。详见 [安装、故障处理和卸载](desktop/docs/windows-usbmuxd-libusb.md)。
 - Android 和 macOS iPhone 投屏可播放手机声音，支持在投屏窗口静音和恢复。Windows iPhone 已接入 CoreDevice 音频，音频、文字输入、剪贴板和滚轮/多指未真机验证；CoreDevice 画面与一次真实锁屏滑动已在上述手工驱动栈上验证。
 - 窗口按画面比例自适应，支持全屏、置顶、截屏与 MP4 录屏。macOS 投屏窗顶栏可按住拖动（全屏不可拖）；2026-12-20 起改为由指针事件驱动、主进程按系统光标移动窗口，已在真实 Android 投屏窗上用系统指针验证位移，未做真人鼠标回归。
 - 投屏剪贴板：Android 与 macOS iPhone（控制就绪且剪贴板可用）在投屏期间自动同步手机→电脑的 ≤64 KB 纯文本，窗口可见即可、不要求前台；启动/重连只建基线，旧文本不覆盖电脑。电脑剪贴板是图片/文件、不可读或超过 64 KB 时不覆盖并在投屏窗提示（阻断文案变化时提示一次），同时高亮操作栏的复制按钮并改为手动取用提示；手动取用或电脑恢复短文本后继续。手机文字超过 64 KB 时提示，改回短文本后恢复。手动取用/粘贴仍要求投屏窗口在前台；停止投屏或切换设备停止自动读写（Android 没有投屏会话时保留既有协议 20 剪贴板同步，后台只读手机→电脑；主窗口未投屏 F3/Cmd+V 见「未投屏快捷操作」）。真实 iPhone 自动同步尚未真机验证；Android 真机已验证基线、图片阻断、提示/高亮与手动取用。
@@ -63,7 +65,7 @@
 - macOS（已在 Apple Silicon 上验证）；或 Windows 10 22H2 及以上 x64。
 - 设备连接：
   - Android：安装 Android Platform Tools，开启 USB 调试并在手机上授权；
-  - iPhone：macOS 安装 `libimobiledevice`（`brew install libimobiledevice`）；Windows 使用 WPD 通道，需要 Apple Devices 或 iTunes 提供的设备服务；AFC 通道（安装 iOS 应用等）还需要 Apple Mobile Device/usbmuxd 可用；
+  - iPhone：macOS 安装 `libimobiledevice`（`brew install libimobiledevice`）。Windows 可走原 WPD 通道，AFC 需要支持 usbmux 的服务，桌面安装版可选择 netmuxd。
   - HarmonyOS：安装 DevEco Studio 或 HarmonyOS SDK，确保 `hdc` 可用。
 - 媒体与投屏还需要 `ffmpeg`；Python/Tk 版需要 Python 3 与 `requirements.txt` 中的依赖。
 

@@ -40,7 +40,7 @@ function Show-Usage {
   -HdcDir <目录>             鸿蒙 hdc.exe 所在目录
   -CoreDeviceDir <目录>      Windows CoreDevice 运行时目录（含 manifest.json）
   -AppleUsbDriverDir <目录>  Apple USB 538 驱动原始包目录（含 driver\appleusb.inf）
-  -IosUsbStackDir <目录>    iPhone USB 替代驱动栈二进制目录（含 wdi-simple.exe、usbmuxd.exe；默认 artifacts\toolchains\ios-usb-stack）
+  -IosUsbStackDir <目录>    iPhone USB 替代驱动栈二进制目录（含 wdi-simple.exe、netmuxd.exe、libusbK.dll、libusb0.dll；默认 artifacts\toolchains\ios-usb-stack）
   -AdbutilsWheels <路径>     adbutils 2.12.0 离线 wheel 目录或 .zip 包（默认自动探测 AssetsDir/toolchains 或 Downloads）
   -OutDir <目录>             安装器输出目录（默认 desktop\artifacts\windows-native\installer；不能位于 desktop\dist 下）
   -DistDir <目录>            自定义渲染层产物目录（仅配合 -NoBuild）
@@ -216,7 +216,7 @@ if (-not $IosUsbStackDir) {
     )
 }
 if (-not $IosUsbStackDir) {
-    Fail '未找到 iPhone USB 替代驱动栈二进制目录（需要 wdi-simple.exe 和 usbmuxd.exe），请通过 -IosUsbStackDir 指定。'
+    Fail '未找到 iPhone USB 替代驱动栈二进制目录（需要 wdi-simple.exe 和 netmuxd.exe、libusbK.dll、libusb0.dll），请通过 -IosUsbStackDir 指定。'
 }
 
 $ToolchainsDir = Resolve-FirstDir @(

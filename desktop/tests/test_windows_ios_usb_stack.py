@@ -26,8 +26,9 @@ class WindowsIosUsbStackTests(unittest.TestCase):
         packaging.mkdir()
         source = root / "source"
         source.mkdir()
+        (packaging / "bootstrap.ps1").write_text("@{ # PAYLOAD_HASHES\n}", encoding="utf-8")
         entries = []
-        for name, data in (("wdi-simple.exe", b"MZfake-wdi"), ("usbmuxd.exe", b"MZfake-usbmuxd")):
+        for name, data in (("wdi-simple.exe", b"MZfake-wdi"), ("netmuxd.exe", b"MZfake-netmuxd")):
             (source / name).write_bytes(data)
             entries.append(
                 {"file": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
@@ -49,7 +50,7 @@ class WindowsIosUsbStackTests(unittest.TestCase):
     def test_stage_rejects_tampered_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             packaging, source, dest = self._fake_tree(Path(tmp))
-            (source / "usbmuxd.exe").write_bytes(b"tampered")
+            (source / "netmuxd.exe").write_bytes(b"tampered")
             with self.assertRaises(SystemExit):
                 stack.stage(source, dest, packaging_dir=packaging)
 
@@ -73,32 +74,38 @@ class WindowsIosUsbStackTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 stack.verify_destination(dest, entries, packaging)
 
-    def test_manifest_and_scripts_hash_constants_agree(self) -> None:
-        entries = json.loads((STACK_SRC / "binaries.json").read_text(encoding="utf-8"))["files"]
-        by_name = {entry["file"]: entry for entry in entries}
-        self.assertEqual(set(by_name), {"wdi-simple.exe", "usbmuxd.exe"})
-        install = (STACK_SRC / "install-ios-usb-stack.ps1").read_text(encoding="utf-8")
-        self.assertIn(by_name["wdi-simple.exe"]["sha256"], install)
-        self.assertIn(by_name["usbmuxd.exe"]["sha256"], install)
-        self.assertRegex(install, r"VID_05AC&PID_12A8")
-        self.assertIn("PMD_Usbmuxd_Qvh", install)
-        self.assertIn("EnableIosUsbStack", (REPO_ROOT / "desktop" / "scripts" / "windows" / "installer.nsi").read_text(encoding="utf-8"))
+    def test_manifest_matches_pinned_windows_x64_release(self) -> None:
+        tools = {e["file"]: e for e in stack.load_manifest()}
+        self.assertEqual(set(tools), {"wdi-simple.exe", "netmuxd.exe", "libusb0.dll", "libusbK.dll"})
+        for name, entry in tools.items():
+            self.assertRegex(entry["sha256"], "^[0-9a-f]{64}$")
+            if name != "wdi-simple.exe":
+                self.assertIn("/v0.4.4/netmuxd-x86_64-pc-windows-msvc.zip", entry["source"])
+        for path in STACK_SRC.glob("*.ps1"):
+            data = path.read_bytes()
+            self.assertTrue(data.startswith(b"\xef\xbb\xbf"), path)
+            self.assertNotIn(b"\n", data.replace(b"\r\n", b""), path)
 
-    def test_installer_exposes_checkbox_silent_switch_and_cleanup(self) -> None:
-        nsi = (REPO_ROOT / "desktop" / "scripts" / "windows" / "installer.nsi").read_text(encoding="utf-8")
-        self.assertIn("Var IosUsbStackCheckbox", nsi)
-        self.assertIn("Var IosUsbStackState", nsi)
-        self.assertIn("安装 iPhone USB 替代驱动栈", nsi)
-        self.assertRegex(nsi, r'GetOptions\}\s+\$CMDLINE\s+"/EnableIosUsbStack"\s+\$0')
-        self.assertIn("resources\\app\\native\\ios-usb-stack\\install-ios-usb-stack.ps1", nsi)
-        self.assertIn("resources\\app\\native\\ios-usb-stack\\uninstall-ios-usb-stack.ps1", nsi)
-        self.assertIn("uninstall_ios_stack_done", nsi)
-        self.assertIn("remove-stack.ps1", nsi)
+    def test_bootstrap_pins_binaries_and_scripts_before_uac(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            packaging, source, dest = self._fake_tree(Path(tmp))
+            entries = stack.stage(source, dest, packaging)
+            raw = (dest / "setup.ps1").read_bytes()
+            self.assertIn(hashlib.sha256(raw).hexdigest(), (dest / "usb.nsh").read_text())
+            for name in ("install-ios-usb-stack.ps1", "uninstall-ios-usb-stack.ps1", "netmuxd.exe"):
+                self.assertIn(stack.sha256_file(dest / name).encode(), raw)
+            for name in ("setup.ps1", "usb.nsh"):
+                file = dest / name
+                saved = file.read_bytes()
+                file.write_bytes(saved + b"x")
+                with self.assertRaises(SystemExit):
+                    stack.verify_destination(dest, entries, packaging)
+                file.write_bytes(saved)
 
     def test_staging_requires_stack_and_passes_option_in_both_builders(self) -> None:
         for rel in (
             "wdi-simple.exe",
-            "usbmuxd.exe",
+            "netmuxd.exe",
             "install-ios-usb-stack.ps1",
             "uninstall-ios-usb-stack.ps1",
             "README.txt",
@@ -113,122 +120,85 @@ class WindowsIosUsbStackTests(unittest.TestCase):
         self.assertIn("--ios-usb-stack-dir", sh)
         self.assertIn("prepare_windows_ios_usb_stack.py", sh)
 
-    def test_install_records_state_before_system_changes(self) -> None:
-        install = (STACK_SRC / "install-ios-usb-stack.ps1").read_text(encoding="utf-8")
-        early_state = install.index("$state | ConvertTo-Json | Set-Content")
-        first_apple_stop = install.index("foreach ($name in @('AppleDevices'")
-        wdi_bind = install.index("$wdiArgs = @(")
-        self.assertLess(early_state, first_apple_stop)
-        self.assertLess(early_state, wdi_bind)
-        self.assertEqual(install.count("$state | ConvertTo-Json | Set-Content"), 2)
-        self.assertIn("complete = $false", install)
-        self.assertIn("$state['complete'] = $true", install)
-        # 任何 svchost 监听者都必须已有 27015 portproxy 规则，不能无条件放行。
-        self.assertEqual(install.count("$owner.ProcessName -ieq 'svchost') -and $hasProxyRule"), 2)
-        self.assertNotIn("$owner.ProcessName -ieq 'svchost')) { continue }", install)
-        self.assertIn("$earlyOwners = @(Get-NetTCPConnection -LocalPort $ProxyPort", install)
-        self.assertIn("exit 3", install)
 
-    def test_installer_uses_64bit_powershell_and_boot_trigger(self) -> None:
-        nsi = (REPO_ROOT / "desktop" / "scripts" / "windows" / "installer.nsi").read_text(encoding="utf-8")
-        self.assertEqual(nsi.count("!insertmacro InitPowerShellExe"), 2)
-        self.assertIn("WINDIR\\Sysnative\\WindowsPowerShell\\v1.0\\powershell.exe", nsi)
-        self.assertIn("$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe", nsi)
-        self.assertNotIn("\"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile", nsi)
-        install = (STACK_SRC / "install-ios-usb-stack.ps1").read_text(encoding="utf-8")
-        self.assertIn("New-ScheduledTaskTrigger -AtStartup", install)
-        self.assertIn("-Trigger $trigger", install)
-        self.assertIn("-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries", install)
-        self.assertIn("ps64=' + [Environment]::Is64BitProcess", install)
+    def test_installer_defaults_and_silent_upgrade(self) -> None:
+        nsi = (REPO_ROOT / "desktop/scripts/windows/installer.nsi").read_text()
+        init = nsi.split("Function .onInit")[1].split("FunctionEnd")[0]
+        self.assertIn("StrCpy $IosUsbStackState ${BST_CHECKED}", init)
+        self.assertIn("StrCpy $UsbLoginState ${BST_CHECKED}", init)
+        self.assertRegex(init, r"\$\{If\} \$\{Silent\}\s+StrCpy \$IosUsbStackState \$\{BST_UNCHECKED\}")
+        self.assertIn("/EnableIosUsbStack", init)
+        self.assertIn("/NoIosUsbLogin", init)
+        self.assertIn("RunUsbSetup Install", nsi)
+        self.assertLess(nsi.index("RunUsbSetup Remove"), nsi.index('Delete "$DESKTOP', nsi.index("uninstall_owned:")))
+        self.assertIn("${USB_SHA}", nsi)
+        self.assertIn("Sysnative", nsi)
+        self.assertIn('SetErrorLevel $0', nsi)
+        self.assertNotIn("-File \"$INSTDIR", nsi.split("!macro RunUsbSetup")[1].split("!macroend")[0])
 
-    def test_installer_hardens_stack_dir_and_ports(self) -> None:
-        install = (STACK_SRC / "install-ios-usb-stack.ps1").read_text(encoding="utf-8")
-        self.assertIn("function Assert-AdminOwnedDirectory", install)
-        self.assertIn("GetOwner([System.Security.Principal.SecurityIdentifier]).Value", install)
-        self.assertIn("[System.IO.FileAttributes]::ReparsePoint", install)
-        self.assertIn("icacls $StackRoot /inheritance:r", install)
-        self.assertIn("S-1-5-32-544:(OI)(CI)F", install)
-        self.assertIn("S-1-5-18:(OI)(CI)F", install)
-        self.assertEqual(install.count("127\\.0\\.0\\.1\\s+27015\\s+127\\.0\\.0\\.1\\s+37015"), 2)
-        self.assertIn("PORT_CONFLICT: 127.0.0.1:37015", install)
-        self.assertIn("$listenerExe -ieq $targetExe", install)
-        self.assertIn("$script:LastNetshExit", install)
-        self.assertIn("PORTPROXY_ADD_FAILED", install)
-        self.assertIn("PORTPROXY_VERIFY_FAILED", install)
-        self.assertIn("$udidLines.Count -eq 0", install)
+    def test_bootstrap_does_not_elevate_a_mutable_script(self) -> None:
+        script = (STACK_SRC / "bootstrap.ps1").read_text()
+        self.assertIn("-Verb RunAs", script)
+        self.assertIn("if ($Silent) { exit 12 }", script)
+        self.assertNotIn("-File $PSCommandPath", script)
+        self.assertIn("ReparsePoint", script)
+        self.assertIn("GetOwner(", script)
+        self.assertLess(script.index("if ($hash -ne $expected"), script.index("WriteAllBytes"))
+        self.assertNotIn("idevice_id.exe", script)
+        self.assertIn("setup.lock", script)
 
-    def test_install_task_avoids_usb_verbose_logging_and_retries_udid(self) -> None:
-        install = (STACK_SRC / "install-ios-usb-stack.ps1").read_text(encoding="utf-8")
-        self.assertIn("$taskArgs = '-f -t -p -l \"' + $taskLog + '\"'", install)
-        self.assertNotIn("-v -v -w", install)
-        self.assertIn("for ($attempt = 0; $attempt -lt 40; $attempt++)", install)
-        self.assertIn("Start-Sleep -Milliseconds 500", install)
-        self.assertIn("after 20s", install)
-        self.assertIn("$wdiArgs = @('-d', $wdiWork, '-n', $DriverLabel", install)
-        self.assertIn("Join-Path $stateDir 'wdi-work'", install)
-        self.assertIn("Remove-Item -LiteralPath $wdiWork -Recurse -Force -ErrorAction Stop", install)
+    def test_wait_and_bind_require_one_matching_device(self) -> None:
+        script = (STACK_SRC / "install-ios-usb-stack.ps1").read_text()
+        self.assertIn("if ($phones.Count -gt 1) { exit 2 }", script)
+        self.assertIn("if ($Deferred -and (!$state -or $state.phase -ne 'waiting'))", script)
+        self.assertIn("New-ScheduledTaskTrigger -Once", script)
+        self.assertIn("exit 10", script)
+        self.assertLess(script.index("Save-Record $state"), script.index("Stop-Service"))
+        self.assertLess(script.index("Remove-StackTask $PendingTask"), script.index("wdi-simple.exe"))
+        self.assertIn("$now[0].DeviceID -ne $state.instance", script)
+        self.assertIn("$same[0].Service -eq 'libusb0'", script)
+        self.assertLess(script.index("if (Test-MuxDevice $state.instance)"), script.index("$state.phase = 'ready'"))
+        self.assertIn("ListDevices", script)
+        self.assertIn("New-ScheduledTaskTrigger -AtLogOn", script)
+        self.assertIn("-LogonType Interactive -RunLevel Limited", script)
+        self.assertIn("-ErrorAction Stop", script)
+        self.assertIn("Stop-OwnedMux", script)
 
-    def test_uninstall_script_supports_pending_driver_restore(self) -> None:
-        uninstall = (STACK_SRC / "uninstall-ios-usb-stack.ps1").read_text(encoding="utf-8")
-        self.assertIn("pnputil /remove-device", uninstall)
-        self.assertIn("pnputil /scan-devices", uninstall)
-        self.assertIn("driver-restore-pending.txt", uninstall)
+    def test_mux_is_loopback_only_and_never_adds_portproxy(self) -> None:
+        start = (STACK_SRC / "start-netmuxd.ps1").read_text()
+        self.assertIn("--libusbk --disable-mdns --host 127.0.0.1 --port 27015", start)
+        self.assertIn("if ($owner.Name -notin $apple) { exit 3 }", start)
+        for path in STACK_SRC.glob("*.ps1"):
+            if path.name != "remove-legacy-stack.ps1":
+                self.assertNotIn("portproxy", path.read_text())
+        legacy = (STACK_SRC / "remove-legacy-stack.ps1").read_text()
+        self.assertIn("'portproxy', 'delete'", legacy)
+        self.assertNotIn("/delete-driver", legacy)
+
+    def test_restore_fails_closed_and_never_guesses_the_phone(self) -> None:
+        common = (STACK_SRC / "common.ps1").read_text()
+        uninstall = (STACK_SRC / "uninstall-ios-usb-stack.ps1").read_text()
+        self.assertIn("Restore-Binding $state.instance", uninstall)
+        self.assertIn("if ($state.phase -ne 'waiting')", uninstall)
         self.assertIn("exit 7", uninstall)
-        self.assertIn("remove-stack.ps1", uninstall)
-        self.assertIn("recordedInstance", uninstall)
-        self.assertIn("$svcAfter -eq 'usbccgp'", uninstall)
-        self.assertIn("device restore not confirmed", uninstall)
-        self.assertNotIn("if ($before -match '27015')", uninstall)
-        self.assertEqual(uninstall.count("127\\.0\\.0\\.1\\s+27015\\s+127\\.0\\.0\\.1\\s+37015"), 2)
+        self.assertIn("Where-Object DeviceID -eq $Instance", common)
+        self.assertIn("if ($phone.Count -ne 1)", common)
+        self.assertIn("if ($phone[0].Service -eq 'libusb0')", common)
+        self.assertIn("Service -eq 'usbccgp'", common)
+        self.assertIn("WaitForExit(5000)", common)
+        self.assertNotIn("/delete-driver", common)
 
-    def test_install_checks_device_before_acl_and_marks_complete_after_udid(self) -> None:
-        install = (STACK_SRC / "install-ios-usb-stack.ps1").read_text(encoding="utf-8")
-        self.assertLess(install.index("$devices = @(Get-IphoneParents)"), install.index("icacls $StackRoot /inheritance:r"))
-        self.assertLess(install.index("$earlyOwners = @(Get-NetTCPConnection"), install.index("$stackBase = Join-Path $env:ProgramData 'Phone Media'"))
-        self.assertLess(install.index("exit 3"), install.index("$stackBase = Join-Path $env:ProgramData 'Phone Media'"))
-        udid_gate = "if ($ideviceRc -ne 0 -or $udidLines.Count -eq 0)"
-        complete_pos = install.index("$state['complete'] = $true")
-        self.assertLess(install.index("IDEVICE_ID_EMPTY"), complete_pos)
-        self.assertLess(install.index(udid_gate), complete_pos)
-        self.assertIn("NO_IPHONE", install)
-        self.assertIn("complete=false", install)
-
-    def test_silent_install_and_uninstall_paths_propagate_errors(self) -> None:
-        nsi = (REPO_ROOT / "desktop" / "scripts" / "windows" / "installer.nsi").read_text(encoding="utf-8")
-        self.assertIn('-InstallDir "$INSTDIR" -NoElevate', nsi)
-        self.assertIn('uninstall-ios-usb-stack.ps1" -NoElevate', nsi)
-        self.assertIn('remove-stack.ps1" -NoElevate', nsi)
-        self.assertGreaterEqual(nsi.count("SetErrorLevel $0"), 3)
-        self.assertIn("SetErrorLevel 7", nsi)
-        self.assertIn("SetErrorLevel 12", nsi)
-        # 静默路径传 -NoElevate；交互路径仍由脚本请求 UAC。
-        self.assertIn("${If} ${Silent}", nsi)
-        self.assertGreaterEqual(nsi.count("-NoElevate"), 3)
-
-    def test_uninstall_fails_closed_for_invalid_service_or_record(self) -> None:
-        uninstall = (STACK_SRC / "uninstall-ios-usb-stack.ps1").read_text(encoding="utf-8")
-        self.assertIn("function Get-DeviceService", uninstall)
-        self.assertIn("$recordValid = ($recordedInstance -match", uninstall)
-        self.assertIn("installed.json is missing or has no valid instanceId; refusing automatic driver restore", uninstall)
-        self.assertIn("elseif ($svc -ne 'libusb0')", uninstall)
-        self.assertIn("DRIVER_SERVICE_UNKNOWN", uninstall)
-        self.assertIn("$cleanupProblems", uninstall)
-        self.assertIn("cleanup-pending.txt", uninstall)
-        self.assertIn("Save-RecoveryScript", uninstall)
-        self.assertIn("UNINSTALL_PARTIAL", uninstall)
-        # 记录无效/服务未知都进入 pending 并 exit 7，不能删除恢复脚本后报成功。
-        self.assertGreaterEqual(uninstall.count("$pending = $true"), 4)
-        self.assertGreaterEqual(uninstall.count("exit 7"), 3)
-        self.assertIn("if ($cleanupProblems.Count -gt 0 -or (Test-Path -LiteralPath $StackRoot))", uninstall)
-        self.assertIn("$cleanupProblems += ('could not remove stack directory: ' + $_.Exception.Message)", uninstall)
-        self.assertNotIn("no driver restore needed\n        } else", uninstall)
-
-    def test_cmd_launchers_use_crlf(self) -> None:
-        for name in ("install-ios-usb-stack.cmd", "uninstall-ios-usb-stack.cmd"):
-            raw = (STACK_SRC / name).read_bytes()
-            self.assertIn(b"\r\n", raw)
-            self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
-
+    def test_driver_check_is_read_only_and_redacts_identifiers(self) -> None:
+        script = (STACK_SRC / "check-driver.ps1").read_text()
+        self.assertNotRegex(script, r"(?i)(Stop-Process|Start-Process|pnputil|Set-Content|Register-ScheduledTask|wdi-simple)")
+        self.assertIn("idevice_id.exe", script)
+        self.assertIn("-eq $serial", script)
+        statuses = set(re.findall(r"return '([a-zA-Z]+)'", script))
+        self.assertIn("netmuxd", statuses)
+        self.assertIn("apple", statuses)
+        ui = (REPO_ROOT / "desktop/src/shared/iphone-driver.ts").read_text()
+        for status in statuses - {"failed"}:
+            self.assertIn(f'["{status}",', ui)
 
 if __name__ == "__main__":
     unittest.main()

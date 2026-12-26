@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Validate and stage the optional Windows iPhone USB alternative stack files.
+"""Validate and stage the Windows iPhone USB alternative stack files.
 
-The two binaries are third-party tools and live in the ignored toolchains cache;
+The binaries are third-party tools and live in the ignored toolchains cache;
 the scripts, notices and authoritative binary manifest live in packaging/windows/ios-usb-stack.
 """
 
@@ -20,13 +20,19 @@ MANIFEST_PATH = PACKAGING_DIR / "binaries.json"
 COPY_FILES = (
     "install-ios-usb-stack.ps1",
     "uninstall-ios-usb-stack.ps1",
-    "install-ios-usb-stack.cmd",
-    "uninstall-ios-usb-stack.cmd",
+    "remove-legacy-stack.ps1",
+    "start-netmuxd.ps1",
+    "common.ps1",
+    "check-driver.ps1",
     "README.txt",
     "THIRD-PARTY-NOTICES.txt",
     "libwdi-COPYING.txt",
     "libwdi-COPYING.LESSER.txt",
-    "usbmuxd-LICENSE.txt",
+    "netmuxd-LICENSE.txt",
+    "libusbK-BSD.txt",
+    "libusbK-AUTHORS.txt",
+    "libusb0-LGPL.txt",
+    "libusb0-GPL.txt",
 )
 
 
@@ -84,12 +90,26 @@ def verify_packaging_docs(packaging_dir: Path = PACKAGING_DIR) -> None:
             raise SystemExit("Windows iPhone USB stack packaging file is missing or empty: %s" % path)
 
 
+def bootstrap_files(packaging: Path, entries: list[dict[str, object]]) -> dict[str, bytes]:
+    # Pin script and binary hashes in the compiled installer and uninstaller.
+    hashes = {str(e["file"]): str(e["sha256"]) for e in entries}
+    hashes.update({name: sha256_file(packaging / name) for name in COPY_FILES if name.endswith(".ps1")})
+    template = (packaging / "bootstrap.ps1").read_text(encoding="utf-8-sig")
+    pairs = "\n".join(f"    '{name}' = '{digest}'" for name, digest in hashes.items())
+    script = template.replace("# PAYLOAD_HASHES", "\n" + pairs).encode("utf-8")
+    digest = hashlib.sha256(script).hexdigest()
+    return {"setup.ps1": script, "usb.nsh": f'!define USB_SHA "{digest}"\n'.encode("ascii")}
+
+
 def verify_destination(
     dest_dir: Path,
     manifest: list[dict[str, object]] | None = None,
     packaging_dir: Path = PACKAGING_DIR,
 ) -> None:
     entries = manifest if manifest is not None else load_manifest()
+    for name, data in bootstrap_files(packaging_dir, entries).items():
+        if not (dest_dir / name).is_file() or (dest_dir / name).read_bytes() != data:
+            raise SystemExit("invalid iPhone USB bootstrap: " + name)
     for entry in entries:
         verify_tool(dest_dir, entry)
     for name in COPY_FILES:
@@ -117,6 +137,8 @@ def stage(source_dir: Path, dest_dir: Path, packaging_dir: Path = PACKAGING_DIR)
         shutil.copy2(source_dir / name, dest_dir / name)
     for name in COPY_FILES:
         shutil.copy2(packaging_dir / name, dest_dir / name)
+    for name, data in bootstrap_files(packaging_dir, entries).items():
+        (dest_dir / name).write_bytes(data)
     verify_destination(dest_dir, entries, packaging_dir)
     return entries
 

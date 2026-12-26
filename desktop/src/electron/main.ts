@@ -33,6 +33,7 @@ import {
   type MenuItemConstructorOptions,
   type WebContents,
 } from "electron";
+import { checkIphoneDriver, startInstalledMux } from "./iphone-driver";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -5556,6 +5557,12 @@ function registerIpcHandlers() {
     if (ipcRegistered)
         return;
     ipcRegistered = true;
+    handleIpc(IPC.checkIphoneDriver, (event) => {
+        if (event.sender !== mainWindow?.webContents && event.sender !== mirrorWindow?.webContents) {
+            throw new Error("仅允许从设置页检查驱动。");
+        }
+        return checkIphoneDriver();
+    });
     handleIpc(IPC.environment, () => buildEnvironmentInfo());
     handleIpc(IPC.mcpGetState, (event) => {
       assertMcpSettingsSender(event);
@@ -6347,6 +6354,7 @@ async function handleStartupFailure(error: unknown): Promise<void> {
     await shutdownAndExit(1);
 }
 async function startApplication(): Promise<void> {
+    if (!IS_SELF_CHECK) startInstalledMux();
     if (appStarted)
         return;
     // macOS 可能在 app ready 前派发 activate（Finder/LaunchServices 首次启动），

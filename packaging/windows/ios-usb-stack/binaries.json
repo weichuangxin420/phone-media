@@ -9,10 +9,22 @@
       "source": "https://github.com/Timocop/libwdi-wdi-releases/releases/tag/v1.0 (x64.zip) - wdi-simple from libwdi (LGPLv3)"
     },
     {
-      "file": "usbmuxd.exe",
-      "bytes": 2757632,
-      "sha256": "9d8253830bebddafd0444e1e8a04a9a35615a9666070ed20619aa379d1c60707",
-      "source": "https://github.com/chotgpt/quicktime_video_hack_windows tool/usbmuxd.exe at HEAD 9e67447 (MIT; build Feb 2 2024; listens on 37015)"
+      "file": "netmuxd.exe",
+      "bytes": 8940544,
+      "sha256": "180919f1b83c28cef579091c3c7f1811dc7ad6ba575dde594d450bbf8e667ab8",
+      "source": "https://github.com/jkcoxson/netmuxd/releases/download/v0.4.4/netmuxd-x86_64-pc-windows-msvc.zip"
+    },
+    {
+      "file": "libusbK.dll",
+      "bytes": 100352,
+      "sha256": "0690cd87d0069edac3a867e0b51f379afa77159eda3b45cd02740fc6afb546d8",
+      "source": "https://github.com/jkcoxson/netmuxd/releases/download/v0.4.4/netmuxd-x86_64-pc-windows-msvc.zip"
+    },
+    {
+      "file": "libusb0.dll",
+      "bytes": 76384,
+      "sha256": "4f18b5d2c28aa66b648c8683c6d09b52b92cbbee85984bbefad5f38a64bc2a14",
+      "source": "https://github.com/jkcoxson/netmuxd/releases/download/v0.4.4/netmuxd-x86_64-pc-windows-msvc.zip"
     }
   ]
 }

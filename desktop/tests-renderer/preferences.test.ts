@@ -3,6 +3,7 @@
  * 覆盖默认值、损坏输入、逐字段回退、旧存储迁移、JSON 往返与持久化 key。
  */
 import test from "node:test";
+import { driverResult } from "../src/shared/iphone-driver.ts";
 import assert from "node:assert/strict";
 import { DEFAULT_TEXT_API_ORIGIN } from "../src/shared/text-api.ts";
 import {
@@ -267,4 +268,12 @@ test("normalize 返回新对象，不修改入参或默认常量", () => {
   assert.equal(normalized.gridDensity, "compact");
   assert.equal(normalized.autoMediaRefresh, true);
   assert.equal(DEFAULT_PREFERENCES.gridDensity, "standard");
+});
+test("iPhone 驱动检查区分已识别、等待、异常，不回显原始输出", () => {
+  assert.match(driverResult("netmuxd"), /libusb0.*netmuxd.*识别/);
+  assert.match(driverResult("apple"), /Apple USB/);
+  for (const code of ["waiting", "disconnected", "multiple", "binding", "conflict", "missing", "stopped"]) {
+    assert.doesNotMatch(driverResult(code), /正常|未能完成/);
+  }
+  assert.equal(driverResult("unexpected device identifier"), driverResult("failed"));
 });

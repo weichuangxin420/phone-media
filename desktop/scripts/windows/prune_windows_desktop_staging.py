@@ -65,7 +65,15 @@ REQUIRED_KEPT_FILES = (
     "resources/app/native/android-media-helper.jar",
     "resources/app/native/pmd_ocr.ps1",
     "resources/app/native/ios-usb-stack/wdi-simple.exe",
-    "resources/app/native/ios-usb-stack/usbmuxd.exe",
+    "resources/app/native/ios-usb-stack/netmuxd.exe",
+    "resources/app/native/ios-usb-stack/libusb0.dll",
+    "resources/app/native/ios-usb-stack/libusbK.dll",
+    "resources/app/native/ios-usb-stack/common.ps1",
+    "resources/app/native/ios-usb-stack/remove-legacy-stack.ps1",
+    "resources/app/native/ios-usb-stack/start-netmuxd.ps1",
+    "resources/app/native/ios-usb-stack/check-driver.ps1",
+    "resources/app/native/ios-usb-stack/setup.ps1",
+    "resources/app/native/ios-usb-stack/usb.nsh",
 )
 
 

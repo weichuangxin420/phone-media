@@ -49,7 +49,7 @@ usage() {
                              默认 dist/windows/apple-usb-driver-x64-538.0.0.0，也可用
                              PHONE_MEDIA_APPLE_USB_DRIVER_DIR。该目录会被放进安装包
                              resources/apple-usb-driver，设置页只展示路径，不自动安装
-  --ios-usb-stack-dir <目录> iPhone USB 替代驱动栈二进制目录（需含 wdi-simple.exe、usbmuxd.exe）；
+  --ios-usb-stack-dir <目录> iPhone USB 替代驱动栈二进制目录（需含 wdi-simple.exe、netmuxd.exe、libusbK.dll、libusb0.dll）；
                              默认 desktop/artifacts/toolchains/ios-usb-stack，也可用 PMD_IOS_USB_STACK_DIR。
                              文件会进安装包，由安装器附加任务页的可选项启用（需管理员）
   --adbutils-wheels <路径>   adbutils 2.12.0 离线 wheel 目录或 .zip 包（默认自动复用
@@ -253,7 +253,7 @@ if [ -z "$IOS_USB_STACK_DIR" ]; then
   IOS_USB_STACK_DIR="$DESKTOP_DIR/artifacts/toolchains/ios-usb-stack"
 fi
 IOS_USB_STACK_DIR="$(resolve_dir "$IOS_USB_STACK_DIR")"
-for rel in wdi-simple.exe usbmuxd.exe; do
+for rel in wdi-simple.exe netmuxd.exe libusbK.dll libusb0.dll; do
   [ -s "$IOS_USB_STACK_DIR/$rel" ] || fail "Windows iPhone USB 替代驱动栈缺少文件：$IOS_USB_STACK_DIR/$rel"
 done
 if ! python3 "$SCRIPT_DIR/prepare_windows_ios_usb_stack.py" verify-tools "$IOS_USB_STACK_DIR"; then
@@ -619,16 +619,22 @@ check_required "resources/apple-usb-driver/install.ps1"
 check_required "resources/apple-usb-driver/安装USB驱动.cmd"
 check_required "resources/apple-usb-driver/检查USB驱动包.cmd"
 check_required "resources/app/native/ios-usb-stack/wdi-simple.exe"
-check_required "resources/app/native/ios-usb-stack/usbmuxd.exe"
+check_required "resources/app/native/ios-usb-stack/netmuxd.exe"
+check_required "resources/app/native/ios-usb-stack/libusb0.dll"
+check_required "resources/app/native/ios-usb-stack/libusbK.dll"
+check_required "resources/app/native/ios-usb-stack/common.ps1"
+check_required "resources/app/native/ios-usb-stack/remove-legacy-stack.ps1"
+check_required "resources/app/native/ios-usb-stack/start-netmuxd.ps1"
+check_required "resources/app/native/ios-usb-stack/check-driver.ps1"
+check_required "resources/app/native/ios-usb-stack/setup.ps1"
+check_required "resources/app/native/ios-usb-stack/usb.nsh"
 check_required "resources/app/native/ios-usb-stack/install-ios-usb-stack.ps1"
 check_required "resources/app/native/ios-usb-stack/uninstall-ios-usb-stack.ps1"
-check_required "resources/app/native/ios-usb-stack/install-ios-usb-stack.cmd"
-check_required "resources/app/native/ios-usb-stack/uninstall-ios-usb-stack.cmd"
 check_required "resources/app/native/ios-usb-stack/README.txt"
 check_required "resources/app/native/ios-usb-stack/THIRD-PARTY-NOTICES.txt"
 check_required "resources/app/native/ios-usb-stack/libwdi-COPYING.txt"
 check_required "resources/app/native/ios-usb-stack/libwdi-COPYING.LESSER.txt"
-check_required "resources/app/native/ios-usb-stack/usbmuxd-LICENSE.txt"
+check_required "resources/app/native/ios-usb-stack/netmuxd-LICENSE.txt"
 if [ "$BUNDLED_WIN_COREDEVICE" -eq 1 ]; then
   check_required "resources/app/native/coredevice-runtime/site-packages/pytun_pmd3/wintun.py"
   check_required "resources/app/native/coredevice-runtime/site-packages/pytun_pmd3/wintun/bin/amd64/wintun.dll"

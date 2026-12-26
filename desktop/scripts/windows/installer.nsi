@@ -68,6 +68,25 @@ Var DesktopShortcutState
 Var IosUsbStackCheckbox
 Var IosUsbStackState
 Var PowerShellExe
+Var UsbLoginCheckbox
+Var UsbLoginState
+!include "${STAGING_DIR}/resources/app/native/ios-usb-stack/usb.nsh"
+
+; 在 NSIS 内固定哈希，读取一次后验证并在内存中执行。路径通过环境变量传递，避免插入 PowerShell 代码。
+!macro RunUsbSetup Mode
+  StrCpy $1 "$INSTDIR\resources\app\native\ios-usb-stack"
+  System::Call 'kernel32::SetEnvironmentVariable(t "PMD_USB_SOURCE", t r1)i.r2'
+  StrCpy $3 0
+  ${If} ${Silent}
+    StrCpy $3 1
+  ${EndIf}
+  nsExec::ExecToLog '"$PowerShellExe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$ErrorActionPreference=$\'Stop$\'; $$p=$$env:PMD_USB_SOURCE; $$b=[IO.File]::ReadAllBytes([IO.Path]::Combine($$p,$\'setup.ps1$\')); if([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($$b)).Replace($\'-$\',$\'$\') -ne $\'${USB_SHA}$\'){exit 13}; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($$b))) $$p ${Mode} $UsbLoginState $3"'
+  Pop $0
+  ${If} $0 == "error"
+  ${OrIf} $0 == "timeout"
+    StrCpy $0 1
+  ${EndIf}
+!macroend
 
 ; 32 位 NSIS 在 64 位 Windows 上调用 64 位 PowerShell（Sysnative 虚拟目录），
 ; 避免 WOW64 文件系统重定向和 32 位 PnpDevice/NetTCPIP 模块差异；32 位系统回退原路径。
@@ -98,11 +117,28 @@ Function .onInit
   SetShellVarContext current
   !insertmacro InitPowerShellExe
   StrCpy $DesktopShortcutState ${BST_CHECKED}
-  ; 可选的 iPhone USB 替代驱动栈：默认关闭；静默安装可用 /EnableIosUsbStack 打开。
-  StrCpy $IosUsbStackState "0"
+  ; 交互安装默认开启，静默升级不改变系统驱动，除非明确传入开关。
+  StrCpy $IosUsbStackState ${BST_CHECKED}
+  StrCpy $UsbLoginState ${BST_CHECKED}
+  ${If} ${Silent}
+    StrCpy $IosUsbStackState ${BST_UNCHECKED}
+  ${Else}
+    ReadRegStr $1 HKCU "Software\Phone Media" "IosUsbStack"
+    ${If} $1 == "0"
+      StrCpy $IosUsbStackState ${BST_UNCHECKED}
+    ${EndIf}
+    ReadRegStr $1 HKCU "Software\Phone Media" "UsbLogin"
+    ${If} $1 == "0"
+      StrCpy $UsbLoginState ${BST_UNCHECKED}
+    ${EndIf}
+  ${EndIf}
   ${GetOptions} $CMDLINE "/EnableIosUsbStack" $0
   ${IfNot} ${Errors}
-    StrCpy $IosUsbStackState "1"
+    StrCpy $IosUsbStackState ${BST_CHECKED}
+  ${EndIf}
+  ${GetOptions} $CMDLINE "/NoIosUsbLogin" $0
+  ${IfNot} ${Errors}
+    StrCpy $UsbLoginState ${BST_UNCHECKED}
   ${EndIf}
 
   ${GetOptions} $CMDLINE "/D=" $0
@@ -209,6 +245,16 @@ Function un.WaitForAppExit
     StrCpy $R9 "1"
 FunctionEnd
 
+Function OnUsbClick
+  Pop $0
+  Call ToggleUsbLogin
+FunctionEnd
+
+Function ToggleUsbLogin
+  ${NSD_GetState} $IosUsbStackCheckbox $IosUsbStackState
+  EnableWindow $UsbLoginCheckbox $IosUsbStackState
+FunctionEnd
+
 Function OptionsPage
   nsDialogs::Create 1018
   Pop $0
@@ -223,17 +269,23 @@ Function OptionsPage
   ${NSD_CreateLabel} 0 15u 100% 16u "快捷方式创建在当前用户桌面；不勾选时仍会创建开始菜单快捷方式。"
   Pop $0
 
-  ${NSD_CreateCheckbox} 0 34u 100% 12u "安装 iPhone USB 替代驱动栈（实验，需要管理员权限）"
+  ${NSD_CreateCheckbox} 0 34u 100% 12u "安装 iPhone USB 连接驱动（推荐，需要管理员权限）"
   Pop $IosUsbStackCheckbox
   ${NSD_SetState} $IosUsbStackCheckbox $IosUsbStackState
 
-  ${NSD_CreateLabel} 0 50u 100% 34u "仅在 Apple 设备的 iPhone USB 通道不可用时勾选。会请求管理员权限，停用 Apple 设备进程并把 USB 驱动绑定替换为 libusb-win32，安装 usbmuxd 与 27015→37015 端口转发；之后 Apple 设备/iTunes 的 USB 功能可能不可用。不会改动 PDD 安全组件。详见 resources\app\native\ios-usb-stack\README.txt；手机需连接并解锁，且已信任此电脑。"
+  ${NSD_CreateCheckbox} 12u 50u 96% 12u "登录 Windows 时启动 iPhone 连接服务"
+  Pop $UsbLoginCheckbox
+  ${NSD_SetState} $UsbLoginCheckbox $UsbLoginState
+  ${NSD_OnClick} $IosUsbStackCheckbox OnUsbClick
+  Call ToggleUsbLogin
+  ${NSD_CreateLabel} 0 68u 100% 60u "将使用 libusb0 和 netmuxd 接管 iPhone USB 连接。Apple 设备、iTunes 和系统照片导入可能无法使用。请先退出 Apple 设备和 iTunes，连接并解锁一台 iPhone。未连接时会在之后接入一台兼容的 iPhone 时自动切换。取消勾选会保留现有驱动。"
   Pop $0
 
   nsDialogs::Show
 FunctionEnd
 
 Function OptionsPageLeave
+  ${NSD_GetState} $UsbLoginCheckbox $UsbLoginState
   ${NSD_GetState} $DesktopShortcutCheckbox $DesktopShortcutState
   ${NSD_GetState} $IosUsbStackCheckbox $IosUsbStackState
 FunctionEnd
@@ -361,22 +413,21 @@ Section "安装" SecInstall
     WriteRegStr HKCU "Software\Classes\Applications\Phone Media.exe\FriendlyAppName" "" "Phone Media"
     WriteRegStr HKCU "Software\Classes\Applications\Phone Media.exe\shell\open\command" "" "$\"$INSTDIR\Phone Media.exe$\" $\"%1$\""
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
-    ; ---- 可选的 iPhone USB 替代驱动栈（需要管理员） ----
+    ${IfNot} ${Silent}
+      WriteRegStr HKCU "Software\Phone Media" "IosUsbStack" "$IosUsbStackState"
+      WriteRegStr HKCU "Software\Phone Media" "UsbLogin" "$UsbLoginState"
+    ${EndIf}
     ${If} $IosUsbStackState == ${BST_CHECKED}
-      DetailPrint "安装 iPhone USB 替代驱动栈（交互安装会请求管理员权限；静默安装要求当前已是管理员）..."
-      ${If} ${Silent}
-        nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\app\native\ios-usb-stack\install-ios-usb-stack.ps1" -InstallDir "$INSTDIR" -NoElevate'
-      ${Else}
-        nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\app\native\ios-usb-stack\install-ios-usb-stack.ps1" -InstallDir "$INSTDIR"'
-      ${EndIf}
-      Pop $0
+      DetailPrint "正在安装 iPhone USB 连接驱动和 netmuxd…"
+      !insertmacro RunUsbSetup Install
       ${If} $0 == "0"
-        DetailPrint "iPhone USB 替代驱动栈已安装。"
+        DetailPrint "已通过 netmuxd 识别 iPhone。"
+      ${ElseIf} $0 == "10"
+        DetailPrint "组件已安装，等待连接一台兼容的 iPhone 后自动绑定。"
       ${Else}
-        DetailPrint "iPhone USB 替代驱动栈未安装成功（退出代码 $0）；Phone Media 本身已安装，安装器以非 0 退出。"
+        DetailPrint "iPhone USB 驱动安装未完成，退出代码 $0。"
         ${IfNot} ${Silent}
-          ReadEnvStr $R3 "ProgramData"
-          MessageBox MB_ICONEXCLAMATION|MB_OK "iPhone USB 替代驱动栈没有安装成功（退出代码 $0）。$\r$\n$\r$\nPhone Media 已安装，但 iPhone 的 USB 投屏可能仍不可用。交互安装请确认 iPhone 已连接并解锁、在 UAC 提示中允许；静默安装需以管理员身份运行安装器。修正后重新运行安装器并再次勾选该项；已做的部分栈改动也可通过卸载 Phone Media 让卸载器清理。$\r$\n$\r$\n日志：$R3\Phone Media\ios-usb-stack\logs"
+          MessageBox MB_ICONEXCLAMATION|MB_OK "Phone Media 已安装，iPhone USB 驱动未完成配置（代码 $0）。请退出 Apple 设备和 iTunes，只连接一台已解锁的 iPhone 并允许管理员操作。可在设置中检查驱动，或重新运行安装器。"
         ${EndIf}
         SetErrorLevel $0
       ${EndIf}
@@ -440,6 +491,22 @@ Section "Uninstall"
     Goto uninstall_done
 
   uninstall_owned:
+    ReadEnvStr $R1 "ProgramData"
+    IfFileExists "$PROGRAMFILES64\Phone Media USB\setup.lock" uninstall_ios_stack
+    IfFileExists "$R1\Phone Media\ios-usb-stack" uninstall_ios_stack
+    IfFileExists "$R1\Phone Media\ios-usb-stack\remove-stack.ps1" 0 uninstall_ios_stack_done
+  uninstall_ios_stack:
+    StrCpy $UsbLoginState 0
+    !insertmacro RunUsbSetup Remove
+    ${If} $0 != 0
+      DetailPrint "iPhone USB 还原未完成，保留卸载入口，退出代码 $0。"
+      ${IfNot} ${Silent}
+        MessageBox MB_ICONEXCLAMATION|MB_OK "未能确认 iPhone USB 驱动已恢复（代码 $0）。请接回原手机、解锁并允许管理员权限，然后重试卸载。"
+      ${EndIf}
+      SetErrorLevel $0
+      Quit
+    ${EndIf}
+  uninstall_ios_stack_done:
     Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
     Delete "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk"
     RMDir "$SMPROGRAMS\${PRODUCT_NAME}"
@@ -453,58 +520,6 @@ Section "Uninstall"
     DeleteRegKey HKCU "Software\Classes\PhoneMedia.Apk"
     DeleteRegKey HKCU "Software\Classes\Applications\Phone Media.exe"
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
-    ; ---- 移除可选的 iPhone USB 替代驱动栈（若安装过） ----
-    ReadEnvStr $R1 "ProgramData"
-    IfFileExists "$R1\Phone Media\ios-usb-stack\installed.json" 0 uninstall_ios_stack_done
-    IfFileExists "$INSTDIR\resources\app\native\ios-usb-stack\uninstall-ios-usb-stack.ps1" 0 uninstall_ios_stack_missing
-    ${If} ${Silent}
-      DetailPrint "移除 iPhone USB 替代驱动栈（静默卸载要求管理员上下文，不弹 UAC）..."
-      nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\app\native\ios-usb-stack\uninstall-ios-usb-stack.ps1" -NoElevate'
-    ${Else}
-      DetailPrint "移除 iPhone USB 替代驱动栈（将请求管理员权限）..."
-      nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\app\native\ios-usb-stack\uninstall-ios-usb-stack.ps1"'
-    ${EndIf}
-    Pop $0
-    ${If} $0 == "0"
-      DetailPrint "iPhone USB 替代驱动栈已移除，Apple USB 驱动绑定已确认恢复或未使用替代栈。"
-    ${ElseIf} $0 == "7"
-      DetailPrint "iPhone USB 替代驱动栈清理未完成或 Apple 驱动恢复未确认（退出代码 7）。"
-      ${IfNot} ${Silent}
-        MessageBox MB_ICONEXCLAMATION|MB_OK "iPhone USB 替代驱动栈未完全移除或 Apple USB 驱动绑定尚未恢复（退出代码 7）。$\r$\n$\r$\n请查看 $R1\Phone Media\ios-usb-stack\logs；连接并解锁 iPhone 后，用管理员 PowerShell 重新运行：$\r$\n$R1\Phone Media\ios-usb-stack\remove-stack.ps1$\r$\n$\r$\n完成后重新打开 Apple 设备。"
-      ${EndIf}
-      SetErrorLevel 7
-    ${ElseIf} $0 == "12"
-      DetailPrint "iPhone USB 替代驱动栈清理需要管理员权限（退出代码 12）；Phone Media 应用文件仍会移除。"
-      ${IfNot} ${Silent}
-        MessageBox MB_ICONEXCLAMATION|MB_OK "未获得管理员权限（退出代码 12），iPhone USB 替代驱动栈未清理。$\r$\n$\r$\n请用管理员身份重新运行卸载器，或在管理员 PowerShell 中运行 $R1\Phone Media\ios-usb-stack\remove-stack.ps1。"
-      ${EndIf}
-      SetErrorLevel 12
-    ${Else}
-      DetailPrint "移除 iPhone USB 替代驱动栈未完成（退出代码 $0）。"
-      ${IfNot} ${Silent}
-        MessageBox MB_ICONEXCLAMATION|MB_OK "移除 iPhone USB 替代驱动栈没有完成（退出代码 $0）。$\r$\n$\r$\n请查看 $R1\Phone Media\ios-usb-stack\logs，或用管理员 PowerShell 运行 $R1\Phone Media\ios-usb-stack\remove-stack.ps1。"
-      ${EndIf}
-      SetErrorLevel $0
-    ${EndIf}
-    Goto uninstall_ios_stack_done
-  uninstall_ios_stack_missing:
-    IfFileExists "$R1\Phone Media\ios-usb-stack\remove-stack.ps1" 0 uninstall_ios_stack_missing_done
-    DetailPrint "安装目录缺少卸载脚本，尝试使用 ProgramData 中的 remove-stack.ps1。"
-    ${If} ${Silent}
-      nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$R1\Phone Media\ios-usb-stack\remove-stack.ps1" -NoElevate'
-    ${Else}
-      nsExec::ExecToLog '"$PowerShellExe" -NoProfile -ExecutionPolicy Bypass -File "$R1\Phone Media\ios-usb-stack\remove-stack.ps1"'
-    ${EndIf}
-    Pop $0
-    DetailPrint "ProgramData 卸载脚本退出代码：$0"
-    ${If} $0 != "0"
-      SetErrorLevel $0
-    ${EndIf}
-    Goto uninstall_ios_stack_done
-  uninstall_ios_stack_missing_done:
-    DetailPrint "安装目录与 ProgramData 都缺少 iPhone USB 替代驱动栈卸载脚本，跳过清理。"
-    SetErrorLevel 7
-  uninstall_ios_stack_done:
     Goto uninstall_delete_files
 
   uninstall_delete_files:

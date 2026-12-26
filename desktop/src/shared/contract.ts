@@ -24,6 +24,7 @@ export const PREVIEW_URL_PREFIX = PREVIEW_SCHEME + "://preview/";
 /** IPC 通道名：invoke/handle 与主进程 -> 渲染层事件推送共用。 */
 export const IPC = {
   environment: "pmd:environment",
+  checkIphoneDriver: "pmd:check-iphone-driver",
   listDevices: "pmd:list-devices",
   selectDevice: "pmd:select-device",
   /** Windows 上 iPhone 的首选连接通道（wpd / afc）；macOS 忽略。 */
@@ -906,6 +907,7 @@ export type IphoneChannel = "wpd" | "afc";
 
 export interface DesktopBridge {
   environment(): Promise<EnvironmentInfo>;
+  checkIphoneDriver(): Promise<string>;
   listDevices(): Promise<DevicesSnapshot>;
   selectDevice(deviceKey: string): Promise<DevicesSnapshot>;
   /** 设置 Windows 上 iPhone 的首选连接通道；其它平台是 no-op。 */

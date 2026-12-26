@@ -90,6 +90,7 @@ const bridge: DesktopBridge = {
     ipcRenderer.on(IPC.mcpState, handler);
     return () => { ipcRenderer.removeListener(IPC.mcpState, handler); };
   },
+  checkIphoneDriver: (): Promise<string> => ipcRenderer.invoke(IPC.checkIphoneDriver) as Promise<string>,
   environment: (): Promise<EnvironmentInfo> =>
     ipcRenderer.invoke(IPC.environment) as Promise<EnvironmentInfo>,
   listDevices: (): Promise<DevicesSnapshot> =>

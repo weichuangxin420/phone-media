@@ -655,6 +655,8 @@ class ShellV2Client:
                 allow_start_server=allow_start_server,
             )
             handle.attach(sock)
+            if effective_timeout < IO_POLL_SECONDS:
+                sock.settimeout(max(0.05, effective_timeout))
             try:
                 self._request(sock, f"host:transport:{self.serial}", deadline, handle)
             except TimeoutError:

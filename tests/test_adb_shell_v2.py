@@ -585,17 +585,22 @@ class PushAndInstallTests(unittest.TestCase):
         self.assertFalse(cancel_event.is_set())
 
     def test_request_stage_timeout_propagates_timeout_error(self) -> None:
+        release = threading.Event()
+
         def handler(server_sock: socket.socket, _addr) -> None:  # noqa: ANN001
             _recv_adb_request(server_sock)
-            time.sleep(0.5)
+            release.wait(timeout=5.0)
 
         fake_connect, threads = _make_fake_connect(handler)
         client = ShellV2Client("ser-1", timeout=0.2)
-        with mock.patch("adb_shell_v2.socket.create_connection", side_effect=fake_connect):
-            with self.assertRaises(TimeoutError):
-                client.run_command("true")
-        for thread in threads:
-            thread.join(2.0)
+        try:
+            with mock.patch("adb_shell_v2.socket.create_connection", side_effect=fake_connect):
+                with self.assertRaises(TimeoutError):
+                    client.run_command("true")
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(2.0)
 
     def test_service_not_found_probes_shell_v2_features_instead_of_offline(self) -> None:
         def handler(server_sock: socket.socket, _addr) -> None:  # noqa: ANN001

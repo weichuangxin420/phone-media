@@ -17,7 +17,7 @@
 - Windows 桌面端选中 iPhone 后，在最近媒体旁点击「仅看截图」，可浏览、预览和复制手机已保存的系统截图。默认 WPD 分批识别最近最多 300 项，AFC 最多 100 项；Windows WPD 设备发现也会包含 Apple iPad，同样显示该入口（共用 EXIF 筛选路径，未在 iPad 真机验证）。缺少系统截图标记的图片可能被漏掉，详见 [Windows 截图筛选](desktop/README.md#windows-读取-iphone-已保存的截图)。
 - 高清预览支持图片缩放/拖动、视频播放与倍速、左右切换、`⌘C` / `Ctrl+C` 复制；图片预览支持箭头/画框标注并直接导出到剪贴板。
 - Android 未选中媒体时，复制快捷键会获取当前手机屏幕截图；视频复制完整原文件（超过 150 MB 拒绝）。
-- 当前选中 Android 时，可把单个 `.apk` 拖入窗口，经 ADB 安装到该设备。Windows 端自当前源码起（未发布，未在 Windows 真机验证）默认改用纯标准库原生 ADB Shell V2（`adb_shell_v2.py`，可由 `PMD_ANDROID_SHELL_V2=1/0` 覆盖）替代 `adb push`、`adbutils.sync.push` 与 `adb install`（文件推送走原子 `cat` + 字节校验，APK 首选 `cmd package install -r -S <size>` 流式安装，仅明确不兼容时回退临时文件安装；macOS/Linux 默认路径不变，`adb pull` 与既有 `adbutils` 打包链路暂保留）。
+- 当前选中 Android 时，可把单个 `.apk` 拖入窗口，经 ADB 安装到该设备。Windows 端自当前源码起（未发布，尚未重打包安装器）默认改用纯标准库原生 ADB Shell V2（`adb_shell_v2.py`，可由 `PMD_ANDROID_SHELL_V2=1/0` 覆盖）替代 `adb push`、`adbutils.sync.push` 与 `adb install`（已完成 3 轮独立 CR 并在真实 Windows 11 + 华为 P30 Pro Android 10 验证：0 B～8 MiB 二进制校验与 20.74 MiB/s、原子替换、`/sdcard` 无 `chmod` 推送、`AndroidClipboardWatch` 控制通道握手、APK 流式方案 A/回退方案 B 无效包探针、取消与超时隔离均通过且全程在线；未实测完整安装包 GUI/视频流与真实 APK `Success` 安装；macOS/Linux 默认路径不变，`adb pull` 与既有 `adbutils` 打包链路暂保留）。
 
 ### 未投屏快捷操作（2026-12-22 / 2026-12-23 / 2026-12-25）
 

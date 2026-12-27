@@ -544,3 +544,22 @@ WPD 后备通道需要真实的 Windows helper，不能在 macOS 伪造。已有
 - 线上验收：两平台 `currentVersion=0.1.52` 均返回 200、`application/json; charset=utf-8`、`Cache-Control: no-store`、`schema=1`、`channel=stable`、`latestVersion=0.1.53`，`asset` 与 `releaseNotes` 完全一致；两平台 `currentVersion=0.1.53` 均返回 200 且 `asset=null`；错误路径 `platform=linux` 400、`macos&arch=x64` 404、`POST` 405（`Allow: GET`）；两个 asset `HEAD` 200，精确 `Content-Length`、`Cache-Control: public, max-age=31536000, immutable`；两平台完整下载（总计 179.3 s）大小与 SHA-256 与清单一致，Windows `.exe` 具备 `MZ` 头，macOS `.dmg` `hdiutil verify` VALID、版本 `0.1.53`、`codesign --verify --deep --strict` 通过、`.pyc` 0、关键文件与仓库一致；临时下载已清理。
 - 限制：未安装真实可安装 APK 验证 `Success` 终态；未在 Windows 目标机接入真实 iPhone 复测最终 `0.1.53` 安装版的媒体、投屏、带手机驱动绑定与 `netmuxd`；未在 Windows 测试 Xiaomi 14 或其他 ROM；未覆盖本机 `/Applications/Phone Media.app`；未做客户端「检查更新/下载并安装」E2E；macOS 仅 ad-hoc 签名，Windows 安装器未签名，更新通道仍为内网明文 HTTP、清单未独立签名。
 - 证据：`desktop/artifacts/manual-test/publish-0153-20261226/`（`report.md`、`logs/makensis-windows-0153.log`、`results/publish-output.txt`、`results/online-verify.txt`、`results/api-*-0152.json`、`upload/release-notes.txt`）。
+
+<a id="release-0-1-54"></a>
+
+## 35. 2026-12-27 0.1.54 发布记录（已执行）
+
+本次在 `6c988eb` 上升级版本号，发布提交为 `f89804e`，协议保持 21。用户可在「设置 → 快捷键 → 截屏到剪贴板」录入功能键或组合键、停用或恢复 F3。两窗口同步设置，停用快捷键仍可点击投屏工具栏截屏。
+
+| 下载 | 发布时间（UTC） | 字节 | SHA-256 |
+|---|---|---:|---|
+| [Windows x64](http://hanshousang-hss.test.net/phone-media/windows/x64/0.1.54/Phone-Media-0.1.54-x64.exe) | 2026-12-27T02:57:27Z | 178,659,488 | `1280a9c81122c6660d7ae34be77e221b2eba9ec9da9b84364c318129556d3382` |
+| [macOS arm64](http://hanshousang-hss.test.net/phone-media/macos/arm64/0.1.54/Phone-Media-0.1.54-arm64.dmg) | 2026-12-27T02:57:28Z | 134,123,410 | `58dae55406b5c3792035e68f173cc6e2d545d9bd17987aeb6990743accac81c2` |
+
+- **构建与回归**。类型检查和构建通过。渲染层 410/410、MCP 24/24、更新服务 6/6。桌面 Python 共 883 项，跳过 13 项。根目录 Python 共 350 项，跳过 17 项。其余均通过。macOS 正式包的快捷键界面检查 51/51 通过。
+- **安装包**。Windows NSIS 解包后，构建目录中的 4,812 个文件逐一比对一致，另有安装器插件和卸载程序。macOS DMG 校验通过，应用版本、ad-hoc 签名和 2,851 个文件及符号链接均复核通过。两平台均确认新快捷键代码、33 个编译文件和 7 个关键组件与构建输入一致，无 Python 字节码缓存。
+- **线上发布**。两包和 532 字节更新说明在服务器复算 SHA-256 后，执行 `publish.mjs publish`，先 Windows 再 macOS。两次发布均已写入审计。清理本次临时上传目录后再次执行 `verify` 和 `list`，两平台均通过。
+- **线上验收**。0.1.52 和 0.1.53 均收到相同的 0.1.54 清单，0.1.54 返回 `asset=null`。两平台 HEAD 的长度与缓存头正确，完整下载的字节数与 SHA-256 均与本地一致。线上 EXE 通过 NSIS 解压测试，线上 DMG 通过完整性、挂载、版本、签名与逐文件检查。Linux、macOS x64 和 POST 分别返回 400、404 和 405。
+- **客户端**。隔离的 macOS 0.1.52、0.1.53 在「软件更新」中显示新版本、完整更新说明及「下载并安装」。0.1.54 显示已是最新，共用旧版测试配置时保留相册开关并默认使用 F3。
+- **范围**。未覆盖本机安装版，未执行客户端自动覆盖安装。Windows 未实机安装，本次手机截屏未真机验证。macOS 仅作 ad-hoc 签名，Windows 安装器未签名。更新服务沿用内网 HTTP，清单没有独立签名。
+- **证据**。本机 `desktop/artifacts/manual-test/publish-0154-20261227/report.md` 及同目录的 `results/`、`logs/`。

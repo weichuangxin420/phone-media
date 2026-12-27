@@ -284,11 +284,20 @@
   color: var(--on-accent);
 }
 
-.qr-paste-row {
+.qr-paste-zone {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 10px 12px;
+  padding: 12px 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 4px;
+  background: var(--surface-1);
+  transition: border-color 120ms var(--ease-quart);
+}
+
+.qr-paste-zone:hover {
+  border-color: var(--accent-ring);
 }
 
 .qr-paste-hint {
@@ -336,6 +345,31 @@
   border-left-color: var(--danger);
   background: var(--danger-soft);
   color: var(--danger-strong);
+}
+
+.qr-output-single {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.qr-output-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 180px;
+  align-items: start;
+  gap: 10px;
+}
+
+.qr-output-grid .qr-image-frame {
+  max-height: 156px;
+}
+
+.qr-output-grid .qr-image-frame img {
+  max-height: 142px;
+}
+
+.qr-output-grid .qr-image-meta {
+  text-align: left;
 }
 
 .qr-image {
@@ -816,6 +850,14 @@
     flex-wrap: wrap;
     padding-left: 16px;
     padding-right: 16px;
+  }
+
+  .qr-output-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .qr-paste-zone {
+    align-items: flex-start;
   }
 
   .monitor-auth-meta {

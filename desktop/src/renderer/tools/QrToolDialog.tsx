@@ -2,8 +2,8 @@
  * 「小工具」弹窗：包含「二维码解析」「Monitor 日志鉴权」「最近商详访问记录」三个模块。
  *
  * 二维码模块只通过主进程 clipboard（W3C ClipboardItem 的 image/* Blob）读取图片，
- * 渲染层用 canvas + jsQR 离线解析，不读取本地文件路径、不写日志；二维码文本只在用户明确点击
- * 「用默认浏览器打开」时，经主进程再次校验后交给系统默认浏览器。
+ * 渲染层用 canvas + jsQR 离线解析，不读取本地文件路径、不写日志；识别到安全的 http/https 链接后
+ * 经主进程再次校验并自动交给系统默认浏览器，非链接文本只展示、不自动打开。
  * Monitor 模块通过主进程 IPC 请求线上 Web 服务（与线上页面同域，见 MonitorTools.tsx），
  * 请求只含固定查询条件或分钟数，不发送手机、媒体或设备信息，鉴权凭据留在服务端。
  */
@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKe
 import {
   classifyQrContent,
   parseQrClipboardReadResult,
+  shouldAutoOpenQrUrl,
   type QrClipboardImage,
   type QrContentClassification,
 } from "../../shared/qr-tool";
@@ -87,13 +88,22 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
   const [image, setImage] = useState<QrClipboardImage | null>(null);
   const [result, setResult] = useState<QrResult | null>(null);
   const [opening, setOpening] = useState(false);
+  const [autoOpened, setAutoOpened] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const busy = stage === "reading" || stage === "decoding" || opening;
   busyRef.current = busy;
   const resultIsUrl = result !== null && result.classification.kind === "url" && result.classification.url !== null;
+  const pasteButtonLabel =
+    stage === "reading"
+      ? "正在读取…"
+      : stage === "decoding"
+        ? "正在解析…"
+        : opening
+          ? "正在打开…"
+          : "粘贴图片";
 
-  /** 读图片 → 校验 IPC 响应 → canvas 限尺寸 → jsQR；请求序号丢弃过期的异步结果。 */
+  /** 读图片 → 校验 IPC 响应 → canvas 限尺寸 → jsQR → 安全链接自动打开；请求序号丢弃过期的异步结果。 */
   const pasteImage = useCallback(async () => {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -103,60 +113,85 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
     setStatus({ tone: "info", text: "正在读取剪贴板图片…" });
     setImage(null);
     setResult(null);
+    setAutoOpened(false);
     setCopied(false);
     setOpening(false);
 
-    let raw: unknown;
     try {
-      raw = await window.desktop.readQrClipboardImage();
-    } catch (error) {
-      if (requestSeqRef.current !== seq) return;
-      setStage("error");
-      setStatus({ tone: "error", text: readableError(error, "读取剪贴板图片失败，请重试。") });
-      return;
-    }
-    if (requestSeqRef.current !== seq) return;
-
-    const parsed = parseQrClipboardReadResult(raw);
-    if (parsed === null) {
-      setStage("error");
-      setStatus({ tone: "error", text: "剪贴板图片响应异常，请重新复制后重试。" });
-      return;
-    }
-    if (parsed.kind === "empty") {
-      setStage("error");
-      setStatus({ tone: "error", text: "剪贴板中没有图片。请先复制图片或截图，再点「粘贴图片」。" });
-      return;
-    }
-    if (parsed.kind === "too_large") {
-      setStage("error");
-      const sizeText =
-        parsed.width !== null && parsed.height !== null ? "（" + parsed.width + "×" + parsed.height + "）" : "";
-      setStatus({ tone: "error", text: "剪贴板图片过大" + sizeText + "，请先缩小后再试。" });
-      return;
-    }
-
-    setImage(parsed.image);
-    setStage("decoding");
-    setStatus({ tone: "info", text: "正在解析二维码…" });
-    try {
-      /* 先让「正在解析」状态绘制出来，再做同步的 jsQR 计算。 */
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-      if (requestSeqRef.current !== seq) return;
-      const text = await decodeQrFromDataUrl(parsed.image.dataUrl);
-      if (requestSeqRef.current !== seq) return;
-      if (text === null) {
+      let raw: unknown;
+      try {
+        raw = await window.desktop.readQrClipboardImage();
+      } catch (error) {
+        if (requestSeqRef.current !== seq) return;
         setStage("error");
-        setStatus({ tone: "error", text: "未识别到二维码。请确认图片清晰、二维码完整后再试。" });
+        setStatus({ tone: "error", text: readableError(error, "读取剪贴板图片失败，请重试。") });
         return;
       }
-      setResult({ text, classification: classifyQrContent(text) });
-      setStage("success");
-      setStatus({ tone: "success", text: "识别成功。" });
-    } catch (error) {
       if (requestSeqRef.current !== seq) return;
-      setStage("error");
-      setStatus({ tone: "error", text: readableError(error, "图片解析失败，请重新复制图片后再试。") });
+
+      const parsed = parseQrClipboardReadResult(raw);
+      if (parsed === null) {
+        setStage("error");
+        setStatus({ tone: "error", text: "剪贴板图片响应异常，请重新复制后重试。" });
+        return;
+      }
+      if (parsed.kind === "empty") {
+        setStage("error");
+        setStatus({ tone: "error", text: "剪贴板中没有图片。请先复制图片或截图，再点「粘贴图片」。" });
+        return;
+      }
+      if (parsed.kind === "too_large") {
+        setStage("error");
+        const sizeText =
+          parsed.width !== null && parsed.height !== null ? "（" + parsed.width + "×" + parsed.height + "）" : "";
+        setStatus({ tone: "error", text: "剪贴板图片过大" + sizeText + "，请先缩小后再试。" });
+        return;
+      }
+
+      setImage(parsed.image);
+      setStage("decoding");
+      setStatus({ tone: "info", text: "正在解析二维码…" });
+      try {
+        /* 先让「正在解析」状态绘制出来，再做同步的 jsQR 计算。 */
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        if (requestSeqRef.current !== seq) return;
+        const text = await decodeQrFromDataUrl(parsed.image.dataUrl);
+        if (requestSeqRef.current !== seq) return;
+        if (text === null) {
+          setStage("error");
+          setStatus({ tone: "error", text: "未识别到二维码。请确认图片清晰、二维码完整后再试。" });
+          return;
+        }
+        const classification = classifyQrContent(text);
+        setResult({ text, classification });
+        setStage("success");
+        if (shouldAutoOpenQrUrl(classification)) {
+          setOpening(true);
+          setStatus({ tone: "info", text: "已识别链接，正在用默认浏览器打开…" });
+          try {
+            await window.desktop.openQrExternalUrl(classification.url);
+            if (requestSeqRef.current !== seq) return;
+            setAutoOpened(true);
+            setStatus({ tone: "success", text: "已识别链接并自动在默认浏览器中打开。" });
+          } catch (error) {
+            if (requestSeqRef.current !== seq) return;
+            setStatus({
+              tone: "error",
+              text: readableError(error, "已识别链接，但无法用默认浏览器打开，请检查系统默认浏览器设置。"),
+            });
+          } finally {
+            if (requestSeqRef.current === seq) setOpening(false);
+          }
+        } else {
+          setStatus({ tone: "success", text: "识别成功，内容不是网页链接，仅显示为文本。" });
+        }
+      } catch (error) {
+        if (requestSeqRef.current !== seq) return;
+        setStage("error");
+        setStatus({ tone: "error", text: readableError(error, "图片解析失败，请重新复制图片后再试。") });
+      }
+    } finally {
+      if (requestSeqRef.current === seq) busyRef.current = false;
     }
   }, []);
   pasteRef.current = () => { void pasteImage(); };
@@ -169,6 +204,7 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
     try {
       await window.desktop.openQrExternalUrl(result.classification.url);
       if (requestSeqRef.current !== seq) return;
+      setAutoOpened(true);
       setStatus({ tone: "success", text: "已在默认浏览器中打开链接。" });
     } catch (error) {
       if (requestSeqRef.current !== seq) return;
@@ -369,21 +405,21 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
                 <span className="qr-module-badge" aria-hidden="true">QR · 离线</span>
               </header>
               <p className="qr-module-lead">
-                从系统剪贴板读取图片，用 canvas 限制像素后在本机离线识别二维码，并显示其中的文本。
+                从系统剪贴板读取图片，用 canvas 限制像素后在本机离线识别二维码；识别到 http / https 链接后直接用默认浏览器打开，普通文本仅展示。
               </p>
               <div className="qr-module-body">
-                <div className="qr-paste-row">
+                <div className="qr-paste-zone">
                   <button
                     type="button"
                     className="qr-btn qr-btn-primary"
                     onClick={() => { void pasteImage(); }}
                     disabled={busy}
-                    aria-busy={stage === "reading" || stage === "decoding"}
+                    aria-busy={busy}
                   >
-                    粘贴图片
+                    {pasteButtonLabel}
                   </button>
                   <span className="qr-paste-hint">
-                    也可在弹窗内按 <kbd>{PASTE_SHORTCUT_LABEL}</kbd> 从剪贴板读取
+                    按 <kbd>{PASTE_SHORTCUT_LABEL}</kbd> 直接粘贴二维码截图，识别到网页链接后自动用默认浏览器打开
                   </span>
                 </div>
 
@@ -394,56 +430,62 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
                   aria-atomic="true"
                   data-tone={status?.tone ?? "info"}
                 >
-                  {status?.text ?? "可先用截图工具或浏览器复制一张图片，再点「粘贴图片」。"}
+                  {status?.text ?? "可先用截图工具或浏览器复制一张图片，再点「粘贴图片」或直接粘贴。"}
                 </p>
 
-                {image !== null ? (
-                  <figure className="qr-image">
-                    <div className="qr-image-frame">
-                      <img src={image.dataUrl} alt="剪贴板图片预览" />
-                    </div>
-                    <figcaption className="qr-image-meta">
-                      {image.width} × {image.height} · {formatBytes(image.bytes)} · 仅在本机处理
-                    </figcaption>
-                  </figure>
-                ) : null}
+                {result !== null || image !== null ? (
+                  <div className={result !== null && image !== null ? "qr-output-grid" : "qr-output-single"}>
+                    {result !== null ? (
+                      <section className="qr-result" aria-label="二维码解析结果">
+                        <div className="qr-result-head">
+                          <span className="qr-result-eyebrow">Result / 解析结果</span>
+                          <span className={"qr-result-kind" + (resultIsUrl ? " is-url" : "")}>
+                            {resultIsUrl ? (autoOpened ? "http/https 链接 · 已自动打开" : "http/https 链接") : "文本"}
+                          </span>
+                        </div>
+                        <pre className="qr-result-text" tabIndex={0} aria-label="二维码内容">{result.text}</pre>
+                        <div className="qr-result-actions">
+                          {resultIsUrl ? (
+                            <button
+                              type="button"
+                              className="qr-btn qr-btn-primary"
+                              onClick={() => { void openInBrowser(); }}
+                              disabled={opening}
+                              aria-busy={opening}
+                            >
+                              {opening ? "正在打开…" : "用默认浏览器打开"}
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="qr-btn"
+                            onClick={() => { void copyResultText(); }}
+                            disabled={opening}
+                          >
+                            {copied ? "已复制" : "复制文本"}
+                          </button>
+                        </div>
+                        <p className="qr-result-note">
+                          {resultIsUrl
+                            ? autoOpened
+                              ? "已自动用默认浏览器打开该 http / https 链接；如需再次打开，可点击上方按钮。"
+                              : "只有 http / https 链接可交给默认浏览器。若自动打开失败，可点击上方按钮或按 Enter 重试。"
+                            : "这不是可安全打开的 http / https 链接，仅显示为文本；可复制后自行处理。"}
+                        </p>
+                      </section>
+                    ) : null}
 
-                {result !== null ? (
-                  <section className="qr-result" aria-label="二维码解析结果">
-                    <div className="qr-result-head">
-                      <span className="qr-result-eyebrow">Result / 解析结果</span>
-                      <span className={"qr-result-kind" + (resultIsUrl ? " is-url" : "")}>
-                        {resultIsUrl ? "http/https 链接" : "文本"}
-                      </span>
-                    </div>
-                    <pre className="qr-result-text" tabIndex={0} aria-label="二维码内容">{result.text}</pre>
-                    <div className="qr-result-actions">
-                      {resultIsUrl ? (
-                        <button
-                          type="button"
-                          className="qr-btn qr-btn-primary"
-                          onClick={() => { void openInBrowser(); }}
-                          disabled={opening}
-                          aria-busy={opening}
-                        >
-                          {opening ? "正在打开…" : "用默认浏览器打开"}
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="qr-btn"
-                        onClick={() => { void copyResultText(); }}
-                        disabled={opening}
-                      >
-                        {copied ? "已复制" : "复制文本"}
-                      </button>
-                    </div>
-                    <p className="qr-result-note">
-                      {resultIsUrl
-                        ? "只有 http / https 链接可交给默认浏览器。不会自动打开，点击按钮或在该按钮上按 Enter 才会打开。"
-                        : "这不是可安全打开的 http / https 链接，仅显示为文本；可复制后自行处理。"}
-                    </p>
-                  </section>
+                    {image !== null ? (
+                      <figure className="qr-image">
+                        <div className="qr-image-frame">
+                          <img src={image.dataUrl} alt="剪贴板图片预览" />
+                        </div>
+                        <figcaption className="qr-image-meta">
+                          {image.width} × {image.height} · {formatBytes(image.bytes)} · 仅在本机处理
+                        </figcaption>
+                      </figure>
+                    ) : null}
+                  </div>
                 ) : null}
               </div>
             </section>

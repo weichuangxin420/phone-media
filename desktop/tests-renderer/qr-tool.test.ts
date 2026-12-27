@@ -20,6 +20,7 @@ import {
   isQrClipboardSizeAllowed,
   parseQrClipboardReadResult,
   safeQrExternalUrl,
+  shouldAutoOpenQrUrl,
 } from "../src/shared/qr-tool.ts";
 
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -152,6 +153,25 @@ test("classifyQrContent 区分可打开链接与普通文本", () => {
   assert.deepEqual(classifyQrContent("smb://host/share"), { kind: "text", url: null });
 });
 
+test("shouldAutoOpenQrUrl 只放行通过白名单校验的 http/https 链接", () => {
+  assert.equal(shouldAutoOpenQrUrl(classifyQrContent("https://example.com/a?b=1")), true);
+  assert.equal(shouldAutoOpenQrUrl(classifyQrContent("http://127.0.0.1:8080/ok")), true);
+  assert.equal(shouldAutoOpenQrUrl(classifyQrContent("普通文本：PMD")), false);
+  for (const rejected of [
+    "javascript:alert(1)",
+    "file:///etc/passwd",
+    "data:text/html,<script>alert(1)</script>",
+    "mailto:user@example.com",
+    "smb://server/share",
+    "https://user:pass@example.com/",
+  ]) {
+    assert.equal(shouldAutoOpenQrUrl(classifyQrContent(rejected)), false, rejected);
+  }
+  assert.equal(shouldAutoOpenQrUrl({ kind: "url", url: "javascript:alert(1)" }), false);
+  assert.equal(shouldAutoOpenQrUrl({ kind: "url", url: null }), false);
+  assert.equal(shouldAutoOpenQrUrl({ kind: "text", url: "https://example.com/" }), false);
+});
+
 test("fitQrDecodeSize 按长边和总像素等比缩小", () => {
   assert.deepEqual(fitQrDecodeSize(320, 240), { width: 320, height: 240, scaled: false });
   assert.deepEqual(fitQrDecodeSize(1600, 1000), { width: 1600, height: 1000, scaled: false });
@@ -238,6 +258,14 @@ test("弹窗具备 dialog 语义、aria-live、Esc/Tab 与 Cmd/Ctrl+V、失败�
   assert.match(dialogSource, /未识别到二维码/);
   assert.match(dialogSource, /剪贴板中没有图片/);
   assert.match(dialogSource, /用默认浏览器打开/);
+  assert.match(dialogSource, /shouldAutoOpenQrUrl\(classification\)/);
+  assert.match(dialogSource, /openQrExternalUrl\(classification\.url\)/);
+  assert.match(dialogSource, /if \(requestSeqRef\.current === seq\) busyRef\.current = false;/);
+  assert.match(dialogSource, /已识别链接并自动在默认浏览器中打开。/);
+  assert.match(dialogSource, /识别成功，内容不是网页链接，仅显示为文本。/);
+  assert.match(dialogSource, /http\/https 链接 · 已自动打开/);
+  assert.match(dialogSource, /className="qr-paste-zone"/);
+  assert.match(dialogSource, /"qr-output-grid"/);
   // 该组件只调用主进程剪贴板与打开浏览器，不访问 navigator.clipboard 读图。
   assert.doesNotMatch(dialogSource, /navigator\.clipboard\.read/);
 });

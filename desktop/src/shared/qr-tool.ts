@@ -154,3 +154,14 @@ export function classifyQrContent(text: string): QrContentClassification {
   const url = safeQrExternalUrl(text);
   return url === null ? { kind: "text", url: null } : { kind: "url", url };
 }
+
+/** 仅当分类结果与安全白名单校验同时通过时，才允许粘贴识别后自动用默认浏览器打开。 */
+export function shouldAutoOpenQrUrl(
+  classification: QrContentClassification,
+): classification is { kind: "url"; url: string } {
+  return (
+    classification.kind === "url"
+    && typeof classification.url === "string"
+    && safeQrExternalUrl(classification.url) !== null
+  );
+}

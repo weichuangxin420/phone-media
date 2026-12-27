@@ -8,6 +8,7 @@
 
 import type { IphoneChannel, MirrorQuality } from "../../shared/contract.ts";
 import { DEFAULT_TEXT_API_ORIGIN, resolveTextApiOrigin } from "../../shared/text-api.ts";
+import { DEFAULT_SCREENSHOT_SHORTCUT, normalizeScreenshotShortcut } from "./screenshotShortcut.ts";
 
 /** 固定媒体刷新间隔（毫秒）；设备状态仍固定 2 秒检测。 */
 export const MEDIA_POLL_OPTIONS = [3000, 5000, 10000] as const;
@@ -59,8 +60,10 @@ export interface AppPreferences {
    * USB 控制通道本身会在 iPhone 投屏时自动连接；关闭时仅查看画面。
    */
   iphoneMirrorControl: boolean;
+  /** 主窗口与投屏窗口共用的截屏快捷键，null 表示停用。 */
+  screenshotShortcut: string | null;
   /**
-   * F3 截图同时存入手机相册：默认关闭。开启后复制到电脑剪贴板的同时，
+   * 截图同时存入手机相册：默认关闭。开启后复制到电脑剪贴板的同时，
    * 把同一张截图写入 Android 手机相册；iPhone 不支持写入时保留剪贴板并提示。
    */
   screenshotToGallery: boolean;
@@ -80,6 +83,7 @@ export const DEFAULT_PREFERENCES: Readonly<AppPreferences> = Object.freeze({
   mirrorAudio: false,
   trackpadScroll: true,
   iphoneMirrorControl: true,
+  screenshotShortcut: DEFAULT_SCREENSHOT_SHORTCUT,
   screenshotToGallery: false,
   textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
 });
@@ -168,6 +172,7 @@ export function normalizePreferences(value: unknown): AppPreferences {
       typeof source.iphoneMirrorControl === "boolean"
         ? source.iphoneMirrorControl
         : DEFAULT_PREFERENCES.iphoneMirrorControl,
+    screenshotShortcut: normalizeScreenshotShortcut(source.screenshotShortcut),
     screenshotToGallery:
       typeof source.screenshotToGallery === "boolean"
         ? source.screenshotToGallery

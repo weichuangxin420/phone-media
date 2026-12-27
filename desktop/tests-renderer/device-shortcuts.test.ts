@@ -3,21 +3,67 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { deviceQuickShortcut, isEditableShortcutTarget, type DeviceQuickShortcutInput } from "../src/renderer/deviceShortcuts.ts";
+import {
+  formatScreenshotShortcut,
+  shortcutError,
+  shortcutFromEvent,
+} from "../src/renderer/settings/screenshotShortcut.ts";
 
 const BASE: DeviceQuickShortcutInput = {
   key: "",
+  code: "",
+  screenshotShortcut: "F3",
   repeat: false,
   metaKey: false,
   ctrlKey: false,
+  altKey: false,
+  shiftKey: false,
   composing: false,
   overlayOpen: false,
   editableTarget: false,
   mirrorActive: false,
 };
 
-test("F3 在未投屏、无弹层且焦点不在输入控件时触发截屏", () => {
+test("默认仅 F3 触发，改键或停用后原按键不再截屏", () => {
   assert.equal(deviceQuickShortcut({ ...BASE, key: "F3" }), "screenshot");
-  assert.equal(deviceQuickShortcut({ ...BASE, key: "F3", ctrlKey: true }), "screenshot");
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "F3", ctrlKey: true }), null);
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "F3", screenshotShortcut: "F8" }), null);
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "F8", screenshotShortcut: "F8" }), "screenshot");
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "F3", screenshotShortcut: null }), null);
+  assert.equal(deviceQuickShortcut({ ...BASE, key: "v", ctrlKey: true, screenshotShortcut: null }), "paste");
+});
+
+test("组合键按所有修饰键精确匹配，改键仍遵守主窗口的防误触条件", () => {
+  const shot = { ...BASE, key: "S", code: "KeyS", ctrlKey: true, shiftKey: true, screenshotShortcut: "Ctrl+Shift+S" };
+  assert.equal(deviceQuickShortcut(shot), "screenshot");
+  assert.equal(deviceQuickShortcut({ ...shot, key: "s", code: "" }), "screenshot");
+  for (const patch of [
+    { altKey: true }, { ctrlKey: false }, { metaKey: true }, { shiftKey: false },
+    { overlayOpen: true }, { editableTarget: true }, { repeat: true }, { composing: true }, { mirrorActive: true },
+  ]) {
+    assert.equal(deviceQuickShortcut({ ...shot, ...patch }), null);
+  }
+});
+
+test("录入时还原 Option 字符与上排数字，按平台显示修饰键", () => {
+  const option = shortcutFromEvent({ ...BASE, key: "å", code: "KeyA", altKey: true });
+  assert.equal(option, "Alt+A");
+  const shifted = shortcutFromEvent({ ...BASE, key: "!", code: "Digit1", shiftKey: true, metaKey: true });
+  assert.equal(shifted, "Shift+Meta+1");
+  assert.equal(formatScreenshotShortcut(shifted, true), "⇧⌘1");
+  assert.equal(formatScreenshotShortcut("Ctrl+Alt+Shift+S", false), "Ctrl+Alt+Shift+S");
+  assert.equal(formatScreenshotShortcut("Meta+F8", false), "Win+F8");
+  assert.equal(formatScreenshotShortcut("F3", true), "F3");
+});
+
+test("拒绝裸字符、导航键、保留快捷键和畸形组合，允许常用截屏组合", () => {
+  for (const name of ["A", "Shift+S", "7", "Enter", "ArrowLeft", "Tab", "Escape", "Ctrl+V", "Meta+C",
+    "Alt+F4", "Ctrl+Q", "Meta+W", "Ctrl+Shift+V", "Shift+Meta+Z", "F0", "F25", "Alt+Alt+S", "Ctrl+"]) {
+    assert.ok(shortcutError(name), name);
+  }
+  for (const name of ["F1", "F24", "Shift+F3", "Ctrl+Alt+A", "Shift+Meta+S", "Ctrl+Shift+S", "Alt+8"]) {
+    assert.equal(shortcutError(name), null, name);
+  }
 });
 
 test("Cmd/Ctrl+V 触发粘贴，其他组合键与单独 V 不触发", () => {
@@ -136,6 +182,7 @@ test("主窗口快捷键接线：仅未投屏非输入非模态时触发 F3/Cmd+
   assert.match(appSource, /import \{ deviceQuickShortcut, isEditableShortcutTarget \} from "\.\/deviceShortcuts"/);
   assert.match(appSource, /overlayOpen: settingsOpen \|\| qrToolOpen \|\| iosInstallTarget !== null \|\| previewRef\.current !== null/);
   assert.match(appSource, /mirrorActive: mirrorOnRef\.current/);
+  assert.match(appSource, /screenshotShortcut: preferences\.screenshotShortcut/);
   assert.match(appSource, /void captureScreenShortcut\(\)/);
   assert.match(appSource, /void pasteClipboardShortcut\(\)/);
   const f3Start = appSource.indexOf("const captureScreenShortcut = useCallback");
@@ -150,5 +197,6 @@ test("主窗口快捷键接线：仅未投屏非输入非模态时触发 F3/Cmd+
   const deps = appSource.slice(appSource.indexOf("/* 键盘交互 */"), appSource.indexOf("/* 供 --self-check"));
   assert.match(deps, /captureScreenShortcut/);
   assert.match(deps, /pasteClipboardShortcut/);
+  assert.match(deps, /preferences\.screenshotShortcut/);
   assert.match(deps, /iosInstallTarget/);
 });

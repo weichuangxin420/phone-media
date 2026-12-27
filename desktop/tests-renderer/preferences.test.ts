@@ -27,6 +27,7 @@ test("默认偏好：自动刷新、3 秒后备、标准密度、不静音、关
     mirrorAudio: false,
     trackpadScroll: true,
     iphoneMirrorControl: true,
+    screenshotShortcut: "F3",
     screenshotToGallery: false,
     textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
   });
@@ -53,6 +54,7 @@ test("合法字段全部保留", () => {
       mirrorAudio: true,
       trackpadScroll: false,
       iphoneMirrorControl: true,
+      screenshotShortcut: "Ctrl+Shift+S",
       screenshotToGallery: true,
       textApiOrigin: "https://api.example.com:8443",
     }),
@@ -68,6 +70,7 @@ test("合法字段全部保留", () => {
       mirrorAudio: true,
       trackpadScroll: false,
       iphoneMirrorControl: true,
+      screenshotShortcut: "Ctrl+Shift+S",
       screenshotToGallery: true,
       textApiOrigin: "https://api.example.com:8443",
     },
@@ -103,6 +106,7 @@ test("逐字段校验：非法值只回退该字段", () => {
       mirrorAudio: false,
       trackpadScroll: true,
       iphoneMirrorControl: true,
+      screenshotShortcut: "F3",
       screenshotToGallery: false,
       textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
     },
@@ -157,7 +161,21 @@ test("触控板适配：缺省为开，只接受布尔值", () => {
   }
 });
 
-test("F3 截图存入手机相册：缺省关闭，只接受布尔值，旧数据缺失时回退关闭", () => {
+test("截屏快捷键旧数据沿用 F3，显式停用和自定义值可持久化，损坏时独立回退", () => {
+  assert.equal(parsePreferences('{"screenshotToGallery":true}').screenshotShortcut, "F3");
+  for (const screenshotShortcut of [null, "F8", "Alt+F9", "Shift+Meta+S"]) {
+    const parsed = parsePreferences(JSON.stringify({ screenshotShortcut, screenshotToGallery: true }));
+    assert.equal(parsed.screenshotShortcut, screenshotShortcut);
+    assert.equal(parsed.screenshotToGallery, true);
+  }
+  for (const value of ["", "F36", "Alt+Ctrl+Q", "Meta+C", "Ctrl+V", "a", "Shift+A", 3, true, {}, ["F3"]]) {
+    const parsed = normalizePreferences({ screenshotShortcut: value, screenshotToGallery: true });
+    assert.equal(parsed.screenshotShortcut, "F3");
+    assert.equal(parsed.screenshotToGallery, true);
+  }
+});
+
+test("截图存入手机相册：缺省关闭，只接受布尔值，旧数据缺失时回退关闭", () => {
   assert.equal(normalizePreferences({}).screenshotToGallery, false);
   assert.equal(normalizePreferences({ screenshotToGallery: true }).screenshotToGallery, true);
   assert.equal(normalizePreferences({ screenshotToGallery: false }).screenshotToGallery, false);
@@ -236,6 +254,7 @@ test("JSON 往返：合法偏好不丢失", () => {
     mirrorAudio: true,
     trackpadScroll: false,
     iphoneMirrorControl: true,
+    screenshotShortcut: "Ctrl+Shift+S",
     screenshotToGallery: true,
     textApiOrigin: "http://127.0.0.1:8080",
   });
@@ -251,6 +270,7 @@ test("JSON 往返：合法偏好不丢失", () => {
     mirrorAudio: true,
     trackpadScroll: false,
     iphoneMirrorControl: true,
+    screenshotShortcut: "Ctrl+Shift+S",
     screenshotToGallery: true,
     textApiOrigin: "http://127.0.0.1:8080",
   });

@@ -31,7 +31,7 @@ import {
   iosAutoControlFailureToast,
   IOS_PREPARE_SUCCESS_TOAST,
   isApkFileName,
-  isCaptureShortcut,
+  mirrorCaptureShortcut,
   mirrorAudioUrl,
   mirrorEscapeAction,
   mirrorQualityFallbackNotice,
@@ -228,24 +228,34 @@ test("apkDragBanner 可安装时显示设备名，不可安装时说明原因", 
   assert.match(iphone.title, /不支持安装 APK/);
 });
 
-test("isCaptureShortcut 只在 Android / iPhone 投屏且没有浮层/输入时触发 F3", () => {
+test("投屏窗口与主窗口共用自定义截屏键，受输入、弹层和在途状态保护", () => {
+  const event = {
+    key: "F3", code: "F3", metaKey: false, ctrlKey: false, shiftKey: false, altKey: false,
+    repeat: false, isComposing: false, keyCode: 114,
+  };
   const base = {
-    key: "F3",
-    repeat: false,
+    event,
+    screenshotShortcut: "F3",
     dialogOpen: false,
     editableTarget: false,
     deviceKind: "android" as const,
     capturing: false,
   };
-  assert.equal(isCaptureShortcut(base), true);
-  assert.equal(isCaptureShortcut({ ...base, key: "F4" }), false);
-  assert.equal(isCaptureShortcut({ ...base, repeat: true }), false);
-  assert.equal(isCaptureShortcut({ ...base, dialogOpen: true }), false);
-  assert.equal(isCaptureShortcut({ ...base, editableTarget: true }), false);
-  assert.equal(isCaptureShortcut({ ...base, capturing: true }), false);
-  assert.equal(isCaptureShortcut({ ...base, deviceKind: "iphone" }), true);
-  assert.equal(isCaptureShortcut({ ...base, deviceKind: "harmony" }), false);
-  assert.equal(isCaptureShortcut({ ...base, deviceKind: null }), false);
+  assert.equal(mirrorCaptureShortcut(base), "capture");
+  assert.equal(mirrorCaptureShortcut({ ...base, screenshotShortcut: null }), null);
+  assert.equal(mirrorCaptureShortcut({ ...base, screenshotShortcut: "Ctrl+Alt+A" }), null);
+  const custom = { ...base, screenshotShortcut: "Ctrl+Alt+A",
+    event: { ...event, key: "a", code: "KeyA", ctrlKey: true, altKey: true } };
+  assert.equal(mirrorCaptureShortcut(custom), "capture");
+  for (const patch of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { altKey: false }]) {
+    assert.equal(mirrorCaptureShortcut({ ...custom, event: { ...custom.event, ...patch } }), null);
+  }
+  assert.equal(mirrorCaptureShortcut({ ...custom, dialogOpen: true }), null);
+  assert.equal(mirrorCaptureShortcut({ ...custom, editableTarget: true }), null);
+  assert.equal(mirrorCaptureShortcut({ ...custom, capturing: true }), null);
+  assert.equal(mirrorCaptureShortcut({ ...custom, deviceKind: "iphone" }), "capture");
+  assert.equal(mirrorCaptureShortcut({ ...custom, deviceKind: "harmony" }), "unsupported");
+  assert.equal(mirrorCaptureShortcut({ ...custom, deviceKind: null }), null);
 });
 
 

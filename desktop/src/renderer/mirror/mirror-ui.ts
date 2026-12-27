@@ -1,5 +1,5 @@
 /**
- * 投屏窗口的纯逻辑：APK 拖放判定、F3 截屏快捷键与会话状态判定。
+ * 投屏窗口的纯逻辑：APK 拖放判定、截屏快捷键与会话状态判定。
  *
  * 这里只放不依赖 DOM 的函数，node --test 可直接覆盖；输入框聚焦、按键事件
  * 形状等 DOM 判断由 MirrorWindow 组装后作为布尔值传进来。
@@ -13,6 +13,8 @@ import {
   type MirrorSessionInfo,
   type MirrorStatus,
 } from "../../shared/contract.ts";
+import { matchesScreenshotShortcut, type ShortcutKeys } from "../settings/screenshotShortcut.ts";
+import { isCompositionKeyEvent } from "../text/composition.ts";
 
 /** iPhone 可以先显示画面再接上声音；忽略上一会话迟到的状态。 */
 export function mirrorAudioUrl(
@@ -180,10 +182,8 @@ export function apkDragBanner(input: ApkDragBannerInput): ApkDragBanner {
 }
 
 export interface CaptureShortcutInput {
-  /** KeyboardEvent.key，这里只认 "F3"。 */
-  key: string;
-  /** 长按产生的重复事件不重复截屏。 */
-  repeat: boolean;
+  event: ShortcutKeys & Pick<KeyboardEvent, "repeat" | "isComposing" | "keyCode">;
+  screenshotShortcut: string | null;
   /** 设置页或画质菜单打开时不抢快捷键。 */
   dialogOpen: boolean;
   /** 焦点在输入框、文本域或 contenteditable 里时不抢快捷键。 */
@@ -193,12 +193,13 @@ export interface CaptureShortcutInput {
   capturing: boolean;
 }
 
-/** F3 截屏的判定条件集中在这里，避免散落在事件处理里难以复核；Android 与 iPhone 都支持。 */
-export function isCaptureShortcut(input: CaptureShortcutInput): boolean {
-  if (input.key !== "F3" || input.repeat) return false;
-  if (input.dialogOpen || input.editableTarget) return false;
-  if (input.deviceKind !== "android" && input.deviceKind !== "iphone") return false;
-  return !input.capturing;
+/** 不支持的设备只在实际按下截屏快捷键时提示，输入法和弹层优先。 */
+export function mirrorCaptureShortcut(input: CaptureShortcutInput): "capture" | "unsupported" | null {
+  const { event, deviceKind } = input;
+  if (input.dialogOpen || input.editableTarget || input.capturing || deviceKind === null) return null;
+  if (event.repeat || isCompositionKeyEvent(event.isComposing, event.keyCode)) return null;
+  if (!matchesScreenshotShortcut(event, input.screenshotShortcut)) return null;
+  return deviceKind === "android" || deviceKind === "iphone" ? "capture" : "unsupported";
 }
 
 const EXACT_APPLE_UDID_RE = /^(?:iphone:)?([0-9a-f]{8}-?[0-9a-f]{16}|[0-9a-f]{40})$/i;

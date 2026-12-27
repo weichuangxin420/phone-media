@@ -56,6 +56,8 @@ import {
   type AppPreferences,
 } from "../settings/preferences";
 import { SettingsPage } from "../settings/SettingsPage";
+import { formatScreenshotShortcut, matchesScreenshotShortcut } from "../settings/screenshotShortcut";
+import { isEditableShortcutTarget } from "../deviceShortcuts";
 import {
   CAPTURE_GALLERY_UNSUPPORTED_IPHONE_MESSAGE,
   captureGalleryUnsupported,
@@ -101,7 +103,7 @@ import {
   shouldRetryIosAutoControl,
   iosAutoControlRetryDelayMs,
   IOS_AUTO_CONTROL_MAX_ATTEMPTS,
-  isCaptureShortcut,
+  mirrorCaptureShortcut,
   mirrorEscapeAction,
   canStartMirrorWindowDrag,
 } from "./mirror-ui";
@@ -455,7 +457,7 @@ export function MirrorWindow() {
   const deviceLostRoundsRef = useRef(0);
   /** 连续「会话已结束」的轮数：出过画面后中断要确认两轮才自动退出投屏。 */
   const sessionLostRoundsRef = useRef(0);
-  /* 截屏在飞行中：F3 连按不重复触发，快捷键判定与按钮状态保持同一份事实。 */
+  /* 截屏在飞行中：连按不重复触发，快捷键判定与按钮状态保持同一份事实。 */
   const capturingRef = useRef(false);
   const recordingActiveRef = useRef(false);
   const recordingBusyRef = useRef(false);
@@ -2971,7 +2973,9 @@ export function MirrorWindow() {
       const current = sessionRef.current;
       if (
         event.defaultPrevented ||
+        settingsOpen ||
         automationDialogOpenRef.current ||
+        matchesScreenshotShortcut(event, preferences.screenshotShortcut) ||
         !canControl() ||
         !canUseClipboard() ||
         !current ||
@@ -3000,51 +3004,29 @@ export function MirrorWindow() {
     };
     window.addEventListener("keydown", onClipboardKey);
     return () => window.removeEventListener("keydown", onClipboardKey);
-  }, [actClipboard, canControl, canUseClipboard, sendInput]);
+  }, [actClipboard, canControl, canUseClipboard, preferences.screenshotShortcut, sendInput, settingsOpen]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) {
         return;
       }
-      /*
-       * F3：截取当前投屏画面并复制到剪贴板（默认快捷键）。Android 走 adb
-       * 截图，iPhone 复制当前投屏画布帧。输入框聚焦、设置页打开、长按重复与
-       * 已有截屏在飞行中都不触发，判定集中在 mirror-ui 的 isCaptureShortcut。
-       */
-      if (event.key === "F3") {
-        const target = event.target;
-        const editableTarget =
-          target instanceof HTMLElement &&
-          (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
-        const deviceKind = sessionRef.current?.deviceKind ?? null;
-        const dialogOpen = settingsOpen || automationDialogOpenRef.current;
-        if (
-          isCaptureShortcut({
-            key: event.key,
-            repeat: event.repeat,
-            dialogOpen,
-            editableTarget,
-            deviceKind,
-            capturing: capturingRef.current,
-          })
-        ) {
+      if (event.key !== "Escape") {
+        const action = mirrorCaptureShortcut({
+          event,
+          screenshotShortcut: preferences.screenshotShortcut,
+          dialogOpen: settingsOpen || automationDialogOpenRef.current,
+          editableTarget: isEditableShortcutTarget(event.target),
+          deviceKind: sessionRef.current?.deviceKind ?? null,
+          capturing: capturingRef.current,
+        });
+        if (action === "capture") {
           event.preventDefault();
           void capture();
-        } else if (
-          deviceKind !== null &&
-          deviceKind !== "android" &&
-          deviceKind !== "iphone" &&
-          !event.repeat &&
-          !editableTarget &&
-          !dialogOpen
-        ) {
+        } else if (action === "unsupported") {
           /* 鸿蒙与 WPD 没有对应能力：明确说明，避免快捷键像失灵。 */
           showToast("截屏到剪贴板目前仅支持 Android 与 iPhone 设备。");
         }
-        return;
-      }
-      if (event.key !== "Escape") {
         return;
       }
       // 共窗面板的关闭确认框自行处理 Esc（取消确认）；不能让投屏同时执行返回/退出全屏。
@@ -3107,7 +3089,7 @@ export function MirrorWindow() {
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [canControl, capture, closeKeyboard, closeWindow, dismissCompletedRecording, sendInput, setFullscreen, settingsOpen, showToast]);
+  }, [canControl, capture, closeKeyboard, closeWindow, dismissCompletedRecording, preferences.screenshotShortcut, sendInput, setFullscreen, settingsOpen, showToast]);
 
   useEffect(() => {
     const onWindowBlur = () => {
@@ -3558,6 +3540,9 @@ export function MirrorWindow() {
           keyboardOpen={keyboardOpen}
           textInputSupported={session?.deviceKind === "android" || status?.control?.textInput === true}
           capturing={capturing}
+          screenshotShortcutLabel={preferences.screenshotShortcut === null
+            ? null
+            : formatScreenshotShortcut(preferences.screenshotShortcut, environment?.platform === "darwin")}
           captureDeviceMissing={session === null}
           recordingActive={recordingActive}
           recordingBusy={recordingBusy}

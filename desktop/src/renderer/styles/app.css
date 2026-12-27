@@ -2564,6 +2564,58 @@ body[data-platform="darwin"] .preview-top {
 .settings-action:hover { border-color: var(--line-strong); }
 .settings-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
+.settings-shortcut-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+
+.settings-shortcut-controls .settings-action {
+  border-radius: 3px;
+}
+
+.settings-shortcut-record {
+  min-width: 94px;
+  min-height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 4px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--surface-1);
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.settings-shortcut-record kbd {
+  min-width: 26px;
+  padding: 2px 5px;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 3px;
+  font: 600 12px/1.2 var(--font-mono);
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+
+.settings-shortcut-record:hover,
+.settings-shortcut-record[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.settings-shortcut-record:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .settings-row-field {
   align-items: flex-start;
 }

@@ -65,8 +65,9 @@ test("契约、preload 和 IPC 暴露截图保存选项与相册结果", () => {
   assert.match(mainSource, /handleIpc\(IPC\.captureScreen, \(_event, request\) => invokeWithChineseError\("获取屏幕截图失败，请稍后重试。", \(\) => handleCaptureScreen\(request\)\)\)/);
 });
 
-test("设置页提供默认关闭的 F3 截图存入相册开关，文案注明 iPhone 限制", () => {
-  const start = settingsSource.indexOf("F3 截图同时存入手机相册");
+test("相册开关不绑定固定按键，文案注明 iPhone 限制", () => {
+  const start = settingsSource.indexOf("截图同时存入手机相册");
+  assert.doesNotMatch(settingsSource, /F3 截图|按 F3/);
   assert.ok(start > 0, "settings page has gallery switch label");
   const section = settingsSource.slice(Math.max(0, start - 300), start + 1200);
   assert.match(section, /role="switch"/);

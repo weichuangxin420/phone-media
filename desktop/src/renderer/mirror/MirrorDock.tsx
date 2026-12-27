@@ -99,6 +99,7 @@ export interface MirrorDockProps {
   keyboardOpen: boolean;
   textInputSupported: boolean;
   capturing: boolean;
+  screenshotShortcutLabel: string | null;
   /** 没有活动投屏会话（设备已断开/切换）时禁用截屏，避免按钮看似可用。 */
   captureDeviceMissing: boolean;
   recordingActive: boolean;
@@ -146,6 +147,7 @@ export function MirrorDock({
   keyboardOpen,
   textInputSupported,
   capturing,
+  screenshotShortcutLabel,
   captureDeviceMissing,
   recordingActive,
   recordingBusy,
@@ -295,7 +297,9 @@ export function MirrorDock({
       {showScreenshot ? (
         <>
           <DockButton
-            label={capturing ? "正在截屏" : "截屏到剪贴板（F3）"}
+            label={capturing ? "正在截屏" : screenshotShortcutLabel
+              ? `截屏到剪贴板（${screenshotShortcutLabel}）`
+              : "截屏到剪贴板"}
             disabled={captureDisabled}
             disabledHint={captureHint}
             onClick={onCapture}

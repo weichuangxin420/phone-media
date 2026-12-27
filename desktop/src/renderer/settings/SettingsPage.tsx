@@ -21,6 +21,7 @@ import {
 } from "./preferences";
 import { resolveUpdateReadyStatus, type UpdateReadyStatus } from "./updateStatus";
 import { McpSettings } from "./McpSettings";
+import { ScreenshotShortcutSetting } from "./ScreenshotShortcutSetting";
 
 interface SettingsPageProps {
   preferences: AppPreferences;
@@ -282,7 +283,8 @@ export function SettingsPage({
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        // 长按 Esc 取消快捷键录入时，后续重复事件不应再关闭设置。
+        if (!event.repeat) onClose();
         return;
       }
       if (event.key !== "Tab") {
@@ -315,9 +317,10 @@ export function SettingsPage({
       }
     };
 
-    document.addEventListener("keydown", handleKeyDown, true);
+    // 先让快捷键录入按钮处理 Esc；其它情况下仍由设置页关闭和循环焦点。
+    document.addEventListener("keydown", handleKeyDown);
     return () => {
-      document.removeEventListener("keydown", handleKeyDown, true);
+      document.removeEventListener("keydown", handleKeyDown);
       if (previous !== null && previous.isConnected) {
         previous.focus({ preventScroll: true });
       }
@@ -373,6 +376,14 @@ export function SettingsPage({
               note={isWindowsPlatform ? "Windows OCR 依赖系统 OCR 语言包，iPhone 还需 CoreDevice 控制可用。" : undefined}
             />
           ) : null}
+          <section className="settings-group" aria-labelledby="settings-shortcuts-title">
+            <h3 className="settings-group-title" id="settings-shortcuts-title">快捷键</h3>
+            <ScreenshotShortcutSetting
+              value={preferences.screenshotShortcut}
+              isMac={isMacPlatform}
+              onChange={(screenshotShortcut) => onChange({ screenshotShortcut })}
+            />
+          </section>
           <section className="settings-group" aria-labelledby="settings-general-title">
             <h3 className="settings-group-title" id="settings-general-title">
               常用
@@ -724,11 +735,10 @@ export function SettingsPage({
 
             <div className="settings-row">
               <div className="settings-label">
-                <span className="settings-label-text">F3 截图同时存入手机相册</span>
+                <span className="settings-label-text">截图同时存入手机相册</span>
                 <span className="settings-help">
-                  默认关闭。开启后按 F3 或点击投屏窗口截屏，会在把截图复制到电脑剪贴板的同时，
-                  把同一张截图保存到 Android 手机相册；iPhone 暂不支持写入相册，会保留剪贴板并提示。
-                  关闭时不会向手机写入截图或操作相册。
+                  用快捷键或投屏窗口按钮截屏时，除了复制到电脑剪贴板，也保存到 Android 手机相册。
+                  iPhone 暂不支持写入相册。
                 </span>
               </div>
               <button
@@ -736,7 +746,7 @@ export function SettingsPage({
                 className="settings-switch"
                 role="switch"
                 aria-checked={preferences.screenshotToGallery}
-                aria-label="F3 截图同时存入手机相册"
+                aria-label="截图同时存入手机相册"
                 onClick={() =>
                   onChange({ screenshotToGallery: !preferences.screenshotToGallery })
                 }

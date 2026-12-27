@@ -1,17 +1,16 @@
 /**
  * 未开启投屏时的主窗口快捷操作判定（纯函数，便于单测）。
  *
- * F3 截屏到电脑、Cmd/Ctrl+V 把电脑纯文本粘贴到手机与投屏窗口保持一致；
+ * 截屏到电脑、Cmd/Ctrl+V 把电脑纯文本粘贴到手机与投屏窗口保持一致；
  * 焦点在输入框/可编辑区域时保留原生编辑行为，弹层、投屏中与按键重复不触发。
  */
+import { matchesScreenshotShortcut, type ShortcutKeys } from "./settings/screenshotShortcut.ts";
 
 export type DeviceQuickShortcut = "screenshot" | "paste";
 
-export interface DeviceQuickShortcutInput {
-  key: string;
+export interface DeviceQuickShortcutInput extends ShortcutKeys {
+  screenshotShortcut: string | null;
   repeat: boolean;
-  metaKey: boolean;
-  ctrlKey: boolean;
   composing: boolean;
   /** 设置、小工具、预览或 iOS 安装弹窗等模态层打开。 */
   overlayOpen: boolean;
@@ -24,7 +23,7 @@ export interface DeviceQuickShortcutInput {
 export function deviceQuickShortcut(input: DeviceQuickShortcutInput): DeviceQuickShortcut | null {
   if (input.mirrorActive || input.overlayOpen || input.editableTarget) return null;
   if (input.repeat || input.composing) return null;
-  if (input.key === "F3") return "screenshot";
+  if (matchesScreenshotShortcut(input, input.screenshotShortcut)) return "screenshot";
   if ((input.metaKey || input.ctrlKey) && input.key.toLowerCase() === "v") return "paste";
   return null;
 }

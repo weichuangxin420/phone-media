@@ -41,6 +41,7 @@ import { isOfflineDevice, visibleDevices } from "./deviceVisibility";
 import { thumbnailCacheKey } from "./thumbnails";
 import { DEVICE_PENDING_TIMEOUT_MS, shouldShowDevicePending } from "./devicePending";
 import { deviceQuickShortcut, isEditableShortcutTarget } from "./deviceShortcuts";
+import { matchesScreenshotShortcut } from "./settings/screenshotShortcut";
 import { captureScreenFeedback } from "./captureFeedback";
 import {
   DEFAULT_PREFERENCES,
@@ -1285,7 +1286,7 @@ export function App() {
   const pendingDeviceTimerRef = useRef<number | undefined>(undefined);
   /* 复制/截图/APK 等非 React 回调里需要读取当前设备（kind / 名称 / key）。 */
   const activeDeviceRef = useRef<DeviceInfo | null>(null);
-  /* 主窗口 F3 截屏 / Cmd(Ctrl)+V 粘贴在飞时忽略连按。 */
+  /* 主窗口截屏 / Cmd(Ctrl)+V 粘贴在飞时忽略连按。 */
   const screenShortcutBusyRef = useRef(false);
   const pasteShortcutBusyRef = useRef(false);
   const itemsRef = useRef<MediaItemInfo[]>([]);
@@ -1806,7 +1807,7 @@ export function App() {
     }
   }, [pushToast]);
 
-  /* 未投屏时的 F3：Android 走既有真实截图、iPhone 复用常驻控制会话截屏，均写入电脑剪贴板。 */
+  /* 未投屏时的截屏：Android 走既有真实截图、iPhone 复用常驻控制会话截屏，均写入电脑剪贴板。 */
   const captureScreenShortcut = useCallback(async () => {
     if (screenShortcutBusyRef.current) {
       return;
@@ -2191,7 +2192,11 @@ export function App() {
         return;
       }
       const quickShortcut = deviceQuickShortcut({
+        screenshotShortcut: preferences.screenshotShortcut,
         key: event.key,
+        code: event.code,
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
         repeat: event.repeat,
         metaKey: event.metaKey,
         ctrlKey: event.ctrlKey,
@@ -2210,7 +2215,8 @@ export function App() {
         void pasteClipboardShortcut();
         return;
       }
-      if (copyShortcut) {
+      // 自定义组合（如 Ctrl+Shift+C）被连按或投屏守卫拦下时，也不能退回复制媒体。
+      if (copyShortcut && !matchesScreenshotShortcut(event, preferences.screenshotShortcut)) {
         event.preventDefault();
         copySelected();
         return;
@@ -2261,6 +2267,7 @@ export function App() {
     navigatePreview,
     openSelected,
     pasteClipboardShortcut,
+    preferences.screenshotShortcut,
     settingsOpen,
     qrToolOpen,
   ]);

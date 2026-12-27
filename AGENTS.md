@@ -29,7 +29,9 @@
 - 当前 Windows 目标机已在未连接 iPhone 时从 0.1.50 升级到本地 0.1.53。保留原 iPhone 的 libusb0 绑定记录，普通用户登录任务 `PMD_Netmuxd` 已启用，netmuxd 监听 `127.0.0.1:27015`。设置页离线检查通过。0.1.53 安装版的媒体与投屏未真机验证。
 - 历史 Windows 目标机快照：2026-12-16 用 0.1.50 final3 安装器完成真机复测（fresh bind usbccgp→libusb0、UDID SUCCESS、ProgramData 任务 `-f -t -p -l`、日志量、卸载 `/S` 恢复 usbccgp）；final2 已覆盖应用投屏 UI。当时目标机为干净卸载态（无 Phone Media 进程/计划任务/27015·37015 监听/替代栈目录），恢复 usbccgp + WUDFWpdMtp；`C:\Windows\Temp` 留 final3 与 CR 修复版安装器。CR 修复版仅完成无手机 Windows 实测，未再做真机复测。0.1.50 已于 2026-12-16 发布线上；最终发布安装器在 CR 修复后且含冗余清理，未再在 Windows 真机安装，真机证据仍属于 final3。
 
-## 3. 当前状态（2026-12-26）
+## 3. 当前状态（2026-12-27）
+
+- **2026-12-27 截屏快捷键设置**，基于桌面端 0.1.53，协议 21 不变。macOS 独立试用包通过 ad-hoc 签名校验，未覆盖本机安装版、未发布。离线验证包含类型检查、构建、渲染层 410/410、MCP 24/24、桌面 Python 883 项（跳过 13）、根目录 Python 350 项（跳过 17）、独立试用包界面检查 51/51，含两窗口同步、重启持久化与无设备时的触发提示。未真机验证，未在 Windows 实机验收。记录见 `desktop/artifacts/manual-test/screenshot-shortcut-20261227/`。
 
 - **2026-12-26 桌面端 `0.1.53` 深度实测、双平台打包、发布与线上验收（协议 21）**：基于提交 `6f20a8f` 完成全量离线回归（`typecheck` rc=0、`build`、`test:renderer` **406/406**、`test:mcp` **24/24**、根 `tests` **350 OK (skipped=17)**、`desktop/tests` **896 OK (skipped=12)**）。**Windows 11 + 华为 P30 Pro（`VOG-AL00`，Android 10 / SDK 29）深度实测**：A. Shell V2 推送 0 B～16 MiB（10 档边界，16 MiB 647.2 ms / **24.72 MiB/s**）全部 `mode=644` 与 SHA-256 校验通过，含空格/单引号/`$VAR`/中文远端路径无注入，只读 `/system` 报 `AdbShellCommandError`、不存在序列号报 `AdbDeviceUnavailableError`；B. `AndroidVideoSession` 连续 6 轮（`1080p`/`720p`/`native`/`1080p`/`1080p`/`native+audio`）全部 `transport=shell_v2` 推送、`transport=h264`、`ctrl_ok=True`、`frames>=3`、清理无新增残留（Android 10 下音频优雅降级）；C. `AndroidClipboardWatch` 连续 3 轮均 `active=True`、`transport=shell_v2`、零残留；D. `sidecar.py` 端到端 `devices.refresh=1`、`media.list=100`、`capture-screen` `1080×2340`（522,661 B）、`save-gallery` 入库成功（590.8 ms）并已清理文件与 MediaStore 记录；E. `AndroidMediaProvider.install_apk` 无效 ZIP 流式安装（207.8 ms）精确返回 `INSTALL_PARSE_FAILED_UNEXPECTED_EXCEPTION`、并发守卫生效、128 MiB 传输中 `_stop_apk_install()` 取消耗时 `0.8 ms`。**双平台发布包与发布前真机验收**：macOS `desktop/build/Phone-Media-0.1.53-arm64.dmg`（134,138,564 B，sha256 `4be2849dc6c4402522950de3b38b30a09ca95ebea7da493720b768238f5416ec`，`hdiutil verify` VALID、版本 `0.1.53`、`codesign --verify --deep --strict` 通过、`.pyc` 0、7 关键文件哈希一致；隔离运行 `desktop/build/Phone Media.app` 连接真实 iPhone 返回协议 21、媒体 100 项，未覆盖 `/Applications/Phone Media.app`）；Windows `desktop/artifacts/windows-release-0153-20261226/Phone Media Setup 0.1.53.exe`（178,661,368 B，sha256 `e0e17767c915c3c53aa781d8436cd35555e06a994d3db78c589a0eaf466fde23`，staging 570M/584,168 KiB、`.pyc` 0、`adbutils 2.12.0` 与 4 二进制 netmuxd USB 栈校验通过；目标机 `ZHAOYECHUAN` 静默 `/S` 从 0.1.50 升级至 `0.1.53`（exit 0，30.6 s，保留 `127.0.0.1:27015` 监听），安装版 `sidecar.py` 走 `shell_v2` 完成 1080p H.264 投屏（1,251.8 ms）与剪贴板通道（603.6 ms），`Phone Media.exe --self-check` **10/10 PASS**（4,276 ms））。**线上发布与验收**：`windows/x64`（`publishedAt=2026-12-26T10:18:27Z`）与 `macos/arm64`（`publishedAt=2026-12-26T10:18:28Z`）均已发布，`publish verify` 通过、服务器临时目录已清理；API（`0.1.52→0.1.53`、`0.1.53→null`）、错误路径（400/404/405）、`HEAD`（`immutable`）及两平台完整下载复核（179.3 s，`MZ` 头、`hdiutil verify`/签名/`.pyc` 0/哈希）全部通过。证据见 `desktop/artifacts/manual-test/publish-0153-20261226/report.md` 与 `desktop/docs/update-release-runbook.md` 第 34 节。**限制**：未安装真实可安装 APK 验证 `Success` 终态；未在 Windows 接入真实 iPhone 复测最终 `0.1.53` 安装版；未在 Windows 测试 Xiaomi 14 或其他 ROM；未覆盖本机 `/Applications/Phone Media.app`；未做客户端更新 E2E；macOS ad-hoc 签名、Windows 未签名、更新通道为明文 HTTP。
 
@@ -85,7 +87,7 @@
 
 ### 4.2 投屏与控制
 
-- F3 截屏写入相册设置（2026-12-25）：设置页「屏幕投屏」分组提供「F3 截图同时存入手机相册」开关，默认关闭（`screenshotToGallery:false`，旧数据/非法值归一化为 false，恢复默认也关闭）。开启后主窗口 F3 与投屏窗口 F3/Dock 截屏除复制电脑剪贴板外，由 sidecar `device.capture-screen.save-gallery` 把同一张 PNG 存入 Android `/sdcard/Pictures/PhoneMedia/` 并用 MediaStore 查询确认入库；失败只报剪贴板成功+相册失败原因并清理远端文件；仅 Android 支持，iPhone 保留剪贴板并提示不支持写入相册；关闭时不写入或操作相册。
+- 设置页「屏幕投屏」分组提供「截图同时存入手机相册」开关，默认关闭（`screenshotToGallery:false`，旧数据/非法值归一化为 false，恢复默认也关闭）。开启后主窗口与投屏窗口的快捷键截屏、投屏 Dock 按钮截屏除复制电脑剪贴板外，由 sidecar `device.capture-screen.save-gallery` 把同一张 PNG 存入 Android `/sdcard/Pictures/PhoneMedia/` 并用 MediaStore 查询确认入库；失败只报剪贴板成功+相册失败原因并清理远端文件；仅 Android 支持，iPhone 保留剪贴板并提示不支持写入相册；关闭时不写入或操作相册。
 - **Android**：三级通道 `scrcpy H.264 → screenrecord H.264 → MJPEG`。scrcpy server 固定 3.3.4、启动前校验 SHA-256（Apache-2.0，90,980 B）；MediaCodec H.264 + PTS 直接交给 WebCodecs/canvas，不安装手机 App。控制使用同会话第二条 socket 或常驻 adb shell；支持触控、按键、旋转、剪贴板。scrcpy 启动阶段 0 帧遇到设备编码器错误（server `Capture/encoding error:` + MediaCodec/CodecException/IllegalArgumentException/ERROR_INSUFFICIENT_RESOURCE/0xfffffc0e）时，原生画质自动改用 1080p（短边 1080、20 Mbps）重建同一 scrcpy 会话（保留控制/剪贴板/音频）并 toast 提示实际画质；仍失败再回退 screenrecord/MJPEG，不误报 ADB 推送失败；`PMD_ANDROID_VIDEO_NO_FALLBACK=1` 时禁用。
 - Android 投屏窗口：左右边缘横向滑动返回；`Esc` 发送 Android 返回键，不关闭投屏窗口。设置页/键盘/录屏卡片/全屏仍优先处理 Esc。默认不采集手机声音。
 - 投屏窗口右侧 44px 纵向 Dock 底部固定区（`.mirror-dock-footer`）在「投屏设置」上方提供「自动化脚本」入口：仅主进程支持且设置页「实验功能」开启时显示（默认关闭，关闭只隐藏入口，不关闭已展开脚本面板或已打开控制台、不中断脚本）；投屏窗口存在时点击在主窗口/投屏窗口间同窗展开右侧 420px 面板，无投屏时回退独立控制台；与主窗口顶栏入口共用状态（2026-12-21；同窗改造见 §3 顶部，2026-12-22 晚随本地构建替换安装版，2026-12-23 17:36 再次替换后已在真实 Xiaomi 14 隔离安装版复测共享 420px 面板 8/8）。
@@ -136,6 +138,7 @@
 
 ### 4.8 设置与软件更新
 
+- 「设置 → 快捷键 → 截屏到剪贴板」可录入功能键或组合键、停用、单独恢复 F3。偏好 `screenshotShortcut` 在主窗口与投屏窗口间同步，缺失或非法回退 F3，显式 `null` 表示停用。仅在应用内按完整组合触发，投屏时交给投屏窗口。录入期间 Esc 只取消本次修改。停用不影响工具栏按钮与相册开关。
 - 设置页包含刷新策略（自动/3/5/10 秒）、网格密度、视频默认静音、适配触控板（仅 macOS）、实验功能、Windows iPhone 连接通道、文案后端域名、上传诊断日志、软件更新。
 - 文案后端域名只接受 http/https origin，拒绝账号密码、query/hash 和非 `/msg` 路径；获取/发送走 `{域名}/msg/{device_id}`，日志上传走 `{域名}/logs`。
 - 上传诊断日志只在用户点击时执行：单文件 ≤1 MiB 尾部、总上限 2 MiB、超时 30 秒；提交前脱敏设备 ID/名和媒体文件名，成功后显示字节数。

@@ -34,6 +34,15 @@ import { IosInstallDialog } from "./ios/IosInstallDialog";
 import { QrToolDialog, ToolsGlyph } from "./tools/QrToolDialog";
 import { canInstallIosApp, iosInstallNeedsAfc } from "./ios/install-event";
 import { SettingsPage } from "./settings/SettingsPage";
+import { UpdatePromptDialog } from "./settings/UpdatePromptDialog";
+import {
+  loadSkippedUpdateVersion,
+  saveSkippedUpdateVersion,
+  shouldAutoCheckUpdate,
+  shouldShowUpdateBadge,
+  shouldShowUpdatePrompt,
+} from "./settings/updatePrompt";
+import type { UpdateCheckResult } from "../shared/update";
 import { resolveMediaPollInterval } from "./mediaPolling";
 import { canFilterIosScreenshots, formatMediaRefresh } from "../shared/media-refresh";
 import { shouldApplyDeviceSnapshot, shouldApplyMediaSnapshot } from "./snapshotGuards";
@@ -1274,6 +1283,13 @@ export function App() {
   const [qrToolOpen, setQrToolOpen] = useState(false);
   const qrToolTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [iosInstallTarget, setIosInstallTarget] = useState<DeviceInfo | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
+  const [updatePromptDismissed, setUpdatePromptDismissed] = useState(false);
+  const [updatePromptForcedOpen, setUpdatePromptForcedOpen] = useState(false);
+  const [skippedUpdateVersion, setSkippedUpdateVersion] = useState<string | null>(() =>
+    loadSkippedUpdateVersion(),
+  );
+  const updateCheckSeqRef = useRef(0);
   /* 设备已枚举但 activeKey 为空超过阈值时，骨架屏切换为可重试提示。 */
   const [devicePendingTimedOut, setDevicePendingTimedOut] = useState(false);
 
@@ -1329,10 +1345,13 @@ export function App() {
   const [mirrorEntryVisible] = useState(() => typeof window.desktop.openMirrorWindow === "function");
 
   const openAutomationConsole = useCallback(() => {
+    if (!preferences.experimentalFeatures) {
+      return;
+    }
     void automationBridge.openConsole().catch((error: unknown) => {
       pushToast(sanitizeAutomationError(error), "error");
     });
-  }, [pushToast]);
+  }, [preferences.experimentalFeatures, pushToast]);
 
   /* 投屏开关：开启后按设置决定是否把首页藏起来（默认隐藏）；关掉开关则回到首页。 */
   const [mirrorOn, setMirrorOn] = useState(false);
@@ -1457,6 +1476,85 @@ export function App() {
   }, [environment?.platform, preferences.iphoneChannel, pushToast]);
 
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
+
+  const openUpdatePrompt = useCallback(() => {
+    if (availableUpdate === null) return;
+    if (previewRef.current !== null) closePreview();
+    setUpdatePromptDismissed(false);
+    setUpdatePromptForcedOpen(true);
+  }, [availableUpdate, closePreview]);
+
+  const handleUpdateRemindLater = useCallback(() => {
+    setUpdatePromptDismissed(true);
+    setUpdatePromptForcedOpen(false);
+  }, []);
+
+  const handleSkipUpdateVersion = useCallback((version: string) => {
+    saveSkippedUpdateVersion(version);
+    setSkippedUpdateVersion(version);
+    setUpdatePromptDismissed(true);
+    setUpdatePromptForcedOpen(false);
+  }, []);
+
+  const handleSettingsUpdateChecked = useCallback((result: UpdateCheckResult) => {
+    if (result.updateAvailable && result.asset !== null) {
+      setAvailableUpdate((current) => {
+        if (current?.latestVersion !== result.latestVersion) {
+          setUpdatePromptDismissed(false);
+          setUpdatePromptForcedOpen(false);
+        }
+        return result;
+      });
+      return;
+    }
+    setAvailableUpdate(null);
+    setUpdatePromptForcedOpen(false);
+  }, []);
+
+  /* 启动后静默检查一次更新（自检模式跳过）；网络失败不打扰用户。 */
+  useEffect(() => {
+    const seq = updateCheckSeqRef.current + 1;
+    updateCheckSeqRef.current = seq;
+    setAvailableUpdate(null);
+    setUpdatePromptDismissed(false);
+    setUpdatePromptForcedOpen(false);
+    if (!shouldAutoCheckUpdate(environment, typeof window.desktop.checkUpdate === "function")) {
+      return;
+    }
+    const apiOrigin = preferences.textApiOrigin;
+    const timer = window.setTimeout(() => {
+      void window.desktop
+        .checkUpdate({ apiOrigin })
+        .then((result) => {
+          if (seq !== updateCheckSeqRef.current) return;
+          if (result.updateAvailable && result.asset !== null) {
+            setAvailableUpdate(result);
+          } else {
+            setAvailableUpdate(null);
+          }
+        })
+        .catch(() => {
+          /* 启动检查静默失败，不影响主流程；用户仍可在设置页手动检查。 */
+        });
+    }, 1200);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [environment, preferences.textApiOrigin]);
+
+  const otherOverlayOpen =
+    settingsOpen || qrToolOpen || iosInstallTarget !== null || preview !== null;
+  const updatePromptAutoVisible = shouldShowUpdatePrompt(
+    availableUpdate,
+    skippedUpdateVersion,
+    updatePromptDismissed,
+  );
+  const updatePromptOpen =
+    availableUpdate !== null &&
+    !otherOverlayOpen &&
+    (updatePromptForcedOpen || updatePromptAutoVisible);
+  const showUpdateBadge =
+    shouldShowUpdateBadge(availableUpdate, skippedUpdateVersion) && !updatePromptOpen;
 
   const closeQrTool = useCallback(() => {
     setQrToolOpen(false);
@@ -2152,6 +2250,9 @@ export function App() {
       if (settingsOpen || qrToolOpen) {
         return;
       }
+      if (updatePromptOpen) {
+        return;
+      }
       const modifier = event.metaKey || event.ctrlKey;
       const copyShortcut = modifier && event.key.toLowerCase() === "c";
       const undoShortcut = isAnnotationUndoShortcut(event);
@@ -2201,7 +2302,7 @@ export function App() {
         metaKey: event.metaKey,
         ctrlKey: event.ctrlKey,
         composing: event.isComposing || event.keyCode === 229,
-        overlayOpen: settingsOpen || qrToolOpen || iosInstallTarget !== null || previewRef.current !== null,
+        overlayOpen: settingsOpen || qrToolOpen || iosInstallTarget !== null || previewRef.current !== null || updatePromptOpen,
         editableTarget,
         mirrorActive: mirrorOnRef.current,
       });
@@ -2270,6 +2371,7 @@ export function App() {
     preferences.screenshotShortcut,
     settingsOpen,
     qrToolOpen,
+    updatePromptOpen,
   ]);
 
   /* 供 --self-check 与外部只读观测：不包含文件名或设备 ID。 */
@@ -2444,6 +2546,17 @@ export function App() {
           >
             <InstallGlyph />
             安装 iOS 应用
+          </button>
+        ) : null}
+        {showUpdateBadge && availableUpdate ? (
+          <button
+            type="button"
+            className="topbar-action topbar-update-pill"
+            onClick={openUpdatePrompt}
+            title={"发现新版本 v" + availableUpdate.latestVersion + "，点击查看更新"}
+          >
+            <span className="topbar-update-dot" aria-hidden="true" />
+            发现 v{availableUpdate.latestVersion}
           </button>
         ) : null}
         <button type="button" className="topbar-action" onClick={openSettings} title="打开设置">
@@ -2734,6 +2847,16 @@ export function App() {
           onChange={updatePreferences}
           onReset={resetPreferences}
           onClose={closeSettings}
+          onUpdateChecked={handleSettingsUpdateChecked}
+        />
+      ) : null}
+
+      {updatePromptOpen && availableUpdate !== null ? (
+        <UpdatePromptDialog
+          update={availableUpdate}
+          apiOrigin={preferences.textApiOrigin}
+          onRemindLater={handleUpdateRemindLater}
+          onSkipVersion={handleSkipUpdateVersion}
         />
       ) : null}
 

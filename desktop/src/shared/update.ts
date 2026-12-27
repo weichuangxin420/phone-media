@@ -90,7 +90,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function parseVersion(value: string): [number, number, number] | null {
+export function parseVersion(value: string): [number, number, number] | null {
   const match = VERSION_PATTERN.exec(value);
   if (match === null) return null;
   const major = Number(match[1]);

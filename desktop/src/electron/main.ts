@@ -1092,6 +1092,7 @@ function buildEnvironmentInfo(): EnvironmentInfo {
     sidecarProtocol: DESKTOP_PROTOCOL_VERSION,
     automationSuffixes: automationScriptSuffixes(),
     appleUsbDriverPath: resolveAppleUsbDriverPath(),
+    selfCheck: IS_SELF_CHECK,
   };
 }
 

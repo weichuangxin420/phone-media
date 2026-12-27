@@ -84,6 +84,23 @@ export function shouldShowMirrorScriptEntry(
   return automationConsoleAvailable && experimentalFeatures;
 }
 
+/** 投屏内嵌脚本面板仅在实验功能开启且存在打开请求时展开/恢复。 */
+export function shouldOpenMirrorAutomationPanel(
+  experimentalFeatures: boolean,
+  requested: boolean,
+): boolean {
+  return experimentalFeatures && requested;
+}
+
+/** 实验功能关闭后，空闲的内嵌脚本面板应卸载；运行中则先收起并保留停止确认能力。 */
+export function shouldUnmountMirrorAutomationPanel(
+  experimentalFeatures: boolean,
+  mounted: boolean,
+  running: boolean,
+): boolean {
+  return !experimentalFeatures && mounted && !running;
+}
+
 export type MirrorPhase = "idle" | "starting" | "connecting" | "streaming" | "error";
 
 function positiveInt(value: number | null): number | null {

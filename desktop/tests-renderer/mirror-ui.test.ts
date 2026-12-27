@@ -36,6 +36,8 @@ import {
   mirrorEscapeAction,
   mirrorQualityFallbackNotice,
   shouldShowMirrorScriptEntry,
+  shouldOpenMirrorAutomationPanel,
+  shouldUnmountMirrorAutomationPanel,
 } from "../src/renderer/mirror/mirror-ui.ts";
 
 test("Esc 对 Android 发送返回键、iPhone 走左边缘返回手势", () => {
@@ -70,6 +72,31 @@ test("投屏侧边栏脚本入口仅在实验功能开启且主进程支持时�
   assert.equal(shouldShowMirrorScriptEntry(false, true), false);
   assert.equal(shouldShowMirrorScriptEntry(true, false), false);
   assert.equal(shouldShowMirrorScriptEntry(false, false), false);
+});
+
+test("投屏内嵌脚本面板仅在实验功能开启时允许展开/恢复，关闭时卸载空闲面板", () => {
+  assert.equal(shouldOpenMirrorAutomationPanel(true, true), true);
+  assert.equal(shouldOpenMirrorAutomationPanel(false, true), false);
+  assert.equal(shouldOpenMirrorAutomationPanel(true, false), false);
+  assert.equal(shouldOpenMirrorAutomationPanel(false, false), false);
+
+  assert.equal(shouldUnmountMirrorAutomationPanel(false, true, false), true);
+  assert.equal(shouldUnmountMirrorAutomationPanel(false, true, true), false);
+  assert.equal(shouldUnmountMirrorAutomationPanel(false, false, false), false);
+  assert.equal(shouldUnmountMirrorAutomationPanel(true, true, false), false);
+});
+
+test("主窗口与投屏窗口在实验功能关闭时拦截打开并自动收起/卸载空闲面板", () => {
+  const windowSource = readFileSync(new URL("../src/renderer/mirror/MirrorWindow.tsx", import.meta.url), "utf8");
+  const appSource = readFileSync(new URL("../src/renderer/App.tsx", import.meta.url), "utf8");
+
+  assert.match(windowSource, /experimentalFeaturesRef/);
+  assert.match(windowSource, /if \(!shouldOpenMirrorAutomationPanel\(experimentalFeaturesRef\.current, true\)\) \{\s*return;\s*\}/);
+  assert.match(windowSource, /if \(!experimentalFeaturesRef\.current\) \{\s*setAutomationPanelOpen\(false\);\s*return;\s*\}/);
+  assert.match(windowSource, /shouldOpenMirrorAutomationPanel\(\s*experimentalFeaturesRef\.current,\s*next\.automationPanelOpen === true,?\s*\)/);
+  assert.match(windowSource, /shouldUnmountMirrorAutomationPanel\(\s*preferences\.experimentalFeatures,\s*automationPanelMounted,\s*automationRunning,?\s*\)/);
+  assert.match(windowSource, /shortcutsEnabled=\{!settingsOpen && preferences\.experimentalFeatures\}/);
+  assert.match(appSource, /const openAutomationConsole = useCallback\(\(\) => \{\s*if \(!preferences\.experimentalFeatures\) \{\s*return;\s*\}/);
 });
 
 test("投屏侧边栏脚本入口接线：底部固定区按钮展开/收起同窗面板", () => {

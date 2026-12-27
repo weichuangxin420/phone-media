@@ -94,6 +94,8 @@ import {
   mirrorAudioUrl,
   mirrorQualityFallbackNotice,
   shouldShowMirrorScriptEntry,
+  shouldOpenMirrorAutomationPanel,
+  shouldUnmountMirrorAutomationPanel,
   mirrorControlsHint,
   windowsIphoneControlLabel,
   mirrorLossAction,
@@ -404,6 +406,10 @@ export function MirrorWindow() {
   useEffect(() => {
     iphoneControlEnabledRef.current = preferences.iphoneMirrorControl;
   }, [preferences.iphoneMirrorControl]);
+  const experimentalFeaturesRef = useRef(preferences.experimentalFeatures);
+  useEffect(() => {
+    experimentalFeaturesRef.current = preferences.experimentalFeatures;
+  }, [preferences.experimentalFeatures]);
   /*
    * 偏好存在 localStorage，主窗口与投屏窗口各持一份副本。监听 storage
    * （另一个窗口写入时触发）与窗口重新聚焦，及时同步开关状态，避免一边
@@ -608,6 +614,9 @@ export function MirrorWindow() {
 
   /* 展开本窗口内的脚本面板；面板由投屏窗口承载，不再另开独立控制台。 */
   const openAutomationPanel = useCallback(() => {
+    if (!shouldOpenMirrorAutomationPanel(experimentalFeaturesRef.current, true)) {
+      return;
+    }
     automationPanelMountedRef.current = true;
     setAutomationPanelMounted(true);
     setAutomationPanelOpen(true);
@@ -621,12 +630,39 @@ export function MirrorWindow() {
 
   /* 投屏侧边栏脚本入口：展开/收起同窗脚本面板。 */
   const toggleAutomationScripts = useCallback(() => {
+    if (!experimentalFeaturesRef.current) {
+      setAutomationPanelOpen(false);
+      return;
+    }
     if (automationPanelOpen) {
       setAutomationPanelOpen(false);
       return;
     }
     openAutomationPanel();
   }, [automationPanelOpen, openAutomationPanel]);
+
+  /* 关闭实验功能时：收起投屏内嵌脚本面板；若当前无运行中脚本则同步卸载并回收宽度。 */
+  useEffect(() => {
+    if (preferences.experimentalFeatures) return;
+    if (automationPanelOpen) {
+      setAutomationPanelOpen(false);
+    }
+    if (
+      shouldUnmountMirrorAutomationPanel(
+        preferences.experimentalFeatures,
+        automationPanelMounted,
+        automationRunning,
+      )
+    ) {
+      automationPanelMountedRef.current = false;
+      setAutomationPanelMounted(false);
+    }
+  }, [
+    automationPanelMounted,
+    automationPanelOpen,
+    automationRunning,
+    preferences.experimentalFeatures,
+  ]);
 
   const handleAutomationDialogOpenChange = useCallback((open: boolean) => {
     automationDialogOpenRef.current = open;
@@ -1495,7 +1531,12 @@ export function MirrorWindow() {
       applyWindowState(next);
       if (!chromeHydratedRef.current) {
         chromeHydratedRef.current = true;
-        if (next.automationPanelOpen === true) {
+        if (
+          shouldOpenMirrorAutomationPanel(
+            experimentalFeaturesRef.current,
+            next.automationPanelOpen === true,
+          )
+        ) {
           automationPanelMountedRef.current = true;
           setAutomationPanelMounted(true);
           setAutomationPanelOpen(true);
@@ -3523,7 +3564,7 @@ export function MirrorWindow() {
         {automationPanelMounted ? (
           <AutomationPanel
             visible={automationPanelOpen}
-            shortcutsEnabled={!settingsOpen}
+            shortcutsEnabled={!settingsOpen && preferences.experimentalFeatures}
             onClose={closeAutomationPanel}
             onRunningChange={setAutomationRunning}
             onDialogOpenChange={handleAutomationDialogOpenChange}

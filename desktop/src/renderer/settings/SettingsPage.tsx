@@ -29,6 +29,7 @@ interface SettingsPageProps {
   onChange: (patch: Partial<AppPreferences>) => void;
   onReset: () => void;
   onClose: () => void;
+  onUpdateChecked?: (result: UpdateCheckResult) => void;
 }
 
 const DENSITY_OPTIONS: Array<{ value: GridDensity; label: string }> = [
@@ -93,6 +94,7 @@ export function SettingsPage({
   onChange,
   onReset,
   onClose,
+  onUpdateChecked,
 }: SettingsPageProps) {
   const isMacPlatform = resolveIsMacPlatform(environment);
   const isWindowsPlatform = resolveIsWindowsPlatform(environment);
@@ -209,6 +211,7 @@ export function SettingsPage({
         if (seq !== updateRequestSeq.current) return;
         setUpdateResult(result);
         setUpdatePhase(result.updateAvailable ? "available" : "latest");
+        onUpdateChecked?.(result);
       })
       .catch((error: unknown) => {
         if (seq !== updateRequestSeq.current) return;
@@ -773,7 +776,7 @@ export function SettingsPage({
               <div className="settings-label">
                 <span className="settings-label-text">显示实验入口</span>
                 <span className="settings-help">
-                  显示「自动化脚本」。关闭后只隐藏入口，已打开的窗口不受影响。
+                  开启后显示主窗口与投屏模式中的「自动化脚本」入口与面板（默认关闭）；关闭后会隐藏入口并收起投屏内嵌面板，不会中断正在运行的脚本。
                 </span>
               </div>
               <button

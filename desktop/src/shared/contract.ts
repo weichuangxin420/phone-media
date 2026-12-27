@@ -321,6 +321,8 @@ export interface EnvironmentInfo {
    * 开发态（electron .）或未打包时为 null。
    */
   appleUsbDriverPath: string | null;
+  /** 是否运行在 --self-check 自检模式；自检时不自动弹出更新提示窗。 */
+  selfCheck?: boolean;
 }
 
 export interface CopyResult {

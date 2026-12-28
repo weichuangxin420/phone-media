@@ -31,13 +31,85 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         c = worker.Controller("unit-test-selected-phone")
         c.hid = SimpleNamespace(send_keyboard=mock.AsyncMock(), send_touchscreen=mock.AsyncMock(),
                                 send_report=mock.AsyncMock())
-        c.keyboard_id, c.touch_id = 101, 257
+        c.touch_id = 257
+        # 按键改走按次临时键盘连接；这里用同样返回 101 的上下文替身，测试主 HID 不受影响。
+        @contextlib.asynccontextmanager
+        async def keyboard_session():
+            try:
+                yield c.hid, 101
+            finally:
+                c.keyboard_closed = True
+        c._keyboard_session = keyboard_session
         return c
 
     def test_mcp_ops_supported_in_windows_video_mode(self):
         self.assertTrue(worker.mcp_ops_supported(True, "win32"))
         self.assertFalse(worker.mcp_ops_supported(True, "darwin"))
         self.assertTrue(worker.mcp_ops_supported(False, "darwin"))
+
+    async def test_key_opens_and_closes_a_separate_keyboard_hid_per_call(self):
+        class FakeKeyboardHID:
+            def __init__(self):
+                self.entered = 0
+                self.exited = 0
+                self.sent = []
+
+            async def __aenter__(self):
+                self.entered += 1
+                return self
+
+            async def __aexit__(self, *exc):
+                self.exited += 1
+
+            async def create_keyboard_service(self, **kwargs):
+                self.created = kwargs
+                return 0x70000001
+
+            async def send_keyboard(self, service_id, usages):
+                self.sent.append((service_id, tuple(usages)))
+
+        hid = FakeKeyboardHID()
+        c = worker.Controller("unit-test-selected-phone")
+        c.rsd = object()
+        with mock.patch.object(worker, "UniversalHIDServiceService", return_value=hid) as factory, \
+             mock.patch.object(worker.asyncio, "sleep", new=mock.AsyncMock()):
+            await c.key((0x28,))
+            await c.key((0x2A,))
+        self.assertEqual(factory.call_count, 2)
+        self.assertEqual((hid.entered, hid.exited), (2, 2))
+        self.assertEqual(hid.sent, [(0x70000001, (0x28,)), (0x70000001, ()),
+                                    (0x70000001, (0x2A,)), (0x70000001, ())])
+        self.assertEqual(hid.created.get("product"), "Phone Media USB Keyboard")
+
+    async def test_key_failure_still_releases_keys_then_closes_keyboard_connection(self):
+        class FakeKeyboardHID:
+            def __init__(self):
+                self.sent = []
+                self.exited = 0
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                self.exited += 1
+
+            async def create_keyboard_service(self, **kwargs):
+                return 0x70000001
+
+            async def send_keyboard(self, service_id, usages):
+                self.sent.append((service_id, tuple(usages)))
+                if len(self.sent) == 2:
+                    raise OSError("send failed")
+
+        hid = FakeKeyboardHID()
+        c = worker.Controller("unit-test-selected-phone")
+        c.rsd = object()
+        with mock.patch.object(worker, "UniversalHIDServiceService", return_value=hid), \
+             mock.patch.object(worker.asyncio, "sleep", new=mock.AsyncMock()), \
+             self.assertRaises(OSError):
+            await c.key((0xE3, 0x19))
+        self.assertEqual(hid.exited, 1)
+        self.assertEqual(hid.sent[-1], (0x70000001, ()))
 
     async def test_chords_stage_modifier_before_letter_and_release_all(self):
         c = self.controller()
@@ -789,6 +861,7 @@ class WorkerNoAuxConnectTests(unittest.IsolatedAsyncioTestCase):
         }
         fake_rsd = SimpleNamespace(product_version="27.3", peer_info={"Services": services})
         hid_obj = SimpleNamespace(
+            send_keyboard=mock.AsyncMock(),
             list_connected_services=mock.AsyncMock(return_value={"connectedServices": [
                 {"_ServiceID": 257, "PrimaryUsagePage": 13, "PrimaryUsage": 4},
             ]}),
@@ -834,9 +907,21 @@ class WorkerNoAuxConnectTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(c.ready)
                 self.assertTrue(c.clipboard)
                 self.assertTrue(c.mcp_capture_supported)
-                self.assertEqual(c.keyboard_id, 0x70000001)
+                # 连接阶段不再注册键盘（否则 iOS 立即把手机当成接了硬件键盘并隐藏软键盘）。
+                hid_obj.create_keyboard_service.assert_not_awaited()
+                self.assertFalse(hasattr(c, "keyboard_id"))
                 self.assertEqual(c.mcp_display_identity, (1, "u1"))
                 self.assertTrue(any(e.get("phase") == "connected" and e.get("ready") is True and e.get("clipboard") is True for e in emitted))
+                # 真正按键时才另开一条临时 HID 连接注册键盘，用完即关。
+                connect_calls = hid_cls.call_count
+                with mock.patch.object(worker.asyncio, "sleep", new=mock.AsyncMock()):
+                    await c.key((0xE3, 0x19))
+                self.assertEqual(hid_cls.call_count, connect_calls + 1)
+                hid_obj.create_keyboard_service.assert_awaited_once()
+                self.assertIn("product", hid_obj.create_keyboard_service.await_args.kwargs)
+                self.assertEqual(hid_obj.send_keyboard.call_args_list,
+                                 [mock.call(0x70000001, (0xE3,)), mock.call(0x70000001, (0xE3, 0x19)),
+                                  mock.call(0x70000001, (0xE3,)), mock.call(0x70000001, ())])
             finally:
                 await c.close()
 

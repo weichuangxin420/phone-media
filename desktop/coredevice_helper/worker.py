@@ -998,7 +998,6 @@ class Controller:
         self.aux = None
         self.hid = self.buttons = None
         self.orientation_supported = False
-        self.keyboard_id = None
         self.touch_id = None
         self.point = (0.5, 0.5)
         self.position = (32768, 32768)
@@ -1132,10 +1131,8 @@ class Controller:
             await self.aux.open()
         self.hid = await self.stack.enter_async_context(UniversalHIDServiceService(rsd))
         self._apply_hid_services(await self.hid.list_connected_services(), display)
-        self.keyboard_id = await self.hid.create_keyboard_service(
-            service_id=0x70000000 | (uuid.uuid4().int & 0xFFFFFF),
-            product="Phone Media USB Keyboard", manufacturer="Phone Media",
-        )
+        # 不在这里注册虚拟键盘：iOS 只要看到键盘 HID 表面在线，就把手机当成接了硬件键盘，
+        # 隐藏屏幕软键盘。键盘只在真正发送按键时按需另开连接，发完即关（见 _keyboard_session）。
         self.buttons = await self.stack.enter_async_context(IndigoHIDService(rsd)) if IndigoHIDService.SERVICE_NAME in services else None
         self.orientation_supported = OrientationService.SERVICE_NAME in services
         self.rsd = rsd
@@ -1441,21 +1438,46 @@ class Controller:
             # 不让两个报文之间的延时把这段拖动变成同坐标的点击。之后的帧仍受时效限制。
             await self.touch(*end, True, landscape, trackpad=True)
 
+    @asynccontextmanager
+    async def _keyboard_session(self):
+        """为一次按键临时注册虚拟 HID 键盘，退出上下文时关闭连接。
+
+        iOS 把宿主注册的虚拟键盘视为外接硬件键盘：只要该键盘表面在线，backboardd
+        就会隐藏屏幕软键盘。因此不能随控制会话常驻，也不能挂在主 HID 连接上：
+        每次按键单独开一条 universalhidservice 连接，发完（包括失败清理）立即关闭，
+        让 iPhone 的屏幕键盘马上恢复。
+        """
+        keyboard_stack = AsyncExitStack()
+        try:
+            async with asyncio.timeout(3):
+                keyboard_hid = await keyboard_stack.enter_async_context(UniversalHIDServiceService(self.rsd))
+            service_id = await keyboard_hid.create_keyboard_service(
+                service_id=0x70000000 | (uuid.uuid4().int & 0xFFFFFF),
+                product="Phone Media USB Keyboard", manufacturer="Phone Media",
+            )
+            yield keyboard_hid, service_id
+        finally:
+            with suppress(Exception):
+                async with asyncio.timeout(1):
+                    await keyboard_stack.aclose()
+
     async def key(self, usages):
         modifiers = tuple(code for code in usages if 0xE0 <= code <= 0xE7)
-        try:
-            # dtuhidd expands a bitmap in usage order: sending Cmd+V in one
-            # frame can deliver V before Cmd. Stage modifiers separately.
-            if modifiers:
-                await self.hid.send_keyboard(self.keyboard_id, modifiers)
+        async with self._keyboard_session() as (keyboard_hid, service_id):
+            try:
+                # dtuhidd expands a bitmap in usage order: sending Cmd+V in one
+                # frame can deliver V before Cmd. Stage modifiers separately.
+                if modifiers:
+                    await keyboard_hid.send_keyboard(service_id, modifiers)
+                    await asyncio.sleep(0.04)
+                await keyboard_hid.send_keyboard(service_id, usages)
                 await asyncio.sleep(0.04)
-            await self.hid.send_keyboard(self.keyboard_id, usages)
-            await asyncio.sleep(0.04)
-            if modifiers:
-                await self.hid.send_keyboard(self.keyboard_id, modifiers)
-                await asyncio.sleep(0.02)
-        finally:
-            await self.hid.send_keyboard(self.keyboard_id, ())
+                if modifiers:
+                    await keyboard_hid.send_keyboard(service_id, modifiers)
+                    await asyncio.sleep(0.02)
+            finally:
+                # 异常也必须先松开所有按键；context manager 随后关闭键盘连接。
+                await keyboard_hid.send_keyboard(service_id, ())
 
     async def get_clipboard(self, copy=False):
         if not self.clipboard:
@@ -1619,9 +1641,6 @@ class Controller:
             if self.pressed:
                 with suppress(Exception):
                     await asyncio.wait_for(self.release(force=True), 0.8)
-            if self.keyboard_id:
-                with suppress(Exception):
-                    await asyncio.wait_for(self.hid.send_keyboard(self.keyboard_id, ()), 0.8)
         with suppress(Exception):
             await asyncio.wait_for(self.stack.aclose(), 3)
         if was_ready or self.input_count or self.aux is not None:

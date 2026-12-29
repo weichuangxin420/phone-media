@@ -22,6 +22,7 @@ import {
   formatRecentVisitTime,
   interpretMonitorAuthOutcome,
   interpretMonitorRecentVisitsOutcome,
+  normalizeRecentVisitsMinutes,
   parseRecentVisitsMinutes,
   resolveMonitorAuthLabel,
   type MonitorAuthStatus,
@@ -213,9 +214,17 @@ export function MonitorAuthModule() {
   );
 }
 
+interface RecentVisitsModuleProps {
+  initialMinutes?: number;
+  onMinutesChange?: (minutes: number) => void;
+}
+
 /** 最近商详访问：固定大号/小号条件，交互与 Web 的 RecentVisitsTool 一致。 */
-export function RecentVisitsModule() {
-  const [minutes, setMinutes] = useState(String(MONITOR_RECENT_VISITS_DEFAULT_MINUTES));
+export function RecentVisitsModule({
+  initialMinutes,
+  onMinutesChange,
+}: RecentVisitsModuleProps = {}) {
+  const [minutes, setMinutes] = useState(() => String(normalizeRecentVisitsMinutes(initialMinutes)));
   const [result, setResult] = useState<MonitorRecentVisitsResult | null>(null);
   const [message, setMessage] = useState("");
   const [loadingKey, setLoadingKey] = useState<MonitorRecentVisitsPresetKey | "">("");
@@ -256,6 +265,14 @@ export function RecentVisitsModule() {
       setCopyFeedback({ text: `复制 JSON 失败：${readableError(error, "该条回包无法格式化。")}`, error: true });
     }
   }, []);
+
+  const handleMinutesChange = useCallback((nextValue: string): void => {
+    setMinutes(nextValue);
+    const parsedMinutes = parseRecentVisitsMinutes(nextValue);
+    if (parsedMinutes !== null) {
+      onMinutesChange?.(parsedMinutes);
+    }
+  }, [onMinutesChange]);
 
   const requestRecentVisits = useCallback(async (preset: MonitorRecentVisitsPreset): Promise<void> => {
     if (busyRef.current) return;
@@ -331,7 +348,7 @@ export function RecentVisitsModule() {
                 step={1}
                 inputMode="numeric"
                 value={minutes}
-                onChange={(event) => setMinutes(event.target.value)}
+                onChange={(event) => handleMinutesChange(event.target.value)}
               />
               <span>分钟</span>
             </span>
@@ -353,7 +370,7 @@ export function RecentVisitsModule() {
         </div>
         <p className="monitor-hint">
           「查询大号」固定按 {MONITOR_RECENT_VISITS_QUERY_MAIN} 查询，「查询小号」固定按 {MONITOR_RECENT_VISITS_QUERY_SUB} 查询，
-          时间范围默认最近 {MONITOR_RECENT_VISITS_DEFAULT_MINUTES} 分钟（可改，1-{MONITOR_RECENT_VISITS_MAX_MINUTES} 分钟）；
+          时间范围默认最近 {MONITOR_RECENT_VISITS_DEFAULT_MINUTES} 分钟（可改，1-{MONITOR_RECENT_VISITS_MAX_MINUTES} 分钟，自动记住上次设置）；
           同一商品的多次访问都会列出，入库时按商品去重并保留最新快照；
           查询成功后自动复制上一条访问记录的 uid、goodsId、访问时间、trace（只有一条时复制该条），
           也可以点行内“复制”或“复制JSON”单独取用。

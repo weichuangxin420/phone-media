@@ -21,6 +21,8 @@ import { copyTextToClipboard, readableError } from "./tool-utils";
 
 interface QrToolDialogProps {
   onClose: () => void;
+  monitorRecentVisitsMinutes?: number;
+  onMonitorRecentVisitsMinutesChange?: (minutes: number) => void;
 }
 
 type QrStage = "idle" | "reading" | "decoding" | "success" | "error";
@@ -72,7 +74,11 @@ export function ToolsGlyph() {
   );
 }
 
-export function QrToolDialog({ onClose }: QrToolDialogProps) {
+export function QrToolDialog({
+  onClose,
+  monitorRecentVisitsMinutes,
+  onMonitorRecentVisitsMinutesChange,
+}: QrToolDialogProps) {
   const dialogRef = useRef<HTMLElement | null>(null);
   const requestSeqRef = useRef(0);
   const busyRef = useRef(false);
@@ -382,7 +388,10 @@ export function QrToolDialog({ onClose }: QrToolDialogProps) {
             hidden={activeTab !== "monitor"}
           >
             <MonitorAuthModule />
-            <RecentVisitsModule />
+            <RecentVisitsModule
+              initialMinutes={monitorRecentVisitsMinutes}
+              onMinutesChange={onMonitorRecentVisitsMinutesChange}
+            />
           </div>
           <div
             className="qr-tool-panel-group"

@@ -32,6 +32,7 @@ import { ApkDropLayer } from "./apk/ApkDropLayer";
 import { useApkDelivery } from "./apk/useApkDelivery";
 import { IosInstallDialog } from "./ios/IosInstallDialog";
 import { QrToolDialog, ToolsGlyph } from "./tools/QrToolDialog";
+import { normalizeRecentVisitsMinutes } from "../shared/tools-monitor";
 import { canInstallIosApp, iosInstallNeedsAfc } from "./ios/install-event";
 import { SettingsPage } from "./settings/SettingsPage";
 import { UpdatePromptDialog } from "./settings/UpdatePromptDialog";
@@ -1565,14 +1566,27 @@ export function App() {
   }, []);
 
   const openQrTool = useCallback(() => {
-    /* 与设置页一样：打开小工具前关掉落着的预览，避免两个模态共用方向键。 */
+    /* 与设置页一样：打开小工具前关掉落着的预览，避免两个模态共用方向键，并刷新本地偏好。 */
     if (previewRef.current !== null) closePreview();
+    setPreferences(loadPreferences());
     setQrToolOpen(true);
   }, [closePreview]);
 
   const updatePreferences = useCallback((patch: Partial<AppPreferences>) => {
     setPreferences((current) => {
       const next = { ...current, ...patch };
+      savePreferences(next);
+      return next;
+    });
+  }, []);
+
+  const updateMonitorRecentVisitsMinutes = useCallback((minutes: number) => {
+    const normalized = normalizeRecentVisitsMinutes(minutes);
+    setPreferences((current) => {
+      if (current.monitorRecentVisitsMinutes === normalized) {
+        return current;
+      }
+      const next = { ...current, monitorRecentVisitsMinutes: normalized };
       savePreferences(next);
       return next;
     });
@@ -2839,7 +2853,13 @@ export function App() {
         ) : null}
       </div>
 
-      {qrToolOpen ? <QrToolDialog onClose={closeQrTool} /> : null}
+      {qrToolOpen ? (
+        <QrToolDialog
+          onClose={closeQrTool}
+          monitorRecentVisitsMinutes={preferences.monitorRecentVisitsMinutes}
+          onMonitorRecentVisitsMinutesChange={updateMonitorRecentVisitsMinutes}
+        />
+      ) : null}
 
       {settingsOpen ? (
         <SettingsPage

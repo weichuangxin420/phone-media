@@ -284,6 +284,16 @@ export function parseRecentVisitsMinutes(raw: string): number | null {
     : null;
 }
 
+/** 将偏好存储中的最近商详时间范围收敛为 1-60 分钟整数，非法或缺失时回退默认 10 分钟。 */
+export function normalizeRecentVisitsMinutes(value: unknown): number {
+  return typeof value === "number"
+    && Number.isInteger(value)
+    && value >= MONITOR_RECENT_VISITS_MIN_MINUTES
+    && value <= MONITOR_RECENT_VISITS_MAX_MINUTES
+    ? value
+    : MONITOR_RECENT_VISITS_DEFAULT_MINUTES;
+}
+
 /** Monitor 返回原始日志顺序，页面统一按时间倒序，保证“上一条”含义稳定（无效时间保持原顺序）。 */
 export function sortRecentVisitsNewestFirst(visits: MonitorRecentVisit[]): MonitorRecentVisit[] {
   return [...visits].sort((left, right) => {

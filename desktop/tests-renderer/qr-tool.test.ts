@@ -239,7 +239,7 @@ test("顶栏小工具按钮位于 topbar-spacer 与投屏开关之间，且不�
   assert.match(snippet, /aria-haspopup="dialog"/);
   // 弹窗自己处理 Esc/焦点时，App 的全局方向键/复制快捷键必须让路。
   assert.match(appSource, /if \(settingsOpen \|\| qrToolOpen\) \{/);
-  assert.match(appSource, /\{qrToolOpen \? <QrToolDialog onClose=\{closeQrTool\} \/> : null\}/);
+  assert.match(appSource, /\{qrToolOpen \? \(\s*<QrToolDialog[\s\S]*?onClose=\{closeQrTool\}[\s\S]*?\/>[\s\S]*?\) : null\}/);
 });
 
 test("弹窗具备 dialog 语义、aria-live、Esc/Tab 与 Cmd/Ctrl+V、失败提示", () => {

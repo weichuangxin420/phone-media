@@ -29,6 +29,7 @@ test("默认偏好：自动刷新、3 秒后备、标准密度、不静音、关
     iphoneMirrorControl: true,
     screenshotShortcut: "F3",
     screenshotToGallery: false,
+    monitorRecentVisitsMinutes: 10,
     textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
   });
   assert.deepEqual(MEDIA_POLL_OPTIONS, [3000, 5000, 10000]);
@@ -56,6 +57,7 @@ test("合法字段全部保留", () => {
       iphoneMirrorControl: true,
       screenshotShortcut: "Ctrl+Shift+S",
       screenshotToGallery: true,
+      monitorRecentVisitsMinutes: 35,
       textApiOrigin: "https://api.example.com:8443",
     }),
     {
@@ -72,6 +74,7 @@ test("合法字段全部保留", () => {
       iphoneMirrorControl: true,
       screenshotShortcut: "Ctrl+Shift+S",
       screenshotToGallery: true,
+      monitorRecentVisitsMinutes: 35,
       textApiOrigin: "https://api.example.com:8443",
     },
   );
@@ -108,9 +111,25 @@ test("逐字段校验：非法值只回退该字段", () => {
       iphoneMirrorControl: true,
       screenshotShortcut: "F3",
       screenshotToGallery: false,
+      monitorRecentVisitsMinutes: 10,
       textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
     },
   );
+});
+
+test("最近商详时间范围：缺省 10，只接受 1-60 整数，非法值独立回退且不影响其它字段", () => {
+  assert.equal(normalizePreferences({}).monitorRecentVisitsMinutes, 10);
+  for (const minutes of [1, 10, 30, 60]) {
+    const parsed = parsePreferences(JSON.stringify({ monitorRecentVisitsMinutes: minutes, muteVideoPreview: true }));
+    assert.equal(parsed.monitorRecentVisitsMinutes, minutes);
+    assert.equal(parsed.muteVideoPreview, true);
+  }
+  for (const value of [0, 61, -1, 1.5, "30", null, Number.NaN, true, {}, []]) {
+    const parsed = normalizePreferences({ monitorRecentVisitsMinutes: value, muteVideoPreview: true });
+    assert.equal(parsed.monitorRecentVisitsMinutes, 10);
+    assert.equal(parsed.muteVideoPreview, true);
+  }
+  assert.equal(parsePreferences(JSON.stringify({ trackpadScroll: false })).monitorRecentVisitsMinutes, 10);
 });
 
 test("投屏画质：只接受 native/1080p/720p，非法值回退原生", () => {
@@ -256,6 +275,7 @@ test("JSON 往返：合法偏好不丢失", () => {
     iphoneMirrorControl: true,
     screenshotShortcut: "Ctrl+Shift+S",
     screenshotToGallery: true,
+    monitorRecentVisitsMinutes: 45,
     textApiOrigin: "http://127.0.0.1:8080",
   });
   assert.deepEqual(parsePreferences(stored), {
@@ -272,6 +292,7 @@ test("JSON 往返：合法偏好不丢失", () => {
     iphoneMirrorControl: true,
     screenshotShortcut: "Ctrl+Shift+S",
     screenshotToGallery: true,
+    monitorRecentVisitsMinutes: 45,
     textApiOrigin: "http://127.0.0.1:8080",
   });
 });

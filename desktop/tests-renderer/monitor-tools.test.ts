@@ -27,6 +27,7 @@ import {
   interpretMonitorRecentVisitsOutcome,
   normalizeMonitorAuthStatus,
   normalizeMonitorRecentVisitsResult,
+  normalizeRecentVisitsMinutes,
   parseGoodsDetailResponse,
   parseMonitorApiEnvelope,
   parseRecentVisitsMinutes,
@@ -94,6 +95,15 @@ test("最近商详时间范围只接受 1-60 的整数字符串", () => {
   assert.equal(parseRecentVisitsMinutes("1e1"), null);
   assert.equal(parseRecentVisitsMinutes("10分钟"), null);
   assert.equal(MONITOR_RECENT_VISITS_MINUTES_ERROR, "时间范围必须是1-60分钟的整数");
+});
+
+test("normalizeRecentVisitsMinutes 只接受 1-60 整数数字，其余回退默认 10 分钟", () => {
+  assert.equal(normalizeRecentVisitsMinutes(1), 1);
+  assert.equal(normalizeRecentVisitsMinutes(10), 10);
+  assert.equal(normalizeRecentVisitsMinutes(60), 60);
+  for (const value of [0, 61, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "30", null, undefined, true, {}, []]) {
+    assert.equal(normalizeRecentVisitsMinutes(value), 10);
+  }
 });
 
 test("ApiResponse 包装解析保留 HTTP 状态、业务错误与 result", () => {
@@ -529,7 +539,13 @@ test("弹窗按 Web 常用工具页使用页签，默认最近商详；模块保
   assert.match(dialogSource, /role="tabpanel"/);
   assert.match(dialogSource, /hidden=\{activeTab !== "monitor"\}/);
   assert.match(dialogSource, /hidden=\{activeTab !== "qr"\}/);
-  assert.match(dialogSource, /id="qr-tool-panel-monitor"[\s\S]{0,300}?<MonitorAuthModule \/>[\s\S]{0,80}?<RecentVisitsModule \/>/);
+  assert.match(monitorUiSource, /useState\(\(\) => String\(normalizeRecentVisitsMinutes\(initialMinutes\)\)\)/);
+  assert.match(monitorUiSource, /const handleMinutesChange = useCallback\(\(nextValue: string\): void => \{\s*setMinutes\(nextValue\);\s*const parsedMinutes = parseRecentVisitsMinutes\(nextValue\);\s*if \(parsedMinutes !== null\) \{\s*onMinutesChange\?\.\(parsedMinutes\);\s*\}\s*\}, \[onMinutesChange\]\);/);
+  assert.match(monitorUiSource, /onChange=\{\(event\) => handleMinutesChange\(event\.target\.value\)\}/);
+  assert.match(appSource, /const updateMonitorRecentVisitsMinutes = useCallback\(\(minutes: number\) => \{[\s\S]{0,300}?savePreferences\(next\);/);
+  assert.match(appSource, /monitorRecentVisitsMinutes=\{preferences\.monitorRecentVisitsMinutes\}/);
+  assert.match(appSource, /onMonitorRecentVisitsMinutesChange=\{updateMonitorRecentVisitsMinutes\}/);
+  assert.match(dialogSource, /id="qr-tool-panel-monitor"[\s\S]{0,300}?<MonitorAuthModule \/>[\s\S]{0,80}?<RecentVisitsModule\s+initialMinutes=\{monitorRecentVisitsMinutes\}\s+onMinutesChange=\{onMonitorRecentVisitsMinutesChange\}\s*\/>/);
   assert.match(dialogSource, /event\.key !== "ArrowLeft" && event\.key !== "ArrowRight"/);
   assert.match(dialogSource, /if \(activeTabRef\.current !== "qr"\) return;/);
   assert.match(dialogSource, /target\.tagName === "INPUT"/);

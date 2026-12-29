@@ -8,6 +8,10 @@
 
 import type { IphoneChannel, MirrorQuality } from "../../shared/contract.ts";
 import { DEFAULT_TEXT_API_ORIGIN, resolveTextApiOrigin } from "../../shared/text-api.ts";
+import {
+  MONITOR_RECENT_VISITS_DEFAULT_MINUTES,
+  normalizeRecentVisitsMinutes,
+} from "../../shared/tools-monitor.ts";
 import { DEFAULT_SCREENSHOT_SHORTCUT, normalizeScreenshotShortcut } from "./screenshotShortcut.ts";
 
 /** 固定媒体刷新间隔（毫秒）；设备状态仍固定 2 秒检测。 */
@@ -67,6 +71,8 @@ export interface AppPreferences {
    * 把同一张截图写入 Android 手机相册；iPhone 不支持写入时保留剪贴板并提示。
    */
   screenshotToGallery: boolean;
+  /** 「小工具 → 最近商详」记住的上次时间范围（1-60 分钟整数）。 */
+  monitorRecentVisitsMinutes: number;
   /** 「传输文字」和诊断日志使用的后端域名（只含 origin）。 */
   textApiOrigin: string;
 }
@@ -85,6 +91,7 @@ export const DEFAULT_PREFERENCES: Readonly<AppPreferences> = Object.freeze({
   iphoneMirrorControl: true,
   screenshotShortcut: DEFAULT_SCREENSHOT_SHORTCUT,
   screenshotToGallery: false,
+  monitorRecentVisitsMinutes: MONITOR_RECENT_VISITS_DEFAULT_MINUTES,
   textApiOrigin: DEFAULT_TEXT_API_ORIGIN,
 });
 
@@ -177,6 +184,7 @@ export function normalizePreferences(value: unknown): AppPreferences {
       typeof source.screenshotToGallery === "boolean"
         ? source.screenshotToGallery
         : DEFAULT_PREFERENCES.screenshotToGallery,
+    monitorRecentVisitsMinutes: normalizeRecentVisitsMinutes(source.monitorRecentVisitsMinutes),
     textApiOrigin: resolveStoredTextApiOrigin(source.textApiOrigin),
   };
 }

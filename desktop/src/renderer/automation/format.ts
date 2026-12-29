@@ -111,6 +111,17 @@ export const MULTILANG_TARGETS_MAX_LENGTH = 2000;
 const PDD_OCR_SCRIPT_NAME = "pdd_goods_ocr_search.py";
 const PDD_MULTILANG_SCRIPT_NAME = "pdd_multilang_history_visit.py";
 
+const SCRIPT_DISPLAY_NAMES: ReadonlyMap<string, string> = new Map([
+  [PDD_OCR_SCRIPT_NAME, "拼多多商品搜索 OCR"],
+  [PDD_MULTILANG_SCRIPT_NAME, "拼多多多语言历史浏览"],
+]);
+
+/** 将内置预设脚本的文件名或路径映射为中文显示名；其余脚本原样返回文件名。 */
+export function scriptDisplayName(nameOrPath: string): string {
+  const baseName = splitScriptPath(nameOrPath).name;
+  return SCRIPT_DISPLAY_NAMES.get(baseName) ?? baseName;
+}
+
 function isPddOcrScript(path: string | null): boolean {
   if (path === null || path.length === 0) return false;
   return splitScriptPath(path).name === PDD_OCR_SCRIPT_NAME;

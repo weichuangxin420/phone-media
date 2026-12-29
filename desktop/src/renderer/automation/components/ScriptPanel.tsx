@@ -6,6 +6,7 @@ import {
   EXPECTED_TEXT_MAX_LENGTH,
   GOODS_IDS_MAX_LENGTH,
   MULTILANG_TARGETS_MAX_LENGTH,
+  scriptDisplayName,
   scriptSupportsExpectedTextInput,
   scriptSupportsGoodsInput,
   scriptSupportsMultilangTargetsInput,
@@ -143,7 +144,7 @@ export function ScriptPanel({
             <option value="">{placeholder}</option>
             {scripts.map((option) => (
               <option key={option.path} value={option.path}>
-                {option.name}
+                {scriptDisplayName(option.name)}
               </option>
             ))}
           </select>

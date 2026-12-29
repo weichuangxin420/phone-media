@@ -19,10 +19,10 @@ import {
   GOODS_IDS_MAX_LENGTH,
   kindLabel,
   MULTILANG_TARGETS_MAX_LENGTH,
+  scriptDisplayName,
   scriptSupportsExpectedTextInput,
   scriptSupportsGoodsInput,
   scriptSupportsMultilangTargetsInput,
-  splitScriptPath,
 } from "../format";
 import { useLogStream, type LogStream } from "./useLogStream";
 
@@ -103,7 +103,12 @@ export function useAutomationSession(): AutomationSession {
   const appendRunBoundary = useCallback(
     (state: AutomationState, started: boolean) => {
       if (started) {
-        const name = state.scriptName ?? (state.scriptPath === null ? "本地脚本" : splitScriptPath(state.scriptPath).name);
+        const rawName =
+          state.scriptName !== null && state.scriptName.length > 0
+            ? state.scriptName
+            : state.scriptPath;
+        const displayName = rawName === null ? "" : scriptDisplayName(rawName);
+        const name = displayName.length > 0 ? displayName : "本地脚本";
         const device = state.device === null ? "" : " · " + kindLabel(state.device.kind) + " · " + state.device.name;
         appendLog({ seq: 0, stream: "system", line: "──── 运行 " + name + device + " ────" });
         return;
@@ -443,12 +448,13 @@ export function useAutomationSession(): AutomationSession {
   }, []);
 
   const activeForName = state?.status === "running" || state?.status === "stopping";
-  const derivedScriptName =
+  const rawScriptName =
     activeForName && typeof state?.scriptName === "string" && state.scriptName.length > 0
       ? state.scriptName
-      : scriptPath === null
-        ? null
-        : splitScriptPath(scriptPath).name;
+      : scriptPath;
+  const displayScriptName =
+    rawScriptName === null || rawScriptName.length === 0 ? "" : scriptDisplayName(rawScriptName);
+  const derivedScriptName = displayScriptName.length > 0 ? displayScriptName : null;
 
   return {
     state,

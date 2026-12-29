@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { describeStatus } from "../src/renderer/automation/format.ts";
+import { describeStatus, scriptDisplayName } from "../src/renderer/automation/format.ts";
 import type { AutomationState } from "../src/shared/contract.ts";
 
 const read = (relative: string): string =>
@@ -264,5 +264,40 @@ test("describeStatus：运行中等待下一步显示 warning 与已运行时长
       4_000,
     ),
     { label: "完成", tone: "success", detail: "退出码 0 · 耗时 3.0 秒" },
+  );
+});
+
+test("scriptDisplayName：内置脚本映射为中文，其余脚本安全原样返回并接入下拉/日志/弹窗", () => {
+  assert.equal(scriptDisplayName("pdd_goods_ocr_search.py"), "拼多多商品搜索 OCR");
+  assert.equal(
+    scriptDisplayName("/Applications/Phone Media.app/Contents/Resources/app/examples/automation/pdd_goods_ocr_search.py"),
+    "拼多多商品搜索 OCR",
+  );
+  assert.equal(
+    scriptDisplayName("C:\\Phone Media\\resources\\app\\examples\\automation\\pdd_goods_ocr_search.py"),
+    "拼多多商品搜索 OCR",
+  );
+  assert.equal(scriptDisplayName("pdd_multilang_history_visit.py"), "拼多多多语言历史浏览");
+  assert.equal(
+    scriptDisplayName("/tmp/examples/automation/pdd_multilang_history_visit.py"),
+    "拼多多多语言历史浏览",
+  );
+  assert.equal(
+    scriptDisplayName("D:\\examples\\automation\\pdd_multilang_history_visit.py"),
+    "拼多多多语言历史浏览",
+  );
+  assert.equal(scriptDisplayName("custom_script.py"), "custom_script.py");
+  assert.equal(scriptDisplayName("toString"), "toString");
+  assert.equal(scriptDisplayName(""), "");
+  assert.match(scriptPanel, /import \{[\s\S]*?scriptDisplayName,[\s\S]*?\} from "\.\.\/format";/);
+  assert.match(
+    scriptPanel,
+    /scripts\.map\(\(option\) => \(\s*<option key=\{option\.path\} value=\{option\.path\}>\s*\{scriptDisplayName\(option\.name\)\}\s*<\/option>/,
+  );
+  assert.match(hook, /import \{[\s\S]*?scriptDisplayName,[\s\S]*?\} from "\.\.\/format";/);
+  assert.match(hook, /const displayName = rawName === null \? "" : scriptDisplayName\(rawName\);/);
+  assert.match(
+    hook,
+    /const displayScriptName =\s*rawScriptName === null \|\| rawScriptName\.length === 0 \? "" : scriptDisplayName\(rawScriptName\);/,
   );
 });

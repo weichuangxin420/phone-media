@@ -546,6 +546,8 @@ export interface AutomationRunRequest {
   goodsIds?: string;
   /** 可选：控制台输入的 OCR 目标文案，主进程/侧车校验后经 PDD_EXPECTED_TEXT 传给脚本。 */
   expectedText?: string;
+  /** 可选：控制台输入的多语言目标国家/语言列表，主进程/侧车校验后经 PDD_MULTILANG_TARGETS 传给脚本。 */
+  multilangTargets?: string;
 }
 
 export type AutomationStream = "stdout" | "stderr" | "system";

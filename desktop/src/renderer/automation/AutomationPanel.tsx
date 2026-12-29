@@ -126,6 +126,7 @@ export function AutomationPanel({
             scriptPath={session.scriptPath}
             goodsIds={session.goodsIds}
             expectedText={session.expectedText}
+            multilangTargets={session.multilangTargets}
             scripts={session.scripts}
             scriptsLoading={session.scriptsLoading}
             scriptsError={session.scriptsError}
@@ -136,6 +137,7 @@ export function AutomationPanel({
             onSelectScript={session.selectScript}
             onGoodsIdsChange={session.setGoodsIds}
             onExpectedTextChange={session.setExpectedText}
+            onMultilangTargetsChange={session.setMultilangTargets}
             onReloadScripts={() => {
               void session.reloadScripts();
             }}

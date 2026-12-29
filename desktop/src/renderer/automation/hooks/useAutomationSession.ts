@@ -18,8 +18,10 @@ import {
   EXPECTED_TEXT_MAX_LENGTH,
   GOODS_IDS_MAX_LENGTH,
   kindLabel,
+  MULTILANG_TARGETS_MAX_LENGTH,
   scriptSupportsExpectedTextInput,
   scriptSupportsGoodsInput,
+  scriptSupportsMultilangTargetsInput,
   splitScriptPath,
 } from "../format";
 import { useLogStream, type LogStream } from "./useLogStream";
@@ -38,6 +40,7 @@ export interface AutomationSession {
   scriptName: string | null;
   goodsIds: string;
   expectedText: string;
+  multilangTargets: string;
   scripts: AutomationScriptOption[];
   scriptsLoading: boolean;
   scriptsError: string | null;
@@ -51,6 +54,7 @@ export interface AutomationSession {
   selectScript(path: string): void;
   setGoodsIds(value: string): void;
   setExpectedText(value: string): void;
+  setMultilangTargets(value: string): void;
   reloadScripts(): Promise<void>;
   runScript(): Promise<void>;
   stopScript(): Promise<void>;
@@ -68,6 +72,7 @@ export function useAutomationSession(): AutomationSession {
   const [scriptPath, setScriptPath] = useState<string | null>(null);
   const [goodsIds, setGoodsIdsState] = useState("");
   const [expectedText, setExpectedTextState] = useState("");
+  const [multilangTargets, setMultilangTargetsState] = useState("");
   const [scripts, setScripts] = useState<AutomationScriptOption[]>([]);
   const [scriptsLoading, setScriptsLoading] = useState(available);
   const [scriptsError, setScriptsError] = useState<string | null>(null);
@@ -83,6 +88,7 @@ export function useAutomationSession(): AutomationSession {
   const scriptPathRef = useRef<string | null>(null);
   const goodsIdsRef = useRef("");
   const expectedTextRef = useRef("");
+  const multilangTargetsRef = useRef("");
   const scriptsRef = useRef<AutomationScriptOption[]>([]);
   const scriptsRequestRef = useRef(0);
   const logStream = useLogStream();
@@ -286,6 +292,12 @@ export function useAutomationSession(): AutomationSession {
     setExpectedTextState(next);
   }, []);
 
+  const setMultilangTargets = useCallback((value: string) => {
+    const next = value.slice(0, MULTILANG_TARGETS_MAX_LENGTH);
+    multilangTargetsRef.current = next;
+    setMultilangTargetsState(next);
+  }, []);
+
   const selectScript = useCallback((path: string) => {
     if (busyRef.current !== null) return;
     const current = stateRef.current;
@@ -334,6 +346,10 @@ export function useAutomationSession(): AutomationSession {
       if (scriptSupportsExpectedTextInput(path)) {
         const trimmedExpected = expectedTextRef.current.trim();
         if (trimmedExpected.length > 0) request.expectedText = trimmedExpected;
+      }
+      if (scriptSupportsMultilangTargetsInput(path)) {
+        const trimmedTargets = multilangTargetsRef.current.trim();
+        if (trimmedTargets.length > 0) request.multilangTargets = trimmedTargets;
       }
       const next = await automationBridge.start(request);
       applyState(next);
@@ -443,6 +459,7 @@ export function useAutomationSession(): AutomationSession {
     scriptName: derivedScriptName,
     goodsIds,
     expectedText,
+    multilangTargets,
     scripts,
     scriptsLoading,
     scriptsError,
@@ -456,6 +473,7 @@ export function useAutomationSession(): AutomationSession {
     selectScript,
     setGoodsIds,
     setExpectedText,
+    setMultilangTargets,
     reloadScripts,
     runScript,
     stopScript,

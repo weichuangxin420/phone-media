@@ -105,7 +105,11 @@ export const GOODS_IDS_MAX_LENGTH = 8000;
 /** OCR 目标输入框上限，与主进程/侧车校验保持一致。 */
 export const EXPECTED_TEXT_MAX_LENGTH = 1000;
 
+/** 多语言目标国家/语言输入框上限，与主进程/侧车校验保持一致。 */
+export const MULTILANG_TARGETS_MAX_LENGTH = 2000;
+
 const PDD_OCR_SCRIPT_NAME = "pdd_goods_ocr_search.py";
+const PDD_MULTILANG_SCRIPT_NAME = "pdd_multilang_history_visit.py";
 
 function isPddOcrScript(path: string | null): boolean {
   if (path === null || path.length === 0) return false;
@@ -120,4 +124,10 @@ export function scriptSupportsGoodsInput(path: string | null): boolean {
 /** 拼多多 OCR 示例脚本接受控制台 OCR 目标输入（通过 PDD_EXPECTED_TEXT 注入）。 */
 export function scriptSupportsExpectedTextInput(path: string | null): boolean {
   return isPddOcrScript(path);
+}
+
+/** 拼多多多语言历史浏览脚本接受控制台目标国家/语言输入（通过 PDD_MULTILANG_TARGETS 注入）。 */
+export function scriptSupportsMultilangTargetsInput(path: string | null): boolean {
+  if (path === null || path.length === 0) return false;
+  return splitScriptPath(path).name === PDD_MULTILANG_SCRIPT_NAME;
 }

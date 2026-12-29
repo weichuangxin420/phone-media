@@ -161,6 +161,21 @@ class PageClassificationTests(unittest.TestCase):
         self.assertFalse(pdd.is_history_page(screen))
         self.assertEqual(pdd.detect_ui_language(screen), "en")
 
+    def test_home_with_search_bar_camera_and_promo_cards_is_not_profile(self):
+        xml = _hierarchy(
+            _node(bounds="[0,134][1200,277]", clickable=True, cls="android.widget.ViewGroup"),
+            _node(desc="拍照搜索", bounds="[1069,174][1200,236]", clickable=True, cls="android.widget.ImageView"),
+            _node(bounds="[240,849][480,1129]", clickable=True, cls="android.widget.ViewGroup"),
+            _node(bounds="[480,849][720,1129]", clickable=True, cls="android.widget.ViewGroup"),
+            _node(bounds="[720,849][960,1129]", clickable=True, cls="android.widget.ViewGroup"),
+            _node(bounds="[960,849][1200,1129]", clickable=True, cls="android.widget.ViewGroup"),
+            _node(desc="首页", bounds="[0,2473][240,2613]", clickable=True, cls="android.widget.RelativeLayout"),
+            _node(desc="个人中心", bounds="[960,2473][1200,2613]", clickable=True, cls="android.widget.RelativeLayout"),
+        )
+        screen = pdd.parse_screen(xml)
+        self.assertEqual(screen.state, "home")
+        self.assertFalse(pdd.is_profile_page(screen))
+
     def test_profile_language_detection_for_all_locales(self):
         cases = [
             ("设置", "历史浏览", "zh"),
@@ -269,7 +284,189 @@ class EntrypointTests(unittest.TestCase):
         self.assertIn("PHONE_MEDIA_AUTOMATION_CONTROL", source)
         self.assertIn("NEXT_SIGNAL_MARKER", source)
         self.assertIn("等待下一步", source)
-        self.assertGreaterEqual(source.count(".stepper.wait("), 15)
+        self.assertGreaterEqual(source.count(".stepper.wait("), 10)
+
+
+class ArbitraryTargetsAndOcrTests(unittest.TestCase):
+    def test_parse_targets_default_and_custom_formats(self):
+        defaults = pdd.parse_targets(None)
+        self.assertEqual([t.language_code for t in defaults], ["zh", "th", "mn"])
+        self.assertEqual([t.country for t in defaults], [None, "老挝", "蒙古"])
+
+        custom = pdd.parse_targets("哈萨克斯坦:Русский，越南/Tiếng Việt\n日本：日语; English、新加坡")
+        self.assertEqual(len(custom), 5)
+        self.assertEqual((custom[0].country, custom[0].language), ("哈萨克斯坦", "Русский"))
+        self.assertEqual((custom[1].country, custom[1].language), ("越南", "Tiếng Việt"))
+        self.assertEqual((custom[2].country, custom[2].language), ("日本", "日本語"))
+        self.assertEqual((custom[3].country, custom[3].language), (None, "English"))
+        self.assertEqual((custom[4].country, custom[4].language), ("新加坡", None))
+
+        aliases = pdd.parse_targets("蒙古语, 中文, 哈萨克语")
+        self.assertEqual([(t.country, t.language) for t in aliases], [("蒙古", "Монгол"), (None, "中文"), ("哈萨克斯坦", "Қазақша")])
+
+    def test_parse_targets_rejects_invalid_pairs(self):
+        for bad in (":日语", "日本:", "日本/"):
+            with self.assertRaises(pdd.InputError):
+                pdd.parse_targets(bad)
+
+    def test_traditional_chinese_does_not_match_simplified_chinese(self):
+        self.assertFalse(pdd._text_matches_aliases("语言繁體中文", ("中文",)))
+        self.assertTrue(pdd._text_matches_aliases("语言中文", ("中文",)))
+        self.assertTrue(pdd._text_matches_aliases("语言繁體中文", ("繁體中文",)))
+
+    def test_language_independent_geometry_for_unseen_language(self):
+        # 构造一个完全不在字典里的假想语言界面，验证几何识别仍能走通。
+        profile = pdd.parse_screen(
+            _hierarchy(
+                _node(desc="头像图片", bounds="[37,151][168,282]", clickable=True, cls="android.widget.ImageView"),
+                _node(bounds="[889,173][1166,259]", clickable=True, cls="android.widget.ViewGroup"),
+                _node("XSet", bounds="[969,193][1143,238]"),
+                _node(bounds="[0,739][240,907]", clickable=True, cls="android.widget.ViewGroup"),
+                _node(bounds="[240,739][480,907]", clickable=True, cls="android.widget.ViewGroup"),
+                _node(bounds="[480,739][720,907]", clickable=True, cls="android.widget.ViewGroup"),
+                _node(bounds="[720,739][960,907]", clickable=True, cls="android.widget.ViewGroup"),
+                _node(bounds="[960,739][1200,907]", clickable=True, cls="android.widget.ViewGroup"),
+            )
+        )
+        self.assertEqual(profile.state, "profile")
+        self.assertEqual(pdd.find_profile_settings_button(profile).bounds, (889, 173, 1166, 259))
+        self.assertEqual(pdd.find_profile_history_entry(profile).bounds, (720, 739, 960, 907))
+
+        settings = pdd.parse_screen(
+            _hierarchy(
+                _node("XSettingsTitle", bounds="[314,162][886,231]"),
+                _node("Row1", bounds="[114,320][400,386]"),
+                _node("Row2", bounds="[114,472][400,538]"),
+                _node("Row3", bounds="[114,641][400,707]"),
+                _node("Row4", bounds="[114,793][400,859]"),
+                _node("Row5", bounds="[114,945][400,1011]"),
+                _node("XRegionRow", bounds="[114,1097][720,1163]"),
+            )
+        )
+        self.assertEqual(settings.state, "settings")
+        self.assertEqual(pdd.find_settings_region_entry(settings).text, "XRegionRow")
+
+        region = pdd.parse_screen(
+            _hierarchy(
+                _node("XCountry Foo", bounds="[37,288][1200,471]"),
+                _node("XLang Bar", bounds="[37,468][1200,651]"),
+                _node("XConfirm", bounds="[37,979][1162,1128]"),
+            )
+        )
+        self.assertEqual(region.state, "region")
+        self.assertEqual(pdd.find_region_confirm(region).text, "XConfirm")
+
+    def test_sheet_ocr_matching_prefers_exact_and_filters_bounds(self):
+        items = [
+            pdd.OcrItem("中国", 1.0, 40, 200, 100, 50),  # 顶部标题外，必须忽略
+            pdd.OcrItem("中国香港", 1.0, 40, 1100, 180, 50),
+            pdd.OcrItem("蒙古", 1.0, 40, 1740, 100, 50),
+            pdd.OcrItem("内蒙古", 1.0, 40, 1880, 150, 50),
+            pdd.OcrItem("蒙古", 1.0, 1050, 1740, 100, 50),  # 右侧图标区忽略
+        ]
+        self.assertIsNone(pdd.find_sheet_ocr_hit(items, ("中国",), 1200, 2670))
+        hit = pdd.find_sheet_ocr_hit(items, ("蒙古",), 1200, 2670)
+        self.assertIsNotNone(hit)
+        self.assertEqual((hit.x, hit.cy), (40, 1765))
+
+        lang_items = [
+            pdd.OcrItem("中文", 1.0, 40, 1661, 100, 54),
+            pdd.OcrItem("English", 1.0, 40, 1806, 160, 55),
+        ]
+        self.assertEqual(pdd.measure_language_sheet_rows(lang_items, 1200, 2670), (1688, 1833, 145))
+
+    def test_select_country_scrolls_and_verifies_xml(self):
+        region_zh = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("国家/地区蒙古", bounds="[37,288][1200,471]"),
+                _node("语言中文", bounds="[37,468][1200,651]"),
+            )
+        )
+        region_kz = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("国家/地区哈萨克斯坦", bounds="[37,288][1200,471]"),
+                _node("语言中文", bounds="[37,468][1200,651]"),
+            )
+        )
+        screens = [region_zh, region_zh, region_kz]
+        ocr_pages = [
+            [pdd.OcrItem("中国香港", 1.0, 40, 1100, 180, 50)],
+            [pdd.OcrItem("哈萨克斯坦", 1.0, 40, 1960, 240, 54)],
+        ]
+        adb = mock.Mock()
+        runner = pdd.MultilangRunner(adb, pdd.NextStepper(env={}, stdin=io.StringIO(""), stdout=io.StringIO()), ocr_helper="/fake/pmd-ocr")
+        runner.width, runner.height = 1200, 2670
+        target = pdd.parse_targets("哈萨克斯坦:Русский")[0]
+        with (
+            mock.patch.object(runner, "_dump_screen", side_effect=screens),
+            mock.patch.object(runner, "_ocr_current_sheet", side_effect=ocr_pages),
+            mock.patch.object(pdd.time, "sleep"),
+        ):
+            values = runner.select_country_in_chinese(target)
+        self.assertIn("哈萨克斯坦", values.country_text)
+        adb.swipe.assert_called_once()
+        adb.tap.assert_any_call(160, 1987)
+
+    def test_select_language_dynamic_row_pitch_probes_cyrillic_and_local(self):
+        region_zh = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("国家/地区哈萨克斯坦", bounds="[37,288][1200,471]"),
+                _node("语言中文", bounds="[37,468][1200,651]"),
+            )
+        )
+        region_ru = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("国家/地区哈萨克斯坦", bounds="[37,288][1200,471]"),
+                _node("语言Русский", bounds="[37,468][1200,651]"),
+            )
+        )
+        lang_sheet = [
+            pdd.OcrItem("中文", 1.0, 40, 1661, 100, 54),
+            pdd.OcrItem("English", 1.0, 40, 1806, 160, 55),
+            pdd.OcrItem("PYCCKVi", 0.5, 40, 1944, 180, 52),
+        ]
+        adb = mock.Mock()
+        runner = pdd.MultilangRunner(adb, pdd.NextStepper(env={}, stdin=io.StringIO(""), stdout=io.StringIO()), ocr_helper="/fake/pmd-ocr")
+        runner.width, runner.height = 1200, 2670
+        target = pdd.parse_targets("哈萨克斯坦:Русский")[0]
+        with (
+            mock.patch.object(runner, "_dump_screen", side_effect=[region_zh, region_zh, region_ru]),
+            mock.patch.object(runner, "_ocr_current_sheet", return_value=lang_sheet),
+            mock.patch.object(pdd.time, "sleep"),
+        ):
+            values = runner.select_language_for_target(target)
+        self.assertIn("Русский", values.language_text)
+        # 动态测得 y_en=1833, step=145 -> 第 3 行探测 y=1978
+        adb.tap.assert_any_call(600, 1978)
+
+    def test_runner_skips_chinese_history_when_not_in_targets(self):
+        targets = pdd.parse_targets("蒙古:Монгол")
+        adb = mock.Mock()
+        runner = pdd.MultilangRunner(
+            adb,
+            pdd.NextStepper(env={}, stdin=io.StringIO(""), stdout=io.StringIO()),
+            targets=targets,
+            ocr_helper="/fake/pmd-ocr",
+        )
+        fake_profile = object()
+        visited: list[str] = []
+        with (
+            mock.patch.object(runner, "go_profile", return_value=fake_profile),
+            mock.patch.object(runner, "_switch_to_target", return_value=False) as switch_mock,
+            mock.patch.object(
+                runner,
+                "_visit_history_first_product",
+                side_effect=lambda t, start_on_profile: (visited.append(t.display_name), "商品A")[1],
+            ),
+        ):
+            results = runner.run()
+        self.assertEqual(visited, ["蒙古 / 蒙古语（Монгол）"])
+        self.assertEqual(results, {"蒙古:Монгол": "商品A"})
+        switch_mock.assert_called_once_with(targets[0], fake_profile)
 
 
 if __name__ == "__main__":

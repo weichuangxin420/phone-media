@@ -5,8 +5,10 @@ import type { AutomationBusy } from "../hooks/useAutomationSession";
 import {
   EXPECTED_TEXT_MAX_LENGTH,
   GOODS_IDS_MAX_LENGTH,
+  MULTILANG_TARGETS_MAX_LENGTH,
   scriptSupportsExpectedTextInput,
   scriptSupportsGoodsInput,
+  scriptSupportsMultilangTargetsInput,
 } from "../format";
 import { NextGlyph, PlayGlyph, StopGlyph, WarningGlyph } from "./AutomationGlyphs";
 
@@ -14,6 +16,7 @@ interface ScriptPanelProps {
   scriptPath: string | null;
   goodsIds: string;
   expectedText: string;
+  multilangTargets: string;
   scripts: AutomationScriptOption[];
   scriptsLoading: boolean;
   scriptsError: string | null;
@@ -24,6 +27,7 @@ interface ScriptPanelProps {
   onSelectScript: (path: string) => void;
   onGoodsIdsChange: (value: string) => void;
   onExpectedTextChange: (value: string) => void;
+  onMultilangTargetsChange: (value: string) => void;
   onReloadScripts: () => void;
   onRun: () => void;
   onStop: () => void;
@@ -35,6 +39,7 @@ export function ScriptPanel({
   scriptPath,
   goodsIds,
   expectedText,
+  multilangTargets,
   scripts,
   scriptsLoading,
   scriptsError,
@@ -45,6 +50,7 @@ export function ScriptPanel({
   onSelectScript,
   onGoodsIdsChange,
   onExpectedTextChange,
+  onMultilangTargetsChange,
   onReloadScripts,
   onRun,
   onStop,
@@ -55,6 +61,7 @@ export function ScriptPanel({
   const pickerNoteId = useId();
   const goodsInputId = useId();
   const expectedTextInputId = useId();
+  const multilangTargetsInputId = useId();
   const device = state?.device ?? null;
   const supported = device?.supported === true;
   const isRunning = state?.status === "running";
@@ -79,6 +86,7 @@ export function ScriptPanel({
     state?.status === "running" && state.awaitingNext === true && busy === null;
   const goodsInputSupported = scriptSelected && scriptSupportsGoodsInput(scriptPath);
   const expectedTextSupported = scriptSelected && scriptSupportsExpectedTextInput(scriptPath);
+  const multilangTargetsSupported = scriptSelected && scriptSupportsMultilangTargetsInput(scriptPath);
   const canEditInputs = available && !isRunning && !isStopping && !busyNow && scriptSelected;
 
   let placeholder = "请选择脚本";
@@ -102,6 +110,10 @@ export function ScriptPanel({
 
   const handleExpectedTextChange = (event: ChangeEvent<HTMLInputElement>) => {
     onExpectedTextChange(event.target.value);
+  };
+
+  const handleMultilangTargetsChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    onMultilangTargetsChange(event.target.value);
   };
 
   const runLabel = isRunning ? "运行中" : busy === "starting" ? "正在启动…" : "运行";
@@ -160,7 +172,7 @@ export function ScriptPanel({
           预设脚本目录 examples/automation 中暂无当前平台可用的脚本，可放入脚本后刷新。
         </p>
       ) : null}
-      {goodsInputSupported || expectedTextSupported ? (
+      {goodsInputSupported || expectedTextSupported || multilangTargetsSupported ? (
         <div className="script-options">
           {goodsInputSupported ? (
             <div className="script-option-row">
@@ -194,6 +206,25 @@ export function ScriptPanel({
                 onChange={handleExpectedTextChange}
                 placeholder="如：后天达"
                 maxLength={EXPECTED_TEXT_MAX_LENGTH}
+                disabled={!canEditInputs}
+                spellCheck={false}
+                autoComplete="off"
+              />
+            </div>
+          ) : null}
+          {multilangTargetsSupported ? (
+            <div className="script-option-row">
+              <label className="script-picker-label" htmlFor={multilangTargetsInputId}>
+                目标国家/语言
+              </label>
+              <textarea
+                id={multilangTargetsInputId}
+                className="script-option-input script-option-textarea"
+                value={multilangTargets}
+                onChange={handleMultilangTargetsChange}
+                placeholder="如：哈萨克斯坦:俄语, 蒙古:蒙古语（留空默认中文/老挝/蒙古）"
+                rows={3}
+                maxLength={MULTILANG_TARGETS_MAX_LENGTH}
                 disabled={!canEditInputs}
                 spellCheck={false}
                 autoComplete="off"

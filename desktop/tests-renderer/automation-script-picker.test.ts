@@ -140,6 +140,20 @@ test("控制台为拼多多 OCR 脚本提供 goodsId 与 OCR 目标输入并精�
   const sidecarSource = read("python/sidecar.py");
   assert.match(sidecarSource, /extra_env\["PDD_GOODS_IDS"\] = goods_text/);
   assert.match(sidecarSource, /extra_env\["PDD_EXPECTED_TEXT"\] = expected_text/);
+  assert.match(sidecarSource, /extra_env\["PDD_MULTILANG_TARGETS"\] = multilang_text/);
+  assert.match(formatSource, /const PDD_MULTILANG_SCRIPT_NAME = "pdd_multilang_history_visit\.py";/);
+  assert.match(formatSource, /export const MULTILANG_TARGETS_MAX_LENGTH = 2000;/);
+  assert.match(formatSource, /export function scriptSupportsMultilangTargetsInput\(path: string \| null\): boolean/);
+  assert.match(contract, /multilangTargets\?: string;/);
+  assert.match(mainSource, /AUTOMATION_MAX_MULTILANG_TARGETS_LENGTH = 2000/);
+  assert.match(mainSource, /runParams\.multilangTargets = multilangTargets;/);
+  assert.match(hook, /if \(scriptSupportsMultilangTargetsInput\(path\)\) \{[\s\S]*?request\.multilangTargets = trimmedTargets;/);
+  assert.match(scriptPanel, /目标国家\/语言/);
+  assert.match(scriptPanel, /maxLength=\{MULTILANG_TARGETS_MAX_LENGTH\}/);
+  for (const source of [consoleWindow, automationPanel]) {
+    assert.match(source, /multilangTargets=\{session\.multilangTargets\}/);
+    assert.match(source, /onMultilangTargetsChange=\{session\.setMultilangTargets\}/);
+  }
   assert.match(read("../automation_backend.py"), /if extra_env:\s*env\.update\(extra_env\)/);
 });
 

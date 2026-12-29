@@ -2,7 +2,7 @@
 
 本目录提供两个拼多多示例脚本，以及 OCR 脚本的同目录配置：
 
-- `pdd_multilang_history_visit.py`：中文 → 老挝语（App 语言 `ภาษาไทย`）→ 蒙古语（`Монгол`）依次访问历史浏览第一个商品。
+- `pdd_multilang_history_visit.py`：支持切换到拼多多任意国家/地区与语言（中文作跳板），按顺序访问各语言历史浏览第一个商品；留空默认中文 → 老挝（`ภาษาไทย`）→ 蒙古（`Монгол`）。
 - `pdd_goods_ocr_search.py` + `pdd_goods_ocr_search.config.json`：按 goodsId 列表搜索商品链接并用 OCR 查找预期文案。
 
 桌面端控制台只从本目录（安装版为应用包内的 `examples/automation/`）读取脚本列表，并在启动时再次校验路径位于该目录内。
@@ -20,28 +20,32 @@
 2. 确认手机已解锁并登录拼多多。两个脚本都只操作真实 Android 手机上的拼多多 App。
 3. 在设置 → 实验功能中开启「显示实验入口」，再点主窗口顶栏或投屏窗口右侧 Dock 底部的「自动化脚本」入口。
 4. 在「选择脚本」下拉列表中选择脚本：
-   - `pdd_multilang_history_visit.py`：无需额外输入，直接在手机任意拼多多页面点击「运行」，之后每一步点「下一步」。
+   - `pdd_multilang_history_visit.py`：在手机任意拼多多页面点击「运行」，之后每一步点「下一步」；界面显示可选输入框 **目标国家/语言**（留空默认 `中文, 老挝:ภาษาไทย, 蒙古:Монгол`，填写后经环境变量 `PDD_MULTILANG_TARGETS` 覆盖）。
+     - 格式：逗号（中英文）、分号、顿号或换行分隔，支持 `国家:语言`、`国家/语言`（如 `哈萨克斯坦:Русский, 蒙古:Монгол`、`越南:Tiếng Việt`）、单个语言别名（如 `俄语`、`哈萨克语`、`English`、`中文`）或单个中文国家名（自动选该国非中/英本地语言）。
+     - 严格按填写顺序执行：仅当列表包含「中文」时访问中文历史浏览，否则中文只作为切换跳板。
    - `pdd_goods_ocr_search.py`：手机需先停在拼多多搜索页（顶部搜索框可见）；界面显示两个可选输入（留空都使用同目录配置）：
      - **商品 goodsId**：多行输入，多个 goodsId 用逗号、空格或换行分隔（只接受纯数字，自动去重保序）；填写后经环境变量 `PDD_GOODS_IDS` 覆盖配置里的 `goods_ids`。
      - **OCR 目标**：单行输入，期望在商品页出现的文案（如 `后天达`）；填写后经环境变量 `PDD_EXPECTED_TEXT` 覆盖配置里的 `expected_text`。
 5. 点「运行」，输出实时显示在下方日志区；每当脚本停下时状态为「等待下一步」，点一次「下一步」执行一步。完成后显示退出码与耗时。
 6. 需要提前结束时点「停止」，应用会终止脚本及其子进程；关闭应用也会兜底停止脚本。
 
-两个脚本都只用 Python 标准库、`adb` 与 `uiautomator dump`，不依赖 Appium/Selenium。`pdd_multilang_history_visit.py` 不需要 OCR helper 或剪贴板组件；`pdd_goods_ocr_search.py` 还需要 macOS 的 `pmd-ocr` helper（应用内通常自动注入 `PHONE_MEDIA_OCR`）与 Phone Media 自带的 Android 只读控制剪贴板组件（`python/android_clipboard_watch.py` 与 `native/scrcpy-server.jar`，用于把商品链接粘贴进搜索框、不切换系统输入法，会写入手机剪贴板；可用 `PHONE_MEDIA_PYTHON_DIR` / `PMD_ANDROID_VIDEO_SERVER` 指定缺失路径）。Windows 当前未验证。
+两个脚本都只用 Python 标准库、`adb` 与 `uiautomator dump`，不依赖 Appium/Selenium。两者都依赖 macOS 的 `pmd-ocr` helper（应用内通常自动注入 `PHONE_MEDIA_OCR`）；`pdd_goods_ocr_search.py` 还需要 Phone Media 自带的 Android 只读控制剪贴板组件（`python/android_clipboard_watch.py` 与 `native/scrcpy-server.jar`，用于把商品链接粘贴进搜索框、不切换系统输入法，会写入手机剪贴板；可用 `PHONE_MEDIA_PYTHON_DIR` / `PMD_ANDROID_VIDEO_SERVER` 指定缺失路径）。Windows OCR 当前未验证。
 
-## pdd_multilang_history_visit.py（多语言切换 + 历史浏览第一个商品）
+## pdd_multilang_history_visit.py（任意国家/语言切换 + 历史浏览第一个商品）
 
-效果：在拼多多 App 中先用中文打开历史浏览第一个商品，再切到老挝语（`ภาษาไทย`）打开历史浏览第一个商品，最后切到蒙古语（`Монгол`）打开历史浏览第一个商品；结束时手机停留在蒙古语商品详情页。
+效果：按目标列表顺序在拼多多 App 中以**中文**作为切换跳板，依次切换国家/地区与语言并打开各语言「历史浏览」日期分组下的第一个商品；结束时手机停留在最后一个目标的商品详情页。仅当目标列表包含「中文」时才会访问中文历史浏览。
 
-- 起始状态：手机可停在拼多多任意正常页面、任意 App 语言（中文 / English / ภาษาไทย / Монгол）。脚本先进入个人中心；若当前不是中文界面，会先切换为中文。
-- 地区/语言操作：进入个人中心 →「设置」→「国家与地区/语言/币种」（各语言界面均识别）→ 地区页选择国家/语言 → 点「确定/OK/ตกลง」等待 App 重启到首页。
-- 阶段 1（中文）：个人中心 →「历史浏览」→ 打开历史浏览第一个商品。
-- 阶段 2（老挝语）：返回个人中心 → 设置 → 地区页选择「老挝」和「ภาษาไทย」（按用户确认的目标，不是第 4 项 `ภาษาลาว`）→ 确定 → 进入泰语个人中心（`คุณ`）→「ประวัติ」→ 打开历史浏览第一个商品。
-- 阶段 3（蒙古语）：返回个人中心 → 设置 → 地区页先把语言切到 `English` 并确定（App 当前泰语界面的国家/地区列表只显示一项且无法滚动，需借 English 界面选择国家）→ 进入 `You` / `Settings` / `Country/Region, Language, Currency` → 选择 `Mongolia` 与 `Монгол` → 确定 → 进入蒙语个人中心（`Профайл`）→「Түүх」→ 打开历史浏览第一个商品。
+- 起始状态：手机可停在拼多多任意正常页面、任意 App 语言。脚本利用几何结构定位底部最右 tab（个人中心）、右上角设置、设置页第 6 行（国家/地区与语言）与地区页两行/确认按钮，无需全量翻译字典即可切回中文跳板。
+- 国家/地区选择（中文界面）：打开国家弹层后通过 `pmd-ocr` 滚动识别中文国家名并精确点击（优先精确匹配，避免「中国」误中港澳台、「蒙古」误中内蒙古），随后在地区页 XML 回读确认。
+- 语言选择：先尝试 OCR 直接命中（适合 `中文`、`English` 与拉丁语系）；对于 Apple Vision（`zh-Hans`/`en-US`）未覆盖的小语种文字（如俄语、哈萨克语、泰语、老挝语、蒙古语等），基于 OCR 实测的 `中文`/`English` 行距动态探测第 3 行及后续行，并回读地区页 `uiautomator` XML 原文精准确认。
+- 输入优先级：命令行 `--targets` > 环境变量 `PDD_MULTILANG_TARGETS` > 默认列表（`中文, 老挝:ภาษาไทย, 蒙古:Монгол`）；控制台「目标国家/语言」输入框等价于 `PDD_MULTILANG_TARGETS`。
+- 已知 App 限制：部分国家的可选语言由拼多多服务端决定（例如 2026-12-29 实测 `韩国` 仅提供 `中文` / `English`）；如目标语言不存在，脚本会报错并列出实际看到的语言。
 - 「历史浏览第一个商品」定义：历史浏览页面中日期分组（今天/日期）下方的第一条商品行；顶部横向推荐卡片（若出现）不点。
-- 依赖：真实 Android 设备（已解锁、USB 调试授权）、可用 `adb`（`PHONE_MEDIA_ADB` 或 PATH/应用注入）、拼多多已登录；不需要 OCR helper。支持设备分辨率按 UI 比例换算，当前只在 1200×2670 的 Xiaomi 14 / Android 16 上验证。
-- 退出码：`0` 三阶段完成，`1` 运行（设备/ADB/界面）错误，`2` 参数/平台错误，`130` 被中断。
-- 验证（2026-12-26）：真实 Xiaomi 14（Android 16，1200×2670）自动推进（非交互 stdin）从蒙古语界面启动，完整跑通「切换中文 → 中文历史第一个商品 → 切老挝语 + 历史第一个商品 → 经 English 切蒙古语 + 历史第一个商品」，退出码 0，共等待 28 个步骤；隔离安装版控制台逐次点击「下一步」的验证见 [desktop/docs/automation-scripts.md](../../desktop/docs/automation-scripts.md) H 层。
+- 依赖：真实 Android 设备（已解锁、USB 调试授权）、可用 `adb`（`PHONE_MEDIA_ADB` 或 PATH/应用注入）、macOS `pmd-ocr` helper（`PHONE_MEDIA_OCR` 或应用/仓库内置路径；仅跑纯「中文」且手机已在中文时可不依赖）、拼多多已登录。当前只在 1200×2670 的 Xiaomi 14 / Android 16 上验证。
+- 退出码：`0` 全部目标完成，`1` 运行（设备/ADB/OCR/界面）错误，`2` 参数/平台错误，`130` 被中断。
+- 验证：
+  - 2026-12-29（任意国家/语言升级）：真实 Xiaomi 14（Android 16，1200×2670）命令行以 `--targets "哈萨克斯坦:Русский, 蒙古:Монгол"` 从俄语界面启动，跳过中文历史、经动态行距选中 `Русский` 并打开俄语历史第一条商品，再切回中文跳板 → OCR 第 2 页命中 `蒙古` → 选中 `Монгол` 并打开蒙语历史第一条商品，退出码 0（2 分 35 秒，21 次等待信号）；隔离安装版控制台 CDP 验证「目标国家/语言」与 OCR 输入框切换显隐、`PDD_MULTILANG_TARGETS` 注入、「下一步」步进、无 `@@PMD_NEXT@@` 泄漏、0 console error（收尾 `"中文"` 场景因手机预发环境商详返回「网络不太顺畅」而退出码 1，已退回中文历史页）。
+  - 2026-12-26（历史默认三阶段）：真实 Xiaomi 14 自动推进与隔离安装版控制台逐次点击「下一步」均完整跑通中文 → 老挝语（`ภาษาไทย`）→ 蒙古语（`Монгол`），见 [desktop/docs/automation-scripts.md](../../desktop/docs/automation-scripts.md) H 层。
 
 ## pdd_goods_ocr_search.py（拼多多商品链接搜索 + OCR）
 
@@ -77,7 +81,7 @@ PHONE_DEVICE_NAME="<设备名>" \
 PHONE_DEVICE_SERIAL=<SERIAL> \
 ANDROID_SERIAL=<SERIAL> \
 PYTHONUNBUFFERED=1 PYTHONIOENCODING=utf-8 \
-python3 pdd_multilang_history_visit.py --serial <SERIAL>
+python3 pdd_multilang_history_visit.py --serial <SERIAL> --targets "哈萨克斯坦:Русский, 蒙古:Монгол"
 
 PHONE_DEVICE_PLATFORM=android \
 PHONE_DEVICE_ID=<SERIAL> \

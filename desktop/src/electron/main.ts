@@ -214,6 +214,7 @@ const ANNOTATED_IMAGE_DATA_URL_PREFIX = "data:image/png;base64,";
 const MAX_ID_LENGTH = 512;
 const AUTOMATION_MAX_GOODS_IDS_LENGTH = 8000;
 const AUTOMATION_MAX_EXPECTED_TEXT_LENGTH = 1000;
+const AUTOMATION_MAX_MULTILANG_TARGETS_LENGTH = 2000;
 const SELF_CHECK_STARTED_AT = Date.now();
 
 /** 打包安装后允许追加到 PATH 的目录数量上限。 */
@@ -2450,14 +2451,26 @@ async function handleStartAutomation(requestValue: unknown): Promise<AutomationS
     }
     if (trimmedExpected.length > 0) expectedText = trimmedExpected;
   }
+  const multilangValue = record.multilangTargets;
+  let multilangTargets: string | undefined;
+  if (multilangValue !== undefined && multilangValue !== null) {
+    if (typeof multilangValue !== "string") throw new Error("目标国家/语言参数不正确。");
+    const trimmedMultilang = multilangValue.trim();
+    if (trimmedMultilang.length > AUTOMATION_MAX_MULTILANG_TARGETS_LENGTH) {
+      throw new Error("目标国家/语言输入过长，请删减后再运行。");
+    }
+    if (trimmedMultilang.length > 0) multilangTargets = trimmedMultilang;
+  }
   const runParams: {
     scriptPath: string;
     deviceKey: string;
     goodsIds?: string;
     expectedText?: string;
+    multilangTargets?: string;
   } = { scriptPath, deviceKey };
   if (goodsIds !== undefined) runParams.goodsIds = goodsIds;
   if (expectedText !== undefined) runParams.expectedText = expectedText;
+  if (multilangTargets !== undefined) runParams.multilangTargets = multilangTargets;
   const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.automationRun, runParams);
   const state = normalizeAutomationState(raw);
   if (state === null) throw new Error("自动化脚本状态格式不正确。");

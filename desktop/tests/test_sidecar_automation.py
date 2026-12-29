@@ -371,6 +371,18 @@ class SidecarAutomationValidationTests(unittest.TestCase):
             timeout=30.0,
         )
         self.assertEqual(response["error"]["message"], "OCR 目标参数不正确。")
+        response = self.harness.request(
+            "automation.run",
+            {"scriptPath": str(EXAMPLE_SCRIPT), "deviceKey": "unknown", "multilangTargets": 123},
+            timeout=30.0,
+        )
+        self.assertEqual(response["error"]["message"], "目标国家/语言参数不正确。")
+        response = self.harness.request(
+            "automation.run",
+            {"scriptPath": str(EXAMPLE_SCRIPT), "deviceKey": "unknown", "multilangTargets": "x" * 2001},
+            timeout=30.0,
+        )
+        self.assertEqual(response["error"]["message"], "目标国家/语言输入过长，请删减后再运行。")
 
     def test_run_unknown_device_reports_chinese_error_without_events(self) -> None:
         response = self.harness.request(

@@ -118,6 +118,7 @@ AUTOMATION_MONITOR_INTERVAL_SECONDS = 0.01
 AUTOMATION_MAX_PENDING_LINES = 2048
 AUTOMATION_MAX_GOODS_IDS_LENGTH = 8000
 AUTOMATION_MAX_EXPECTED_TEXT_LENGTH = 1000
+AUTOMATION_MAX_MULTILANG_TARGETS_LENGTH = 2000
 AUTOMATION_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "stopped"})
 
 # _provider() 持有 _APP_LOCK 时会再次调用 _load_app()，必须使用可重入锁，
@@ -4089,6 +4090,15 @@ def handle_automation_run(params: dict) -> dict:
             raise RuntimeError("OCR 目标输入过长，请删减后再运行。")
     else:
         expected_text = ""
+    multilang_value = params.get("multilangTargets")
+    if multilang_value is not None:
+        if not isinstance(multilang_value, str):
+            raise RuntimeError("目标国家/语言参数不正确。")
+        multilang_text = multilang_value.strip()
+        if len(multilang_text) > AUTOMATION_MAX_MULTILANG_TARGETS_LENGTH:
+            raise RuntimeError("目标国家/语言输入过长，请删减后再运行。")
+    else:
+        multilang_text = ""
 
     backend = _automation_backend()
     script_path = backend.validate_script_path(Path(script_value.strip()))
@@ -4106,6 +4116,8 @@ def handle_automation_run(params: dict) -> dict:
             extra_env["PDD_GOODS_IDS"] = goods_text
         if expected_text:
             extra_env["PDD_EXPECTED_TEXT"] = expected_text
+        if multilang_text:
+            extra_env["PDD_MULTILANG_TARGETS"] = multilang_text
         runner.start(script_path, device, extra_env=extra_env or None)
         context = {
             "device": device_payload,

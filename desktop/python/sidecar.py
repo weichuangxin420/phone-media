@@ -5570,27 +5570,30 @@ def _retire_ios_clipboard_control_if_broken(controller: IOSCoreDeviceController)
     """通道已断开/超时时退役本地缓存，下次粘贴/截图自动重连；不影响已发出的动作。"""
     global _IOS_CLIPBOARD_CONTROL, _IOS_CLIPBOARD_DEVICE_KEY, _IOS_CLIPBOARD_EPOCH
     st = controller.status()
+    to_close: IOSCoreDeviceController | None = None
     if controller.closed or st.get("ready") is not True:
         with _IOS_CLIPBOARD_LOCK:
             if _IOS_CLIPBOARD_CONTROL is controller:
+                to_close = controller
                 _IOS_CLIPBOARD_CONTROL = None
                 _IOS_CLIPBOARD_DEVICE_KEY = None
                 _IOS_CLIPBOARD_EPOCH += 1
-                _close_controller_quietly(controller)
-            else:
-                # 已被新会话替换：只关旧引用，不触碰新缓存。
-                pass
+    if to_close is not None:
+        _close_controller_quietly(to_close)
 
 
 def _force_retire_ios_clipboard_control(controller: IOSCoreDeviceController) -> None:
     """强制退役指定的常驻会话缓存（如远端隧道已失效但本地尚未收到退出事件）。"""
     global _IOS_CLIPBOARD_CONTROL, _IOS_CLIPBOARD_DEVICE_KEY, _IOS_CLIPBOARD_EPOCH
+    to_close: IOSCoreDeviceController | None = None
     with _IOS_CLIPBOARD_LOCK:
         if _IOS_CLIPBOARD_CONTROL is controller:
+            to_close = controller
             _IOS_CLIPBOARD_CONTROL = None
             _IOS_CLIPBOARD_DEVICE_KEY = None
             _IOS_CLIPBOARD_EPOCH += 1
-            _close_controller_quietly(controller)
+    if to_close is not None:
+        _close_controller_quietly(to_close)
 
 
 def handle_ios_clipboard_paste(params: dict) -> dict:
@@ -5664,22 +5667,23 @@ def handle_ios_screenshot_capture(params: dict) -> dict:
                 png = controller.screenshot_capture()
                 break
             except CoreDeviceMcpError as exc:
-                _retire_ios_clipboard_control_if_broken(controller)
-                if attempt == 0 and was_reused and exc.code == "ios_capture_unavailable":
-                    _log("ios.screenshot stale_session_retry device=%s" % _device_tag(key))
+                if attempt == 0 and was_reused and exc.code in {"ios_capture_unavailable", "timeout"}:
                     _force_retire_ios_clipboard_control(controller)
                     key, identifier = _ios_clipboard_target(params, action_label="截图")
+                    _log("ios.screenshot stale_session_retry device=%s" % _device_tag(key))
                     continue
+                _retire_ios_clipboard_control_if_broken(controller)
                 if exc.code == "timeout":
                     raise RuntimeError("iPhone 截图超时，请点亮屏幕后重试。") from None
                 raise RuntimeError(error_message_for_code(exc.code) or "iPhone 截图失败，请稍后重试。") from None
             except MirrorControlError as exc:
-                _retire_ios_clipboard_control_if_broken(controller)
-                if attempt == 0 and was_reused:
-                    _log("ios.screenshot stale_session_retry device=%s" % _device_tag(key))
+                is_hard_timeout = str(exc) == error_message_for_code("TimeoutError")
+                if attempt == 0 and was_reused and not is_hard_timeout:
                     _force_retire_ios_clipboard_control(controller)
                     key, identifier = _ios_clipboard_target(params, action_label="截图")
+                    _log("ios.screenshot stale_session_retry device=%s" % _device_tag(key))
                     continue
+                _retire_ios_clipboard_control_if_broken(controller)
                 raise RuntimeError(str(exc) or "iPhone 截图失败，请稍后重试。") from None
         # 截图等待期间切设备或开始投屏：不把旧手机画面交给新目标。
         _ios_clipboard_target(params, action_label="截图")

@@ -19,7 +19,15 @@ import time
 import uuid
 
 from packaging.version import Version
-from pymobiledevice3.exceptions import NotPairedError, PairingDialogResponsePendingError
+from pymobiledevice3.exceptions import (
+    ChannelClosedError,
+    ConnectionFailedError,
+    ConnectionTerminatedError,
+    NoDeviceConnectedError,
+    NotConnectedError,
+    NotPairedError,
+    PairingDialogResponsePendingError,
+)
 from pymobiledevice3.remote.core_device.device_info import DeviceInfoService
 from pymobiledevice3.remote.core_device.display_service import DisplayService, is_media_in_use_error
 from pymobiledevice3.remote.core_device.hid_service import (
@@ -58,6 +66,17 @@ AUDIO_ERROR_FLAG = 1 << 60
 AUDIO_CONFIG_FLAG = 1 << 59
 # PTS 只用低 59 位；错误/配置标记不能落进音频 PTS。
 AUDIO_PTS_MASK = AUDIO_CONFIG_FLAG - 1
+RETIRE_EXCEPTIONS = (
+    TimeoutError,
+    OSError,
+    ConnectionError,
+    EOFError,
+    ConnectionTerminatedError,
+    ChannelClosedError,
+    NotConnectedError,
+    NoDeviceConnectedError,
+    ConnectionFailedError,
+)
 PTS_MASK = KEY_FLAG - 1
 AUDIO_RTP_PAYLOAD_TYPE = 101
 AUDIO_RTCP_INTERVAL_SECONDS = 1.0
@@ -1330,7 +1349,13 @@ class Controller:
         """只接受已绑定的唯一内屏和明确的正向竖屏，不能用宽高猜方向。"""
         try:
             async with _mcp_remote_service(DeviceInfoService(self.rsd), 0.8) as info:
-                display = choose_display(await info.get_display_info())
+                display_info = await info.get_display_info()
+        except Exception as exc:
+            self.log(f"mcp_display failed class={_safe_token(type(exc).__name__)}")
+            self.session_broken = True
+            raise ValueError("orientation_unavailable") from None
+        try:
+            display = choose_display(display_info)
         except Exception:
             raise ValueError("orientation_unavailable") from None
         uid = display.get("uniqueId")
@@ -1351,9 +1376,13 @@ class Controller:
         try:
             async with _mcp_remote_service(ScreenCaptureService(self.rsd), 4) as capture:
                 reply = await capture.capture_screenshot(display_unique_id=display_uid)
-        except TimeoutError:
+        except TimeoutError as exc:
+            self.log(f"mcp_screenshot failed stage=capture class={_safe_token(type(exc).__name__)}")
+            self.session_broken = True
             raise ValueError("timeout") from None
-        except Exception:
+        except Exception as exc:
+            self.log(f"mcp_screenshot failed stage=capture class={_safe_token(type(exc).__name__)}")
+            self.session_broken = True
             raise ValueError("ios_capture_unavailable") from None
         await self.mcp_display()
         if not isinstance(reply, dict) or (display_uid is not None and str(reply.get("displayUniqueID", "")) != display_uid):
@@ -1453,10 +1482,10 @@ class Controller:
         try:
             async with asyncio.timeout(3):
                 keyboard_hid = await keyboard_stack.enter_async_context(UniversalHIDServiceService(self.rsd))
-            service_id = await keyboard_hid.create_keyboard_service(
-                service_id=0x70000000 | (uuid.uuid4().int & 0xFFFFFF),
-                product="Phone Media USB Keyboard", manufacturer="Phone Media",
-            )
+                service_id = await keyboard_hid.create_keyboard_service(
+                    service_id=0x70000000 | (uuid.uuid4().int & 0xFFFFFF),
+                    product="Phone Media USB Keyboard", manufacturer="Phone Media",
+                )
             yield keyboard_hid, service_id
         finally:
             with suppress(Exception):
@@ -1478,8 +1507,10 @@ class Controller:
                     await keyboard_hid.send_keyboard(service_id, modifiers)
                     await asyncio.sleep(0.02)
             finally:
-                # 异常也必须先松开所有按键；context manager 随后关闭键盘连接。
-                await keyboard_hid.send_keyboard(service_id, ())
+                # 异常也必须尝试松开所有按键；超时或断链不得挂起或覆盖原始异常。
+                with suppress(Exception):
+                    async with asyncio.timeout(0.5):
+                        await keyboard_hid.send_keyboard(service_id, ())
 
     async def get_clipboard(self, copy=False):
         if not self.clipboard:
@@ -1520,7 +1551,7 @@ class Controller:
             raise ValueError("invalid_input")
         try:
             async with _mcp_remote_service(DeviceInfoService(self.rsd), 1.5) as info:
-                display = choose_display(await info.get_display_info())
+                display_info = await info.get_display_info()
         except TimeoutError as exc:
             self.log(f"screenshot_capture failed stage=display_info class={_safe_token(type(exc).__name__)}")
             self.session_broken = True
@@ -1528,6 +1559,10 @@ class Controller:
         except Exception as exc:
             self.log(f"screenshot_capture failed stage=display_info class={_safe_token(type(exc).__name__)}")
             self.session_broken = True
+            raise ValueError("ios_capture_unavailable") from None
+        try:
+            display = choose_display(display_info)
+        except Exception:
             raise ValueError("ios_capture_unavailable") from None
         if display.get("backlightState") == "off":
             raise ValueError("backlight_off")
@@ -1774,7 +1809,7 @@ async def serve():
                 payload["iosVersion"] = ios_ver
             emit(payload)
             await controller.close()
-            if video_mode:
+            if video_mode or no_aux_mode:
                 return
             await stop.wait()  # Keep the safe error state visible until explicit retry/close.
             return
@@ -1793,7 +1828,7 @@ async def serve():
             current = None
             try:
                 op = request.get("op")
-                async with asyncio.timeout(7 if op in ("mcp_screenshot", "screenshot_capture") else 3):
+                async with asyncio.timeout(7 if op in ("mcp_screenshot", "screenshot_capture") else (5 if op in ("clipboard_get", "clipboard_set") else 3)):
                     if op == "input":
                         await controller.input(request.get("event"), request.get("landscape", False))
                         result = {}
@@ -1815,10 +1850,7 @@ async def serve():
             except Exception as exc:
                 controller.input_errors += 1
                 code = error_code(exc)
-                should_retire = (
-                    isinstance(exc, (TimeoutError, OSError, ConnectionError, EOFError))
-                    or controller.session_broken
-                )
+                should_retire = isinstance(exc, RETIRE_EXCEPTIONS) or controller.session_broken
                 emit_log(f"rpc failed op={_safe_token(request.get('op'))} code={_safe_token(code)}")
                 reply = {"id": request["id"], "ok": False, "code": code}
                 if should_retire:
@@ -1832,7 +1864,7 @@ async def serve():
         emit_log(f"worker error code={_safe_token(code)}")
         emit({"event": "state", "phase": "error", "ready": False, "code": code})
         await controller.close()
-        if not video_mode:
+        if not video_mode and not no_aux_mode:
             await stop.wait()
     finally:
         stop.set()

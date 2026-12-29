@@ -502,16 +502,84 @@ class IosScreenshotCaptureTests(unittest.TestCase):
             inst._state.update(ready=False, phase="error")
             raise CoreDeviceMcpError("timeout")
 
-        sidecar.handle_ios_clipboard_ensure({"deviceKey": IPHONE_KEY})
-        inst = FakeShotController.instances[0]
-        inst.on_shot = break_and_timeout
-        with self.assertRaisesRegex(RuntimeError, "截图超时"):
-            sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        # 非复用新会话发生 timeout 时不重试，直接退役缓存并报超时。
+        orig_init = FakeShotController.__init__
+
+        def init_with_timeout(self_ctrl, identifier, wait_for_initial_state=True, no_aux=False):
+            orig_init(self_ctrl, identifier, wait_for_initial_state=wait_for_initial_state, no_aux=no_aux)
+            self_ctrl.on_shot = break_and_timeout
+
+        with mock.patch.object(FakeShotController, "__init__", init_with_timeout):
+            with self.assertRaisesRegex(RuntimeError, "截图超时"):
+                sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertEqual(len(FakeShotController.instances), 1)
         self.assertIsNone(sidecar._IOS_CLIPBOARD_CONTROL)
 
         result = sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
         self.assertEqual(len(FakeShotController.instances), 2)
         self.assertTrue(Path(result["path"]).is_file())
+
+    def test_screenshot_reused_timeout_retries_once_and_recovers(self) -> None:
+        def timeout_once(inst):
+            if inst is first:
+                raise CoreDeviceMcpError("timeout")
+
+        sidecar.handle_ios_clipboard_ensure({"deviceKey": IPHONE_KEY})
+        first = FakeShotController.instances[0]
+        first.on_shot = timeout_once
+        with mock.patch.object(sidecar, "_log") as log_mock:
+            result = sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertEqual(len(FakeShotController.instances), 2)
+        self.assertTrue(first.closed)
+        self.assertEqual(result["width"], 1206)
+        logged = " ".join(str(call.args[0]) for call in log_mock.call_args_list)
+        self.assertIn("ios.screenshot stale_session_retry", logged)
+
+    def test_screenshot_reused_mirror_error_retries_except_hard_timeout(self) -> None:
+        def broken_pipe(inst):
+            if inst is first:
+                raise sidecar.MirrorControlError("iPhone USB 控制连接已断开。")
+
+        sidecar.handle_ios_clipboard_ensure({"deviceKey": IPHONE_KEY})
+        first = FakeShotController.instances[0]
+        first.on_shot = broken_pipe
+        result = sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertEqual(len(FakeShotController.instances), 2)
+        self.assertTrue(first.closed)
+        self.assertTrue(Path(result["path"]).is_file())
+
+        # 桥接层 10s 硬超时不重放，避免超过主进程预算。
+        hard_msg = sidecar.error_message_for_code("TimeoutError")
+        second = FakeShotController.instances[1]
+
+        def hard_timeout(inst):
+            inst._state.update(ready=False, phase="error")
+            raise sidecar.MirrorControlError(hard_msg)
+
+        second.on_shot = hard_timeout
+        with self.assertRaisesRegex(RuntimeError, "重新连接"):
+            sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertEqual(len(FakeShotController.instances), 2)
+        self.assertTrue(second.closed)
+
+    def test_retire_helpers_release_clipboard_lock_before_closing(self) -> None:
+        for fn in (sidecar._retire_ios_clipboard_control_if_broken, sidecar._force_retire_ios_clipboard_control):
+            with self.subTest(fn=fn.__name__):
+                sidecar.handle_ios_clipboard_ensure({"deviceKey": IPHONE_KEY})
+                inst = FakeShotController.instances[-1]
+                if fn is sidecar._retire_ios_clipboard_control_if_broken:
+                    inst._state.update(ready=False, phase="error")
+                lock_states: list[bool] = []
+                orig_close = inst.close
+
+                def checked_close(_orig=orig_close, _states=lock_states):
+                    _states.append(sidecar._IOS_CLIPBOARD_LOCK.locked())
+                    _orig()
+
+                inst.close = checked_close
+                fn(inst)
+                self.assertEqual(lock_states, [False])
+                self.assertIsNone(sidecar._IOS_CLIPBOARD_CONTROL)
 
     def test_screenshot_stale_session_retries_once_and_succeeds(self) -> None:
         def stale_fail(inst):

@@ -207,6 +207,37 @@ class HarmonyPackageInstallTests(unittest.TestCase):
         provider.harmony_install_process = None
         provider._stop_harmony_install()
 
+    def test_discover_devices_preserves_harmony_state_during_scan(self) -> None:
+        auto = app.AutoMediaProvider.__new__(app.AutoMediaProvider)
+        auto.discovery_lock = threading.RLock()
+        online = self._make_provider("hos-online")
+        missing = self._make_provider("hos-missing")
+        missing.close = mock.Mock()
+        online.close = mock.Mock()
+        auto.providers = {
+            "harmony:hos-online": online,
+            "harmony:hos-missing": missing,
+        }
+        auto._active_key = "harmony:hos-online"
+        auto._unavailable_keys = set()
+        auto._discover_iphone_descriptors = lambda: []
+        auto.android_scanner = mock.Mock()
+        auto.android_scanner._devices.return_value = []
+        observed_states: list[str] = []
+
+        def fake_harmony_devices():
+            observed_states.append(online.connection_state)
+            return [app.HarmonyDevice("hos-online", "device", "在线鸿蒙")]
+
+        auto.harmony_scanner = mock.Mock()
+        auto.harmony_scanner._devices.side_effect = fake_harmony_devices
+        devices = auto._discover_devices()
+        self.assertEqual(observed_states, ["connected"])
+        self.assertEqual(online.connection_state, "device")
+        self.assertEqual(missing.connection_state, "unknown")
+        self.assertIsNone(missing.last_device)
+        self.assertEqual([d.key for d in devices], ["harmony:hos-online"])
+
 
 if __name__ == "__main__":
     unittest.main()

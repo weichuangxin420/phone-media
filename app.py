@@ -5761,16 +5761,14 @@ class AutoMediaProvider(MediaProvider):
                     )
                 )
 
-            for provider in self.providers.values():
-                if isinstance(provider, HarmonyMediaProvider):
-                    provider.connection_state = "unknown"
-                    provider.last_device = None
             try:
                 harmony_devices = self.harmony_scanner._devices()
             except Exception:
                 harmony_devices = []
+            seen_harmony_keys: set[str] = set()
             for device in harmony_devices:
                 key = f"harmony:{device.identifier}"
+                seen_harmony_keys.add(key)
                 provider = self.providers.get(key)
                 if not isinstance(provider, HarmonyMediaProvider):
                     provider = HarmonyMediaProvider(device.identifier, device.name)
@@ -5794,6 +5792,10 @@ class AutoMediaProvider(MediaProvider):
                         detail=detail,
                     )
                 )
+            for key, provider in self.providers.items():
+                if isinstance(provider, HarmonyMediaProvider) and key not in seen_harmony_keys:
+                    provider.connection_state = "unknown"
+                    provider.last_device = None
 
             connected_keys = {device.key for device in descriptors}
             # Keep the selected iPhone visible for one refresh cycle when

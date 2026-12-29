@@ -5078,7 +5078,7 @@ async function handleCaptureScreen(requestValue: unknown): Promise<CaptureScreen
         const targetDevice = await ensureActiveDeviceForKey(deviceKey, "设备已切换，请重新截图。");
         const isIosTarget = targetDevice !== null && (targetDevice.kind === "iphone" || targetDevice.kind === "wpd");
         const raw = isIosTarget
-            ? await requireSidecar().request(SIDECAR_METHODS.iosScreenshotCapture, { deviceKey }, 25_000)
+            ? await requireSidecar().request(SIDECAR_METHODS.iosScreenshotCapture, { deviceKey }, 35_000)
             : await requireSidecar().request(SIDECAR_METHODS.deviceCaptureScreen, { deviceKey });
         let capture;
         try {
@@ -5284,15 +5284,29 @@ async function handleInstallApk(requestValue: unknown): Promise<{ started: boole
     else if (device === null || device.kind !== "android") {
         throw new Error("当前设备不支持安装 Android APK。");
     }
-    const raw = await requireSidecar().request(SIDECAR_METHODS.apkInstall, {
-        deviceKey,
-        path: apkPath,
-    });
-    if (!isRecord(raw) || raw.started !== true)
-        throw new Error(pkgKind === "harmony" ? "启动鸿蒙安装包安装失败。" : "启动 APK 安装失败。");
-    apkInstallActive = true;
-    apkInstallKind = pkgKind;
-    return { started: true };
+    const prevActive = apkInstallActive;
+    const prevKind = apkInstallKind;
+    if (!prevActive) {
+        apkInstallKind = pkgKind;
+        apkInstallActive = true;
+    }
+    try {
+        const raw = await requireSidecar().request(SIDECAR_METHODS.apkInstall, {
+            deviceKey,
+            path: apkPath,
+        });
+        if (!isRecord(raw) || raw.started !== true) {
+            throw new Error(pkgKind === "harmony" ? "启动鸿蒙安装包安装失败。" : "启动 APK 安装失败。");
+        }
+        return { started: true };
+    }
+    catch (error) {
+        if (!prevActive) {
+            apkInstallActive = prevActive;
+            apkInstallKind = prevKind;
+        }
+        throw error;
+    }
 }
 async function handleCancelApkInstall(): Promise<{ cancelled: boolean }> {
     const raw = await requireSidecar().request(SIDECAR_METHODS.apkCancel);

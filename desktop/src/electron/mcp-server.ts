@@ -29,6 +29,7 @@ const ERRORS: Readonly<Record<string, string>> = {
   mirror_unavailable: "请先选择已授权的 Android 或 iPhone 手机，并打开高清 USB 投屏。",
   ios_control_required: "请开启 iPhone 投屏控制，并确认 CoreDevice USB 控制已连接；MCP 不会启动控制或准备开发者镜像。",
   ios_portrait_required: "iPhone 的 MCP 目前只支持正向竖屏，请把 iPhone 转回竖屏后再截图。",
+  backlight_off: "请先点亮 iPhone 屏幕后再截图。",
   ios_capture_unavailable: "当前 iPhone USB 连接无法读取原始截图，请保持手机解锁，检查开发者截图服务后重试。",
   orientation_unavailable: "无法确认手机屏幕方向；iPhone 请保持正向竖屏，再重新截图。",
   manual_control: "用户正在手动操作，AI 已让出控制；请稍后重新截图。",

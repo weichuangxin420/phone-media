@@ -126,6 +126,13 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await c.key((0xE3, 0x19))
         self.assertEqual(c.hid.send_keyboard.call_args_list[-1], mock.call(101, ()))
 
+    async def test_key_finally_suppresses_cleanup_error_to_preserve_primary_exception(self):
+        c = self.controller()
+        c.hid.send_keyboard.side_effect = [None, RuntimeError("primary"), OSError("cleanup-broken")]
+        with mock.patch.object(worker.asyncio, "sleep", new=mock.AsyncMock()), self.assertRaisesRegex(RuntimeError, "primary"):
+            await c.key((0xE3, 0x19))
+        self.assertEqual(c.hid.send_keyboard.call_args_list[-1], mock.call(101, ()))
+
     async def test_continuous_moves_ignore_unpressed_and_cancel_uses_physical_point(self):
         c = self.controller()
         await c.input({"type": "touch", "action": "move", "x": .2, "y": .3})
@@ -1126,6 +1133,93 @@ class WorkerF3ScreenshotTests(unittest.IsolatedAsyncioTestCase):
                             p.stop()
                 self.assertTrue(c.session_broken)
 
+    async def test_screenshot_capture_choose_display_error_keeps_session_healthy(self):
+        import tempfile
+
+        c, _, fake_remote = self._controller()
+        patches = [
+            *self._patches(fake_remote),
+            mock.patch.object(worker, "choose_display", side_effect=ValueError("ambiguous_display")),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for p in patches:
+                p.start()
+            try:
+                with self.assertRaisesRegex(ValueError, "ios_capture_unavailable"):
+                    await c.screenshot_capture(str(Path(directory) / "capture.png"))
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+        self.assertFalse(c.session_broken)
+
+    async def test_mcp_display_and_screenshot_mark_session_broken_on_transport_error(self):
+        import tempfile
+
+        @contextlib.asynccontextmanager
+        async def info_oserror(service, timeout):
+            if service == "info":
+                raise OSError("reset")
+            yield SimpleNamespace(capture_screenshot=mock.AsyncMock())
+
+        c1, _, _ = self._controller()
+        patches = self._patches(info_oserror)
+        for p in patches:
+            p.start()
+        try:
+            with self.assertRaisesRegex(ValueError, "orientation_unavailable"):
+                await c1.mcp_display()
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        self.assertTrue(c1.session_broken)
+
+        c2, _, fake_remote = self._controller(shot_reply=OSError("reset"))
+        patches2 = self._patches(fake_remote)
+        with tempfile.TemporaryDirectory() as directory:
+            for p in patches2:
+                p.start()
+            try:
+                with self.assertRaisesRegex(ValueError, "ios_capture_unavailable"):
+                    await c2.mcp_screenshot(str(Path(directory) / "capture.png"))
+            finally:
+                for p in reversed(patches2):
+                    p.stop()
+        self.assertTrue(c2.session_broken)
+
+    async def test_serve_no_aux_retires_and_exits_on_stream_closed_error(self):
+        from pymobiledevice3.exceptions import StreamClosedError
+
+        emitted = []
+        fake_ctrl = SimpleNamespace(
+            aux=None,
+            session_broken=False,
+            input_errors=0,
+            connect=mock.AsyncMock(return_value=None),
+            close=mock.AsyncMock(return_value=None),
+            set_clipboard=mock.AsyncMock(side_effect=StreamClosedError()),
+        )
+
+        def fake_stdin_reader(loop, queue, stop, stdin_stream=None):
+            loop.call_soon(queue.put_nowait, {"id": 42, "op": "clipboard_set", "text": "hi", "paste": False})
+            return None
+
+        with (
+            mock.patch.object(worker.sys, "argv", ["worker.py", "--no-aux"]),
+            mock.patch.object(worker, "Controller", return_value=fake_ctrl),
+            mock.patch.object(worker, "_install_stop_signals"),
+            mock.patch.object(worker, "_start_stdin_reader", side_effect=fake_stdin_reader),
+            mock.patch.object(worker, "emit", side_effect=emitted.append),
+            mock.patch.object(worker, "emit_log"),
+        ):
+            await asyncio.wait_for(worker.serve(), timeout=2.0)
+
+        replies = [item for item in emitted if item.get("id") == 42]
+        self.assertEqual(len(replies), 1)
+        self.assertFalse(replies[0]["ok"])
+        self.assertTrue(replies[0]["retire"])
+        self.assertEqual(replies[0]["code"], "StreamClosedError")
+        fake_ctrl.close.assert_awaited()
+
 
 class ScreenshotFileFlagTests(unittest.TestCase):
     @staticmethod
@@ -1221,7 +1315,39 @@ class ScreenshotFileFlagTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "ios_capture_unavailable")
         self.assertFalse(controller._state["ready"])
         self.assertEqual(controller._state["phase"], "error")
+        self.assertEqual(controller._last_error_code, "ios_capture_unavailable")
+        self.assertIn("开发者镜像", controller._state["message"])
         self.assertFalse(controller._state["clipboard"])
+        self.assertIn("超时", coredevice_control.error_message_for_code("timeout"))
+
+        # closed=True 时直接抛 not_ready，保持 phase="stopped" 不变。
+        controller._closed = True
+        controller._state.update(ready=False, phase="stopped", message="iPhone USB 控制已停止。")
+        with self.assertRaises(coredevice_control.MirrorControlError):
+            controller._request("screenshot_capture", timeout=2, target="/tmp/capture.png")
+        self.assertEqual(controller._state["phase"], "stopped")
+
+        # 模拟 close() 在 event.wait() 返回前将 _closed 置为 True 的竞态。
+        controller._closed = False
+        controller._state.update(ready=True, phase="connected", message="iPhone USB 控制已连接。")
+
+        class ClosingFakeStdin:
+            def write(self, payload: bytes) -> int:
+                req = json.loads(payload.decode("utf-8"))
+                event, response = controller._pending[req["id"]]
+                controller._closed = True
+                controller._state.update(ready=False, phase="stopped", message="iPhone USB 控制已停止。")
+                response.update({"id": req["id"], "ok": False, "code": "ios_capture_unavailable", "retire": True})
+                event.set()
+                return len(payload)
+
+            def close(self) -> None:
+                pass
+
+        controller._process = SimpleNamespace(stdin=ClosingFakeStdin())
+        with self.assertRaises(coredevice_control.CoreDeviceMcpError):
+            controller._request("screenshot_capture", timeout=2, target="/tmp/capture.png")
+        self.assertEqual(controller._state["phase"], "stopped")
 
     def test_request_backlight_off_raises_mcp_error_without_retiring(self):
         import json

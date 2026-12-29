@@ -73,6 +73,7 @@ ERRORS = {
     "invalid_image": "iPhone 截图数据无效，请重试。",
     "too_large": "iPhone 截图超过 20 MB 上限，无法复制。",
     "not_ready": "iPhone USB 控制尚未连接。",
+    "timeout": "iPhone 请求超时，请保持手机解锁后重试。",
     "TimeoutError": "iPhone 请求超时，请保持手机解锁后重新连接。",
     "CryptexdError": "Apple 开发者镜像准备失败，请保持手机解锁后重试。",
     "URLError": "无法通过已验证的 HTTPS 连接 Apple 授权服务，请检查网络与系统证书。",
@@ -435,8 +436,17 @@ class IOSCoreDeviceController:
                 if not event.wait(timeout):
                     # A timed-out write may still reach the phone. Never reuse this
                     # lease: EOF triggers release/cleanup, and no replay is attempted.
-                    self._state.update(ready=False, phase="error", textInput=False, clipboard=False,
-                                       nativeScroll=False, message=ERRORS["TimeoutError"])
+                    with self._lock:
+                        if not self._closed:
+                            self._last_error_code = "TimeoutError"
+                            self._state.update(
+                                ready=False,
+                                phase="error",
+                                textInput=False,
+                                clipboard=False,
+                                nativeScroll=False,
+                                message=ERRORS["TimeoutError"],
+                            )
                     self._emit_log("coredevice rpc_timeout op=%s timeoutMs=%d" % (_safe_token(op), int(timeout * 1000)))
                     try:
                         self._process.stdin.close()
@@ -447,13 +457,19 @@ class IOSCoreDeviceController:
                     code = response.get("code")
                     if response.get("retire") is True:
                         with self._lock:
-                            self._state.update(
-                                ready=False,
-                                phase="error",
-                                textInput=False,
-                                clipboard=False,
-                                nativeScroll=False,
-                            )
+                            if not self._closed and self._state.get("phase") != "error":
+                                self._last_error_code = code if isinstance(code, str) else "unknown"
+                                self._state.update(
+                                    ready=False,
+                                    phase="error",
+                                    textInput=False,
+                                    clipboard=False,
+                                    nativeScroll=False,
+                                    message=(
+                                        error_message_for_code(code)
+                                        or "iPhone USB 控制连接已断开，请重新连接控制。"
+                                    ),
+                                )
                     self._emit_log("coredevice rpc_error op=%s code=%s" % (_safe_token(op), _safe_token(code)))
                     if (op.startswith("mcp_") or op == "screenshot_capture") and isinstance(code, str) and code in _MCP_ERROR_CODES:
                         raise CoreDeviceMcpError(code)

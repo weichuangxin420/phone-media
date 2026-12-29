@@ -1,14 +1,14 @@
 /**
- * APK 拖放/系统“打开方式”安装：覆盖提示、安装中状态与 onApkEvent 结果更新。
+ * Android APK / 鸿蒙 .hap、.app 拖放与系统“打开方式”安装：覆盖提示、安装中状态与 onApkEvent 结果更新。
  *
- * 只有当前选中设备是可用 Android（kind=android 且有真实设备 ID）时才接受；
- * 主进程会再校验一次路径/.apk/PK 头和当前设备，这里只负责交互与中文反馈。
+ * 只有当前选中设备是可用 Android（kind=android）或 HarmonyOS（kind=harmony）且有真实设备 ID 时才接受；
+ * 主进程会再校验一次路径、后缀、PK 头和当前设备，这里只负责交互与中文反馈。
  * 安装目标在 drop 时固定，安装期间切换设备不会改变目标（与 Tk 版一致）。
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DragEvent as ReactDragEvent } from "react";
 import type { ApkInstallEvent, DeviceInfo } from "../../shared/contract";
-import { decideApkOpen } from "./apkOpen";
+import { decideApkOpen, packageKindFromPath, type InstallPackageKind } from "./apkOpen";
 
 export type ApkToastTone = "info" | "success" | "error";
 
@@ -17,6 +17,8 @@ export type ApkPushToast = (text: string, tone?: ApkToastTone) => void;
 export interface ApkInstallView {
   /** 安装目标设备名（drop 时固定）。 */
   deviceName: string;
+  /** 当前安装包的中文标签（APK / 鸿蒙安装包）。 */
+  packageLabel: string;
 }
 
 export interface ApkDropHandlers {
@@ -27,12 +29,14 @@ export interface ApkDropHandlers {
 }
 
 export interface ApkDeliveryController {
-  /** 当前是否有文件正拖在窗口上（仅 Android 且空闲时显示覆盖层）。 */
+  /** 当前是否有文件正拖在窗口上（仅可用 Android/HarmonyOS 且空闲时显示覆盖层）。 */
   dragActive: boolean;
-  /** 覆盖层是否可见：Android 可用且不在安装中。 */
+  /** 覆盖层是否可见：目标可用且不在安装中。 */
   dragHintVisible: boolean;
-  /** 覆盖层显示的设备名（当前选中 Android）。 */
+  /** 覆盖层显示的设备名（当前选中 Android 或 HarmonyOS）。 */
   dragDeviceName: string | null;
+  /** 覆盖层对应的设备类型。 */
+  dragDeviceKind: InstallPackageKind | null;
   /** 安装中状态；null 表示空闲。 */
   install: ApkInstallView | null;
   /** 挂到主容器（.app-shell）的拖放处理器。 */
@@ -42,40 +46,48 @@ export interface ApkDeliveryController {
 interface ApkTarget {
   key: string;
   name: string;
+  kind: InstallPackageKind;
 }
 
 interface PendingInstall {
   deviceKey: string;
   deviceName: string;
+  packageLabel: string;
 }
 
-const SUPPORTED_MESSAGE = "当前设备不支持安装 Android APK。";
-const BUSY_MESSAGE = "已有 APK 正在安装，请稍候。";
+const SUPPORTED_MESSAGE = "当前设备不支持安装 Android APK 或鸿蒙安装包。";
+const BUSY_MESSAGE = "已有安装包正在安装，请稍候。";
 const MULTIPLE_MESSAGE = "一次只能安装一个 APK 安装包。";
+const HARMONY_MULTIPLE_MESSAGE = "一次只能安装一个鸿蒙安装包。";
 const NOT_APK_MESSAGE = "请拖入 .apk 安装包。";
-const PATH_MESSAGE = "无法读取拖入的 APK 文件路径。";
-/* 主进程若丢失安装终态事件，界面不能永久停在「安装中」；超时后落失败态并允许重试。 */
-const APK_RESULT_TIMEOUT_MS = 180000;
+const NOT_HARMONY_PACKAGE_MESSAGE = "请拖入 .hap 或鸿蒙 .app 安装包。";
+const PATH_MESSAGE = "无法读取拖入的安装包文件路径。";
+/* 与后端 10 分钟安装超时对齐；终态事件丢失时停止等待并允许重试。 */
+const APK_RESULT_TIMEOUT_MS = 600_000;
 
-/** 去掉 Electron IPC 包装，保留主进程给出的中文错误；end 为空时给兜底文案。 */
-function sanitizeApkError(error: unknown): string {
+function packageLabelOf(kind: InstallPackageKind): string {
+  return kind === "harmony" ? "鸿蒙安装包" : "APK";
+}
+
+/** 去掉 Electron IPC 包装，保留主进程给出的中文错误；为空时给兜底文案。 */
+function sanitizeApkError(error: unknown, packageLabel: string): string {
   const raw = error instanceof Error ? error.message : String(error);
   const cleaned = raw
     .replace(/^Error invoking remote method '[^']*':\s*/u, "")
     .replace(/^Error:\s*/u, "")
     .trim();
-  return cleaned.length > 0 ? cleaned : "安装 APK 失败，请重试。";
+  return cleaned.length > 0 ? cleaned : "安装" + packageLabel + "失败，请重试。";
 }
 
-/** 只有真实可用的 Android 才接受 APK；iPhone/HarmonyOS/无设备/缺 ID 都不接受。 */
+/** 只有真实可用的 Android 或 HarmonyOS 才接受拖放安装；其余设备不接受。 */
 function apkTargetOf(device: DeviceInfo | null): ApkTarget | null {
-  if (!device || device.kind !== "android") {
+  if (!device || (device.kind !== "android" && device.kind !== "harmony")) {
     return null;
   }
   if (device.identifier.trim().length === 0) {
     return null;
   }
-  return { key: device.key, name: device.name };
+  return { key: device.key, name: device.name, kind: device.kind };
 }
 
 function hasDraggedFiles(event: ReactDragEvent<HTMLDivElement>): boolean {
@@ -108,7 +120,7 @@ export function useApkDelivery(
   activeKeyRef.current = activeDevice?.key ?? null;
   const deviceListReadyRef = useRef(deviceListReady);
   deviceListReadyRef.current = deviceListReady;
-  /* 系统“打开方式”交来的 APK：设备列表未就绪时暂存，ready 后按当前选中设备安装。 */
+  /* 系统“打开方式”交来的安装包：设备列表未就绪时暂存，ready 后按后缀匹配当前选中设备。 */
   const pendingOpenPathRef = useRef<string | null>(null);
   const openStartedAtRef = useRef(0);
   const openPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -135,7 +147,7 @@ export function useApkDelivery(
       if (event.status === "installing") {
         const pending = pendingRef.current;
         if (pending !== null) {
-          setInstall({ deviceName: pending.deviceName });
+          setInstall({ deviceName: pending.deviceName, packageLabel: pending.packageLabel });
         }
         return;
       }
@@ -144,13 +156,14 @@ export function useApkDelivery(
       pendingRef.current = null;
       switchNotifiedRef.current = false;
       setInstall(null);
+      const label = pending?.packageLabel ?? "安装包";
       if (event.status === "succeeded") {
         pushToast(
-          pending !== null ? "APK 已安装到 " + pending.deviceName + "。" : "APK 安装完成。",
+          pending !== null ? label + "已安装到 " + pending.deviceName + "。" : label + "安装完成。",
           "success",
         );
       } else {
-        pushToast(event.error ?? "APK 安装失败。", "error");
+        pushToast(event.error ?? label + "安装失败。", "error");
       }
     });
     return unsubscribe;
@@ -191,9 +204,10 @@ export function useApkDelivery(
 
   const startInstall = useCallback(
     (target: ApkTarget, filePath: string) => {
-      pendingRef.current = { deviceKey: target.key, deviceName: target.name };
+      const packageLabel = packageLabelOf(target.kind);
+      pendingRef.current = { deviceKey: target.key, deviceName: target.name, packageLabel };
       switchNotifiedRef.current = false;
-      setInstall({ deviceName: target.name });
+      setInstall({ deviceName: target.name, packageLabel });
       clearResultTimeout();
       /* 终态事件可能丢失；超时后主动结束等待并提示重试，而不是永久「安装中」。 */
       timeoutRef.current = setTimeout(() => {
@@ -204,7 +218,7 @@ export function useApkDelivery(
         pendingRef.current = null;
         switchNotifiedRef.current = false;
         setInstall(null);
-        pushToast("安装结果未返回，已停止等待；请重新拖入 APK 重试。", "error");
+        pushToast("安装结果未返回，已停止等待；请重新拖入" + packageLabel + "重试。", "error");
       }, APK_RESULT_TIMEOUT_MS);
       void window.desktop
         .installApk({ deviceKey: target.key, path: filePath })
@@ -213,11 +227,11 @@ export function useApkDelivery(
             return;
           }
           resetInstall();
-          pushToast("启动 APK 安装失败，请重试。", "error");
+          pushToast("启动" + packageLabel + "安装失败，请重试。", "error");
         })
         .catch((error: unknown) => {
           resetInstall();
-          pushToast(sanitizeApkError(error), "error");
+          pushToast(sanitizeApkError(error, packageLabel), "error");
         });
     },
     [pushToast, resetInstall, clearResultTimeout],
@@ -236,7 +250,7 @@ export function useApkDelivery(
   }, [clearOpenPoll]);
 
   /**
-   * 尝试消费“打开方式”请求：目标 Android 可用就复用拖放安装流程；
+   * 尝试消费“打开方式”请求：目标设备可用且与安装包类型匹配就复用拖放安装流程；
    * 设备列表还没回来就每 250 ms 复查一次，避免冷启动时把请求误判成不支持。
    */
   const attemptOpenInstall = useCallback(() => {
@@ -254,6 +268,7 @@ export function useApkDelivery(
       deviceRef.current,
       deviceListReadyRef.current,
       Date.now() - openStartedAtRef.current,
+      filePath,
     );
     if (decision.action === "wait") {
       if (openPollTimerRef.current === null) {
@@ -267,8 +282,9 @@ export function useApkDelivery(
       pushToast(decision.message, "error");
       return;
     }
+    const expectedKind = packageKindFromPath(filePath);
     const target = apkTargetOf(deviceRef.current);
-    if (target === null) {
+    if (target === null || target.kind !== expectedKind) {
       pushToast(SUPPORTED_MESSAGE, "error");
       return;
     }
@@ -364,11 +380,17 @@ export function useApkDelivery(
         return;
       }
       if (files.length > 1) {
-        pushToast(MULTIPLE_MESSAGE, "info");
+        pushToast(target.kind === "harmony" ? HARMONY_MULTIPLE_MESSAGE : MULTIPLE_MESSAGE, "info");
         return;
       }
       const file = files[0];
-      if (!file.name.toLowerCase().endsWith(".apk")) {
+      const lowerName = file.name.toLowerCase();
+      if (target.kind === "harmony") {
+        if (!lowerName.endsWith(".hap") && !lowerName.endsWith(".app")) {
+          pushToast(NOT_HARMONY_PACKAGE_MESSAGE, "info");
+          return;
+        }
+      } else if (!lowerName.endsWith(".apk")) {
         pushToast(NOT_APK_MESSAGE, "info");
         return;
       }
@@ -392,6 +414,7 @@ export function useApkDelivery(
     dragActive,
     dragHintVisible: dragActive && target !== null && install === null,
     dragDeviceName: target?.name ?? null,
+    dragDeviceKind: target?.kind ?? null,
     install,
     dropHandlers: {
       onDragEnter: handleDragEnter,

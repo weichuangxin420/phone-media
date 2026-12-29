@@ -203,11 +203,14 @@ class FakeAndroidProvider:
         self.identifier = "TEST-SERIAL-0001"
         self.connected = True
         self.supports_apk = True
+        self.supports_harmony = False
         self.supports_screen = True
         self.block_install = False
         self.install_error: BaseException | None = None
         self.install_device_key: str | None = None
         self.install_cancel_event: threading.Event | None = None
+        self.harmony_install_device_key: str | None = None
+        self.harmony_install_cancel_event: threading.Event | None = None
         self.install_started = threading.Event()
         self.install_release = threading.Event()
         self.stop_called = threading.Event()
@@ -231,6 +234,9 @@ class FakeAndroidProvider:
     # -- 设备信息 --
     def supports_apk_install(self) -> bool:
         return self.supports_apk
+
+    def supports_harmony_package_install(self) -> bool:
+        return self.supports_harmony
 
     def supports_screen_capture(self) -> bool:
         return self.supports_screen
@@ -282,10 +288,28 @@ class FakeAndroidProvider:
             self.install_started.set()
 
     def _stop_apk_install(self) -> None:
-        event = self.install_cancel_event
+        event = self.install_cancel_event or self.harmony_install_cancel_event
         self.stop_saw_cancelled = bool(event is not None and event.is_set())
         self.stop_called.set()
         self.install_release.set()
+
+    def install_harmony_package(  # noqa: ANN001
+        self, package_path, device_key: str | None = None, cancel_event: threading.Event | None = None
+    ) -> None:
+        del package_path
+        self.harmony_install_device_key = device_key
+        self.harmony_install_cancel_event = cancel_event
+        self.install_started.set()
+        try:
+            if self.block_install:
+                self.install_release.wait(10.0)
+            if self.install_error is not None:
+                raise self.install_error
+        finally:
+            self.install_started.set()
+
+    def _stop_harmony_install(self) -> None:
+        self._stop_apk_install()
 
 
 class _InProcessCapabilityCase(unittest.TestCase):
@@ -1016,6 +1040,63 @@ class _InProcessCapabilityCase(unittest.TestCase):
         while sidecar._APK_ACTIVE and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertFalse(sidecar._APK_ACTIVE)
+
+    def test_harmony_hap_install_success_and_device_mismatch(self) -> None:
+        hap = self._make_apk(name="demo.hap")
+        self.fake.key = "harmony:hos-device-1"
+        self.fake.supports_apk = False
+        self.fake.supports_harmony = True
+        with self.assertRaises(RuntimeError) as raised:
+            sidecar.handle_apk_install({"deviceKey": "harmony:other", "path": str(hap)})
+        self.assertEqual(str(raised.exception), "安装时选择的 HarmonyOS 设备已经断开。")
+
+        result = sidecar.handle_apk_install({"deviceKey": self.fake.key, "path": str(hap)})
+        self.assertTrue(result["started"])
+        self.assertTrue(self.fake.install_started.wait(2.0))
+        self.assertEqual(self.fake.harmony_install_device_key, self.fake.key)
+        succeeded = self._wait_apk_event("succeeded")
+        self.assertEqual(succeeded["status"], "succeeded")
+        self.assertEqual([event["status"] for event in self._event_frames()], ["installing", "succeeded"])
+
+    def test_harmony_app_disconnect_and_error_sanitization(self) -> None:
+        app_pkg = self._make_apk(name="demo.app")
+        self.fake.key = "harmony:hos-device-2"
+        self.fake.supports_apk = False
+        self.fake.supports_harmony = True
+        self.fake.block_install = True
+        saved_interval = sidecar.APK_DISCONNECT_POLL_SECONDS
+        sidecar.APK_DISCONNECT_POLL_SECONDS = 0.05
+        try:
+            sidecar.handle_apk_install({"deviceKey": self.fake.key, "path": str(app_pkg)})
+            self._wait_apk_event("installing")
+            self.fake.connected = False
+            failed = self._wait_apk_event("failed", timeout=10.0)
+        finally:
+            sidecar.APK_DISCONNECT_POLL_SECONDS = saved_interval
+        self.assertEqual(failed["error"], "目标设备已断开，鸿蒙应用安装已终止。")
+        self.assertTrue(self.fake.stop_called.is_set())
+        self.assertEqual(
+            sidecar._sanitize_apk_error("failed " + str(app_pkg), app_pkg, package_kind="harmony"),
+            "failed 安装包",
+        )
+        self.assertEqual(
+            sidecar._sanitize_apk_error("", app_pkg, package_kind="harmony"),
+            "鸿蒙安装包安装失败。",
+        )
+
+    def test_harmony_rejects_unsupported_provider_and_non_pk(self) -> None:
+        hap = self._make_apk(name="demo.hap")
+        self.fake.key = "harmony:hos-device-3"
+        self.fake.supports_harmony = False
+        with self.assertRaises(RuntimeError) as raised:
+            sidecar.handle_apk_install({"deviceKey": self.fake.key, "path": str(hap)})
+        self.assertEqual(str(raised.exception), "当前设备不支持安装 HarmonyOS 安装包。")
+
+        broken = self._make_apk(content=b"NOPE", name="broken.app")
+        self.fake.supports_harmony = True
+        with self.assertRaises(RuntimeError) as raised:
+            sidecar.handle_apk_install({"deviceKey": self.fake.key, "path": str(broken)})
+        self.assertEqual(str(raised.exception), "这个文件不是有效的鸿蒙安装包。")
 
 
 class _RealDeviceCapabilityTests(unittest.TestCase):

@@ -2827,6 +2827,7 @@ export function App() {
       <ApkDropLayer
         dragHintVisible={apk.dragHintVisible}
         dragDeviceName={apk.dragDeviceName}
+        dragDeviceKind={apk.dragDeviceKind}
         install={apk.install}
       />
 

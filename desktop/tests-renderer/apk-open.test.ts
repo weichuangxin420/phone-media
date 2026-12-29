@@ -5,6 +5,7 @@ import {
   APK_OPEN_DEVICE_GRACE_MS,
   APK_OPEN_DEVICE_WAIT_MS,
   decideApkOpen,
+  packageKindFromPath,
 } from "../src/renderer/apk/apkOpen.ts";
 
 function device(kind: DeviceInfo["kind"], identifier = "real-id"): DeviceInfo {
@@ -14,6 +15,20 @@ function device(kind: DeviceInfo["kind"], identifier = "real-id"): DeviceInfo {
 test("decideApkOpen: 当前 Android 且 ID 非空立即安装", () => {
   assert.deepEqual(decideApkOpen(device("android"), true, 0), { action: "install" });
   assert.deepEqual(decideApkOpen(device("android"), false, 0), { action: "install" });
+});
+
+test("decideApkOpen: .hap / .app 仅匹配可用 HarmonyOS 设备", () => {
+  assert.equal(packageKindFromPath("/tmp/demo.hap"), "harmony");
+  assert.equal(packageKindFromPath("/tmp/demo.APP"), "harmony");
+  assert.equal(packageKindFromPath("/tmp/demo.apk"), "android");
+  assert.deepEqual(decideApkOpen(device("harmony"), true, 0, "/tmp/demo.hap"), { action: "install" });
+  assert.deepEqual(decideApkOpen(device("harmony"), false, 0, "/tmp/demo.app"), { action: "install" });
+  const android = decideApkOpen(device("android"), true, APK_OPEN_DEVICE_GRACE_MS, "/tmp/demo.hap");
+  assert.equal(android.action, "reject");
+  assert.match(android.action === "reject" ? android.message : "", /Android/);
+  const emptyId = decideApkOpen(device("harmony", "  "), true, APK_OPEN_DEVICE_GRACE_MS, "/tmp/demo.hap");
+  assert.equal(emptyId.action, "reject");
+  assert.match(emptyId.action === "reject" ? emptyId.message : "", /HarmonyOS 设备还没有准备好/);
 });
 
 test("decideApkOpen: 设备列表未就绪时等待，直到硬超时", () => {

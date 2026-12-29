@@ -129,7 +129,7 @@ import {
 } from "../shared/qr-tool";
 import { MirrorClipboard, checkedClipboardText, type ClipboardContext } from "./mirror-clipboard";
 import { MacosTrackpadFilter, normalizeTrackpadBounds } from "./macos-trackpad";
-import { findApkPathInArgv } from "./apk-open-args";
+import { findApkPathInArgv, getInstallPackageKind } from "./apk-open-args";
 import { normalizeTextApiOrigin, textApiLogsUrl, textApiMessageUrl } from "../shared/text-api";
 import {
   MONITOR_RECENT_VISITS_MAX_MINUTES,
@@ -1018,8 +1018,9 @@ let logUploadInFlight = false;
 let updateDownloadInFlight: Promise<UpdateDownloadResult> | null = null;
 let videoCopyInFlight = false;
 let screenCaptureInFlight = false;
-/** APK 安装是否处于进行中（由 sidecar 事件驱动，进程中断时兜底为失败）。 */
+/** APK 或鸿蒙安装包是否处于进行中（由 sidecar 事件驱动，进程中断时兜底为失败）。 */
 let apkInstallActive = false;
+let apkInstallKind: "android" | "harmony" = "android";
 /** iOS 应用安装是否处于进行中；事件同样由 sidecar 驱动。 */
 let iosAppInstallActive = false;
 /** 正在等待设备确认/启动 sidecar 的窗口，防止两个 IPC 在 await 期间同时通过检查。 */
@@ -2186,7 +2187,10 @@ function handleSidecarApkEvent(frame: SidecarEventFrame): void {
   const error = rawError.length > 0 ? rawError.slice(0, 300) : null;
   apkInstallActive = status === "installing";
   if (status === "failed") {
-    broadcastApkEvent({ status, error: error ?? "APK 安装失败。" });
+    broadcastApkEvent({
+      status,
+      error: error ?? (apkInstallKind === "harmony" ? "鸿蒙安装包安装失败。" : "APK 安装失败。"),
+    });
     return;
   }
   broadcastApkEvent({ status, error: null });
@@ -2267,7 +2271,13 @@ function handleSidecarProcessGone(detail: string): void {
   }
   if (apkInstallActive) {
     apkInstallActive = false;
-    broadcastApkEvent({ status: "failed", error: "设备服务已中断，APK 安装已终止。" });
+    broadcastApkEvent({
+      status: "failed",
+      error:
+        apkInstallKind === "harmony"
+          ? "设备服务已中断，鸿蒙安装包安装已终止。"
+          : "设备服务已中断，APK 安装已终止。",
+    });
   }
   if (iosAppInstallActive) {
     const installId = iosAppInstallId;
@@ -5163,11 +5173,12 @@ async function handlePasteClipboardToDevice(requestValue: unknown): Promise<void
         throw error;
     }
 }
-/** 主进程侧 APK 校验：绝对路径 + .apk 后缀 + PK 文件头；sidecar 会再校验一次。 */
+/** 主进程侧安装包校验：绝对路径 + .apk/.hap/.app 普通文件 + PK 文件头；sidecar 会再校验一次。 */
 function validateApkPath(pathValue: unknown): string {
-    const trimmed = expectNonEmptyString(pathValue, "APK 文件路径不正确。", APK_MAX_PATH_LENGTH);
+    const trimmed = expectNonEmptyString(pathValue, "安装包文件路径不正确。", APK_MAX_PATH_LENGTH);
     if (!path.isAbsolute(trimmed))
-        throw new Error("APK 文件路径不正确。");
+        throw new Error("安装包文件路径不正确。");
+    const kind = getInstallPackageKind(trimmed);
     let isFile = false;
     try {
         isFile = statSync(trimmed).isFile();
@@ -5175,8 +5186,12 @@ function validateApkPath(pathValue: unknown): string {
     catch {
         isFile = false;
     }
-    if (!isFile || path.extname(trimmed).toLowerCase() !== ".apk") {
-        throw new Error("请选择有效的 .apk 安装包。");
+    if (!isFile || kind === null) {
+        throw new Error(
+            kind === "harmony"
+                ? "请选择有效的 .hap 或鸿蒙 .app 安装包。"
+                : "请选择有效的 .apk、.hap 或鸿蒙 .app 安装包。",
+        );
     }
     const header = Buffer.alloc(2);
     try {
@@ -5189,10 +5204,12 @@ function validateApkPath(pathValue: unknown): string {
         }
     }
     catch {
-        throw new Error("无法读取 APK 安装包。");
+        throw new Error(kind === "harmony" ? "无法读取鸿蒙安装包。" : "无法读取 APK 安装包。");
     }
     if (header.length < 2 || header.toString("latin1") !== "PK") {
-        throw new Error("这个文件不是有效的 APK 安装包。");
+        throw new Error(
+            kind === "harmony" ? "这个文件不是有效的鸿蒙安装包。" : "这个文件不是有效的 APK 安装包。",
+        );
     }
     return trimmed;
 }
@@ -5214,15 +5231,25 @@ function flushPendingApkOpen(): void {
 }
 /**
  * 处理 macOS open-file / Windows second-instance 传来的文件路径。
- * 只处理 .apk；路径在校验后交给渲染层，由渲染层按当前选中 Android 走既有安装流程。
+ * 支持 .apk（Android）与 .hap / 鸿蒙单文件 .app（HarmonyOS）；忽略 macOS .app 目录包。
  */
 function queueApkOpenPath(filePath: string): void {
     if (IS_SELF_CHECK)
         return;
     if (typeof filePath !== "string" || filePath.trim().length === 0)
         return;
-    if (path.extname(filePath).toLowerCase() !== ".apk")
+    const kind = getInstallPackageKind(filePath);
+    if (kind === null)
         return;
+    if (process.platform === "darwin" && path.extname(filePath).toLowerCase() === ".app") {
+        try {
+            if (!statSync(filePath).isFile())
+                return;
+        }
+        catch {
+            return;
+        }
+    }
     let request: ApkOpenRequest;
     try {
         request = { path: validateApkPath(filePath), error: null };
@@ -5234,13 +5261,27 @@ function queueApkOpenPath(filePath: string): void {
     focusMainWindow();
     flushPendingApkOpen();
 }
-/** 把 APK 安装到当前 Android 设备；立即返回，结果由 apk.event 推送。 */
+/** 把 APK 安装到当前 Android，或把 .hap/.app 安装到当前 HarmonyOS 设备；立即返回，结果由 apk.event 推送。 */
 async function handleInstallApk(requestValue: unknown): Promise<{ started: boolean }> {
-    const record = expectRecord(requestValue, "APK 安装参数不正确。");
-    const deviceKey = expectNonEmptyString(record.deviceKey, "APK 安装参数不正确。", MAX_ID_LENGTH);
+    const record = expectRecord(requestValue, "安装包参数不正确。");
+    const deviceKey = expectNonEmptyString(record.deviceKey, "安装包参数不正确。", MAX_ID_LENGTH);
     const apkPath = validateApkPath(record.path);
-    const device = await ensureActiveDeviceForKey(deviceKey, "拖入 APK 时选择的 Android 设备已经断开。");
-    if (device === null || device.kind !== "android") {
+    const pkgKind = getInstallPackageKind(apkPath);
+    if (pkgKind === null) {
+        throw new Error("请选择有效的 .apk、.hap 或鸿蒙 .app 安装包。");
+    }
+    const device = await ensureActiveDeviceForKey(
+        deviceKey,
+        pkgKind === "harmony"
+            ? "安装时选择的 HarmonyOS 设备已经断开。"
+            : "拖入 APK 时选择的 Android 设备已经断开。",
+    );
+    if (pkgKind === "harmony") {
+        if (device === null || device.kind !== "harmony") {
+            throw new Error("当前设备不支持安装 HarmonyOS 安装包。");
+        }
+    }
+    else if (device === null || device.kind !== "android") {
         throw new Error("当前设备不支持安装 Android APK。");
     }
     const raw = await requireSidecar().request(SIDECAR_METHODS.apkInstall, {
@@ -5248,8 +5289,9 @@ async function handleInstallApk(requestValue: unknown): Promise<{ started: boole
         path: apkPath,
     });
     if (!isRecord(raw) || raw.started !== true)
-        throw new Error("启动 APK 安装失败。");
+        throw new Error(pkgKind === "harmony" ? "启动鸿蒙安装包安装失败。" : "启动 APK 安装失败。");
     apkInstallActive = true;
+    apkInstallKind = pkgKind;
     return { started: true };
 }
 async function handleCancelApkInstall(): Promise<{ cancelled: boolean }> {
@@ -5652,7 +5694,7 @@ function registerIpcHandlers() {
         await handlePasteClipboardToDevice(request);
     }));
     handleIpc(IPC.copyMirrorFrame, (_event, request) => invokeWithChineseError("复制投屏截图失败，请稍后重试。", () => handleCopyMirrorFrame(request)));
-    handleIpc(IPC.installApk, (_event, request) => invokeWithChineseError("安装 APK 失败，请稍后重试。", () => handleInstallApk(request)));
+    handleIpc(IPC.installApk, (_event, request) => invokeWithChineseError("安装失败，请稍后重试。", () => handleInstallApk(request)));
     handleIpc(IPC.cancelApkInstall, () => invokeWithChineseError("取消 APK 安装失败。", handleCancelApkInstall));
     handleIpc(IPC.installIosApp, (event, request) => {
         assertMainWindowSender(event);

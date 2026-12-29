@@ -2597,6 +2597,7 @@ _APK_CANCELLED = False
 _APK_CANCEL_REASON = ""
 _APK_TARGET_KEY: str | None = None
 _APK_TARGET_IDENTIFIER = ""
+_APK_TARGET_PACKAGE_KIND = "android"
 # 每次安装独立一个事件：取消先 set，再终止 adb 进程。provider 在 Popen 登记
 # 之前看到该事件时必须直接放弃，不能装完再报取消。
 _APK_CANCEL_EVENT = threading.Event()
@@ -3073,8 +3074,13 @@ def _emit_apk_event(status: str, error: str | None = None) -> None:
         pass
 
 
-def _sanitize_apk_error(message: object, apk_path: Path) -> str:
-    """去掉可能出现在 adb 输出里的 APK 路径、文件名与设备 ID。"""
+def _sanitize_apk_error(
+    message: object,
+    apk_path: Path,
+    *,
+    package_kind: str = "android",
+) -> str:
+    """去掉可能出现在 adb/hdc 输出里的安装包路径、文件名与设备 ID。"""
     text = " ".join(str(message or "").split())
     for secret, replacement in (
         (str(apk_path), "安装包"),
@@ -3084,7 +3090,7 @@ def _sanitize_apk_error(message: object, apk_path: Path) -> str:
         if secret:
             text = text.replace(secret, replacement)
     if not text:
-        return "APK 安装失败。"
+        return "鸿蒙安装包安装失败。" if package_kind == "harmony" else "APK 安装失败。"
     return text[:300]
 
 
@@ -3097,17 +3103,18 @@ def _apk_provider_for(key: str | None):
 
 
 def _stop_apk_processes(key: str | None = None) -> None:
-    """终止目标设备当前的 adb install 子进程；找不到专用方法时重置设备状态。"""
+    """终止目标设备当前的 adb/hdc 安装子进程；找不到专用方法时重置设备状态。"""
     provider = _apk_provider_for(key)
     if provider is None:
         return
-    stopper = getattr(provider, "_stop_apk_install", None)
-    if callable(stopper):
-        try:
-            stopper()
-        except Exception:
-            pass
-        return
+    for method_name in ("_stop_apk_install", "_stop_harmony_install"):
+        stopper = getattr(provider, method_name, None)
+        if callable(stopper):
+            try:
+                stopper()
+            except Exception:
+                pass
+            return
     reset = getattr(provider, "reset_device_state", None)
     if callable(reset):
         try:
@@ -3145,6 +3152,7 @@ def _apk_install_worker(
     target_key: str,
     watch_stop: threading.Event,
     cancel_event: threading.Event,
+    package_kind: str = "android",
 ) -> None:
     global _APK_ACTIVE, _APK_CANCELLED, _APK_CANCEL_REASON, _APK_TARGET_KEY
     error: str | None = None
@@ -3153,7 +3161,12 @@ def _apk_install_worker(
         if cancel_event.is_set():
             cancelled = True
         else:
-            install = _provider().install_apk
+            provider = _provider()
+            install = (
+                provider.install_harmony_package
+                if package_kind == "harmony"
+                else provider.install_apk
+            )
             kwargs: dict = {"device_key": target_key}
             # 真实 app.py 正在并行增加 cancel_event 参数；签名没有时保持旧接口。
             if _apk_install_accepts_cancel_event(install):
@@ -3163,7 +3176,7 @@ def _apk_install_worker(
         if cancel_event.is_set() or _is_apk_cancelled(exc):
             cancelled = True
         else:
-            error = _sanitize_apk_error(exc, apk_path)
+            error = _sanitize_apk_error(exc, apk_path, package_kind=package_kind)
     finally:
         watch_stop.set()
         with _APK_LOCK:
@@ -3180,7 +3193,7 @@ def _apk_install_worker(
 
 
 def _apk_disconnect_watcher(target_key: str, watch_stop: threading.Event) -> None:
-    """安装期间轮询真实设备连接；目标设备确认断开时终止 adb install。"""
+    """安装期间轮询真实设备连接；目标设备确认断开时终止 adb/hdc 安装。"""
     global _APK_CANCELLED, _APK_CANCEL_REASON
     while not watch_stop.wait(APK_DISCONNECT_POLL_SECONDS):
         try:
@@ -3199,7 +3212,11 @@ def _apk_disconnect_watcher(target_key: str, watch_stop: threading.Event) -> Non
             if not _APK_ACTIVE or _APK_TARGET_KEY != target_key:
                 return
             _APK_CANCELLED = True
-            _APK_CANCEL_REASON = "目标设备已断开，APK 安装已终止。"
+            _APK_CANCEL_REASON = (
+                "目标设备已断开，鸿蒙应用安装已终止。"
+                if _APK_TARGET_PACKAGE_KIND == "harmony"
+                else "目标设备已断开，APK 安装已终止。"
+            )
             key = _APK_TARGET_KEY
             cancel_event = _APK_CANCEL_EVENT
         cancel_event.set()
@@ -3207,47 +3224,91 @@ def _apk_disconnect_watcher(target_key: str, watch_stop: threading.Event) -> Non
         return
 
 
-def _validate_apk_path(params: dict) -> Path:
+def _validate_install_package_path(
+    params: dict,
+    *,
+    target_kind: str | None = None,
+) -> tuple[Path, str]:
     raw = params.get("path")
+    bad_path_message = (
+        "鸿蒙安装包路径参数不正确。" if target_kind == "harmony" else "APK 路径参数不正确。"
+    )
     if not isinstance(raw, str) or not raw.strip() or not os.path.isabs(raw):
-        raise RuntimeError("APK 路径参数不正确。")
+        raise RuntimeError(bad_path_message)
     try:
         path = Path(raw).expanduser().resolve()
     except OSError as exc:
-        raise RuntimeError("APK 路径参数不正确。") from exc
-    if not path.is_file() or path.suffix.lower() != ".apk":
+        raise RuntimeError(bad_path_message) from exc
+    suffix = path.suffix.lower()
+    if suffix == ".apk":
+        package_kind = "android"
+        not_zip_message = "这个文件不是有效的 APK 安装包。"
+        read_error_message = "无法读取 APK 安装包。"
+    elif suffix in {".hap", ".app"}:
+        package_kind = "harmony"
+        not_zip_message = "这个文件不是有效的鸿蒙安装包。"
+        read_error_message = "无法读取鸿蒙安装包。"
+    else:
+        if target_kind == "harmony":
+            raise RuntimeError("请选择有效的 .hap 或鸿蒙 .app 安装包。")
+        raise RuntimeError("请选择有效的 .apk 安装包。")
+    if not path.is_file():
+        if package_kind == "harmony":
+            raise RuntimeError("请选择有效的 .hap 或鸿蒙 .app 安装包。")
         raise RuntimeError("请选择有效的 .apk 安装包。")
     try:
         with path.open("rb") as source:
             header = source.read(2)
     except OSError as exc:
-        raise RuntimeError("无法读取 APK 安装包。") from exc
+        raise RuntimeError(read_error_message) from exc
     if header != b"PK":
-        raise RuntimeError("这个文件不是有效的 APK 安装包。")
+        raise RuntimeError(not_zip_message)
+    return path, package_kind
+
+
+def _validate_apk_path(params: dict) -> Path:
+    path, _kind = _validate_install_package_path(params)
     return path
 
 
 def handle_apk_install(params: dict) -> dict:
-    """非阻塞安装 APK：立即返回 started，状态通过 apk.event 推送。
+    """非阻塞安装 Android APK 或鸿蒙 .hap/.app：立即返回 started，状态通过 apk.event 推送。
 
-    与 app.py 一致：仅当前 Android 支持；开始安装时固定 deviceKey，安装期间
-    切换设备不会改变目标；同一时间只允许一个安装。
+    开始安装时固定 deviceKey，安装期间切换设备不会改变目标；同一时间只允许一个安装。
     """
     global _APK_ACTIVE, _APK_CANCELLED, _APK_CANCEL_REASON
-    global _APK_TARGET_KEY, _APK_TARGET_IDENTIFIER, _APK_CANCEL_EVENT
+    global _APK_TARGET_KEY, _APK_TARGET_IDENTIFIER, _APK_TARGET_PACKAGE_KIND, _APK_CANCEL_EVENT
     with _APK_LOCK:
         if _APK_ACTIVE:
-            raise RuntimeError("已有 APK 正在安装，请稍候。")
-    apk_path = _validate_apk_path(params)
-    device_key = params.get("deviceKey")
+            raise RuntimeError(
+                "已有鸿蒙安装包正在安装，请稍候。"
+                if _APK_TARGET_PACKAGE_KIND == "harmony"
+                else "已有 APK 正在安装，请稍候。"
+            )
+    raw_device_key = params.get("deviceKey")
+    target_kind = (
+        "harmony"
+        if isinstance(raw_device_key, str) and raw_device_key.startswith("harmony:")
+        else None
+    )
+    pkg_path, pkg_kind = _validate_install_package_path(params, target_kind=target_kind)
+    device_key = raw_device_key
     if not isinstance(device_key, str) or not device_key:
         raise RuntimeError("设备参数不正确。")
     provider = _provider()
-    if not provider.supports_apk_install():
-        raise RuntimeError("当前设备不支持安装 Android APK。")
-    active_key = _active_device_key()
-    if active_key is None or active_key != device_key:
-        raise RuntimeError("拖入 APK 时选择的 Android 设备已经断开。")
+    if pkg_kind == "harmony":
+        supports = getattr(provider, "supports_harmony_package_install", None)
+        if not callable(supports) or not supports():
+            raise RuntimeError("当前设备不支持安装 HarmonyOS 安装包。")
+        active_key = _active_device_key()
+        if active_key is None or active_key != device_key:
+            raise RuntimeError("安装时选择的 HarmonyOS 设备已经断开。")
+    else:
+        if not provider.supports_apk_install():
+            raise RuntimeError("当前设备不支持安装 Android APK。")
+        active_key = _active_device_key()
+        if active_key is None or active_key != device_key:
+            raise RuntimeError("拖入 APK 时选择的 Android 设备已经断开。")
     try:
         identifier = str(provider.active_device_identifier() or "")
     except Exception:
@@ -3256,18 +3317,23 @@ def handle_apk_install(params: dict) -> dict:
     cancel_event = threading.Event()
     with _APK_LOCK:
         if _APK_ACTIVE:
-            raise RuntimeError("已有 APK 正在安装，请稍候。")
+            raise RuntimeError(
+                "已有鸿蒙安装包正在安装，请稍候。"
+                if _APK_TARGET_PACKAGE_KIND == "harmony"
+                else "已有 APK 正在安装，请稍候。"
+            )
         _APK_ACTIVE = True
         _APK_CANCELLED = False
         _APK_CANCEL_REASON = ""
         _APK_TARGET_KEY = device_key
         _APK_TARGET_IDENTIFIER = identifier
+        _APK_TARGET_PACKAGE_KIND = pkg_kind
         _APK_CANCEL_EVENT = cancel_event
         # 先推送 installing，再启动工作线程，保证事件顺序稳定。
         _emit_apk_event("installing")
         worker = threading.Thread(
             target=_apk_install_worker,
-            args=(apk_path, device_key, watch_stop, cancel_event),
+            args=(pkg_path, device_key, watch_stop, cancel_event, pkg_kind),
             name="pmd-apk-install",
             daemon=True,
         )

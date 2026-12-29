@@ -1,11 +1,13 @@
 /**
- * APK 拖放覆盖层与安装中状态条；纯展示组件，状态由 useApkDelivery 维护。
+ * Android APK / 鸿蒙 .hap、.app 拖放覆盖层与安装中状态条；纯展示组件，状态由 useApkDelivery 维护。
  */
+import type { InstallPackageKind } from "./apkOpen";
 import type { ApkInstallView } from "./useApkDelivery";
 
 interface ApkDropLayerProps {
   dragHintVisible: boolean;
   dragDeviceName: string | null;
+  dragDeviceKind: InstallPackageKind | null;
   install: ApkInstallView | null;
 }
 
@@ -30,7 +32,13 @@ function DropBoxGlyph() {
   );
 }
 
-export function ApkDropLayer({ dragHintVisible, dragDeviceName, install }: ApkDropLayerProps) {
+export function ApkDropLayer({
+  dragHintVisible,
+  dragDeviceName,
+  dragDeviceKind,
+  install,
+}: ApkDropLayerProps) {
+  const isHarmony = dragDeviceKind === "harmony";
   return (
     <>
       {dragHintVisible ? (
@@ -40,16 +48,22 @@ export function ApkDropLayer({ dragHintVisible, dragDeviceName, install }: ApkDr
               <DropBoxGlyph />
             </span>
             <span className="apk-drop-title">
-              松开安装 APK 到 {dragDeviceName ?? "当前 Android 设备"}
+              {isHarmony
+                ? "松开安装鸿蒙应用到 " + (dragDeviceName ?? "当前 HarmonyOS 设备")
+                : "松开安装 APK 到 " + (dragDeviceName ?? "当前 Android 设备")}
             </span>
-            <span className="apk-drop-hint">仅支持一个 .apk 安装包</span>
+            <span className="apk-drop-hint">
+              {isHarmony ? "支持单个 .hap 或鸿蒙 .app 安装包" : "仅支持一个 .apk 安装包"}
+            </span>
           </div>
         </div>
       ) : null}
       {install !== null ? (
         <div className="apk-install-banner" role="status" aria-live="polite">
           <span className="apk-install-spinner" aria-hidden="true" />
-          <span className="apk-install-text">正在安装 APK 到 {install.deviceName}…</span>
+          <span className="apk-install-text">
+            正在安装 {install.packageLabel} 到 {install.deviceName}…
+          </span>
         </div>
       ) : null}
     </>

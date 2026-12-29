@@ -82,11 +82,11 @@ export const IPC = {
   pasteClipboardToDevice: "pmd:paste-clipboard-to-device",
   /** 复制 iPhone 投屏当前帧：渲染层把 H.264 画布转成 PNG data URL，主进程校验后写剪贴板。 */
   copyMirrorFrame: "pmd:copy-mirror-frame",
-  /** 把本地 .apk 安装到当前选中的 Android 设备（非阻塞，结果通过 apkEvent 推送）。 */
+  /** 把本地 .apk 安装到当前 Android 或把 .hap/鸿蒙 .app 安装到当前 HarmonyOS 设备（非阻塞，结果通过 apkEvent 推送）。 */
   installApk: "pmd:install-apk",
-  /** 取消正在进行的 APK 安装。 */
+  /** 取消正在进行的 APK 或鸿蒙安装包安装。 */
   cancelApkInstall: "pmd:cancel-apk-install",
-  /** 主进程 -> 渲染层的 APK 安装事件（ipcRenderer.on，不是 invoke）。 */
+  /** 主进程 -> 渲染层的安装包安装事件（ipcRenderer.on，不是 invoke）。 */
   apkEvent: "pmd:apk-event",
   /** 把 Volantis 页面或 .ipa 链接安装到当前选中的 iPhone（非阻塞，结果通过 iosAppEvent 推送）。 */
   installIosApp: "pmd:install-ios-app",
@@ -94,7 +94,7 @@ export const IPC = {
   cancelIosAppInstall: "pmd:cancel-ios-app-install",
   /** 主进程 -> 渲染层的 iOS 应用安装事件（ipcRenderer.on，不是 invoke）。 */
   iosAppEvent: "pmd:ios-app-event",
-  /** 主进程 -> 渲染层：用户通过系统“打开方式”交给应用的 APK；路径已由主进程校验。 */
+  /** 主进程 -> 渲染层：用户通过系统“打开方式”交给应用的 .apk / .hap / 鸿蒙 .app；路径已由主进程校验。 */
   apkOpenRequest: "pmd:apk-open-request",
   /** 投屏：打开/聚焦独立的投屏窗口；请求可带 hideHome。 */
   mirrorOpenWindow: "pmd:mirror-open-window",
@@ -163,9 +163,9 @@ export const SIDECAR_METHODS = {
   deviceCaptureScreen: "device.capture-screen",
   /** 把 device.capture-screen 刚生成的同一张 PNG 存入 Android 手机相册；由主进程在写剪贴板后调用。 */
   deviceCaptureScreenSaveGallery: "device.capture-screen.save-gallery",
-  /** 非阻塞 APK 安装：立即返回 started，结果通过 apk.event 推送。 */
+  /** 非阻塞安装（Android .apk 或鸿蒙 .hap/.app）：立即返回 started，结果通过 apk.event 推送。 */
   apkInstall: "apk.install",
-  /** 取消正在进行的 APK 安装；空闲时返回 cancelled=false。 */
+  /** 取消正在进行的 APK 或鸿蒙安装包安装；空闲时返回 cancelled=false。 */
   apkCancel: "apk.cancel",
   /** 非阻塞 iOS 应用安装：立即返回 started，结果通过 ios.app-event 推送。 */
   iosAppInstall: "ios.app.install",
@@ -421,7 +421,7 @@ export interface PasteClipboardRequest {
   deviceKey: string;
 }
 
-/** 安装 APK 请求：path 是渲染层通过 preload 的 webUtils 取得的本地绝对路径。 */
+/** 安装包请求（Android .apk 或鸿蒙 .hap/.app）：path 是渲染层通过 preload 的 webUtils 取得的本地绝对路径。 */
 export interface ApkInstallRequest {
   deviceKey: string;
   path: string;
@@ -437,13 +437,13 @@ export interface ApkCancelResult {
 
 export type ApkInstallStatus = "installing" | "succeeded" | "failed";
 
-/** 主进程 -> 渲染层的 APK 安装事件；error 只含中文提示，不含路径或设备 ID/序列号。 */
+/** 主进程 -> 渲染层的安装包安装事件；error 只含中文提示，不含路径或设备 ID/序列号。 */
 export interface ApkInstallEvent {
   status: ApkInstallStatus;
   error: string | null;
 }
 
-/** 主进程 -> 渲染层：系统“打开方式”请求；error 非空时 path 为空，安装目标仍取当前选中 Android。 */
+/** 主进程 -> 渲染层：系统“打开方式”请求；error 非空时 path 为空，安装目标按后缀匹配当前选中的 Android 或 HarmonyOS。 */
 export interface ApkOpenRequest {
   path: string;
   error: string | null;

@@ -4,7 +4,7 @@
 
 通过 USB 读取真实 iPhone、Android、HarmonyOS 设备中的最近照片和视频，并可在本机对当前 Android 或 iPhone 进行投屏、控制与本地自动化。所有媒体处理都在电脑本地完成，不使用 mock 或演示数据，也不会上传媒体与文件名。
 
-> **本机安装版 2026-12-28 更新**：`/Applications/Phone Media.app` 已替换为本地 `0.1.54` 构建，包含下述 12-27 未发布改动，并修复 iPhone 连接 USB 后虚拟键盘 HID 常驻导致屏幕软键盘无法弹出的问题（虚拟键盘只在按键时临时注册、用完即关；未真机验证）。线上 `0.1.54` 发布包尚未包含这些新改动。
+> **本机安装版 2026-12-29 更新**：`/Applications/Phone Media.app` 已替换为本地 `0.1.54` 构建，包含 12-27 未发布改动、12-28 iPhone 虚拟键盘按次注册修复（未真机验证），以及新增的 **鸿蒙 `.hap` / `.app` 安装支持**（macOS 支持 `.hap`「打开方式」与 `.hap`/`.app` 拖放安装，Windows NSIS 配置 `.hap`/`.app`「打开方式」与拖放；已在 HUAWEI Mate X5 实测 `open -a` `.hap` 与 `.app` 解压推送、`bm install`、`9568266` 中文提示及远端清理，因测试包为 `enterprise` + `release` 签名被系统拒绝，Debug 签名包安装成功终态与 Windows 实机尚未验证）。线上 `0.1.54` 发布包尚未包含 12-27 至 12-29 的改动。
 
 > **桌面端 0.1.54 已上线**（2026-12-27，协议 21）。Windows x64 和 macOS Apple 芯片用户可以在「设置 → 软件更新」检查更新。升级后可在「设置 → 快捷键 → 截屏到剪贴板」修改快捷键，默认仍为 F3。详见[发布记录](desktop/docs/update-release-runbook.md#release-0-1-54)。当前源码（未重新打包发布，协议 21）新增启动静默检查更新与「更新提示弹窗」（支持立即更新、稍后提醒与顶栏入口、跳过此版本），收紧主窗口与投屏模式的「自动化脚本」入口及内嵌面板门控（默认关闭，仅开启「设置 → 实验功能 → 显示实验入口」后启用），并优化「小工具 → 二维码解析」（粘贴截图识别到安全 `http`/`https` 链接后直接用默认浏览器打开，结果卡与缩略图双栏前置展示）。
 
@@ -19,7 +19,8 @@
 - Windows 桌面端选中 iPhone 后，在最近媒体旁点击「仅看截图」，可浏览、预览和复制手机已保存的系统截图。默认 WPD 分批识别最近最多 300 项，AFC 最多 100 项；Windows WPD 设备发现也会包含 Apple iPad，同样显示该入口（共用 EXIF 筛选路径，未在 iPad 真机验证）。缺少系统截图标记的图片可能被漏掉，详见 [Windows 截图筛选](desktop/README.md#windows-读取-iphone-已保存的截图)。
 - 高清预览支持图片缩放/拖动、视频播放与倍速、左右切换、`⌘C` / `Ctrl+C` 复制；图片预览支持箭头/画框标注并直接导出到剪贴板。
 - Android 未选中媒体时，复制快捷键会获取当前手机屏幕截图；视频复制完整原文件（超过 150 MB 拒绝）。
-- 当前选中 Android 时，可把单个 `.apk` 拖入窗口，经 ADB 安装到该设备。Windows 端自 **0.1.53**（2026-12-26 已发布）起默认改用纯标准库原生 ADB Shell V2（`adb_shell_v2.py`，可由 `PMD_ANDROID_SHELL_V2=1/0` 覆盖）替代 `adb push`、`adbutils.sync.push` 与 `adb install`（已完成 3 轮独立 CR 并在真实 Windows 11 + 华为 P30 Pro Android 10 验证：0 B～16 MiB 边界校验与最高 24.72 MiB/s、特殊/UTF-8 路径无注入、6 轮 H.264 投屏与 3 轮剪贴板循环、截图存入相册、`install_apk` 流式无效包探针与 0.8 ms 取消，以及安装版 `sidecar` 与 `--self-check` 10/10；未验证真实 APK `Success` 安装；macOS/Linux 默认路径不变，`adb pull` 与既有 `adbutils` 打包链路暂保留）。
+- 当前选中 Android 时，可把单个 `.apk` 拖入窗口（或通过系统「打开方式」打开），经 ADB 安装到该设备。Windows 端自 **0.1.53**（2026-12-26 已发布）起默认改用纯标准库原生 ADB Shell V2（`adb_shell_v2.py`，可由 `PMD_ANDROID_SHELL_V2=1/0` 覆盖）替代 `adb push`、`adbutils.sync.push` 与 `adb install`（已完成 3 轮独立 CR 并在真实 Windows 11 + 华为 P30 Pro Android 10 验证：0 B～16 MiB 边界校验与最高 24.72 MiB/s、特殊/UTF-8 路径无注入、6 轮 H.264 投屏与 3 轮剪贴板循环、截图存入相册、`install_apk` 流式无效包探针与 0.8 ms 取消，以及安装版 `sidecar` 与 `--self-check` 10/10；未验证真实 APK `Success` 安装；macOS/Linux 默认路径不变，`adb pull` 与既有 `adbutils` 打包链路暂保留）。
+- 当前选中 HarmonyOS 设备时（2026-12-29 起，协议保持 21），支持安装单个 `.hap` 或鸿蒙 `.app`（App Pack）：macOS 注册 `.hap` 为可选「打开方式」（不注册 `.app` 避免与系统应用程序包冲突，鸿蒙 `.app` 可拖入窗口安装），Windows NSIS 注册 `.hap`/`.app` 为可选「打开方式」并支持拖放；底层经内置 `hdc` 推送到设备临时目录并执行 `bm install -r -p`（`.app` 在电脑端防 Zip Slip 安全解压并按 `pack.info` 设备类型过滤），严格校验输出并清理远端临时目录。已在 HUAWEI Mate X5（HarmonyOS 7.0.0.111）实测真实 `open -a` `.hap`（110.9 MB）与 `.app` 解压推送、中文错误提示及远端清理；因所测包为 `enterprise` + `release` 签名，鸿蒙系统对 `bm install` 与官方 `hdc install -r` 均返回 `code:9568266`，Debug 签名包安装成功终态与 Windows 实机尚未验证。
 
 ### 未投屏快捷操作与截屏设置
 

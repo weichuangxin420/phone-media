@@ -27,6 +27,7 @@ import traceback
 import tkinter as tk
 import urllib.error
 import urllib.request
+import zipfile
 from collections import deque
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -498,6 +499,18 @@ class MediaProvider:
         cancel_event: threading.Event | None = None,
     ) -> None:
         raise RuntimeError("当前设备不支持安装 Android APK。")
+
+    def supports_harmony_package_install(self) -> bool:
+        return False
+
+    def install_harmony_package(
+        self,
+        package_path: Path,
+        *,
+        device_key: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        raise RuntimeError("当前设备不支持安装 HarmonyOS 安装包。")
 
     def close(self) -> None:
         pass
@@ -3862,6 +3875,10 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             max_files=160,
         )
         self.hdc_lock = threading.RLock()
+        self.connection_state: str = "unknown"
+        self.last_device: HarmonyDevice | None = None
+        self.harmony_install_process: subprocess.Popen[str] | None = None
+        self.harmony_install_process_lock = threading.Lock()
         self.records: dict[str, HarmonyMediaRecord] = {}
         self.known_metadata: dict[str, tuple[int, float]] = {}
         self.thumbnail_attempted_ids: set[str] = set()
@@ -4139,7 +4156,409 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
                 self.detail = "HarmonyOS · 等待 USB 调试授权"
             else:
                 self.detail = f"HarmonyOS · HDC {device.state}"
+            self.connection_state = device.state
+            self.last_device = device
+        else:
+            self.connection_state = "unknown"
+            self.last_device = None
         return bool(devices)
+
+    HARMONY_PACKAGE_SUFFIXES = (".hap", ".app")
+    HARMONY_EXTRACT_MAX_FILES = 64
+    HARMONY_EXTRACT_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+    def supports_harmony_package_install(self) -> bool:
+        return (
+            self.hdc_path is not None
+            and self.target_identifier is not None
+            and self.connection_state in self.READY_STATES
+        )
+
+    def _stop_harmony_install(self) -> None:
+        lock = getattr(self, "harmony_install_process_lock", None)
+        if lock is not None:
+            with lock:
+                process = getattr(self, "harmony_install_process", None)
+                self.harmony_install_process = None
+        else:
+            process = getattr(self, "harmony_install_process", None)
+            self.harmony_install_process = None
+        if process is None or process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _run_hdc_cancellable(
+        self,
+        arguments: list[str],
+        *,
+        identifier: str,
+        timeout: int,
+        cancel_event: threading.Event | None,
+        timeout_message: str,
+    ) -> subprocess.CompletedProcess[str]:
+        if self.hdc_path is None:
+            raise RuntimeError(
+                "未找到 HDC，请安装 DevEco Studio/HarmonyOS SDK，或设置 PHONE_MEDIA_HDC。"
+            )
+        command = [str(self.hdc_path), "-t", identifier, *arguments]
+        cancelled_after_register = False
+        with self.harmony_install_process_lock:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ApkInstallCancelled()
+            if self.harmony_install_process is not None:
+                raise RuntimeError("已有鸿蒙安装包正在安装，请稍候。")
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=_SUBPROCESS_CREATION_FLAGS,
+                )
+            except OSError as exc:
+                raise RuntimeError("无法启动 HDC 安装命令。") from exc
+            self.harmony_install_process = process
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled_after_register = True
+        if cancelled_after_register:
+            self._stop_harmony_install()
+            raise ApkInstallCancelled()
+        if cancel_event is not None and cancel_event.is_set():
+            self._stop_harmony_install()
+            raise ApkInstallCancelled()
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            process.kill()
+            try:
+                process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            raise RuntimeError(timeout_message) from exc
+        finally:
+            with self.harmony_install_process_lock:
+                if self.harmony_install_process is process:
+                    self.harmony_install_process = None
+        if cancel_event is not None and cancel_event.is_set():
+            raise ApkInstallCancelled()
+        return subprocess.CompletedProcess(
+            command,
+            process.returncode if process.returncode is not None else 1,
+            stdout or "",
+            stderr or "",
+        )
+
+    @classmethod
+    def _prepare_harmony_install_files(
+        cls,
+        package_path: Path,
+        staging_dir: Path,
+        *,
+        device_type: str | None = None,
+    ) -> list[Path]:
+        try:
+            resolved = package_path.expanduser().resolve()
+        except OSError as exc:
+            raise RuntimeError("鸿蒙安装包路径参数不正确。") from exc
+        suffix = resolved.suffix.lower()
+        if not resolved.is_file() or suffix not in cls.HARMONY_PACKAGE_SUFFIXES:
+            raise RuntimeError("请选择有效的 .hap 或鸿蒙 .app 安装包。")
+        try:
+            with resolved.open("rb") as source:
+                if source.read(2) != b"PK":
+                    raise RuntimeError("这个文件不是有效的鸿蒙安装包。")
+        except OSError as exc:
+            raise RuntimeError("无法读取鸿蒙安装包。") from exc
+        try:
+            zf = zipfile.ZipFile(resolved, "r")
+        except (OSError, zipfile.BadZipFile) as exc:
+            raise RuntimeError("这个文件不是有效的鸿蒙安装包。") from exc
+        with zf:
+            if suffix == ".hap":
+                return [resolved]
+            members: list[zipfile.ZipInfo] = []
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename
+                if name.startswith("__MACOSX/"):
+                    continue
+                posix = PurePosixPath(name)
+                if (
+                    name.startswith("/")
+                    or name.startswith("\\")
+                    or ".." in posix.parts
+                    or (posix.parts and ":" in posix.parts[0])
+                ):
+                    raise RuntimeError("鸿蒙安装包内存在不安全的文件路径。")
+                if posix.suffix.lower() in {".hap", ".hsp"}:
+                    members.append(info)
+            if not members:
+                raise RuntimeError(
+                    "这个 .app 文件里没有可安装的 .hap 或 .hsp 模块，可能不是有效的鸿蒙安装包。"
+                )
+            normalized_device_type = (device_type or "").strip().lower()
+            if normalized_device_type:
+                try:
+                    pack_raw = zf.read("pack.info")
+                    pack_data = json.loads(pack_raw.decode("utf-8"))
+                    pkg_device_types: dict[str, set[str]] = {}
+                    for entry in pack_data.get("packages", []):
+                        if not isinstance(entry, dict):
+                            continue
+                        pkg_name = str(entry.get("name") or "").strip().lower()
+                        raw_types = entry.get("deviceType")
+                        if pkg_name and isinstance(raw_types, list):
+                            pkg_device_types[pkg_name] = {
+                                str(item).strip().lower()
+                                for item in raw_types
+                                if isinstance(item, str)
+                            }
+                    if pkg_device_types:
+                        matched: list[zipfile.ZipInfo] = []
+                        for info in members:
+                            stem = PurePosixPath(info.filename).stem.lower()
+                            allowed_types = pkg_device_types.get(stem)
+                            if allowed_types is None:
+                                allowed_types = next(
+                                    (
+                                        types
+                                        for name_key, types in pkg_device_types.items()
+                                        if stem.startswith(name_key + "-")
+                                    ),
+                                    None,
+                                )
+                            if (
+                                allowed_types is None
+                                or normalized_device_type in allowed_types
+                            ):
+                                matched.append(info)
+                        if matched:
+                            members = matched
+                except Exception:
+                    pass
+            if len(members) > cls.HARMONY_EXTRACT_MAX_FILES:
+                raise RuntimeError("鸿蒙 .app 安装包包含的模块数量超出限制。")
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            extracted: list[Path] = []
+            total_bytes = 0
+            for index, info in enumerate(members):
+                member_suffix = PurePosixPath(info.filename).suffix.lower()
+                dest = staging_dir / f"pkg_{index:02d}{member_suffix}"
+                with zf.open(info, "r") as src, dest.open("wb") as out:
+                    while True:
+                        chunk = src.read(256 * 1024)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > cls.HARMONY_EXTRACT_MAX_BYTES:
+                            raise RuntimeError("鸿蒙 .app 安装包解压后体积超出限制。")
+                        out.write(chunk)
+                extracted.append(dest)
+            return extracted
+
+    @staticmethod
+    def _format_harmony_install_error(output: str, identifier: str) -> str:
+        text = " ".join(str(output or "").split())
+        if identifier:
+            text = text.replace(identifier, "<设备>")
+        text = re.sub(r"/data/local/tmp/pmd-hos-[^\s,;'\"]*", "临时安装包", text)
+        lowered = text.lower()
+        if any(
+            token in lowered
+            for token in ("9568266", "install permission denied")
+        ):
+            return "鸿蒙安装失败：系统拒绝通过 USB 调试安装（9568266，通常为 Release/企业发布签名包，请改用 Debug 调试签名包或通过应用市场/企业分发安装）。"
+        if any(
+            token in lowered
+            for token in (
+                "9568332",
+                "different signature",
+                "signature not match",
+                "inconsistent signature",
+            )
+        ):
+            return "鸿蒙安装失败：安装包与手机已有应用签名不一致，请先卸载旧版后重试。"
+        if any(
+            token in lowered
+            for token in (
+                "9568322",
+                "9568323",
+                "signature verification",
+                "verify signature",
+                "invalid signature",
+                "not allowed to install",
+                "check_signature",
+            )
+        ):
+            return "鸿蒙安装失败：安装包签名校验未通过（请确认使用调试/内测签名且包含当前设备 UDID）。"
+        if any(
+            token in lowered for token in ("9568321", "9568289", "downgrade")
+        ):
+            return "鸿蒙安装失败：手机上已有更高版本的应用，无法降级覆盖安装。"
+        if any(
+            token in lowered
+            for token in ("9568295", "no space", "insufficient storage", "disk full")
+        ):
+            return "鸿蒙安装失败：手机存储空间不足。"
+        if any(
+            token in lowered
+            for token in ("9568347", "9568265", "device type", "not support")
+        ):
+            return "鸿蒙安装失败：该安装包不支持当前设备类型或系统版本。"
+        if any(
+            token in lowered for token in ("parse", "invalid hap", "invalid bundle")
+        ):
+            return "鸿蒙安装失败：安装包格式或清单解析失败，请确认文件完整。"
+        if any(token in lowered for token in ("unauthorized", "please confirm")):
+            return "鸿蒙安装失败：请解锁鸿蒙设备并允许 USB 调试授权。"
+        if any(
+            token in lowered
+            for token in ("not match target", "offline", "connect-key")
+        ):
+            return "鸿蒙安装失败：鸿蒙设备已断开或不可用。"
+        lines = [
+            line.strip()
+            for line in str(output or "").splitlines()
+            if line.strip()
+        ]
+        detail = lines[-1] if lines else "HDC 未返回安装结果。"
+        if identifier:
+            detail = detail.replace(identifier, "<设备>")
+        detail = re.sub(r"/data/local/tmp/pmd-hos-[^\s,;'\"]*", "临时安装包", detail)
+        return f"鸿蒙安装失败：{detail[:240]}"
+
+    def install_harmony_package(
+        self,
+        package_path: Path,
+        *,
+        device_key: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        del device_key
+        if cancel_event is not None and cancel_event.is_set():
+            raise ApkInstallCancelled()
+        try:
+            resolved = package_path.expanduser().resolve()
+        except OSError as exc:
+            raise RuntimeError("鸿蒙安装包路径参数不正确。") from exc
+        if (
+            not resolved.is_file()
+            or resolved.suffix.lower() not in self.HARMONY_PACKAGE_SUFFIXES
+        ):
+            raise RuntimeError("请选择有效的 .hap 或鸿蒙 .app 安装包。")
+        try:
+            with resolved.open("rb") as source:
+                if source.read(2) != b"PK":
+                    raise RuntimeError("这个文件不是有效的鸿蒙安装包。")
+        except OSError as exc:
+            raise RuntimeError("无法读取鸿蒙安装包。") from exc
+
+        with self.hdc_lock:
+            if self.hdc_path is None:
+                raise RuntimeError(
+                    "未找到 HDC，请安装 DevEco Studio/HarmonyOS SDK，或设置 PHONE_MEDIA_HDC。"
+                )
+            device = self._authorized_device()
+            identifier = device.identifier
+
+        device_type: str | None = None
+        if resolved.suffix.lower() == ".app":
+            try:
+                probe = self._run_hdc(
+                    ["shell", "param get const.product.devicetype"],
+                    identifier=identifier,
+                    timeout=6,
+                )
+                if probe.returncode == 0 and not self._hdc_reported_failure(probe):
+                    candidate = probe.stdout.strip().splitlines()
+                    if candidate:
+                        device_type = candidate[0].strip()
+            except Exception:
+                device_type = None
+
+        remote_dir = f"/data/local/tmp/pmd-hos-{secrets.token_hex(6)}"
+        remote_created = False
+        with tempfile.TemporaryDirectory(prefix="pmd-hos-install-") as temp_root:
+            local_files = self._prepare_harmony_install_files(
+                resolved,
+                Path(temp_root),
+                device_type=device_type,
+            )
+            try:
+                mkdir_res = self._run_hdc_cancellable(
+                    ["shell", f"mkdir -p {remote_dir}"],
+                    identifier=identifier,
+                    timeout=15,
+                    cancel_event=cancel_event,
+                    timeout_message="创建鸿蒙设备临时目录超时。",
+                )
+                mkdir_combined = f"{mkdir_res.stdout}\n{mkdir_res.stderr}"
+                if mkdir_res.returncode != 0 or self._hdc_reported_failure(mkdir_res):
+                    raise RuntimeError(
+                        self._format_harmony_install_error(mkdir_combined, identifier)
+                    )
+                remote_created = True
+                for index, local_file in enumerate(local_files):
+                    remote_file = (
+                        f"{remote_dir}/pkg_{index:02d}{local_file.suffix.lower()}"
+                    )
+                    send_res = self._run_hdc_cancellable(
+                        ["file", "send", str(local_file), remote_file],
+                        identifier=identifier,
+                        timeout=300,
+                        cancel_event=cancel_event,
+                        timeout_message="向鸿蒙设备传输安装包超过 5 分钟，已停止安装。",
+                    )
+                    send_combined = f"{send_res.stdout}\n{send_res.stderr}"
+                    send_lower = send_combined.lower()
+                    if (
+                        send_res.returncode != 0
+                        or self._hdc_reported_failure(send_res)
+                        or "transfer fail" in send_lower
+                        or "file send fail" in send_lower
+                        or "no space" in send_lower
+                    ):
+                        raise RuntimeError(
+                            self._format_harmony_install_error(send_combined, identifier)
+                        )
+                install_res = self._run_hdc_cancellable(
+                    ["shell", f"bm install -r -p {remote_dir}"],
+                    identifier=identifier,
+                    timeout=600,
+                    cancel_event=cancel_event,
+                    timeout_message="鸿蒙安装包安装超过 10 分钟，已停止安装。",
+                )
+                combined = f"{install_res.stdout}\n{install_res.stderr}"
+                if (
+                    install_res.returncode == 0
+                    and "install bundle successfully" in combined.lower()
+                    and not self._hdc_reported_failure(install_res)
+                ):
+                    return
+                raise RuntimeError(
+                    self._format_harmony_install_error(combined, identifier)
+                )
+            finally:
+                if remote_created:
+                    try:
+                        self._run_hdc(
+                            ["shell", f"rm -rf {remote_dir}"],
+                            identifier=identifier,
+                            timeout=15,
+                        )
+                    except Exception:
+                        pass
 
     def media_refresh_interval_seconds(self) -> float:
         return HARMONY_MEDIA_REFRESH_INTERVAL_SECONDS
@@ -5108,6 +5527,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         return loaded
 
     def close(self) -> None:
+        self._stop_harmony_install()
         self._prune_caches()
 
     def reset_device_state(self) -> None:
@@ -5341,6 +5761,10 @@ class AutoMediaProvider(MediaProvider):
                     )
                 )
 
+            for provider in self.providers.values():
+                if isinstance(provider, HarmonyMediaProvider):
+                    provider.connection_state = "unknown"
+                    provider.last_device = None
             try:
                 harmony_devices = self.harmony_scanner._devices()
             except Exception:
@@ -5351,6 +5775,8 @@ class AutoMediaProvider(MediaProvider):
                 if not isinstance(provider, HarmonyMediaProvider):
                     provider = HarmonyMediaProvider(device.identifier, device.name)
                     self.providers[key] = provider
+                provider.connection_state = device.state
+                provider.last_device = device
                 if device.state not in HarmonyMediaProvider.READY_STATES:
                     unavailable_keys.add(key)
                 if device.state in HarmonyMediaProvider.READY_STATES:
@@ -5698,6 +6124,30 @@ class AutoMediaProvider(MediaProvider):
             raise RuntimeError("拖入 APK 时选择的 Android 设备已经断开。")
         provider.install_apk(
             apk_path,
+            device_key=device_key,
+            cancel_event=cancel_event,
+        )
+
+    def supports_harmony_package_install(self) -> bool:
+        return (
+            isinstance(self.active, HarmonyMediaProvider)
+            and self.active.supports_harmony_package_install()
+        )
+
+    def install_harmony_package(
+        self,
+        package_path: Path,
+        *,
+        device_key: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        with self.discovery_lock:
+            target_key = device_key or self._active_key
+            provider = self.providers.get(target_key or "")
+        if not isinstance(provider, HarmonyMediaProvider):
+            raise RuntimeError("安装时选择的 HarmonyOS 设备已经断开。")
+        provider.install_harmony_package(
+            package_path,
             device_key=device_key,
             cancel_event=cancel_event,
         )

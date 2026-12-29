@@ -19,7 +19,7 @@ from mirror_control import MirrorControlError
 
 MAX_LINE_BYTES = 512 * 1024
 MCP_PNG_LIMIT = 20 * 1024 * 1024
-_MCP_ERROR_CODES = frozenset({"orientation_unavailable", "ios_capture_unavailable", "invalid_image", "too_large",
+_MCP_ERROR_CODES = frozenset({"backlight_off", "orientation_unavailable", "ios_capture_unavailable", "invalid_image", "too_large",
                              "timeout", "manual_control", "cancelled", "not_ready"})
 _CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 _SAFE_LOG_RE = re.compile(r"^[A-Za-z0-9_.:=,/+ -]{1,240}$")
@@ -445,6 +445,15 @@ class IOSCoreDeviceController:
                     raise MirrorControlError(ERRORS["TimeoutError"])
                 if response.get("ok") is not True:
                     code = response.get("code")
+                    if response.get("retire") is True:
+                        with self._lock:
+                            self._state.update(
+                                ready=False,
+                                phase="error",
+                                textInput=False,
+                                clipboard=False,
+                                nativeScroll=False,
+                            )
                     self._emit_log("coredevice rpc_error op=%s code=%s" % (_safe_token(op), _safe_token(code)))
                     if (op.startswith("mcp_") or op == "screenshot_capture") and isinstance(code, str) and code in _MCP_ERROR_CODES:
                         raise CoreDeviceMcpError(code)

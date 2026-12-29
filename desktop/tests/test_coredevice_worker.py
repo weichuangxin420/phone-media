@@ -1060,6 +1060,71 @@ class WorkerF3ScreenshotTests(unittest.IsolatedAsyncioTestCase):
         c, calls, fake_remote = self._controller(supported=False)
         with self.assertRaisesRegex(ValueError, "ios_capture_unavailable"):
             await c.screenshot_capture(str(Path(os.getcwd()) / "capture.png"))
+        self.assertFalse(c.session_broken)
+
+    async def test_screenshot_capture_marks_session_broken_only_for_service_failures(self):
+        import tempfile
+
+        c_off, _, fake_off = self._controller({"backlightState": "off"})
+        patches = self._patches(fake_off)
+        with tempfile.TemporaryDirectory() as directory:
+            for p in patches:
+                p.start()
+            try:
+                with self.assertRaisesRegex(ValueError, "backlight_off"):
+                    await c_off.screenshot_capture(str(Path(directory) / "capture.png"))
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+        self.assertFalse(c_off.session_broken)
+
+        @contextlib.asynccontextmanager
+        async def info_oserror(service, timeout):
+            if service == "info":
+                raise OSError("broken pipe")
+            yield SimpleNamespace(capture_screenshot=mock.AsyncMock())
+
+        @contextlib.asynccontextmanager
+        async def info_timeout(service, timeout):
+            if service == "info":
+                raise TimeoutError()
+            yield SimpleNamespace(capture_screenshot=mock.AsyncMock())
+
+        for label, remote_fn, expected in (
+            ("info_oserror", info_oserror, "ios_capture_unavailable"),
+            ("info_timeout", info_timeout, "timeout"),
+        ):
+            with self.subTest(case=label):
+                c, _, _ = self._controller()
+                patches = self._patches(remote_fn)
+                with tempfile.TemporaryDirectory() as directory:
+                    for p in patches:
+                        p.start()
+                    try:
+                        with self.assertRaisesRegex(ValueError, expected):
+                            await c.screenshot_capture(str(Path(directory) / "capture.png"))
+                    finally:
+                        for p in reversed(patches):
+                            p.stop()
+                self.assertTrue(c.session_broken)
+
+        for label, exc, expected in (
+            ("shot_oserror", OSError("reset"), "ios_capture_unavailable"),
+            ("shot_timeout", TimeoutError(), "timeout"),
+        ):
+            with self.subTest(case=label):
+                c, _, fake_remote = self._controller(shot_reply=exc)
+                patches = self._patches(fake_remote)
+                with tempfile.TemporaryDirectory() as directory:
+                    for p in patches:
+                        p.start()
+                    try:
+                        with self.assertRaisesRegex(ValueError, expected):
+                            await c.screenshot_capture(str(Path(directory) / "capture.png"))
+                    finally:
+                        for p in reversed(patches):
+                            p.stop()
+                self.assertTrue(c.session_broken)
 
 
 class ScreenshotFileFlagTests(unittest.TestCase):
@@ -1117,6 +1182,85 @@ class ScreenshotFileFlagTests(unittest.TestCase):
         self.assertTrue(coredevice_control._screenshot_mode_ok(0o100644, platform="win32"))
         self.assertFalse(coredevice_control._screenshot_mode_ok(0o100644, platform="darwin"))
         self.assertTrue(coredevice_control._screenshot_mode_ok(0o100600, platform="darwin"))
+
+    def test_request_retire_flag_marks_state_not_ready(self):
+        import json
+        import threading
+
+        controller = coredevice_control.IOSCoreDeviceController.__new__(
+            coredevice_control.IOSCoreDeviceController
+        )
+        controller._write_lock = threading.Lock()
+        controller._lock = threading.Lock()
+        controller._closed = False
+        controller._next_id = 0
+        controller._pending = {}
+        controller._state = {
+            "ready": True,
+            "phase": "connected",
+            "textInput": True,
+            "clipboard": True,
+            "nativeScroll": True,
+        }
+        controller._emit_log = mock.Mock()
+
+        class FakeStdin:
+            def write(self, payload: bytes) -> int:
+                req = json.loads(payload.decode("utf-8"))
+                event, response = controller._pending[req["id"]]
+                response.update({"id": req["id"], "ok": False, "code": "ios_capture_unavailable", "retire": True})
+                event.set()
+                return len(payload)
+
+            def close(self) -> None:
+                pass
+
+        controller._process = SimpleNamespace(stdin=FakeStdin())
+        with self.assertRaises(coredevice_control.CoreDeviceMcpError) as ctx:
+            controller._request("screenshot_capture", timeout=2, target="/tmp/capture.png")
+        self.assertEqual(ctx.exception.code, "ios_capture_unavailable")
+        self.assertFalse(controller._state["ready"])
+        self.assertEqual(controller._state["phase"], "error")
+        self.assertFalse(controller._state["clipboard"])
+
+    def test_request_backlight_off_raises_mcp_error_without_retiring(self):
+        import json
+        import threading
+
+        controller = coredevice_control.IOSCoreDeviceController.__new__(
+            coredevice_control.IOSCoreDeviceController
+        )
+        controller._write_lock = threading.Lock()
+        controller._lock = threading.Lock()
+        controller._closed = False
+        controller._next_id = 0
+        controller._pending = {}
+        controller._state = {
+            "ready": True,
+            "phase": "connected",
+            "textInput": True,
+            "clipboard": True,
+            "nativeScroll": True,
+        }
+        controller._emit_log = mock.Mock()
+
+        class FakeStdin:
+            def write(self, payload: bytes) -> int:
+                req = json.loads(payload.decode("utf-8"))
+                event, response = controller._pending[req["id"]]
+                response.update({"id": req["id"], "ok": False, "code": "backlight_off"})
+                event.set()
+                return len(payload)
+
+            def close(self) -> None:
+                pass
+
+        controller._process = SimpleNamespace(stdin=FakeStdin())
+        with self.assertRaises(coredevice_control.CoreDeviceMcpError) as ctx:
+            controller._request("screenshot_capture", timeout=2, target="/tmp/capture.png")
+        self.assertEqual(ctx.exception.code, "backlight_off")
+        self.assertTrue(controller._state["ready"])
+        self.assertEqual(controller._state["phase"], "connected")
 
 
 @unittest.skipUnless(AVAILABLE, "optional CoreDevice SDK runtime not staged")

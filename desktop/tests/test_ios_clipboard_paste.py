@@ -513,6 +513,49 @@ class IosScreenshotCaptureTests(unittest.TestCase):
         self.assertEqual(len(FakeShotController.instances), 2)
         self.assertTrue(Path(result["path"]).is_file())
 
+    def test_screenshot_stale_session_retries_once_and_succeeds(self) -> None:
+        def stale_fail(inst):
+            if inst is first:
+                raise CoreDeviceMcpError("ios_capture_unavailable")
+
+        sidecar.handle_ios_clipboard_ensure({"deviceKey": IPHONE_KEY})
+        first = FakeShotController.instances[0]
+        first.on_shot = stale_fail
+        with mock.patch.object(sidecar, "_log") as log_mock:
+            result = sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertEqual(len(FakeShotController.instances), 2)
+        self.assertTrue(first.closed)
+        second = FakeShotController.instances[1]
+        self.assertIs(sidecar._IOS_CLIPBOARD_CONTROL, second)
+        self.assertFalse(second.closed)
+        self.assertEqual(result["width"], 1206)
+        self.assertEqual(result["height"], 2622)
+        self.assertEqual(Path(result["path"]).read_bytes(), _tiny_png())
+        logged = " ".join(str(call.args[0]) for call in log_mock.call_args_list)
+        self.assertIn("ios.screenshot stale_session_retry", logged)
+        self.assertNotIn(IPHONE_UDID, logged)
+
+    def test_screenshot_stale_session_stops_after_single_retry(self) -> None:
+        def always_unavailable(inst):
+            raise CoreDeviceMcpError("ios_capture_unavailable")
+
+        sidecar.handle_ios_clipboard_ensure({"deviceKey": IPHONE_KEY})
+        first = FakeShotController.instances[0]
+        first.on_shot = always_unavailable
+        orig_init = FakeShotController.__init__
+
+        def init_with_fail(self_ctrl, identifier, wait_for_initial_state=True, no_aux=False):
+            orig_init(self_ctrl, identifier, wait_for_initial_state=wait_for_initial_state, no_aux=no_aux)
+            self_ctrl.on_shot = always_unavailable
+
+        with mock.patch.object(FakeShotController, "__init__", init_with_fail):
+            with self.assertRaisesRegex(RuntimeError, "开发者镜像"):
+                sidecar.handle_ios_screenshot_capture({"deviceKey": IPHONE_KEY})
+        self.assertEqual(len(FakeShotController.instances), 2)
+        self.assertTrue(first.closed)
+        self.assertEqual(FakeShotController.instances[0].shot_calls, 1)
+        self.assertEqual(FakeShotController.instances[1].shot_calls, 1)
+
     def test_screenshot_switch_device_during_capture_discards_result(self) -> None:
         def switch_mid_shot(inst):
             self._snapshot = {

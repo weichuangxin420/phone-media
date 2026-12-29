@@ -5582,6 +5582,17 @@ def _retire_ios_clipboard_control_if_broken(controller: IOSCoreDeviceController)
                 pass
 
 
+def _force_retire_ios_clipboard_control(controller: IOSCoreDeviceController) -> None:
+    """强制退役指定的常驻会话缓存（如远端隧道已失效但本地尚未收到退出事件）。"""
+    global _IOS_CLIPBOARD_CONTROL, _IOS_CLIPBOARD_DEVICE_KEY, _IOS_CLIPBOARD_EPOCH
+    with _IOS_CLIPBOARD_LOCK:
+        if _IOS_CLIPBOARD_CONTROL is controller:
+            _IOS_CLIPBOARD_CONTROL = None
+            _IOS_CLIPBOARD_DEVICE_KEY = None
+            _IOS_CLIPBOARD_EPOCH += 1
+            _close_controller_quietly(controller)
+
+
 def handle_ios_clipboard_paste(params: dict) -> dict:
     """未投屏 iPhone 手动粘贴：写入电脑纯文本到手机剪贴板并触发 Cmd+V。"""
     global _IOS_CLIPBOARD_CONTROL, _IOS_CLIPBOARD_DEVICE_KEY, _IOS_CLIPBOARD_EPOCH
@@ -5631,25 +5642,45 @@ def handle_ios_screenshot_capture(params: dict) -> dict:
     """
     key, identifier = _ios_clipboard_target(params, action_label="截图")
     started_at = time.perf_counter()
+    png = None
     with _IOS_SCREENSHOT_LOCK:
-        controller, error = _ensure_ios_clipboard_control(key, identifier)
-        if controller is None:
-            raise RuntimeError(error or "iPhone USB 控制尚未就绪，请保持手机解锁后重试。")
-        with _IOS_CLIPBOARD_LOCK:
-            current = _IOS_CLIPBOARD_CONTROL is controller and _IOS_CLIPBOARD_DEVICE_KEY == key
-        if not current:
-            raise RuntimeError("iPhone 控制会话已变化，请重新截图。")
-        _ios_clipboard_target(params, action_label="截图")
-        try:
-            png = controller.screenshot_capture()
-        except CoreDeviceMcpError as exc:
-            _retire_ios_clipboard_control_if_broken(controller)
-            if exc.code == "timeout":
-                raise RuntimeError("iPhone 截图超时，请点亮屏幕后重试。") from None
-            raise RuntimeError(error_message_for_code(exc.code) or "iPhone 截图失败，请稍后重试。") from None
-        except MirrorControlError as exc:
-            _retire_ios_clipboard_control_if_broken(controller)
-            raise RuntimeError(str(exc) or "iPhone 截图失败，请稍后重试。") from None
+        for attempt in range(2):
+            with _IOS_CLIPBOARD_LOCK:
+                prev_controller = (
+                    _IOS_CLIPBOARD_CONTROL
+                    if _IOS_CLIPBOARD_DEVICE_KEY == key
+                    else None
+                )
+            controller, error = _ensure_ios_clipboard_control(key, identifier)
+            if controller is None:
+                raise RuntimeError(error or "iPhone USB 控制尚未就绪，请保持手机解锁后重试。")
+            was_reused = prev_controller is not None and controller is prev_controller
+            with _IOS_CLIPBOARD_LOCK:
+                current = _IOS_CLIPBOARD_CONTROL is controller and _IOS_CLIPBOARD_DEVICE_KEY == key
+            if not current:
+                raise RuntimeError("iPhone 控制会话已变化，请重新截图。")
+            _ios_clipboard_target(params, action_label="截图")
+            try:
+                png = controller.screenshot_capture()
+                break
+            except CoreDeviceMcpError as exc:
+                _retire_ios_clipboard_control_if_broken(controller)
+                if attempt == 0 and was_reused and exc.code == "ios_capture_unavailable":
+                    _log("ios.screenshot stale_session_retry device=%s" % _device_tag(key))
+                    _force_retire_ios_clipboard_control(controller)
+                    key, identifier = _ios_clipboard_target(params, action_label="截图")
+                    continue
+                if exc.code == "timeout":
+                    raise RuntimeError("iPhone 截图超时，请点亮屏幕后重试。") from None
+                raise RuntimeError(error_message_for_code(exc.code) or "iPhone 截图失败，请稍后重试。") from None
+            except MirrorControlError as exc:
+                _retire_ios_clipboard_control_if_broken(controller)
+                if attempt == 0 and was_reused:
+                    _log("ios.screenshot stale_session_retry device=%s" % _device_tag(key))
+                    _force_retire_ios_clipboard_control(controller)
+                    key, identifier = _ios_clipboard_target(params, action_label="截图")
+                    continue
+                raise RuntimeError(str(exc) or "iPhone 截图失败，请稍后重试。") from None
         # 截图等待期间切设备或开始投屏：不把旧手机画面交给新目标。
         _ios_clipboard_target(params, action_label="截图")
     if not isinstance(png, bytes) or len(png) < 33 or png[:8] != b"\x89PNG\r\n\x1a\n" or png[12:16] != b"IHDR":

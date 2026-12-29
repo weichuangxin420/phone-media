@@ -1015,6 +1015,7 @@ class Controller:
         self.mcp_capture_supported = False
         self.clipboard = False
         self.ready = False
+        self.session_broken = False
         self.keep_awake_task: asyncio.Task[None] | None = None
         self.input_count = 0
         self.input_errors = 0
@@ -1041,6 +1042,7 @@ class Controller:
     ):
         if not self.identifier:
             raise ValueError("invalid_input")
+        self.session_broken = False
         connect_started = time.monotonic()
         self.log(
             f"connect start prepare={int(bool(prepare_image))} "
@@ -1517,9 +1519,15 @@ class Controller:
         if not isinstance(target, str) or not os.path.isabs(target) or os.path.basename(target) != "capture.png":
             raise ValueError("invalid_input")
         try:
-            async with _mcp_remote_service(DeviceInfoService(self.rsd), 0.8) as info:
+            async with _mcp_remote_service(DeviceInfoService(self.rsd), 1.5) as info:
                 display = choose_display(await info.get_display_info())
-        except Exception:
+        except TimeoutError as exc:
+            self.log(f"screenshot_capture failed stage=display_info class={_safe_token(type(exc).__name__)}")
+            self.session_broken = True
+            raise ValueError("timeout") from None
+        except Exception as exc:
+            self.log(f"screenshot_capture failed stage=display_info class={_safe_token(type(exc).__name__)}")
+            self.session_broken = True
             raise ValueError("ios_capture_unavailable") from None
         if display.get("backlightState") == "off":
             raise ValueError("backlight_off")
@@ -1531,9 +1539,13 @@ class Controller:
         try:
             async with _mcp_remote_service(ScreenCaptureService(self.rsd), 4) as capture:
                 reply = await capture.capture_screenshot(display_unique_id=display_uid)
-        except TimeoutError:
+        except TimeoutError as exc:
+            self.log(f"screenshot_capture failed stage=capture class={_safe_token(type(exc).__name__)}")
+            self.session_broken = True
             raise ValueError("timeout") from None
-        except Exception:
+        except Exception as exc:
+            self.log(f"screenshot_capture failed stage=capture class={_safe_token(type(exc).__name__)}")
+            self.session_broken = True
             raise ValueError("ios_capture_unavailable") from None
         if not isinstance(reply, dict) or (display_uid is not None and str(reply.get("displayUniqueID", "")) != display_uid):
             raise ValueError("invalid_image")
@@ -1803,10 +1815,17 @@ async def serve():
             except Exception as exc:
                 controller.input_errors += 1
                 code = error_code(exc)
+                should_retire = (
+                    isinstance(exc, (TimeoutError, OSError, ConnectionError, EOFError))
+                    or controller.session_broken
+                )
                 emit_log(f"rpc failed op={_safe_token(request.get('op'))} code={_safe_token(code)}")
-                emit({"id": request["id"], "ok": False, "code": code})
-                # Timeout is ambiguous: release and retire, never replay.
-                if isinstance(exc, TimeoutError):
+                reply = {"id": request["id"], "ok": False, "code": code}
+                if should_retire:
+                    reply["retire"] = True
+                emit(reply)
+                # Timeout or broken tunnel is ambiguous/unrecoverable: release and retire, never replay.
+                if should_retire:
                     raise
     except Exception as exc:
         code = error_code(exc)

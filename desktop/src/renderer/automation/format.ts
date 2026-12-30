@@ -112,19 +112,19 @@ const PDD_OCR_SCRIPT_NAME = "pdd_goods_ocr_search.py";
 const PDD_MULTILANG_SCRIPT_NAME = "pdd_multilang_history_visit.py";
 
 const SCRIPT_DISPLAY_NAMES: ReadonlyMap<string, string> = new Map([
-  [PDD_OCR_SCRIPT_NAME, "拼多多商品搜索 OCR"],
-  [PDD_MULTILANG_SCRIPT_NAME, "拼多多多语言历史浏览"],
+  [PDD_OCR_SCRIPT_NAME.toLowerCase(), "拼多多商品搜索 OCR"],
+  [PDD_MULTILANG_SCRIPT_NAME.toLowerCase(), "拼多多多语言历史浏览"],
 ]);
 
 /** 将内置预设脚本的文件名或路径映射为中文显示名；其余脚本原样返回文件名。 */
 export function scriptDisplayName(nameOrPath: string): string {
   const baseName = splitScriptPath(nameOrPath).name;
-  return SCRIPT_DISPLAY_NAMES.get(baseName) ?? baseName;
+  return SCRIPT_DISPLAY_NAMES.get(baseName.toLowerCase()) ?? baseName;
 }
 
 function isPddOcrScript(path: string | null): boolean {
   if (path === null || path.length === 0) return false;
-  return splitScriptPath(path).name === PDD_OCR_SCRIPT_NAME;
+  return splitScriptPath(path).name.toLowerCase() === PDD_OCR_SCRIPT_NAME.toLowerCase();
 }
 
 /** 拼多多 OCR 示例脚本接受控制台 goodsId 输入（通过 PDD_GOODS_IDS 注入）。 */
@@ -140,5 +140,5 @@ export function scriptSupportsExpectedTextInput(path: string | null): boolean {
 /** 拼多多多语言历史浏览脚本接受控制台目标国家/语言输入（通过 PDD_MULTILANG_TARGETS 注入）。 */
 export function scriptSupportsMultilangTargetsInput(path: string | null): boolean {
   if (path === null || path.length === 0) return false;
-  return splitScriptPath(path).name === PDD_MULTILANG_SCRIPT_NAME;
+  return splitScriptPath(path).name.toLowerCase() === PDD_MULTILANG_SCRIPT_NAME.toLowerCase();
 }

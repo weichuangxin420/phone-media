@@ -4,7 +4,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { describeStatus, scriptDisplayName } from "../src/renderer/automation/format.ts";
+import {
+  describeStatus,
+  scriptDisplayName,
+  scriptSupportsGoodsInput,
+  scriptSupportsMultilangTargetsInput,
+} from "../src/renderer/automation/format.ts";
 import type { AutomationState } from "../src/shared/contract.ts";
 
 const read = (relative: string): string =>
@@ -287,6 +292,16 @@ test("scriptDisplayName：内置脚本映射为中文，其余脚本安全原样
     "拼多多多语言历史浏览",
   );
   assert.equal(scriptDisplayName("custom_script.py"), "custom_script.py");
+  assert.equal(scriptDisplayName("PDD_GOODS_OCR_SEARCH.PY"), "拼多多商品搜索 OCR");
+  assert.equal(scriptDisplayName("PDD_MULTILANG_HISTORY_VISIT.PY"), "拼多多多语言历史浏览");
+  assert.equal(scriptSupportsGoodsInput("C:\\scripts\\PDD_GOODS_OCR_SEARCH.PY"), true);
+  assert.equal(scriptSupportsMultilangTargetsInput("C:\\scripts\\PDD_MULTILANG_HISTORY_VISIT.PY"), true);
+  assert.match(mainSource, /trimmedGoods\.includes\("\\0"\)/);
+  assert.match(mainSource, /trimmedExpected\.includes\("\\0"\)/);
+  assert.match(mainSource, /trimmedMultilang\.includes\("\\0"\)/);
+  assert.match(read("python/sidecar.py"), /"\\x00" in goods_text/);
+  assert.match(read("python/sidecar.py"), /"\\x00" in expected_text/);
+  assert.match(read("python/sidecar.py"), /"\\x00" in multilang_text/);
   assert.equal(scriptDisplayName("toString"), "toString");
   assert.equal(scriptDisplayName(""), "");
   assert.match(scriptPanel, /import \{[\s\S]*?scriptDisplayName,[\s\S]*?\} from "\.\.\/format";/);

@@ -199,7 +199,7 @@ export const SIDECAR_METHODS = {
   iosClipboardStop: "ios.clipboard.stop",
   /** 未投屏 iPhone F3 截图：复用常驻控制会话经 ScreenCaptureService 截屏，以预览令牌交回 PNG。 */
   iosScreenshotCapture: "ios.screenshot.capture",
-  /** 未投屏 HarmonyOS 手动粘贴：经 hdc 写入临时文件并调用 uitest uiInput text 注入焦点输入框。 */
+  /** 未投屏 HarmonyOS 手动粘贴：经 hdc 写入临时文件，首选 testhelper 剪贴板整段秒贴并触发 Ctrl+V，老固件自动回退 uitest uiInput text。 */
   harmonyClipboardPaste: "harmony.clipboard.paste",
   mcpConfigure: "mcp.configure",
   mcpCapture: "mcp.capture",

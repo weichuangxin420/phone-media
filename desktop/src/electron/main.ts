@@ -959,31 +959,38 @@ async function handlePasteToIosWithoutMirror(deviceKey: string): Promise<void> {
 }
 /** 串行化未投屏 HarmonyOS 手动粘贴，避免并发输入打乱焦点内容顺序。 */
 let harmonyClipboardManualChain: Promise<void> = Promise.resolve();
-/** 未投屏 HarmonyOS 手动粘贴：只由主进程读系统剪贴板纯文本并交给 sidecar 注入。 */
-async function handlePasteToHarmonyWithoutMirror(deviceKey: string): Promise<void> {
-  const text = await readSystemClipboardText();
-  if (text === null || !text) throw new Error("电脑剪贴板没有可粘贴的纯文本。");
-  checkedClipboardText(text);
+/** 校验未投屏 HarmonyOS 粘贴目标当前仍在线、已授权且处于就绪态。 */
+function assertHarmonyDeviceReadyForPaste(deviceKey: string): void {
   if (activeMirrorContext !== null || mirrorStartedAt !== null) throw new Error("投屏期间请在投屏窗口粘贴文字。");
   const snapshot = lastDevicesSnapshot;
   if (snapshot === null || snapshot.activeKey !== deviceKey) throw new Error("设备已切换，请重新选择手机。");
   const device = snapshot.devices.find((item) => item.key === deviceKey);
   if (device === undefined) throw new Error("该设备已经断开，请刷新设备列表。");
-  if (
-    device.detail.includes("未授权")
-    || device.detail.includes("等待 USB 调试授权")
-    || device.detail.includes("离线")
-    || /offline|unauthorized/i.test(device.detail)
-  ) {
-    throw new Error("鸿蒙设备未授权或离线，无法粘贴文字。");
+  if (device.kind !== "harmony") throw new Error("当前设备不是 HarmonyOS 设备。");
+  const detail = device.detail;
+  const detailLower = detail.toLowerCase();
+  if (detail.includes("未授权") || detail.includes("等待 USB 调试授权") || detailLower.includes("unauthorized")) {
+    throw new Error("请解锁鸿蒙设备，并在开发者选项中允许 USB 调试授权。");
   }
+  if (detail.includes("离线") || detailLower.includes("offline")) {
+    throw new Error("鸿蒙设备当前离线，请重新连接后重试。");
+  }
+  if (detailLower.includes("hdc ") && !detailLower.includes("hdc usb 调试已连接")) {
+    throw new Error("鸿蒙设备当前不可用，请重新连接并解锁设备后重试。");
+  }
+}
+/** 未投屏 HarmonyOS 手动粘贴：只由主进程读系统剪贴板纯文本并交给 sidecar 注入。 */
+async function handlePasteToHarmonyWithoutMirror(deviceKey: string): Promise<void> {
+  const text = await readSystemClipboardText();
+  if (text === null || !text) throw new Error("电脑剪贴板没有可粘贴的纯文本。");
+  checkedClipboardText(text);
+  assertHarmonyDeviceReadyForPaste(deviceKey);
   const run = harmonyClipboardManualChain.then(async () => {
-    if (activeMirrorContext !== null || mirrorStartedAt !== null) throw new Error("投屏期间请在投屏窗口粘贴文字。");
-    if (lastDevicesSnapshot?.activeKey !== deviceKey) throw new Error("设备已切换，请重新选择手机。");
+    assertHarmonyDeviceReadyForPaste(deviceKey);
     await requireSidecar().request(
       SIDECAR_METHODS.harmonyClipboardPaste,
       { deviceKey, text },
-      30_000,
+      50_000,
     );
   });
   harmonyClipboardManualChain = run.then(() => undefined, () => undefined);
@@ -2471,6 +2478,7 @@ async function handleStartAutomation(requestValue: unknown): Promise<AutomationS
     if (trimmedGoods.length > AUTOMATION_MAX_GOODS_IDS_LENGTH) {
       throw new Error("goodsId 输入过长，请删减后再运行。");
     }
+    if (trimmedGoods.includes("\0")) throw new Error("goodsId 参数包含不支持的控制字符。");
     if (trimmedGoods.length > 0) goodsIds = trimmedGoods;
   }
   const expectedValue = record.expectedText;
@@ -2481,6 +2489,7 @@ async function handleStartAutomation(requestValue: unknown): Promise<AutomationS
     if (trimmedExpected.length > AUTOMATION_MAX_EXPECTED_TEXT_LENGTH) {
       throw new Error("OCR 目标输入过长，请删减后再运行。");
     }
+    if (trimmedExpected.includes("\0")) throw new Error("OCR 目标参数包含不支持的控制字符。");
     if (trimmedExpected.length > 0) expectedText = trimmedExpected;
   }
   const multilangValue = record.multilangTargets;
@@ -2491,6 +2500,7 @@ async function handleStartAutomation(requestValue: unknown): Promise<AutomationS
     if (trimmedMultilang.length > AUTOMATION_MAX_MULTILANG_TARGETS_LENGTH) {
       throw new Error("目标国家/语言输入过长，请删减后再运行。");
     }
+    if (trimmedMultilang.includes("\0")) throw new Error("目标国家/语言参数包含不支持的控制字符。");
     if (trimmedMultilang.length > 0) multilangTargets = trimmedMultilang;
   }
   const runParams: {

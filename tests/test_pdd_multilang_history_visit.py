@@ -6,6 +6,7 @@ import importlib.util
 import io
 import os
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -467,6 +468,190 @@ class ArbitraryTargetsAndOcrTests(unittest.TestCase):
         self.assertEqual(visited, ["蒙古 / 蒙古语（Монгол）"])
         self.assertEqual(results, {"蒙古:Монгол": "商品A"})
         switch_mock.assert_called_once_with(targets[0], fake_profile)
+
+    def test_subprocess_calls_pass_devnull_stdin(self):
+        source = SCRIPT_PATH.read_text(encoding="utf-8")
+        # 4 处 subprocess.run 都必须显式传 stdin=subprocess.DEVNULL，避免偷吃步进信号。
+        self.assertEqual(source.count("subprocess.run("), 4)
+        self.assertEqual(source.count("stdin=subprocess.DEVNULL"), 4)
+
+    def test_indonesian_default_country_and_symmetric_alias_blocking(self):
+        id_targets = pdd.parse_targets("印尼语, id")
+        self.assertEqual([(t.country, t.language_code) for t in id_targets], [("印度尼西亚", "id"), ("印度尼西亚", "id")])
+
+        self.assertFalse(pdd._text_matches_aliases("国家/地区中国香港", ("中国",)))
+        self.assertFalse(pdd._text_matches_aliases("国家/地区中国澳门", ("中国",)))
+        self.assertFalse(pdd._text_matches_aliases("国家/地区中国台湾", ("中国",)))
+        self.assertTrue(pdd._text_matches_aliases("国家/地区中国", ("中国",)))
+        self.assertFalse(pdd._text_matches_aliases("国家/地区内蒙古", ("蒙古",)))
+        self.assertTrue(pdd._text_matches_aliases("国家/地区蒙古", ("蒙古",)))
+
+        items = [
+            pdd.OcrItem("繁體中文", 1.0, 40, 1660, 160, 50),
+            pdd.OcrItem("中文(简体)", 1.0, 40, 1800, 160, 50),
+        ]
+        hit = pdd.find_sheet_ocr_hit(items, ("中文",), 1200, 2670)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit.text, "中文(简体)")
+
+    def test_select_language_reopens_after_failed_direct_hit_and_probes_row4(self):
+        region_ru = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("国家/地区哈萨克斯坦", bounds="[37,288][1200,471]"),
+                _node("语言Русский", bounds="[37,468][1200,651]"),
+            )
+        )
+        region_kk = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("国家/地区哈萨克斯坦", bounds="[37,288][1200,471]"),
+                _node("语言Қазақша", bounds="[37,468][1200,651]"),
+            )
+        )
+        # OCR 误命中第 3 行后回读仍为 Русский（非 Қазақша），第 1 次探测需重开弹层；
+        # 即使当前默认已在第 3 行，也必须继续探测第 4 行并选中 Қазақша。
+        lang_sheet = [
+            pdd.OcrItem("中文", 1.0, 40, 1661, 100, 54),
+            pdd.OcrItem("English", 1.0, 40, 1806, 160, 55),
+            pdd.OcrItem("Қазақша", 0.7, 40, 1944, 180, 52),
+        ]
+        adb = mock.Mock()
+        runner = pdd.MultilangRunner(adb, pdd.NextStepper(env={}, stdin=io.StringIO(""), stdout=io.StringIO()), ocr_helper="/fake/pmd-ocr")
+        runner.width, runner.height = 1200, 2670
+        target = pdd.parse_targets("哈萨克斯坦:Қазақша")[0]
+        with (
+            mock.patch.object(runner, "_open_picker_sheet") as open_mock,
+            mock.patch.object(runner, "_dump_screen", side_effect=[region_ru, region_ru, region_ru, region_kk]),
+            mock.patch.object(runner, "_ocr_current_sheet", return_value=lang_sheet),
+            mock.patch.object(pdd.time, "sleep"),
+        ):
+            values = runner.select_language_for_target(target)
+        self.assertIn("Қазақша", values.language_text)
+        # 初始打开 1 次 + direct_hit 关闭后第 3 行重开 1 次 + 第 4 行重开 1 次
+        self.assertEqual(open_mock.call_count, 3)
+        adb.tap.assert_any_call(600, 2123)
+
+    def test_select_language_closes_sheet_when_probe_y_out_of_bounds(self):
+        region_zh = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("国家/地区日本", bounds="[37,288][1200,471]"),
+                _node("语言中文", bounds="[37,468][1200,651]"),
+            )
+        )
+        lang_sheet = [
+            pdd.OcrItem("中文", 1.0, 40, 2400, 100, 54),
+            pdd.OcrItem("English", 1.0, 40, 2540, 160, 55),
+        ]
+        adb = mock.Mock()
+        runner = pdd.MultilangRunner(adb, pdd.NextStepper(env={}, stdin=io.StringIO(""), stdout=io.StringIO()), ocr_helper="/fake/pmd-ocr")
+        runner.width, runner.height = 1200, 2670
+        target = pdd.parse_targets("日本:日本語")[0]
+        with (
+            mock.patch.object(runner, "_open_picker_sheet"),
+            mock.patch.object(runner, "_dump_screen", return_value=region_zh),
+            mock.patch.object(runner, "_ocr_current_sheet", return_value=lang_sheet),
+            mock.patch.object(pdd.time, "sleep"),
+        ):
+            with self.assertRaises(pdd.AutomationError):
+                runner.select_language_for_target(target)
+        adb.keyevent.assert_called_once_with("KEYCODE_BACK")
+
+    def test_select_country_scrolls_up_when_down_reaches_end(self):
+        region_ru = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("国家/地区蒙古", bounds="[37,288][1200,471]"),
+                _node("语言中文", bounds="[37,468][1200,651]"),
+            )
+        )
+        region_la = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("国家/地区老挝", bounds="[37,288][1200,471]"),
+                _node("语言中文", bounds="[37,468][1200,651]"),
+            )
+        )
+        end_page = [pdd.OcrItem("越南", 1.0, 40, 1800, 120, 50)]
+        mid_page = [pdd.OcrItem("泰国", 1.0, 40, 1700, 120, 50)]
+        found_page = [pdd.OcrItem("老挝", 1.0, 40, 1600, 120, 50)]
+        adb = mock.Mock()
+        runner = pdd.MultilangRunner(adb, pdd.NextStepper(env={}, stdin=io.StringIO(""), stdout=io.StringIO()), ocr_helper="/fake/pmd-ocr")
+        runner.width, runner.height = 1200, 2670
+        target = pdd.parse_targets("老挝:ภาษาไทย")[0]
+        with (
+            mock.patch.object(runner, "_dump_screen", side_effect=[region_ru, region_ru, region_la]),
+            mock.patch.object(runner, "_ocr_current_sheet", side_effect=[end_page, end_page, end_page, mid_page, found_page]),
+            mock.patch.object(pdd.time, "sleep"),
+        ):
+            values = runner.select_country_in_chinese(target)
+        self.assertIn("老挝", values.country_text)
+        # 向下 2 次确认触底，进入向上轮次后首屏仍无目标则向上滑 1 次，在向上第 2 页命中「老挝」。
+        self.assertEqual(adb.swipe.call_count, 3)
+        self.assertGreater(adb.swipe.call_args_list[0].args[1], adb.swipe.call_args_list[0].args[3])
+        self.assertGreater(adb.swipe.call_args_list[1].args[1], adb.swipe.call_args_list[1].args[3])
+        self.assertLess(adb.swipe.call_args_list[2].args[1], adb.swipe.call_args_list[2].args[3])
+
+    def test_switch_to_target_skips_confirm_when_already_matching(self):
+        profile_zh = pdd.parse_screen(
+            _hierarchy(
+                _node("设置", bounds="[900,170][1150,250]", clickable=True),
+                _node("首页", bounds="[0,2500][240,2650]", clickable=True),
+                _node("个人中心", bounds="[960,2500][1200,2650]", clickable=True),
+            )
+        )
+        region_ready = pdd.RegionValues(
+            country_text="国家/地区蒙古",
+            language_text="语言Монгол",
+            country="蒙古",
+            language="Монгол",
+            confirm_label="确定",
+            has_confirm_geometry=True,
+        )
+        adb = mock.Mock()
+        runner = pdd.MultilangRunner(adb, pdd.NextStepper(env={}, stdin=io.StringIO(""), stdout=io.StringIO()), ocr_helper="/fake/pmd-ocr")
+        target = pdd.parse_targets("蒙古:Монгол")[0]
+        with (
+            mock.patch.object(runner, "open_settings"),
+            mock.patch.object(runner, "open_region"),
+            mock.patch.object(runner, "_read_region", return_value=region_ready),
+            mock.patch.object(runner, "confirm_region_and_wait") as confirm_mock,
+        ):
+            on_profile = runner._switch_to_target(target, profile_zh)
+        self.assertFalse(on_profile)
+        confirm_mock.assert_not_called()
+
+    def test_runner_preserves_duplicate_targets_in_results(self):
+        targets = pdd.parse_targets("中文, 中文")
+        adb = mock.Mock()
+        runner = pdd.MultilangRunner(
+            adb,
+            pdd.NextStepper(env={}, stdin=io.StringIO(""), stdout=io.StringIO()),
+            targets=targets,
+            ocr_helper="/fake/pmd-ocr",
+        )
+        with (
+            mock.patch.object(runner, "go_profile", return_value=object()),
+            mock.patch.object(runner, "_switch_to_target", return_value=True),
+            mock.patch.object(runner, "_visit_history_first_product", side_effect=["商品1", "商品2"]),
+        ):
+            results = runner.run()
+        self.assertEqual(results, {"中文": "商品1", "中文#2": "商品2"})
+
+    def test_find_ocr_helper_ignores_non_executable_file(self):
+        if os.name == "nt":
+            self.skipTest("POSIX executable bit test")
+        with tempfile.TemporaryDirectory() as tmp:
+            non_exec = Path(tmp) / "pmd-ocr"
+            non_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+            os.chmod(non_exec, 0o644)
+            fake_script = Path(tmp) / "a" / "b" / "script.py"
+            fake_script.parent.mkdir(parents=True)
+            fake_script.touch()
+            self.assertIsNone(pdd.find_ocr_helper(env={"PHONE_MEDIA_OCR": str(non_exec)}, script_file=fake_script))
+            os.chmod(non_exec, 0o755)
+            self.assertEqual(pdd.find_ocr_helper(env={"PHONE_MEDIA_OCR": str(non_exec)}, script_file=fake_script), str(non_exec))
 
 
 if __name__ == "__main__":

@@ -41,7 +41,8 @@ const METHOD_TIMEOUTS: Readonly<Record<string, number>> = {
   [SIDECAR_METHODS.deviceCaptureScreen]: 30_000,
   // 截图已先写入剪贴板；相册步骤包含 adb push、媒体扫描与 MediaStore 确认。
   [SIDECAR_METHODS.deviceCaptureScreenSaveGallery]: 45_000,
-  [SIDECAR_METHODS.harmonyClipboardPaste]: 30_000,
+  // sidecar 内部总预算 40 秒 + 清理余量，确保 sidecar 总先于主进程超时返回。
+  [SIDECAR_METHODS.harmonyClipboardPaste]: 50_000,
   [SIDECAR_METHODS.apkInstall]: 30_000,
   [SIDECAR_METHODS.apkCancel]: 30_000,
   [SIDECAR_METHODS.automationRun]: 30_000,

@@ -220,6 +220,7 @@ DEFAULT_COUNTRY_FOR_LANGUAGE: dict[str, str] = {
     "ko": "韩国",
     "km": "柬埔寨",
     "ms": "马来西亚",
+    "id": "印度尼西亚",
     "zh_tw": "中国香港",
 }
 COUNTRY_ZH_ALIASES: dict[str, tuple[str, ...]] = {
@@ -359,6 +360,17 @@ def _strip_region_prefix(text: str) -> str:
     return cleaned
 
 
+def _alias_blocked_by_text(alias_norm: str, target_norm: str) -> bool:
+    """统一防误中排除规则：避免简体中文误中繁体、中国误中港澳台、蒙古误中内蒙古。"""
+    if alias_norm == "中文" and any(tag in target_norm for tag in ("繁體", "繁体")):
+        return True
+    if alias_norm == "中国" and any(tag in target_norm for tag in ("香港", "澳门", "台湾")):
+        return True
+    if alias_norm == "蒙古" and "内蒙古" in target_norm:
+        return True
+    return False
+
+
 def _text_matches_aliases(text: str, aliases: Sequence[str]) -> bool:
     needle_target = normalize_match_text(_strip_region_prefix(text))
     raw_norm = normalize_match_text(text)
@@ -367,7 +379,7 @@ def _text_matches_aliases(text: str, aliases: Sequence[str]) -> bool:
         if not alias_norm:
             continue
         if alias_norm == needle_target or alias_norm in raw_norm:
-            if alias_norm == "中文" and any(tag in raw_norm for tag in ("繁體", "繁体")):
+            if _alias_blocked_by_text(alias_norm, raw_norm):
                 continue
             return True
     return False
@@ -1186,6 +1198,13 @@ def _script_project_root() -> Path | None:
     return parents[2] if len(parents) > 2 else None
 
 
+def _is_executable_file(candidate: Path) -> bool:
+    try:
+        return candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK))
+    except OSError:
+        return False
+
+
 def find_ocr_helper(env: Mapping[str, str] | None = None, script_file: Path | None = None) -> str | None:
     """查找本机 pmd-ocr helper（优先 PHONE_MEDIA_OCR，其次应用包与仓库目录）。"""
 
@@ -1193,7 +1212,7 @@ def find_ocr_helper(env: Mapping[str, str] | None = None, script_file: Path | No
     configured = (environment.get("PHONE_MEDIA_OCR") or "").strip()
     if configured:
         candidate = Path(configured).expanduser()
-        if candidate.is_file():
+        if _is_executable_file(candidate):
             return str(candidate)
     executable = _platform_executable("pmd-ocr")
     script_path = (script_file or Path(__file__)).resolve()
@@ -1203,7 +1222,10 @@ def find_ocr_helper(env: Mapping[str, str] | None = None, script_file: Path | No
         app_root / "desktop" / "native" / executable,
         app_root / "desktop" / "build" / "native" / executable,
     ]
-    return _first_existing(candidates)
+    for candidate in candidates:
+        if _is_executable_file(candidate):
+            return str(candidate)
+    return None
 
 
 @dataclass(frozen=True)
@@ -1254,6 +1276,7 @@ def run_ocr(helper_path: str, image_path: Path, *, timeout: float = OCR_CALL_TIM
     try:
         completed = subprocess.run(
             command,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1302,16 +1325,14 @@ def find_sheet_ocr_hit(
         norm_text = normalize_match_text(item.text)
         if norm_text in norm_aliases:
             return item
-    # 再允许子串匹配（仅在别名长度 >= 2 且不会把「中国」误中成港澳台、把「蒙古」误中成内蒙古时启用）
+    # 再允许子串匹配（仅在别名长度 >= 2 且未命中排除规则时启用）
     for item in candidates:
         norm_text = normalize_match_text(item.text)
         if len(norm_text) < 2:
             continue
         for alias in norm_aliases:
             if len(alias) >= 2 and alias in norm_text:
-                if alias == "中国" and any(tag in norm_text for tag in ("香港", "澳门", "台湾")):
-                    continue
-                if alias == "蒙古" and "内蒙古" in norm_text:
+                if _alias_blocked_by_text(alias, norm_text):
                     continue
                 return item
     return None
@@ -1400,6 +1421,7 @@ class AdbClient:
         try:
             completed = subprocess.run(
                 command,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1454,7 +1476,12 @@ class AdbClient:
 
         command = [self.adb_path, "-s", self.serial, "exec-out", "screencap", "-p"]
         try:
-            completed = subprocess.run(command, capture_output=True, timeout=timeout)
+            completed = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=timeout,
+            )
         except subprocess.TimeoutExpired as exc:
             raise AutomationError(f"ADB 截屏超时（{timeout:.0f} 秒）。") from exc
         except OSError as exc:
@@ -1489,6 +1516,7 @@ def resolve_serial(adb_path: str, explicit: str | None, env: Mapping[str, str] |
     try:
         completed = subprocess.run(
             [adb_path, "devices"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1687,40 +1715,46 @@ class MultilangRunner:
             print(f"  国家/地区已是「{target.country}」，无需重新选择。", flush=True)
             return values
         self._open_picker_sheet("country")
-        prev_sig: tuple[str, ...] = ()
-        unchanged_count = 0
-        for page in range(MAX_COUNTRY_SCROLL_PAGES):
-            items = self._ocr_current_sheet()
-            hit = find_sheet_ocr_hit(items, target.country_aliases, self.width, self.height)
-            if hit is not None:
-                print(
-                    f"  第 {page + 1} 页 OCR 命中「{hit.text}」({hit.cx},{hit.cy})，点击选择…",
-                    flush=True,
+        swipe_start_y = self._scaled_y(COUNTRY_SWIPE_START_Y_RATIO)
+        swipe_end_y = self._scaled_y(COUNTRY_SWIPE_END_Y_RATIO)
+        for direction_label, start_y, end_y in (
+            ("向下", swipe_start_y, swipe_end_y),
+            ("向上", swipe_end_y, swipe_start_y),
+        ):
+            prev_sig: tuple[str, ...] = ()
+            unchanged_count = 0
+            for page in range(MAX_COUNTRY_SCROLL_PAGES):
+                items = self._ocr_current_sheet()
+                hit = find_sheet_ocr_hit(items, target.country_aliases, self.width, self.height)
+                if hit is not None:
+                    print(
+                        f"  {direction_label}第 {page + 1} 页 OCR 命中「{hit.text}」({hit.cx},{hit.cy})，点击选择…",
+                        flush=True,
+                    )
+                    self.adb.tap(hit.cx, hit.cy)
+                    time.sleep(0.8)
+                    values = self._read_region()
+                    if _text_matches_aliases(values.country_text, target.country_aliases):
+                        return values
+                    raise AutomationError(
+                        f"点击「{hit.text}」后地区页未显示目标国家「{target.country}」（当前：{shorten(values.country_text, 60) or '未识别'}）。"
+                    )
+                sig = sheet_ocr_signature(items, self.width, self.height)
+                if sig and sig == prev_sig:
+                    unchanged_count += 1
+                    if unchanged_count >= 2:
+                        break
+                else:
+                    unchanged_count = 0
+                prev_sig = sig
+                self.adb.swipe(
+                    self.width // 2,
+                    start_y,
+                    self.width // 2,
+                    end_y,
+                    500,
                 )
-                self.adb.tap(hit.cx, hit.cy)
-                time.sleep(0.8)
-                values = self._read_region()
-                if _text_matches_aliases(values.country_text, target.country_aliases):
-                    return values
-                raise AutomationError(
-                    f"点击「{hit.text}」后地区页未显示目标国家「{target.country}」（当前：{shorten(values.country_text, 60) or '未识别'}）。"
-                )
-            sig = sheet_ocr_signature(items, self.width, self.height)
-            if sig and sig == prev_sig:
-                unchanged_count += 1
-                if unchanged_count >= 2:
-                    break
-            else:
-                unchanged_count = 0
-            prev_sig = sig
-            self.adb.swipe(
-                self.width // 2,
-                self._scaled_y(COUNTRY_SWIPE_START_Y_RATIO),
-                self.width // 2,
-                self._scaled_y(COUNTRY_SWIPE_END_Y_RATIO),
-                500,
-            )
-            time.sleep(0.75)
+                time.sleep(0.75)
         self.adb.keyevent("KEYCODE_BACK")
         time.sleep(0.4)
         raise AutomationError(f"在拼多多国家/地区列表中未找到「{target.country}」。")
@@ -1756,6 +1790,7 @@ class MultilangRunner:
             print(f"  语言已是「{shorten(_strip_region_prefix(values.language_text), 40)}」，无需重新选择。", flush=True)
             return values
         self._open_picker_sheet("language")
+        sheet_open = True
         items = self._ocr_current_sheet()
         if target.language is not None:
             direct_hit = find_sheet_ocr_hit(items, target.language_aliases, self.width, self.height)
@@ -1765,6 +1800,7 @@ class MultilangRunner:
                     flush=True,
                 )
                 self.adb.tap(direct_hit.cx, direct_hit.cy)
+                sheet_open = False
                 time.sleep(0.75)
                 values = self._read_region()
                 if _is_language_only_text(values.language_text, target.language_aliases):
@@ -1788,15 +1824,18 @@ class MultilangRunner:
                 observed.append(cleaned)
 
         # 从第 3 行（中文/English 之后）开始逐行探测，回读地区页 XML 原文精准确认。
-        last_lang_norm = normalize_match_text(_strip_region_prefix(values.language_text))
+        # 仅与上一轮已探测结果对比，避免默认语言本来就在第 3 行时提前终止而漏探第 4 行。
+        prev_probe_norm: str | None = None
         for row_idx in range(2, MAX_LANGUAGE_PROBE_ROWS):
             probe_y = base_y + (row_idx - 2 + start_offset) * row_step
             if probe_y >= int(self.height * 0.96):
                 break
-            if row_idx > 2:
+            if not sheet_open:
                 self._open_picker_sheet("language")
+                sheet_open = True
             print(f"  探测语言弹层第 {row_idx + 1} 行 (y={probe_y})…", flush=True)
             self.adb.tap(self.width // 2, probe_y)
+            sheet_open = False
             time.sleep(0.75)
             values = self._read_region()
             current_label = _strip_region_prefix(values.language_text)
@@ -1810,10 +1849,14 @@ class MultilangRunner:
             elif _is_language_only_text(values.language_text, target.language_aliases):
                 print(f"  已确认目标语言：{current_label}", flush=True)
                 return values
-            if current_norm and current_norm == last_lang_norm:
+            if prev_probe_norm is not None and current_norm == prev_probe_norm:
                 # 连续点到列表末尾外，选值未变化，停止探测。
                 break
-            last_lang_norm = current_norm
+            prev_probe_norm = current_norm
+
+        if sheet_open:
+            self.adb.keyevent("KEYCODE_BACK")
+            time.sleep(0.4)
 
         found_text = " / ".join(observed) if observed else "无"
         country_hint = f"国家「{target.country}」下" if target.country else "当前国家下"
@@ -1988,17 +2031,23 @@ class MultilangRunner:
             f"  当前地区页：国家/地区={shorten(values.country_text, 50) or '未识别'}；语言={shorten(values.language_text, 50) or '未识别'}",
             flush=True,
         )
+        changed = False
         if target.country and not _text_matches_aliases(values.country_text, target.country_aliases):
+            changed = True
             self.stepper.wait(f"选择国家/地区「{target.country}」（OCR 滚动定位）")
             values = self.select_country_in_chinese(target)
             print(f"  已选择国家/地区：{shorten(_strip_region_prefix(values.country_text), 40)}", flush=True)
         if target.language is None or not _is_language_only_text(values.language_text, target.language_aliases):
+            changed = True
             want_label = target.language or "本地语言"
             self.stepper.wait(f"选择语言「{want_label}」")
             values = self.select_language_for_target(target)
             if target.country and not _text_matches_aliases(values.country_text, target.country_aliases):
                 print(f"  选择语言后国家/地区变化，重新选择「{target.country}」…", flush=True)
                 values = self.select_country_in_chinese(target)
+        if not changed:
+            print(f"  国家/地区与语言已是 {target.display_name}，跳过重复确认。", flush=True)
+            return False
         print(
             f"  地区页已就绪：{shorten(_strip_region_prefix(values.country_text), 40)} / {shorten(_strip_region_prefix(values.language_text), 40)}",
             flush=True,
@@ -2014,6 +2063,7 @@ class MultilangRunner:
 
     def run(self) -> dict[str, str]:
         results: dict[str, str] = {}
+        ordered_results: list[tuple[TargetSpec, str]] = []
         total = len(self.targets)
         for index, target in enumerate(self.targets, start=1):
             print("", flush=True)
@@ -2022,13 +2072,14 @@ class MultilangRunner:
             profile = self.go_profile()
             on_profile = self._switch_to_target(target, profile)
             title = self._visit_history_first_product(target, start_on_profile=on_profile)
-            key = target.raw
+            key = target.raw if target.raw not in results else f"{target.raw}#{index}"
             results[key] = title
+            ordered_results.append((target, title))
 
         print("", flush=True)
         print("== 全部完成 ==", flush=True)
-        for target in self.targets:
-            print(f"{target.display_name} 历史浏览第一个商品：{results[target.raw]}", flush=True)
+        for target, title in ordered_results:
+            print(f"{target.display_name} 历史浏览第一个商品：{title}", flush=True)
         print(f"共等待下一步信号 {self.stepper.count} 次；手机停留在 {self.targets[-1].display_name} 商品详情页。", flush=True)
         return results
 

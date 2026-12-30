@@ -188,6 +188,13 @@ _MIRROR_EXECUTOR_METHODS = frozenset({"mirror.start", "clipboard.watch.start", "
 # 截图与有时长的 AI 手势不占用设备切换/取消所在的控制池。
 _MCP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pmd-mcp")
 _MCP_EXECUTOR_METHODS = frozenset({"mcp.capture", "mcp.interact"})
+# 鸿蒙未投屏粘贴会执行多步 HDC 传输与命令（含回退预算最高 40s），
+# 独立单线程池避免占满 2 线程 _CONTROL_EXECUTOR 饿死设备切换/停止投屏/shutdown。
+_HARMONY_CLIPBOARD_EXECUTOR = ThreadPoolExecutor(
+    max_workers=1,
+    thread_name_prefix="pmd-harmony-clip",
+)
+_HARMONY_CLIPBOARD_EXECUTOR_METHODS = frozenset({"harmony.clipboard.paste"})
 _CONTROL_METHODS = frozenset(
     {
         "devices.select",
@@ -214,7 +221,6 @@ _CONTROL_METHODS = frozenset(
         "ios.clipboard.paste",
         "ios.clipboard.stop",
         "ios.screenshot.capture",
-        "harmony.clipboard.paste",
         "mcp.configure",
         "mcp.cancel",
         "mcp.ios-policy",
@@ -234,7 +240,7 @@ def _shutdown_executors() -> None:
         if _EXECUTORS_SHUTDOWN:
             return
         _EXECUTORS_SHUTDOWN = True
-    for executor in (_MCP_EXECUTOR, _MIRROR_EXECUTOR, _CONTROL_EXECUTOR, _EXECUTOR):
+    for executor in (_HARMONY_CLIPBOARD_EXECUTOR, _MCP_EXECUTOR, _MIRROR_EXECUTOR, _CONTROL_EXECUTOR, _EXECUTOR):
         try:
             executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
@@ -4081,6 +4087,8 @@ def handle_automation_run(params: dict) -> dict:
         goods_text = goods_value.strip()
         if len(goods_text) > AUTOMATION_MAX_GOODS_IDS_LENGTH:
             raise RuntimeError("goodsId 输入过长，请删减后再运行。")
+        if "\x00" in goods_text:
+            raise RuntimeError("goodsId 参数包含不支持的控制字符。")
     else:
         goods_text = ""
     expected_value = params.get("expectedText")
@@ -4090,6 +4098,8 @@ def handle_automation_run(params: dict) -> dict:
         expected_text = expected_value.strip()
         if len(expected_text) > AUTOMATION_MAX_EXPECTED_TEXT_LENGTH:
             raise RuntimeError("OCR 目标输入过长，请删减后再运行。")
+        if "\x00" in expected_text:
+            raise RuntimeError("OCR 目标参数包含不支持的控制字符。")
     else:
         expected_text = ""
     multilang_value = params.get("multilangTargets")
@@ -4099,6 +4109,8 @@ def handle_automation_run(params: dict) -> dict:
         multilang_text = multilang_value.strip()
         if len(multilang_text) > AUTOMATION_MAX_MULTILANG_TARGETS_LENGTH:
             raise RuntimeError("目标国家/语言输入过长，请删减后再运行。")
+        if "\x00" in multilang_text:
+            raise RuntimeError("目标国家/语言参数包含不支持的控制字符。")
     else:
         multilang_text = ""
 
@@ -5754,10 +5766,17 @@ def _resolve_harmony_hdc_path(device_key: str) -> Path:
         candidates.append(provider)
     for candidate in candidates:
         hdc_path = getattr(candidate, "hdc_path", None)
+        path_obj: Path | None = None
         if isinstance(hdc_path, Path):
-            return hdc_path
-        if isinstance(hdc_path, str) and hdc_path:
-            return Path(hdc_path)
+            path_obj = hdc_path
+        elif isinstance(hdc_path, str) and hdc_path:
+            path_obj = Path(hdc_path)
+        if path_obj is not None:
+            try:
+                if path_obj.is_file():
+                    return path_obj
+            except OSError:
+                continue
     app_module = _load_app()
     found = app_module.HarmonyMediaProvider._find_hdc()
     if found is None:
@@ -5784,10 +5803,13 @@ def _harmony_clipboard_target(params: dict) -> tuple[str, str]:
     if kind != "harmony":
         raise RuntimeError("当前设备不是 HarmonyOS 设备。")
     detail = str(device.get("detail") or "")
-    if "未授权" in detail or "等待 USB 调试授权" in detail or "unauthorized" in detail.lower():
+    detail_lower = detail.lower()
+    if "未授权" in detail or "等待 USB 调试授权" in detail or "unauthorized" in detail_lower:
         raise RuntimeError("请解锁鸿蒙设备，并在开发者选项中允许 USB 调试授权。")
-    if "离线" in detail or "Offline" in detail or "offline" in detail.lower():
+    if "离线" in detail or "offline" in detail_lower:
         raise RuntimeError("鸿蒙设备当前离线，请重新连接后重试。")
+    if "hdc " in detail_lower and "hdc usb 调试已连接" not in detail_lower:
+        raise RuntimeError("鸿蒙设备当前不可用，请重新连接并解锁设备后重试。")
     identifier = str(device.get("identifier") or "")
     if not identifier:
         raise RuntimeError("无法识别当前 HarmonyOS 设备。")
@@ -5845,14 +5867,31 @@ def _hdc_command_failed(combined: str) -> bool:
     )
 
 
+_HARMONY_PASTE_TOTAL_TIMEOUT_SECONDS = 40.0
+_HARMONY_CLEANUP_TIMEOUT_SECONDS = 3.0
 _HARMONY_NO_TESTHELPER_MARKER = "__PMD_NO_TESTHELPER__"
+_HARMONY_REMOTE_REMOVED_MARKER = "__PMD_REMOTE_REMOVED__"
+_HARMONY_PASTEBOARD_OK_MARKER = "__PMD_PASTEBOARD_OK__"
+_HARMONY_KEYEVENT_START_MARKER = "__PMD_KEYEVENT_START__"
+
+
+def _remaining_harmony_timeout(
+    deadline: float,
+    cap: float,
+    *,
+    min_required: float = 0.5,
+) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining < min_required:
+        raise RuntimeError("HDC 操作超时，请保持鸿蒙设备解锁并重新连接。")
+    return min(cap, remaining)
 
 
 class _HarmonyPasteboardUnsupported(RuntimeError):
     """当前鸿蒙固件缺少 testhelper 或不支持剪贴板服务，可安全回退到 uitest uiInput text。"""
 
 
-def _format_harmony_paste_error(combined: str) -> str:
+def _format_harmony_paste_error(combined: str, *, stage: str = "uitest") -> str:
     """将常见 HDC / uitest 报错映射为中文提示，不泄露原始设备号、临时路径或剪贴板文字。"""
     lowered = combined.lower()
     if any(marker in lowered for marker in ("unauthorized", "permission denied", "未授权")):
@@ -5876,7 +5915,11 @@ def _format_harmony_paste_error(combined: str) -> str:
         return "写入鸿蒙设备剪贴板失败，请保持手机解锁并处于可输入界面后重试。"
     if "accessibilityuitestability" in lowered or "connect to accessibility" in lowered:
         return "鸿蒙界面输入服务暂不可用，请保持手机解锁并稍后重试。"
-    if "uitest: not found" in lowered or "inaccessible or not found" in lowered:
+    if (
+        "uitest: not found" in lowered
+        or "uitest: inaccessible or not found" in lowered
+        or (stage == "uitest" and "inaccessible or not found" in lowered)
+    ):
         return "当前鸿蒙设备缺少 uitest 工具，无法粘贴文字。"
     return "向鸿蒙设备粘贴文字失败，请确保手机已解锁并点中输入框后重试。"
 
@@ -5895,11 +5938,14 @@ def _harmony_run_with_remote_text(
     command_body: str,
     *,
     timeout: float,
+    deadline: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """将原始 UTF-8 写入远端临时文件并在 shell 变量 $t 中执行 command_body，保证本地与远端清理。"""
+    if deadline is None:
+        deadline = time.monotonic() + max(timeout + 10.0, _HARMONY_PASTE_TOTAL_TIMEOUT_SECONDS)
     remote_path = f"/data/local/tmp/pmd-paste-{secrets.token_hex(6)}.txt"
     local_path: str | None = None
-    remote_sent = False
+    needs_remote_cleanup = False
     try:
         with tempfile.NamedTemporaryFile(
             mode="wb",
@@ -5909,21 +5955,25 @@ def _harmony_run_with_remote_text(
         ) as temp_file:
             local_path = temp_file.name
             temp_file.write(text.encode("utf-8"))
+        send_timeout = _remaining_harmony_timeout(deadline, 10.0)
+        # 先在 file send 前标记待清理，避免传输超时或部分写入失败残留明文临时文件。
+        needs_remote_cleanup = True
         # 先关闭本地文件句柄再交给 hdc file send，避免 Windows 共享锁报错。
         send_res = _run_harmony_hdc(
             hdc_path,
             identifier,
             ["file", "send", local_path, remote_path],
-            timeout=10.0,
+            timeout=send_timeout,
         )
         send_combined = f"{send_res.stdout}\n{send_res.stderr}"
         if send_res.returncode != 0 or _hdc_command_failed(send_combined):
-            raise RuntimeError(_format_harmony_paste_error(send_combined))
-        remote_sent = True
+            raise RuntimeError(_format_harmony_paste_error(send_combined, stage="send"))
+        shell_timeout = _remaining_harmony_timeout(deadline, timeout)
         shell_cmd = (
             f"trap 'rm -f {remote_path}' EXIT; "
-            f"t=$(cat {remote_path}; printf x); "
+            f"t=$(cat {remote_path} && printf x) || exit 1; "
             f"rm -f {remote_path}; "
+            f"printf '%s\\n' {_HARMONY_REMOTE_REMOVED_MARKER}; "
             "t=${t%x}; "
             f"{command_body}"
         )
@@ -5931,9 +5981,10 @@ def _harmony_run_with_remote_text(
             hdc_path,
             identifier,
             ["shell", shell_cmd],
-            timeout=timeout,
+            timeout=shell_timeout,
         )
-        remote_sent = False
+        if _HARMONY_REMOTE_REMOVED_MARKER in (run_res.stdout or "").splitlines():
+            needs_remote_cleanup = False
         return run_res
     finally:
         if local_path is not None:
@@ -5941,16 +5992,34 @@ def _harmony_run_with_remote_text(
                 os.unlink(local_path)
             except OSError:
                 pass
-        if remote_sent:
+        if needs_remote_cleanup:
             try:
                 _run_harmony_hdc(
                     hdc_path,
                     identifier,
                     ["shell", f"rm -f {remote_path}"],
-                    timeout=5.0,
+                    timeout=_HARMONY_CLEANUP_TIMEOUT_SECONDS,
                 )
             except Exception:
                 pass
+
+
+def _split_harmony_pasteboard_stdout(stdout: str) -> tuple[str, str]:
+    """剔除清理标记并按 keyEvent 起点拆分 testhelper 与 uitest 输出。"""
+    before_lines: list[str] = []
+    after_lines: list[str] = []
+    in_keyevent = False
+    for line in (stdout or "").splitlines():
+        if line == _HARMONY_REMOTE_REMOVED_MARKER:
+            continue
+        if not in_keyevent and line == _HARMONY_KEYEVENT_START_MARKER:
+            in_keyevent = True
+            continue
+        if in_keyevent:
+            after_lines.append(line)
+        else:
+            before_lines.append(line)
+    return "\n".join(before_lines), "\n".join(after_lines)
 
 
 def _harmony_paste_via_pasteboard(
@@ -5959,12 +6028,27 @@ def _harmony_paste_via_pasteboard(
     text: str,
     *,
     timeout: float = 15.0,
+    deadline: float | None = None,
 ) -> None:
     """首选路径：经 testhelper set-pastedata 写剪贴板再触发 Ctrl+V（2072+2038）整段秒贴。"""
+    # 真机实测 testhelper set-pastedata 会将精确 "--" 吞成空串且仍报告成功，直接走回退路径。
+    if text == "--":
+        raise _HarmonyPasteboardUnsupported()
     command_body = (
         "if command -v testhelper >/dev/null 2>&1; then "
-        'testhelper set-pastedata "$t" && uitest uiInput keyEvent 2072 2038; '
-        f"else echo {_HARMONY_NO_TESTHELPER_MARKER}; fi"
+        'out=$(testhelper set-pastedata "$t" 2>&1); '
+        "rc=$?; "
+        'printf "%s\\n" "$out"; '
+        'if [ "$rc" -eq 0 ]; then '
+        'case "$out" in '
+        '*"Pasteboard text set successfully"*|*"pasteboard text set successfully"*) '
+        f"printf '%s\\n' {_HARMONY_PASTEBOARD_OK_MARKER}; "
+        f"printf '%s\\n' {_HARMONY_KEYEVENT_START_MARKER}; "
+        "uitest uiInput keyEvent 2072 2038; "
+        ";; "
+        "esac; "
+        "fi; "
+        f"else printf '%s\\n' {_HARMONY_NO_TESTHELPER_MARKER}; fi"
     )
     run_res = _harmony_run_with_remote_text(
         hdc_path,
@@ -5972,25 +6056,34 @@ def _harmony_paste_via_pasteboard(
         text,
         command_body,
         timeout=timeout,
+        deadline=deadline,
     )
-    run_combined = f"{run_res.stdout}\n{run_res.stderr}"
-    run_lower = run_combined.lower()
-    pasteboard_set = "pasteboard text set successfully" in run_lower
-    if not pasteboard_set and (
-        _HARMONY_NO_TESTHELPER_MARKER.lower() in run_lower
-        or "testhelper: not found" in run_lower
-        or "pasteboard is not supported" in run_lower
-        or "pasteboard feature is not supported" in run_lower
-        or "operation is not supported" in run_lower
-    ):
-        raise _HarmonyPasteboardUnsupported()
+    pasteboard_stdout, keyevent_stdout = _split_harmony_pasteboard_stdout(run_res.stdout)
+    pasteboard_lines = set(pasteboard_stdout.splitlines())
+    pasteboard_set = _HARMONY_PASTEBOARD_OK_MARKER in pasteboard_lines
+    if not pasteboard_set:
+        before_combined = f"{pasteboard_stdout}\n{run_res.stderr}"
+        before_lower = before_combined.lower()
+        if (
+            _HARMONY_NO_TESTHELPER_MARKER in pasteboard_lines
+            or _HARMONY_NO_TESTHELPER_MARKER.lower() in before_lower
+            or "testhelper: not found" in before_lower
+            or "testhelper: inaccessible or not found" in before_lower
+            or "pasteboard is not supported" in before_lower
+            or "pasteboard feature is not supported" in before_lower
+            or "operation is not supported" in before_lower
+        ):
+            raise _HarmonyPasteboardUnsupported()
+        raise RuntimeError(_format_harmony_paste_error(before_combined, stage="pasteboard"))
+    keyevent_combined = f"{keyevent_stdout}\n{run_res.stderr}"
+    keyevent_lower = keyevent_combined.lower()
     if (
         run_res.returncode != 0
-        or "[fail]" in run_lower
-        or not pasteboard_set
-        or "no error" not in run_lower
+        or "[fail]" in keyevent_lower
+        or _hdc_command_failed(keyevent_combined)
+        or "no error" not in keyevent_stdout.lower()
     ):
-        raise RuntimeError(_format_harmony_paste_error(run_combined))
+        raise RuntimeError(_format_harmony_paste_error(keyevent_combined, stage="uitest"))
 
 
 def _harmony_paste_chunk(
@@ -5999,6 +6092,7 @@ def _harmony_paste_chunk(
     chunk: str,
     *,
     timeout: float = 25.0,
+    deadline: float | None = None,
 ) -> None:
     """兼容回退路径：直接调用 uitest uiInput text 注入焦点输入框。"""
     run_res = _harmony_run_with_remote_text(
@@ -6007,15 +6101,22 @@ def _harmony_paste_chunk(
         chunk,
         'uitest uiInput text "$t"',
         timeout=timeout,
+        deadline=deadline,
     )
-    run_combined = f"{run_res.stdout}\n{run_res.stderr}"
+    cleaned_stdout = "\n".join(
+        line
+        for line in (run_res.stdout or "").splitlines()
+        if line != _HARMONY_REMOTE_REMOVED_MARKER
+    )
+    run_combined = f"{cleaned_stdout}\n{run_res.stderr}"
     run_lower = run_combined.lower()
     if (
         run_res.returncode != 0
         or "[fail]" in run_lower
-        or "no error" not in run_lower
+        or _hdc_command_failed(run_combined)
+        or "no error" not in cleaned_stdout.lower()
     ):
-        raise RuntimeError(_format_harmony_paste_error(run_combined))
+        raise RuntimeError(_format_harmony_paste_error(run_combined, stage="uitest"))
 
 
 def handle_harmony_clipboard_paste(params: dict) -> dict:
@@ -6027,23 +6128,28 @@ def handle_harmony_clipboard_paste(params: dict) -> dict:
     key, identifier = _harmony_clipboard_target(params)
     hdc_path = _resolve_harmony_hdc_path(key)
     started_at = time.perf_counter()
+    deadline = time.monotonic() + _HARMONY_PASTE_TOTAL_TIMEOUT_SECONDS
     mode = "pasteboard"
     chunk_count = 1
-    with _HARMONY_CLIPBOARD_PASTE_LOCK:
+    if not _HARMONY_CLIPBOARD_PASTE_LOCK.acquire(blocking=False):
+        raise RuntimeError("上一次鸿蒙粘贴仍在进行中，请稍后再试。")
+    try:
         # 真正写手机前再次核验目标未切换、未断开、未进入投屏。
         current_key, current_identifier = _harmony_clipboard_target(params)
         if current_key != key or current_identifier != identifier:
             raise RuntimeError("设备已切换，请重新选择手机。")
         try:
-            _harmony_paste_via_pasteboard(hdc_path, identifier, text)
+            _harmony_paste_via_pasteboard(hdc_path, identifier, text, deadline=deadline)
         except _HarmonyPasteboardUnsupported:
             chunks = _harmony_paste_chunks(text)
             mode = "uitest_text"
             chunk_count = len(chunks)
             for chunk in chunks:
-                _harmony_paste_chunk(hdc_path, identifier, chunk)
+                _harmony_paste_chunk(hdc_path, identifier, chunk, deadline=deadline)
         # 等待期间切设备/断开：不把成功记到新状态。
         _harmony_clipboard_target(params)
+    finally:
+        _HARMONY_CLIPBOARD_PASTE_LOCK.release()
     _log(
         "harmony.clipboard paste mode=%s bytes=%d chunks=%d ms=%.1f device=%s"
         % (
@@ -6169,6 +6275,8 @@ def _dispatch_line(line: str) -> None:
         executor = _MIRROR_EXECUTOR
     elif method in _MCP_EXECUTOR_METHODS:
         executor = _MCP_EXECUTOR
+    elif method in _HARMONY_CLIPBOARD_EXECUTOR_METHODS:
+        executor = _HARMONY_CLIPBOARD_EXECUTOR
     elif method in _CONTROL_METHODS:
         executor = _CONTROL_EXECUTOR
     else:

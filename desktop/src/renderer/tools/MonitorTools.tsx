@@ -232,6 +232,15 @@ export function RecentVisitsModule({
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
   const requestSeqRef = useRef(0);
+  const prevInitialMinutesRef = useRef<number>(normalizeRecentVisitsMinutes(initialMinutes));
+
+  useEffect(() => {
+    const normalized = normalizeRecentVisitsMinutes(initialMinutes);
+    if (prevInitialMinutesRef.current !== normalized) {
+      prevInitialMinutesRef.current = normalized;
+      setMinutes(String(normalized));
+    }
+  }, [initialMinutes]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -270,6 +279,7 @@ export function RecentVisitsModule({
     setMinutes(nextValue);
     const parsedMinutes = parseRecentVisitsMinutes(nextValue);
     if (parsedMinutes !== null) {
+      prevInitialMinutesRef.current = parsedMinutes;
       onMinutesChange?.(parsedMinutes);
     }
   }, [onMinutesChange]);

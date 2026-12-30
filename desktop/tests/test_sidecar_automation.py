@@ -383,6 +383,17 @@ class SidecarAutomationValidationTests(unittest.TestCase):
             timeout=30.0,
         )
         self.assertEqual(response["error"]["message"], "目标国家/语言输入过长，请删减后再运行。")
+        for field, expected_msg in (
+            ("goodsIds", "goodsId 参数包含不支持的控制字符。"),
+            ("expectedText", "OCR 目标参数包含不支持的控制字符。"),
+            ("multilangTargets", "目标国家/语言参数包含不支持的控制字符。"),
+        ):
+            response = self.harness.request(
+                "automation.run",
+                {"scriptPath": str(EXAMPLE_SCRIPT), "deviceKey": "unknown", field: "abc\x00def"},
+                timeout=30.0,
+            )
+            self.assertEqual(response["error"]["message"], expected_msg)
 
     def test_run_unknown_device_reports_chinese_error_without_events(self) -> None:
         response = self.harness.request(

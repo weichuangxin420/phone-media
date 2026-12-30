@@ -540,7 +540,9 @@ test("弹窗按 Web 常用工具页使用页签，默认最近商详；模块保
   assert.match(dialogSource, /hidden=\{activeTab !== "monitor"\}/);
   assert.match(dialogSource, /hidden=\{activeTab !== "qr"\}/);
   assert.match(monitorUiSource, /useState\(\(\) => String\(normalizeRecentVisitsMinutes\(initialMinutes\)\)\)/);
-  assert.match(monitorUiSource, /const handleMinutesChange = useCallback\(\(nextValue: string\): void => \{\s*setMinutes\(nextValue\);\s*const parsedMinutes = parseRecentVisitsMinutes\(nextValue\);\s*if \(parsedMinutes !== null\) \{\s*onMinutesChange\?\.\(parsedMinutes\);\s*\}\s*\}, \[onMinutesChange\]\);/);
+  assert.match(monitorUiSource, /const prevInitialMinutesRef = useRef<number>\(normalizeRecentVisitsMinutes\(initialMinutes\)\);/);
+  assert.match(monitorUiSource, /useEffect\(\(\) => \{\s*const normalized = normalizeRecentVisitsMinutes\(initialMinutes\);\s*if \(prevInitialMinutesRef\.current !== normalized\) \{\s*prevInitialMinutesRef\.current = normalized;\s*setMinutes\(String\(normalized\)\);\s*\}\s*\}, \[initialMinutes\]\);/);
+  assert.match(monitorUiSource, /const handleMinutesChange = useCallback\(\(nextValue: string\): void => \{\s*setMinutes\(nextValue\);\s*const parsedMinutes = parseRecentVisitsMinutes\(nextValue\);\s*if \(parsedMinutes !== null\) \{\s*prevInitialMinutesRef\.current = parsedMinutes;\s*onMinutesChange\?\.\(parsedMinutes\);\s*\}\s*\}, \[onMinutesChange\]\);/);
   assert.match(monitorUiSource, /onChange=\{\(event\) => handleMinutesChange\(event\.target\.value\)\}/);
   assert.match(appSource, /const updateMonitorRecentVisitsMinutes = useCallback\(\(minutes: number\) => \{[\s\S]{0,300}?savePreferences\(next\);/);
   assert.match(appSource, /monitorRecentVisitsMinutes=\{preferences\.monitorRecentVisitsMinutes\}/);

@@ -167,19 +167,27 @@ test("iPhone 未投屏 Cmd+V 走主进程读剪贴板与 ios.clipboard 常驻会
 
 test("HarmonyOS 未投屏 Cmd+V 走主进程读剪贴板与 harmony.clipboard.paste，不接收渲染层文字", () => {
   assert.match(contractSource, /harmonyClipboardPaste: "harmony\.clipboard\.paste"/);
+  const sidecarSource = readFileSync(new URL("../src/electron/sidecar.ts", import.meta.url), "utf8");
+  assert.match(sidecarSource, /\[SIDECAR_METHODS\.harmonyClipboardPaste\]: 50_000/);
   const handlerStart = mainSource.indexOf("async function handlePasteClipboardToDevice");
   const handler = mainSource.slice(handlerStart, mainSource.indexOf("function validateApkPath", handlerStart));
   assert.match(handler, /device\.kind === "harmony"/);
   assert.match(handler, /await handlePasteToHarmonyWithoutMirror\(deviceKey\);/);
   assert.match(handler, /粘贴文字到手机目前仅支持 Android、iPhone 与 HarmonyOS 设备。/);
 
+  const helperStart = mainSource.indexOf("function assertHarmonyDeviceReadyForPaste");
+  const helperBody = mainSource.slice(helperStart, mainSource.indexOf("async function handlePasteToHarmonyWithoutMirror", helperStart));
+  assert.match(helperBody, /hdc usb 调试已连接/);
+  assert.match(helperBody, /device\.kind !== "harmony"/);
+
   const harmonyStart = mainSource.indexOf("async function handlePasteToHarmonyWithoutMirror");
   const harmonyBody = mainSource.slice(harmonyStart, mainSource.indexOf("/** 已按哪组画面尺寸调整过投屏窗口", harmonyStart));
   assert.match(harmonyBody, /readSystemClipboardText\(\)/);
   assert.match(harmonyBody, /checkedClipboardText\(text\)/);
   assert.doesNotMatch(harmonyBody, /record\.text/);
+  assert.match(harmonyBody, /assertHarmonyDeviceReadyForPaste\(deviceKey\);[\s\S]*?harmonyClipboardManualChain\.then\(async \(\) => \{\s*assertHarmonyDeviceReadyForPaste\(deviceKey\);/);
   assert.match(harmonyBody, /SIDECAR_METHODS\.harmonyClipboardPaste/);
-  assert.match(harmonyBody, /\{ deviceKey, text \}/);
+  assert.match(harmonyBody, /\{ deviceKey, text \},\s*50_000/);
   assert.match(appSource, /粘贴文字到手机目前仅支持 Android、iPhone 与 HarmonyOS 设备。/);
 });
 

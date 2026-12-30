@@ -1,7 +1,8 @@
 """未投屏 HarmonyOS 剪贴板粘贴（harmony.clipboard.paste）离线单测。
 
 不连接真实手机：替换 sidecar 的 MirrorManager、设备快照、HDC 路径发现与 subprocess.run，
-验证 UTF-8 临时文件传输、trap 与异常远端清理、"help" 拆段、输入校验、错误翻译及脱敏日志。
+验证首选 testhelper 剪贴板整段秒贴、老固件自动回退 uitest uiInput text（含 "help" 拆段）、
+已写剪贴板时不重放回退、trap 与超时远端清理、输入校验、错误翻译及脱敏日志。
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from mirror_control import MirrorControlError  # noqa: E402
 HARMONY_KEY = "harmony:SECRET-HOS-1"
 HARMONY_ID = "SECRET-HOS-SERIAL-123456"
 FAKE_HDC = Path("/opt/fake-sdk/toolchains/hdc")
+PASTEBOARD_OK = "Pasteboard text set successfully.\nNo Error"
 
 HARMONY_SNAPSHOT = {
     "activeKey": HARMONY_KEY,
@@ -76,7 +78,7 @@ class HarmonyClipboardPasteTests(unittest.TestCase):
                 return run_side_effect(cmd, record, len(captured))
             if len(cmd) >= 5 and cmd[3] == "file" and cmd[4] == "send":
                 return _completed(cmd, 0, "FileTransfer finish")
-            return _completed(cmd, 0, "No Error")
+            return _completed(cmd, 0, PASTEBOARD_OK)
 
         snap = HARMONY_SNAPSHOT if snapshot is None else snapshot
         with (
@@ -102,49 +104,102 @@ class HarmonyClipboardPasteTests(unittest.TestCase):
         self.assertIs(sidecar.HANDLERS["harmony.clipboard.paste"], sidecar.handle_harmony_clipboard_paste)
         self.assertIn("harmony.clipboard.paste", sidecar._CONTROL_METHODS)
 
-    def test_paste_utf8_special_multiline_and_redacted_log(self) -> None:
-        secret_text = "你好 鸿蒙 'single' \"double\" $HOME `id` ; & |\r\n第二行\n"
-        result, captured = self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": secret_text})
-        self.assertEqual(result, {"ok": True})
-        self.assertEqual(len(captured), 2)
+    def test_pasteboard_primary_path_url_utf8_and_redacted_log(self) -> None:
+        cases = [
+            "https://mobile.yangkeduo.com/goods.html?goods_id=991759644807&a=1",
+            "你好 鸿蒙 'single' \"double\" $HOME `id` ; & |\r\n第二行\n",
+            "help",
+        ]
+        for secret_text in cases:
+            with self.subTest(text=secret_text[:12]):
+                self.logs.clear()
+                result, captured = self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": secret_text})
+                self.assertEqual(result, {"ok": True})
+                self.assertEqual(len(captured), 2)
 
-        send_call, shell_call = captured
-        self.assertEqual(send_call["cmd"][:5], [str(FAKE_HDC), "-t", HARMONY_ID, "file", "send"])
-        self.assertTrue(send_call["local_exists"])
-        self.assertEqual(send_call["payload"], secret_text.encode("utf-8"))
-        self.assertIs(send_call["kwargs"]["stdin"], subprocess.DEVNULL)
-        local_temp_path = send_call["cmd"][5]
-        remote_path = send_call["cmd"][6]
-        self.assertFalse(os.path.exists(local_temp_path))
-        self.assertRegex(remote_path, r"^/data/local/tmp/pmd-paste-[0-9a-f]{12}\.txt$")
+                send_call, shell_call = captured
+                self.assertEqual(send_call["cmd"][:5], [str(FAKE_HDC), "-t", HARMONY_ID, "file", "send"])
+                self.assertTrue(send_call["local_exists"])
+                self.assertEqual(send_call["payload"], secret_text.encode("utf-8"))
+                self.assertIs(send_call["kwargs"]["stdin"], subprocess.DEVNULL)
+                local_temp_path = send_call["cmd"][5]
+                remote_path = send_call["cmd"][6]
+                self.assertFalse(os.path.exists(local_temp_path))
+                self.assertRegex(remote_path, r"^/data/local/tmp/pmd-paste-[0-9a-f]{12}\.txt$")
 
-        self.assertEqual(shell_call["cmd"][:4], [str(FAKE_HDC), "-t", HARMONY_ID, "shell"])
-        shell_cmd = shell_call["cmd"][4]
-        self.assertIn(f"trap 'rm -f {remote_path}' EXIT;", shell_cmd)
-        self.assertIn(f"t=$(cat {remote_path}; printf x);", shell_cmd)
-        self.assertIn(f"rm -f {remote_path};", shell_cmd)
-        self.assertIn('t=${t%x}; uitest uiInput text "$t"', shell_cmd)
+                self.assertEqual(shell_call["cmd"][:4], [str(FAKE_HDC), "-t", HARMONY_ID, "shell"])
+                shell_cmd = shell_call["cmd"][4]
+                self.assertIn(f"trap 'rm -f {remote_path}' EXIT;", shell_cmd)
+                self.assertIn(f"t=$(cat {remote_path}; printf x);", shell_cmd)
+                self.assertIn(f"rm -f {remote_path};", shell_cmd)
+                self.assertIn('t=${t%x}; ', shell_cmd)
+                self.assertIn(
+                    'testhelper set-pastedata "$t" && uitest uiInput keyEvent 2072 2038',
+                    shell_cmd,
+                )
+                self.assertIn(sidecar._HARMONY_NO_TESTHELPER_MARKER, shell_cmd)
 
-        self.assertEqual(len(self.logs), 1)
-        log_line = self.logs[0]
-        self.assertIn(f"bytes={len(secret_text.encode('utf-8'))}", log_line)
-        self.assertIn("chunks=1", log_line)
-        self.assertNotIn("你好", log_line)
-        self.assertNotIn("$HOME", log_line)
-        self.assertNotIn(HARMONY_ID, log_line)
+                self.assertEqual(len(self.logs), 1)
+                log_line = self.logs[0]
+                self.assertIn("mode=pasteboard", log_line)
+                self.assertIn(f"bytes={len(secret_text.encode('utf-8'))}", log_line)
+                self.assertIn("chunks=1", log_line)
+                self.assertNotIn("你好", log_line)
+                self.assertNotIn("991759644807", log_line)
+                self.assertNotIn("help", log_line)
+                self.assertNotIn(HARMONY_ID, log_line)
 
-    def test_help_keyword_is_split_while_other_variants_stay_single(self) -> None:
+    def test_fallback_to_uitest_text_when_testhelper_missing_or_unsupported(self) -> None:
         self.assertEqual(sidecar._harmony_paste_chunks("help"), ("he", "lp"))
         for single in ("please help me", "HELP", "--help", " help "):
             self.assertEqual(sidecar._harmony_paste_chunks(single), (single,))
 
-        result, captured = self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": "help"})
-        self.assertEqual(result, {"ok": True})
-        self.assertEqual(len(captured), 4)
-        self.assertEqual(captured[0]["payload"], b"he")
-        self.assertEqual(captured[2]["payload"], b"lp")
-        self.assertIn("chunks=2", self.logs[0])
-        self.assertNotIn("help", self.logs[0])
+        unsupported_outputs = [
+            sidecar._HARMONY_NO_TESTHELPER_MARKER,
+            "Error: Operation is not supported. Pasteboard is not supported on this device.",
+        ]
+        for first_out in unsupported_outputs:
+            with self.subTest(output=first_out[:24]):
+                self.logs.clear()
+
+                def side_effect(cmd, _rec, idx, _first=first_out):
+                    if len(cmd) >= 5 and cmd[3] == "file" and cmd[4] == "send":
+                        return _completed(cmd, 0, "FileTransfer finish")
+                    if idx == 2:
+                        return _completed(cmd, 0, _first)
+                    return _completed(cmd, 0, "No Error")
+
+                result, captured = self._run_with_fakes(
+                    {"deviceKey": HARMONY_KEY, "text": "help"},
+                    run_side_effect=side_effect,
+                )
+                self.assertEqual(result, {"ok": True})
+                self.assertEqual(len(captured), 6)
+                self.assertEqual(captured[2]["payload"], b"he")
+                self.assertEqual(captured[4]["payload"], b"lp")
+                self.assertIn('uitest uiInput text "$t"', captured[3]["cmd"][4])
+                self.assertIn('uitest uiInput text "$t"', captured[5]["cmd"][4])
+                self.assertIn("mode=uitest_text", self.logs[0])
+                self.assertIn("chunks=2", self.logs[0])
+                self.assertNotIn("help", self.logs[0])
+
+    def test_no_fallback_replay_after_pasteboard_already_set(self) -> None:
+        def side_effect(cmd, _rec, idx):
+            if idx == 1:
+                return _completed(cmd, 0, "FileTransfer finish")
+            return _completed(cmd, 1, "Pasteboard text set successfully.\n[Fail] keyEvent failed")
+
+        with self.assertRaisesRegex(RuntimeError, "向鸿蒙设备粘贴文字失败"):
+            self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": "abc"}, run_side_effect=side_effect)
+
+    def test_no_fallback_when_keyevent_missing_no_error(self) -> None:
+        def side_effect(cmd, _rec, idx):
+            if idx == 1:
+                return _completed(cmd, 0, "FileTransfer finish")
+            return _completed(cmd, 0, "Pasteboard text set successfully.")
+
+        with self.assertRaisesRegex(RuntimeError, "向鸿蒙设备粘贴文字失败"):
+            self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": "abc"}, run_side_effect=side_effect)
 
     def test_validation_guards(self) -> None:
         with self.assertRaises(RuntimeError) as ctx:
@@ -217,7 +272,8 @@ class HarmonyClipboardPasteTests(unittest.TestCase):
     def test_error_mapping_and_cleanup(self) -> None:
         cases = [
             ("file send fail", "send", 1, "[Fail] Target not found", "", "未连接或已离线"),
-            ("usage output", "shell", 0, "USAGE : \nhelp", "", "向鸿蒙设备粘贴文字失败"),
+            ("setpastedata error", "shell", 1, "SetPasteData failed with error: -1", "", "写入鸿蒙设备剪贴板失败"),
+            ("text too long", "shell", 1, "Error: Text is too long.", "", "超过鸿蒙设备剪贴板上限"),
             ("pasteboard fail", "shell", 0, "Set pasteBoard data failed.", "", "写入鸿蒙设备剪贴板失败"),
             ("accessibility", "shell", 1, "Connect to AccessibilityUITestAbility failed", "", "界面输入服务暂不可用"),
             ("missing uitest", "shell", 127, "", "uitest: not found", "缺少 uitest 工具"),
@@ -225,12 +281,10 @@ class HarmonyClipboardPasteTests(unittest.TestCase):
         for label, stage, rc, stdout, stderr, expected in cases:
             with self.subTest(label=label):
                 seen_local: list[str] = []
-                seen_remote: list[str] = []
 
                 def side_effect(cmd, _rec, idx, _stage=stage, _rc=rc, _out=stdout, _err=stderr):
                     if idx == 1:
                         seen_local.append(cmd[5])
-                        seen_remote.append(cmd[6])
                         if _stage == "send":
                             return _completed(cmd, _rc, _out, _err)
                         return _completed(cmd, 0, "FileTransfer finish")
@@ -256,7 +310,7 @@ class HarmonyClipboardPasteTests(unittest.TestCase):
                 remote_paths.append(cmd[6])
                 return _completed(cmd, 0, "FileTransfer finish")
             if idx == 2:
-                raise subprocess.TimeoutExpired(cmd, 25.0)
+                raise subprocess.TimeoutExpired(cmd, 15.0)
             return _completed(cmd, 0, "")
 
         with self.assertRaisesRegex(RuntimeError, "HDC 操作超时"):

@@ -5845,6 +5845,13 @@ def _hdc_command_failed(combined: str) -> bool:
     )
 
 
+_HARMONY_NO_TESTHELPER_MARKER = "__PMD_NO_TESTHELPER__"
+
+
+class _HarmonyPasteboardUnsupported(RuntimeError):
+    """当前鸿蒙固件缺少 testhelper 或不支持剪贴板服务，可安全回退到 uitest uiInput text。"""
+
+
 def _format_harmony_paste_error(combined: str) -> str:
     """将常见 HDC / uitest 报错映射为中文提示，不泄露原始设备号、临时路径或剪贴板文字。"""
     lowered = combined.lower()
@@ -5863,7 +5870,9 @@ def _format_harmony_paste_error(combined: str) -> str:
         return "鸿蒙设备未连接或已离线，请重新连接后重试。"
     if "no space" in lowered:
         return "鸿蒙设备存储空间不足，无法粘贴文字。"
-    if "set pasteboard data failed" in lowered:
+    if "text is too long" in lowered:
+        return "文字超过鸿蒙设备剪贴板上限，无法粘贴。"
+    if "set pasteboard data failed" in lowered or "setpastedata failed" in lowered:
         return "写入鸿蒙设备剪贴板失败，请保持手机解锁并处于可输入界面后重试。"
     if "accessibilityuitestability" in lowered or "connect to accessibility" in lowered:
         return "鸿蒙界面输入服务暂不可用，请保持手机解锁并稍后重试。"
@@ -5879,13 +5888,15 @@ def _harmony_paste_chunks(text: str) -> tuple[str, ...]:
     return (text,)
 
 
-def _harmony_paste_chunk(
+def _harmony_run_with_remote_text(
     hdc_path: Path,
     identifier: str,
-    chunk: str,
+    text: str,
+    command_body: str,
     *,
-    timeout: float = 25.0,
-) -> None:
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    """将原始 UTF-8 写入远端临时文件并在 shell 变量 $t 中执行 command_body，保证本地与远端清理。"""
     remote_path = f"/data/local/tmp/pmd-paste-{secrets.token_hex(6)}.txt"
     local_path: str | None = None
     remote_sent = False
@@ -5897,7 +5908,7 @@ def _harmony_paste_chunk(
             delete=False,
         ) as temp_file:
             local_path = temp_file.name
-            temp_file.write(chunk.encode("utf-8"))
+            temp_file.write(text.encode("utf-8"))
         # 先关闭本地文件句柄再交给 hdc file send，避免 Windows 共享锁报错。
         send_res = _run_harmony_hdc(
             hdc_path,
@@ -5913,8 +5924,8 @@ def _harmony_paste_chunk(
             f"trap 'rm -f {remote_path}' EXIT; "
             f"t=$(cat {remote_path}; printf x); "
             f"rm -f {remote_path}; "
-            't=${t%x}; '
-            'uitest uiInput text "$t"'
+            "t=${t%x}; "
+            f"{command_body}"
         )
         run_res = _run_harmony_hdc(
             hdc_path,
@@ -5922,15 +5933,8 @@ def _harmony_paste_chunk(
             ["shell", shell_cmd],
             timeout=timeout,
         )
-        run_combined = f"{run_res.stdout}\n{run_res.stderr}"
-        run_lower = run_combined.lower()
-        if (
-            run_res.returncode != 0
-            or "[fail]" in run_lower
-            or "no error" not in run_lower
-        ):
-            raise RuntimeError(_format_harmony_paste_error(run_combined))
         remote_sent = False
+        return run_res
     finally:
         if local_path is not None:
             try:
@@ -5949,30 +5953,103 @@ def _harmony_paste_chunk(
                 pass
 
 
+def _harmony_paste_via_pasteboard(
+    hdc_path: Path,
+    identifier: str,
+    text: str,
+    *,
+    timeout: float = 15.0,
+) -> None:
+    """首选路径：经 testhelper set-pastedata 写剪贴板再触发 Ctrl+V（2072+2038）整段秒贴。"""
+    command_body = (
+        "if command -v testhelper >/dev/null 2>&1; then "
+        'testhelper set-pastedata "$t" && uitest uiInput keyEvent 2072 2038; '
+        f"else echo {_HARMONY_NO_TESTHELPER_MARKER}; fi"
+    )
+    run_res = _harmony_run_with_remote_text(
+        hdc_path,
+        identifier,
+        text,
+        command_body,
+        timeout=timeout,
+    )
+    run_combined = f"{run_res.stdout}\n{run_res.stderr}"
+    run_lower = run_combined.lower()
+    pasteboard_set = "pasteboard text set successfully" in run_lower
+    if not pasteboard_set and (
+        _HARMONY_NO_TESTHELPER_MARKER.lower() in run_lower
+        or "testhelper: not found" in run_lower
+        or "pasteboard is not supported" in run_lower
+        or "pasteboard feature is not supported" in run_lower
+        or "operation is not supported" in run_lower
+    ):
+        raise _HarmonyPasteboardUnsupported()
+    if (
+        run_res.returncode != 0
+        or "[fail]" in run_lower
+        or not pasteboard_set
+        or "no error" not in run_lower
+    ):
+        raise RuntimeError(_format_harmony_paste_error(run_combined))
+
+
+def _harmony_paste_chunk(
+    hdc_path: Path,
+    identifier: str,
+    chunk: str,
+    *,
+    timeout: float = 25.0,
+) -> None:
+    """兼容回退路径：直接调用 uitest uiInput text 注入焦点输入框。"""
+    run_res = _harmony_run_with_remote_text(
+        hdc_path,
+        identifier,
+        chunk,
+        'uitest uiInput text "$t"',
+        timeout=timeout,
+    )
+    run_combined = f"{run_res.stdout}\n{run_res.stderr}"
+    run_lower = run_combined.lower()
+    if (
+        run_res.returncode != 0
+        or "[fail]" in run_lower
+        or "no error" not in run_lower
+    ):
+        raise RuntimeError(_format_harmony_paste_error(run_combined))
+
+
 def handle_harmony_clipboard_paste(params: dict) -> dict:
-    """未投屏 HarmonyOS 手动粘贴：经 hdc file send + uitest uiInput text 注入当前焦点输入框。"""
+    """未投屏 HarmonyOS 手动粘贴：优先剪贴板整段秒贴，老固件自动回退 uitest uiInput text。"""
     text = params.get("text")
     data = text_bytes(text)
     if not data:
         raise RuntimeError("电脑剪贴板没有可粘贴的纯文本。")
     key, identifier = _harmony_clipboard_target(params)
     hdc_path = _resolve_harmony_hdc_path(key)
-    chunks = _harmony_paste_chunks(text)
     started_at = time.perf_counter()
+    mode = "pasteboard"
+    chunk_count = 1
     with _HARMONY_CLIPBOARD_PASTE_LOCK:
         # 真正写手机前再次核验目标未切换、未断开、未进入投屏。
         current_key, current_identifier = _harmony_clipboard_target(params)
         if current_key != key or current_identifier != identifier:
             raise RuntimeError("设备已切换，请重新选择手机。")
-        for chunk in chunks:
-            _harmony_paste_chunk(hdc_path, identifier, chunk)
+        try:
+            _harmony_paste_via_pasteboard(hdc_path, identifier, text)
+        except _HarmonyPasteboardUnsupported:
+            chunks = _harmony_paste_chunks(text)
+            mode = "uitest_text"
+            chunk_count = len(chunks)
+            for chunk in chunks:
+                _harmony_paste_chunk(hdc_path, identifier, chunk)
         # 等待期间切设备/断开：不把成功记到新状态。
         _harmony_clipboard_target(params)
     _log(
-        "harmony.clipboard paste bytes=%d chunks=%d ms=%.1f device=%s"
+        "harmony.clipboard paste mode=%s bytes=%d chunks=%d ms=%.1f device=%s"
         % (
+            mode,
             len(data),
-            len(chunks),
+            chunk_count,
             (time.perf_counter() - started_at) * 1000.0,
             _device_tag(key),
         )

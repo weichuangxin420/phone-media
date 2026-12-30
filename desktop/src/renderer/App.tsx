@@ -50,7 +50,7 @@ import { shouldApplyDeviceSnapshot, shouldApplyMediaSnapshot } from "./snapshotG
 import { isOfflineDevice, visibleDevices } from "./deviceVisibility";
 import { thumbnailCacheKey } from "./thumbnails";
 import { DEVICE_PENDING_TIMEOUT_MS, shouldShowDevicePending } from "./devicePending";
-import { deviceQuickShortcut, isEditableShortcutTarget } from "./deviceShortcuts";
+import { deviceQuickShortcut, isEditableShortcutTarget, supportsDeviceQuickShortcuts } from "./deviceShortcuts";
 import { matchesScreenshotShortcut } from "./settings/screenshotShortcut";
 import { captureScreenFeedback } from "./captureFeedback";
 import {
@@ -221,9 +221,9 @@ interface VisiblePollingOptions {
  * - visibilitychange 变为可见或 window focus 时立即补一次；距上次发起不足
  *   REFRESH_WAKE_THROTTLE_MS 时只补一个紧随其后的请求，请求在飞时不做追加；
  * - 失败按 backoff 阶梯退避，成功一次即重置。
- * 返回停止函数：取消定时器并移除两个监听（在 effect 清理/卸载时调用）。
+ * 主窗口发现相册变化时可提前执行下一轮，仍遵守可见性、单飞和失败退避。
  */
-function startVisiblePolling({ request, interval, backoff }: VisiblePollingOptions): () => void {
+function startVisiblePolling({ request, interval, backoff }: VisiblePollingOptions) {
   let stopped = false;
   let inFlight = false;
   let timer: number | undefined;
@@ -303,12 +303,16 @@ function startVisiblePolling({ request, interval, backoff }: VisiblePollingOptio
      若跳过会推迟首次加载；这次请求完成后若仍隐藏则不再排定时器。 */
   void run();
 
-  return () => {
+  const stop = () => {
     stopped = true;
     clearTimer();
     document.removeEventListener("visibilitychange", handleVisibilityChange);
     window.removeEventListener("focus", wake);
   };
+  const refreshOnChange = () => {
+    if (!document.hidden && failures === 0) void run();
+  };
+  return { stop, refreshOnChange };
 }
 
 /** 媒体列表逐项完全一致（含尺寸/时长）时才允许跳过状态更新，其它字段变化仍重渲染。 */
@@ -1311,6 +1315,7 @@ export function App() {
   const mediaRef = useRef<MediaSnapshot | null>(null);
   /* 自动刷新档的「最近一次内容变化/回到前台」时刻；固定档不读取它。 */
   const mediaChangedAtRef = useRef(Date.now());
+  const refreshChangedMediaRef = useRef<((deviceKey: string) => void) | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   const previewRef = useRef<OpenPreviewState | null>(null);
   /* 预览层暴露的标注操作句柄；只在预览打开期间有值。 */
@@ -1682,6 +1687,8 @@ export function App() {
         setMedia(null);
         setLastCheckedAt(null);
         setMediaError(null);
+      } else if (snapshot.mediaChanged && snapshot.activeKey && pending === null) {
+        refreshChangedMediaRef.current?.(snapshot.activeKey);
       }
       setDevices(snapshot.devices);
       setDevicesLoading(false);
@@ -1919,7 +1926,7 @@ export function App() {
     }
   }, [pushToast]);
 
-  /* 未投屏时的截屏：Android 走既有真实截图、iPhone 复用常驻控制会话截屏，均写入电脑剪贴板。 */
+  /* 未投屏时直接复制当前手机画面，独立于媒体列表中选中的项目。 */
   const captureScreenShortcut = useCallback(async () => {
     if (screenShortcutBusyRef.current) {
       return;
@@ -1929,8 +1936,8 @@ export function App() {
       pushToast("请先连接手机。", "info");
       return;
     }
-    if (device.kind !== "android" && device.kind !== "iphone" && device.kind !== "wpd") {
-      pushToast("截屏到剪贴板目前仅支持 Android 与 iPhone 设备。", "info");
+    if (!supportsDeviceQuickShortcuts(device.kind)) {
+      pushToast("截屏到剪贴板目前仅支持 Android、iPhone 与 HarmonyOS 设备。", "info");
       return;
     }
     const deviceKey = device.key;
@@ -1965,12 +1972,7 @@ export function App() {
       pushToast("请先连接手机。", "info");
       return;
     }
-    if (
-      device.kind !== "android"
-      && device.kind !== "iphone"
-      && device.kind !== "wpd"
-      && device.kind !== "harmony"
-    ) {
+    if (!supportsDeviceQuickShortcuts(device.kind)) {
       pushToast("粘贴文字到手机目前仅支持 Android、iPhone 与 HarmonyOS 设备。", "info");
       return;
     }
@@ -2138,12 +2140,13 @@ export function App() {
   /* 设备轮询：可见时 2s 一次，窗口隐藏时完全停止；失败按 2/4/8/16s 退避。 */
   useEffect(() => {
     let cancelled = false;
-    const stop = startVisiblePolling({
+    const { stop } = startVisiblePolling({
       request: async () => {
         /* 每轮分配代际号；设备快照落地前由 applyDevicesSnapshot 统一校验。 */
         const requestSeq = ++deviceRequestSeqRef.current;
         try {
-          const snapshot = await window.desktop.listDevices();
+          const probeMedia = preferences.autoMediaRefresh && activeDeviceRef.current?.kind === "harmony";
+          const snapshot = await window.desktop.listDevices(probeMedia);
           if (!cancelled) {
             applyDevicesSnapshot(snapshot, requestSeq);
           }
@@ -2164,7 +2167,7 @@ export function App() {
       cancelled = true;
       stop();
     };
-  }, [applyDevicesSnapshot]);
+  }, [applyDevicesSnapshot, preferences.autoMediaRefresh]);
 
   /* 当前设备的媒体轮询：自动档按空闲时长在 3/5/10 秒间调整，固定档使用用户
      选择的间隔；预览打开不改变刷新节奏；窗口隐藏时完全停止。失败按
@@ -2181,7 +2184,7 @@ export function App() {
     const requestedDeviceKey = activeKey;
     mediaChangedAtRef.current = Date.now();
     setMediaLoading(true);
-    const stop = startVisiblePolling({
+    const { stop, refreshOnChange } = startVisiblePolling({
       request: async () => {
         const requestSeq = ++mediaRequestSeqRef.current;
         try {
@@ -2208,8 +2211,14 @@ export function App() {
         }),
       backoff: MEDIA_POLL_BACKOFF_MS,
     });
+    if (preferences.autoMediaRefresh) {
+      refreshChangedMediaRef.current = (key) => {
+        if (key === requestedDeviceKey) refreshOnChange();
+      };
+    }
     return () => {
       cancelled = true;
+      refreshChangedMediaRef.current = null;
       stop();
     };
   }, [

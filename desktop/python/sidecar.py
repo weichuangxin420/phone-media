@@ -2,7 +2,7 @@
 """Phone Media TS 桌面前端 sidecar。
 
 通过 stdin/stdout 的 JSON Lines 协议（每行一帧 JSON），把 app.py 中真实的
-设备发现、媒体列表、缩略图与预览、视频原文件、Android 截图、APK 安装以及
+设备发现、媒体列表、缩略图与预览、视频原文件、手机截图、APK 安装以及
 自动化脚本能力暴露给 Electron 主进程。本进程不创建 Tk 窗口、不使用 mock
 数据，所有内容都来自当前连接的真实手机。
 
@@ -47,7 +47,7 @@ from mirror import (  # noqa: E402
 )
 from mirror_control import AndroidInputController, MirrorControlError  # noqa: E402
 from android_control import AndroidSocketController, SCROLL_LIVE_MAX_AGE_MS, text_bytes  # noqa: E402
-from android_mcp import AndroidMcpBridge, AndroidMcpError, IOSMcpSession  # noqa: E402
+from android_mcp import AndroidMcpBridge, AndroidMcpError, IOSMcpSession, png_dimensions  # noqa: E402
 from iphone_control import IOSInputController  # noqa: E402
 from coredevice_control import (  # noqa: E402
     CoreDeviceMcpError,
@@ -88,7 +88,7 @@ RECORDING_DIR = Path(tempfile.gettempdir()) / "phone-media-desktop" / "mirror-re
 MEDIA_LIST_RECONCILE_SECONDS = 15.0
 # 视频复制上限与 app.py 的 MAX_CLIPBOARD_VIDEO_SIZE 一致；超过时在下载前拒绝。
 MAX_CLIPBOARD_VIDEO_BYTES = 150 * 1024 * 1024
-# Android 截图 PNG 上限；实际截图通常只有数 MB，超出直接拒绝。
+# 截图 PNG 上限；实际截图通常只有数 MB，超出直接拒绝。
 MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024
 # APK 安装事件：installing / succeeded / failed；事件不含设备 ID 与 APK 路径。
 APK_EVENT = "apk.event"
@@ -1785,6 +1785,15 @@ def handle_devices_refresh(params: dict) -> dict:
             )
         )
         raise
+    active_key = snapshot.get("activeKey")
+    if params.get("probeMedia") is True and isinstance(active_key, str) and active_key.startswith("harmony:"):
+        # 设备轮询比空闲时的列表轮询更频繁。只传变化信号，不暴露相册名或路径。
+        cached = _media_cache_lookup_device(active_key)
+        poll = getattr(getattr(provider, "active", None), "poll_media_revision", None)
+        if cached and callable(poll) and not _media_rebuild_active():
+            revision = poll()
+            if (revision and revision != cached.get("revision")) or cached.get("pendingChange"):
+                snapshot["mediaChanged"] = True
     snapshot_ms = (time.monotonic() - snapshot_started) * 1000
     elapsed_ms = (time.monotonic() - started) * 1000
     metrics_line = _DEVICES_REFRESH_METRICS.record(elapsed_ms)
@@ -2057,6 +2066,9 @@ def _media_list_response(active_key: str | None, cached: dict) -> dict:
         raise RuntimeError("媒体列表设备不一致，请重新刷新。")
     items = cached.get("items") or []
     _store_items(items, active_key, _media_device_epoch())
+    with _MEDIA_CACHE_LOCK:
+        if _MEDIA_CACHE is cached:
+            cached.pop("pendingChange", None)
     return {
         "deviceKey": active_key,
         "items": cached.get("payload") or [],
@@ -2099,8 +2111,9 @@ def _run_full_media_list(
     expected_key: str | None = None,
     expected_epoch: int | None = None,
     allow_retry: bool = True,
+    background: bool = False,
 ) -> dict:
-    """执行一次完整列表查询并刷新缓存。
+    """执行一次列表重建并刷新缓存，前台允许复用未变化的鸿蒙相册。
 
     调用方必须持有 _MEDIA_REBUILD_LOCK，并负责把 _MEDIA_REBUILD_ACTIVE 置位
     （见 _refresh_media_list 与 _schedule_media_reconcile）。
@@ -2142,7 +2155,6 @@ def _run_full_media_list(
     ):
         return recover(scan_key, scan_epoch, allow_retry)
 
-    _log("media full scan start")
     started = time.monotonic()
     # 缓存必须绑定扫描开始前的指纹。若扫描期间又新增媒体，下一次探测会
     # 再次失效；不能把未扫描到的变化用“扫描后指纹”盖住，拖到兜底才发现。
@@ -2151,12 +2163,26 @@ def _run_full_media_list(
     # 15 秒后的后台核对仍走无上限枚举，临时首屏不冒充一次完整扫描。
     fast_list = getattr(provider, "list_media_fast", None)
     first_page = None
+    previous = _media_cache_lookup_device(scan_key)
+    delta = None
+    harmony = isinstance(scan_key, str) and scan_key.startswith("harmony:")
+    if harmony and not background and previous and full_revision and previous.get("revision"):
+        scan_delta = getattr(getattr(provider, "active", None), "list_media_delta", None)
+        if callable(scan_delta):
+            delta = scan_delta(previous["revision"], full_revision, previous["items"])
     if isinstance(scan_key, str) and scan_key.startswith("wpd:") and callable(fast_list):
-        previous = _media_cache_lookup_device(scan_key)
         if previous is None or _cache_entry_source(previous) == "disk":
             first_page = fast_list()
-    items, partial = first_page if first_page is not None else (provider.list_media(), False)
-    scanned_at = None if partial else int(time.time() * 1000)
+    if delta is not None:
+        # 增量读取不推迟 15 秒全量核对，也不更新最近一次全量扫描时间。
+        items, scanned_at, full_at = delta, previous["scannedAt"], previous["fullAt"]
+        scan_type = "album"
+    else:
+        _log("media full scan start")
+        items, partial = first_page if first_page is not None else (provider.list_media(), False)
+        scanned_at = None if partial else int(time.time() * 1000)
+        full_at = time.monotonic()
+        scan_type = "partial" if partial else "full"
     current_key = provider.active_device_key()
     current_epoch = _media_device_epoch()
     if current_key != scan_key or current_epoch != scan_epoch:
@@ -2185,16 +2211,19 @@ def _run_full_media_list(
             _MEDIA_CACHE = {
                 "deviceKey": scan_key,
                 "revision": full_revision,
-                "fullAt": time.monotonic(),
+                "fullAt": full_at,
                 "scannedAt": scanned_at,
                 "items": items,
                 "payload": payload,
             }
+            if harmony and background and previous and previous.get("payload") != payload:
+                # 后台核对已消费指纹，下一次设备轮询仍须通知窗口取回新列表。
+                _MEDIA_CACHE["pendingChange"] = True
     if not committed:
         return recover(commit_key, commit_epoch, allow_retry)
     _log(
         "media %s scan done ms=%.0f items=%d"
-        % ("partial" if partial else "full", (time.monotonic() - started) * 1000, len(items))
+        % (scan_type, (time.monotonic() - started) * 1000, len(items))
     )
     return {
         "deviceKey": scan_key,
@@ -2278,6 +2307,7 @@ def _schedule_media_reconcile(provider: object, active_key: str | None) -> None:
                     revision,
                     expected_key=active_key,
                     expected_epoch=scheduled_epoch,
+                    background=True,
                 )
                 _log("media reconcile done")
                 _MEDIA_RECONCILE_FAILED_AT = 0.0
@@ -2485,7 +2515,13 @@ def _media_list_impl(provider: object, source: list[str] | None = None) -> dict:
         # 只是兜底周期到期：先返回现有列表，后台核对，界面不再每 15 秒停顿。
         _schedule_media_reconcile(provider, active_key)
         return mark(cache_source, _media_list_response(active_key, cached))
-    return mark("live", _refresh_media_list(provider, revision))
+    result = _refresh_media_list(provider, revision)
+    # 连续拍摄时也不能用多轮增量更新顶替到期的全量核对。
+    if active_key and active_key.startswith("harmony:"):
+        updated = _media_cache_lookup_device(active_key)
+        if updated and not _cache_is_fresh(updated):
+            _schedule_media_reconcile(provider, active_key)
+    return mark("live", result)
 
 
 def _prepare_thumbnail(item: object) -> BaseException | None:
@@ -2734,16 +2770,37 @@ def handle_media_copy_source(params: dict) -> dict:
     }
 
 
-def handle_device_capture_screen(params: dict) -> dict:
-    """Android 当前屏幕截图：真实 adb exec-out screencap -p，PNG 有界返回临时文件。
+def _register_screen_capture(
+    device_key: str, target: Path, width: int, height: int, size: int,
+) -> dict:
+    """只把本机 PNG 交给主进程，剪贴板写入后由预览令牌负责删除。"""
+    token = target.stem
+    _register_preview(
+        {
+            "token": token,
+            "path": target,
+            "source": None,
+            "cleanup": True,
+            "kind": "screen_capture",
+            "device_key": device_key,
+        }
+    )
+    return {
+        "token": token,
+        "path": str(target),
+        "width": width,
+        "height": height,
+        "size": size,
+    }
 
-    iPhone / HarmonyOS / 无设备统一返回「当前设备不支持屏幕截图。」；截图期间
-    设备被切换时拒绝返回旧设备画面。截图通过预览令牌交给主进程写剪贴板，
-    释放令牌时删除临时 PNG。
-    """
+
+def handle_device_capture_screen(params: dict) -> dict:
+    """Android 通过 adb 截图，HarmonyOS 使用 HDC，iPhone 由独立的常驻会话处理。"""
     device_key = params.get("deviceKey")
     if not isinstance(device_key, str) or not device_key:
         raise RuntimeError("截图参数不正确。")
+    if device_key.startswith("harmony:"):
+        return _capture_harmony_screen(params)
     provider = _provider()
     if not provider.supports_screen_capture():
         raise RuntimeError("当前设备不支持屏幕截图。")
@@ -2785,23 +2842,7 @@ def handle_device_capture_screen(params: dict) -> dict:
         target.write_bytes(png)
     except OSError as exc:
         raise RuntimeError("无法保存当前屏幕截图。") from exc
-    _register_preview(
-        {
-            "token": token,
-            "path": target,
-            "source": None,
-            "cleanup": True,
-            "kind": "screen_capture",
-            "device_key": device_key,
-        }
-    )
-    return {
-        "token": token,
-        "path": str(target),
-        "width": width,
-        "height": height,
-        "size": len(png),
-    }
+    return _register_screen_capture(device_key, target, width, height, len(png))
 
 
 # ---------- Android 截图存入手机相册 ----------
@@ -5728,27 +5769,11 @@ def handle_ios_screenshot_capture(params: dict) -> dict:
         target.write_bytes(png)
     except OSError as exc:
         raise RuntimeError("无法保存 iPhone 屏幕截图。") from exc
-    _register_preview(
-        {
-            "token": token,
-            "path": target,
-            "source": None,
-            "cleanup": True,
-            "kind": "screen_capture",
-            "device_key": key,
-        }
-    )
     _log(
         "ios.screenshot capture bytes=%d ms=%.1f device=%s"
         % (len(png), (time.perf_counter() - started_at) * 1000.0, _device_tag(key))
     )
-    return {
-        "token": token,
-        "path": str(target),
-        "width": width,
-        "height": height,
-        "size": len(png),
-    }
+    return _register_screen_capture(key, target, width, height, len(png))
 
 
 def _resolve_harmony_hdc_path(device_key: str) -> Path:
@@ -5786,13 +5811,13 @@ def _resolve_harmony_hdc_path(device_key: str) -> Path:
     return Path(found)
 
 
-def _harmony_clipboard_target(params: dict) -> tuple[str, str]:
-    """校验未投屏 HarmonyOS 粘贴目标并返回 (deviceKey, HDC identifier)。"""
+def _harmony_clipboard_target(params: dict, *, action_label: str = "粘贴文字") -> tuple[str, str]:
+    """校验未投屏 HarmonyOS 截图或粘贴的目标并返回 (deviceKey, HDC identifier)。"""
     key = params.get("deviceKey")
     if not isinstance(key, str) or not key:
         raise RuntimeError("设备参数不正确。")
     if _MIRROR.status().get("active"):
-        raise RuntimeError("投屏期间请在投屏窗口粘贴文字。")
+        raise RuntimeError(f"投屏期间请在投屏窗口{action_label}。")
     snapshot = _devices_snapshot()
     if snapshot.get("activeKey") != key:
         raise RuntimeError("设备已切换，请重新选择手机。")
@@ -5885,6 +5910,90 @@ def _remaining_harmony_timeout(
     if remaining < min_required:
         raise RuntimeError("HDC 操作超时，请保持鸿蒙设备解锁并重新连接。")
     return min(cap, remaining)
+
+
+def _receive_harmony_screen(hdc_path: Path, identifier: str, target: Path) -> int:
+    """用临时文件传 PNG，避开 HDC 文本通道。远端路径不含用户输入或本地令牌。"""
+    deadline = time.monotonic() + 20.0
+    remote = f"/data/local/tmp/pmd-screen-{secrets.token_hex(12)}.png"
+    # HDC 的退出码可能是 0；仅在截屏和取大小都成功时输出标记，超限不下载。
+    command = (
+        f"umask 077; uitest screenCap -p {remote} && "
+        f"n=$(wc -c < {remote}) && echo __PMD_SCREEN_SIZE__=$n"
+    )
+    try:
+        shot = _run_harmony_hdc(
+            hdc_path, identifier, ["shell", command],
+            timeout=_remaining_harmony_timeout(deadline, 12.0),
+        )
+        output = f"{shot.stdout}\n{shot.stderr}"
+        match = re.search(r"(?m)^__PMD_SCREEN_SIZE__=[ \t]*(\d{1,16})[ \t]*\r?$", shot.stdout)
+        if shot.returncode != 0 or _hdc_command_failed(output) or not match:
+            if "uitest: not found" in output.lower() or "inaccessible or not found" in output.lower():
+                raise RuntimeError("当前鸿蒙设备缺少 uitest 工具，无法截屏。")
+            raise RuntimeError("鸿蒙设备截屏失败，请确认设备已解锁并允许 USB 调试。")
+        size = int(match.group(1))
+        if size <= 0:
+            raise RuntimeError("鸿蒙设备截图为空，请重试。")
+        if size > MAX_SCREENSHOT_BYTES:
+            raise RuntimeError("截图数据超过 20 MB，已拒绝处理。")
+        received = _run_harmony_hdc(
+            hdc_path, identifier, ["file", "recv", remote, str(target)],
+            timeout=_remaining_harmony_timeout(deadline, 12.0),
+        )
+        if (
+            received.returncode != 0
+            or _hdc_command_failed(f"{received.stdout}\n{received.stderr}")
+            or not target.is_file()
+            or target.stat().st_size != size
+        ):
+            raise RuntimeError("鸿蒙设备截图传输失败，请检查 USB 连接后重试。")
+        return size
+    finally:
+        # 截屏超时、传输中断或切换设备时，也只清理本次请求在原设备创建的文件。
+        try:
+            result = _run_harmony_hdc(
+                hdc_path, identifier, ["shell", f"rm -f {remote} && echo {_HARMONY_REMOTE_REMOVED_MARKER}"],
+                timeout=_HARMONY_CLEANUP_TIMEOUT_SECONDS,
+            )
+            if result.returncode != 0 or _HARMONY_REMOTE_REMOVED_MARKER not in result.stdout.splitlines():
+                _log("harmony.screenshot cleanup failed")
+        except RuntimeError:
+            _log("harmony.screenshot cleanup failed")
+
+
+def _capture_harmony_screen(params: dict) -> dict:
+    started = time.monotonic()
+    epoch = _media_device_epoch()
+    key, identifier = _harmony_clipboard_target(params, action_label="截图")
+    hdc_path = _resolve_harmony_hdc_path(key)
+    target = PREVIEW_DIR / (secrets.token_urlsafe(18) + ".png")
+    registered = False
+    try:
+        PREVIEW_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _restrict_preview_mode(PREVIEW_DIR, 0o700)
+        size = _receive_harmony_screen(hdc_path, identifier, target)
+        _restrict_preview_mode(target, 0o600)
+        # 复用已有 PNG 签名、像素上限和 CRC 校验，保留原始分辨率，不重编码。
+        with target.open("rb") as stream:
+            width, height = png_dimensions(stream.read(size))
+        current = _harmony_clipboard_target(params, action_label="截图")
+        if current != (key, identifier) or _media_device_epoch() != epoch:
+            raise RuntimeError("设备已切换，请重新截图。")
+        result = _register_screen_capture(key, target, width, height, size)
+        registered = True
+        _log(
+            "harmony.screenshot capture bytes=%d ms=%.1f device=%s"
+            % (size, (time.monotonic() - started) * 1000.0, _device_tag(key))
+        )
+        return result
+    except AndroidMcpError:
+        raise RuntimeError("鸿蒙设备截图无效，请重新截屏。") from None
+    except OSError:
+        raise RuntimeError("无法保存鸿蒙设备截图，请检查电脑可用空间。") from None
+    finally:
+        if not registered:
+            _release_preview_entry({"path": target, "cleanup": True})
 
 
 class _HarmonyPasteboardUnsupported(RuntimeError):

@@ -1,4 +1,4 @@
-"""desktop/python/sidecar.py 的视频复制 / Android 截图 / APK 安装测试。
+"""desktop/python/sidecar.py 的视频复制 / Android、HarmonyOS 截图 / APK 安装测试。
 
 运行：
     python3 -m unittest discover -s desktop/tests
@@ -8,7 +8,7 @@
 2. 进程内参数校验与 APK 生命周期：用假 Provider 替换 sidecar._PROVIDER，
    验证 150MB 视频上限、截图 PNG 有界返回、APK 文件校验、单实例限制、
    取消/断开终止、事件顺序与隐私（事件不含 APK 路径、设备 ID/序列号）；
-3. 真实设备集成（需要真实 iPhone/Android）：通过真实 sidecar 子进程验证
+3. 真实设备集成（需要真实 iPhone/Android/HarmonyOS）：通过真实 sidecar 子进程验证
    iPhone 视频复制源文件、iPhone 截图不支持错误、Android 真实截图与
    Android 无效 APK 的失败事件。没有对应设备时跳过，不伪造任何设备数据。
 
@@ -1174,6 +1174,19 @@ class _RealDeviceCapabilityTests(unittest.TestCase):
 
     def test_real_android_screenshot_returns_png_then_cleanup(self) -> None:
         key = self._select("android")
+        self._assert_real_screenshot(key)
+
+    def test_real_harmony_screenshot_returns_png_then_cleanup(self) -> None:
+        key = next((
+            item["key"] for item in self.devices
+            if item["kind"] == "harmony" and "HDC USB 调试已连接" in item.get("detail", "")
+        ), None)
+        if not key:
+            self.skipTest("没有在线且已授权的鸿蒙设备。")
+        self.assertNotIn("error", self.harness.request("devices.select", {"key": key}))
+        self._assert_real_screenshot(key)
+
+    def _assert_real_screenshot(self, key: str) -> None:
         response = self.harness.request("device.capture-screen", {"deviceKey": key}, timeout=90.0)
         self.assertNotIn("error", response, response.get("error"))
         result = response["result"]
@@ -1182,6 +1195,9 @@ class _RealDeviceCapabilityTests(unittest.TestCase):
         self.assertEqual(png_path.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
         self.assertGreater(int(result["width"]), 0)
         self.assertGreater(int(result["height"]), 0)
+        with Image.open(png_path) as image:
+            self.assertEqual(image.size, (result["width"], result["height"]))
+            image.verify()
         self.assertGreater(int(result["size"]), 0)
         self.assertLessEqual(int(result["size"]), sidecar.MAX_SCREENSHOT_BYTES)
         release = self.harness.request("media.release-preview", {"token": result["token"]})

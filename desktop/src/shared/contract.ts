@@ -76,9 +76,9 @@ export const IPC = {
   mirrorIosMcpPolicy: "pmd:mirror-ios-mcp-policy",
   /** 复制视频：主进程把完整原文件写入系统文件剪贴板（体积受限，不读入内存）。 */
   copyVideo: "pmd:copy-video",
-  /** 复制 Android 当前屏幕：sidecar 真实 adb 截图，主进程写图片剪贴板。 */
+  /** 复制当前手机屏幕，主进程校验 sidecar 的 PNG 并写图片剪贴板。 */
   captureScreen: "pmd:capture-screen",
-  /** 未开启投屏时，把电脑剪贴板纯文本粘贴到当前 Android 手机；文字由主进程读取，不经渲染层。 */
+  /** 未开启投屏时，把电脑剪贴板纯文本粘贴到当前手机；文字由主进程读取，不经渲染层。 */
   pasteClipboardToDevice: "pmd:paste-clipboard-to-device",
   /** 复制 iPhone 投屏当前帧：渲染层把 H.264 画布转成 PNG data URL，主进程校验后写剪贴板。 */
   copyMirrorFrame: "pmd:copy-mirror-frame",
@@ -159,7 +159,7 @@ export const SIDECAR_METHODS = {
   mediaReleasePreview: "media.release-preview",
   /** 取视频原文件路径（带预览令牌）；体积超限时 sidecar 在下载前拒绝。 */
   mediaCopySource: "media.copy-source",
-  /** Android 当前屏幕截图：返回有界 PNG 临时文件 + 预览令牌。 */
+  /** Android / HarmonyOS 当前屏幕截图，返回有界 PNG 临时文件和预览令牌。 */
   deviceCaptureScreen: "device.capture-screen",
   /** 把 device.capture-screen 刚生成的同一张 PNG 存入 Android 手机相册；由主进程在写剪贴板后调用。 */
   deviceCaptureScreenSaveGallery: "device.capture-screen.save-gallery",
@@ -248,6 +248,8 @@ export interface AdbDiagnostics {
 export interface DevicesSnapshot {
   devices: DeviceInfo[];
   activeKey: string | null;
+  /** 当前设备的相册有变化，主窗口可提前执行下一次媒体轮询。 */
+  mediaChanged?: boolean;
   /** 旧版 sidecar 不返回该字段。 */
   diagnostics?: AdbDiagnostics;
 }
@@ -402,7 +404,7 @@ export interface UploadLogsResult {
 
 /** 视频复制上限：与 app.py 的 MAX_CLIPBOARD_VIDEO_SIZE 一致。 */
 export const MAX_CLIPBOARD_VIDEO_BYTES = 150 * 1024 * 1024;
-/** Android 截图 PNG 上限；超出由 sidecar / 主进程双重拒绝。 */
+/** 手机截图 PNG 上限；超出由 sidecar / 主进程双重拒绝。 */
 export const MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024;
 
 /** 复制视频请求：deviceKey 固定发起请求时的设备，itemId 来自当前媒体列表。 */
@@ -411,14 +413,14 @@ export interface VideoCopyRequest {
   itemId: string;
 }
 
-/** 复制 Android 当前屏幕请求。 */
+/** 复制当前手机屏幕请求。 */
 export interface CaptureScreenRequest {
   deviceKey: string;
   /** 是否把同一张截图同时存入手机相册；省略或 false 时保持原行为。 */
   saveToGallery?: boolean;
 }
 
-/** 未开启投屏时，将电脑剪贴板纯文本粘贴到当前 Android 或 iPhone 手机的请求（文字由主进程读取）。 */
+/** 未开启投屏时，将电脑剪贴板纯文本粘贴到当前手机的请求（文字由主进程读取）。 */
 export interface PasteClipboardRequest {
   deviceKey: string;
 }
@@ -914,7 +916,7 @@ export type IphoneChannel = "wpd" | "afc";
 export interface DesktopBridge {
   environment(): Promise<EnvironmentInfo>;
   checkIphoneDriver(): Promise<string>;
-  listDevices(): Promise<DevicesSnapshot>;
+  listDevices(probeMedia?: boolean): Promise<DevicesSnapshot>;
   selectDevice(deviceKey: string): Promise<DevicesSnapshot>;
   /** 设置 Windows 上 iPhone 的首选连接通道；其它平台是 no-op。 */
   setIphoneChannel(channel: IphoneChannel): Promise<void>;
@@ -969,7 +971,7 @@ export interface DesktopBridge {
   onMcpState(listener: (state: McpState) => void): () => void;
   /** 复制当前单选/预览视频的完整原文件到系统剪贴板；失败时 reject 中文错误。 */
   copyVideo(request: VideoCopyRequest): Promise<CopyResult>;
-  /** 复制当前 Android / iPhone 屏幕截图到系统剪贴板；失败时 reject 中文错误。saveToGallery 开启时返回相册结果。 */
+  /** 复制当前手机屏幕截图到系统剪贴板；失败时 reject 中文错误。saveToGallery 开启时返回相册结果。 */
   captureScreen(request: CaptureScreenRequest): Promise<CaptureScreenResult>;
   /** 未开启投屏时，将电脑剪贴板纯文本粘贴到当前 Android 手机；文字由主进程读取。 */
   pasteClipboardToDevice(request: PasteClipboardRequest): Promise<void>;

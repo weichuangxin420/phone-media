@@ -141,6 +141,44 @@ class HarmonyMediaScanTests(unittest.TestCase):
             f"{MEDIA_ROOT}/截图/screenshot_20261026_144532_com.x.jpg",
         )
 
+    def test_changed_screenshot_album_merges_with_other_media_and_caps_at_100(self) -> None:
+        shots = f"{MEDIA_ROOT}/截图"
+        camera = f"{MEDIA_ROOT}/相机"
+        device = self._device()
+        self.provider._authorized_device = self._device
+        self.provider._album_revisions = {"old": {camera: 1, shots: 2}, "new": {camera: 1, shots: 3}}
+        previous = self.provider._direct_media_items(device, [
+            (1792997000, 20, f"{shots}/a.png"),
+            *((1792996000 - i, 5, f"{camera}/{i}.jpg") for i in range(99)),
+        ])
+        self._install_hdc(lambda _: _ok(f"1792997001|35|{shots}/b.png\n1792997000|20|{shots}/a.png"))
+        result = self.provider.list_media_delta("old", "new", previous)
+        self.assertEqual(len(self._scan_scripts()), 1)
+        self.assertIn(f"find '{shots}' -type f", self._scan_scripts()[0])
+        self.assertEqual(len(result), 100)
+        self.assertEqual(result[0].filename, "b.png")
+        self.assertEqual([item.id for item in result[1:]], [item.id for item in previous[:-1]])
+        self.assertEqual(self.provider.records[result[0].id].remote_path, f"{shots}/b.png")
+        self.assertNotIn(previous[-1].id, self.provider.records)
+
+    def test_album_deletion_multiple_changes_and_scan_errors_force_full_scan(self) -> None:
+        shots = f"{MEDIA_ROOT}/截图"
+        camera = f"{MEDIA_ROOT}/相机"
+        self.provider._authorized_device = self._device
+        self.provider._album_revisions = {
+            "old": {camera: 1, shots: 2}, "new": {camera: 1, shots: 3},
+            "deleted": {camera: 1}, "both": {camera: 2, shots: 3},
+        }
+        previous = self.provider._direct_media_items(self._device(), [(1792997000, 20, f"{shots}/a.png")])
+        self._install_hdc(lambda _: _ok(f"1792997001|35|{shots}/b.png"))
+        for key in ("deleted", "both", "missing"):
+            self.assertIsNone(self.provider.list_media_delta("old", key, previous))
+        self.assertEqual(self._scan_scripts(), [])
+        self.assertIsNone(self.provider.list_media_delta("old", "new", previous))
+        self._install_hdc(lambda _: _completed("[Fail]"))
+        self.assertIsNone(self.provider.list_media_delta("old", "new", previous))
+        self.assertEqual(list(self.provider.records), [previous[0].id])
+
     def test_falls_back_to_stat_pipeline_when_printf_fails(self) -> None:
         def handler(script: str):
             if "-printf" in script:

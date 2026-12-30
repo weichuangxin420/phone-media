@@ -93,8 +93,8 @@ const bridge: DesktopBridge = {
   checkIphoneDriver: (): Promise<string> => ipcRenderer.invoke(IPC.checkIphoneDriver) as Promise<string>,
   environment: (): Promise<EnvironmentInfo> =>
     ipcRenderer.invoke(IPC.environment) as Promise<EnvironmentInfo>,
-  listDevices: (): Promise<DevicesSnapshot> =>
-    ipcRenderer.invoke(IPC.listDevices) as Promise<DevicesSnapshot>,
+  listDevices: (probeMedia = false): Promise<DevicesSnapshot> =>
+    ipcRenderer.invoke(IPC.listDevices, probeMedia) as Promise<DevicesSnapshot>,
   selectDevice: (deviceKey: string): Promise<DevicesSnapshot> =>
     ipcRenderer.invoke(IPC.selectDevice, deviceKey) as Promise<DevicesSnapshot>,
   setIphoneChannel: (channel: IphoneChannel): Promise<void> =>

@@ -3883,6 +3883,9 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         self.known_metadata: dict[str, tuple[int, float]] = {}
         self.thumbnail_attempted_ids: set[str] = set()
         self.device_identity: str | None = target_identifier
+        # 最近几轮探测的目录状态，仅用于对比完整列表的扫描前指纹和当前指纹。
+        self._album_revisions: dict[str, dict[str, int]] = {}
+        self._initial_root_probe_done = False
         self.media_root: str | None = None
         self.api_version: int | None = None
         self.device_info_loaded = False
@@ -4577,8 +4580,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
     # 媒体库根目录不能进指纹：真机（ALT-AL10 / HarmonyOS 的 media_fuse 视图）
     # 上它每次 stat 都返回“当前时间”（2026-10-26 实测 9 次采样里 mtime 每秒 +1
     # 秒），一旦纳入就会让指纹每次都变、缓存永远不命中，等于白跑一轮全量扫描。
-    # 相册子目录的 mtime 稳定（连续 5 次探测哈希完全一致），其中「截图」「屏幕
-    # 录制」的目录 mtime 等于该目录最新文件 mtime，新增截图/录屏会立即改变指纹。
+    # 一级相册在空闲时 mtime 稳定，增删截图后可能稍晚才变化，也可能保留删除时间。
     #
     # 只做一级子目录：`<root>/*/*/` 这类二级 glob 会让手机端 shell 为每个子目录
     # 反查目录项（真机实测 3.1–5.1 秒，比一级 glob 慢约 30 倍），因此二级相册的
@@ -4586,55 +4588,83 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
     MEDIA_REVISION_TIMEOUT_SECONDS = 10
     MEDIA_REVISION_MAX_DIRECTORIES = 32
 
+    def _read_album_revision(self, identifier: str, *, timeout: int) -> str | None:
+        root = (self.media_root or "").rstrip("/")
+        if root and "\n" not in root:
+            # 先按 mtime 降序再截断。相册超过上限时，新截图也能进入指纹。
+            script = (
+                f"stat -c '%Y %n' {shlex.quote(root)}/*/ 2>/dev/null "
+                f"| sort -rn | head -n {self.MEDIA_REVISION_MAX_DIRECTORIES}"
+            )
+        else:
+            # mediatool 回退路径只能探测已有记录所在的相册。
+            directories = {
+                PurePosixPath(record.remote_path).parent.as_posix()
+                for record in self.records.values() if record.remote_path
+            }
+            ordered = sorted(
+                path for path in directories if path.startswith("/") and "\n" not in path
+            )[: self.MEDIA_REVISION_MAX_DIRECTORIES]
+            if not ordered:
+                return None
+            script = (
+                "stat -c '%Y %n' " + " ".join(shlex.quote(path) for path in ordered)
+                + " 2>/dev/null | sort"
+            )
+        result = self._run_hdc(["shell", script], identifier=identifier, timeout=timeout)
+        fingerprint = result.stdout.strip()
+        if result.returncode != 0 or self._hdc_reported_failure(result) or not fingerprint:
+            return None
+        revision = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+        # 只将完整、可核对的一级目录集合用于增量读取。截断或异常时仍可用指纹触发全量。
+        lines = fingerprint.splitlines()
+        if root and len(lines) < self.MEDIA_REVISION_MAX_DIRECTORIES:
+            albums: dict[str, int] = {}
+            for line in lines:
+                stamp, _, path = line.partition(" ")
+                folder = path.rstrip("/")
+                if (
+                    not stamp.isdecimal() or not path.endswith("/")
+                    or PurePosixPath(folder).parent.as_posix() != root
+                    or PurePosixPath(folder).name in ("", ".", "..")
+                    or folder in albums
+                ):
+                    return revision
+                albums[folder] = int(stamp)
+            self._album_revisions[revision] = albums
+            if len(self._album_revisions) > 4:
+                self._album_revisions.pop(next(iter(self._album_revisions)))
+        return revision
+
+    def poll_media_revision(self) -> str | None:
+        """可见窗口设备轮询的轻量探测，遇到下载、全量扫描等操作直接跳过。"""
+        if not self.hdc_lock.acquire(blocking=False):
+            return None
+        try:
+            if not self.media_root or not self.target_identifier or self.connection_state not in self.READY_STATES:
+                return None
+            return self._read_album_revision(self.target_identifier, timeout=1)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        finally:
+            self.hdc_lock.release()
+
     def media_revision(self) -> str | None:
         try:
             with self.hdc_lock:
-                root = (self.media_root or "").rstrip("/")
-                if root and "\n" not in root:
-                    # 一级 glob：形如 /mnt/data/100/media_fuse/Photo/*/，结果按
-                    # 字典序稳定输出，并限制目录数以界定最坏输出大小。
-                    script = (
-                        f"stat -c '%Y %n' {shlex.quote(root)}/*/ 2>/dev/null "
-                        f"| sort | head -n {self.MEDIA_REVISION_MAX_DIRECTORIES}"
-                    )
-                else:
-                    # 媒体库根目录未知（mediatool 回退路径、刚连上设备等）：退回
-                    # 只用已缓存媒体所在的目录，至少让这些相册的增删能被发现。
-                    directories = {
-                        PurePosixPath(record.remote_path).parent.as_posix()
-                        for record in list(self.records.values())
-                        if record.remote_path
-                    }
-                    ordered = sorted(
-                        directory
-                        for directory in directories
-                        if directory.startswith("/")
-                        and "\n" not in directory
-                    )[: self.MEDIA_REVISION_MAX_DIRECTORIES]
-                    # 还没有任何已缓存目录（首次发现设备/刚清空状态）：不探测，
-                    # 直接让调用方完整刷新，本方法不额外发起 hdc 调用。
-                    if not ordered:
+                cold = not self.media_root and not self.records
+                if cold:
+                    if self._initial_root_probe_done or self.connection_state not in self.READY_STATES:
                         return None
-                    script = (
-                        "stat -c '%Y %n' "
-                        + " ".join(
-                            shlex.quote(directory) for directory in ordered
-                        )
-                        + " 2>/dev/null | sort"
-                    )
+                    self._initial_root_probe_done = True
                 device = self._authorized_device()
-                result = self._run_hdc(
-                    ["shell", script],
-                    identifier=device.identifier,
-                    timeout=self.MEDIA_REVISION_TIMEOUT_SECONDS,
+                if cold:
+                    # 首屏前只尝试一次，失败交给正常列表流程，避免 mediatool 机型反复等待。
+                    self._discover_media_root(device.identifier, timeout=1)
+                return self._read_album_revision(
+                    device.identifier, timeout=self.MEDIA_REVISION_TIMEOUT_SECONDS,
                 )
-                fingerprint = result.stdout.strip()
-                if result.returncode != 0 or not fingerprint:
-                    return None
-                return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
         except Exception:
-            # 指纹只用于省流量；任何失败都返回 None，让调用方完整刷新，
-            # 不能影响原有列表的正确性。
             return None
 
     @staticmethod
@@ -4686,14 +4716,14 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             )
         )
 
-    def _discover_media_root(self, identifier: str) -> str | None:
+    def _discover_media_root(self, identifier: str, *, timeout: int = 12) -> str | None:
         if self.media_root:
             return self.media_root
         command = (
             'for path in /mnt/data/*/media_fuse/Photo; do '
             '[ -d "$path" ] && echo "$path"; done'
         )
-        result = self._run_hdc(["shell", command], identifier=identifier, timeout=12)
+        result = self._run_hdc(["shell", command], identifier=identifier, timeout=timeout)
         roots = [
             line.strip()
             for line in result.stdout.splitlines()
@@ -4780,6 +4810,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         root: str,
         *,
         fast: bool,
+        timeout: int = 30,
     ) -> tuple[list[tuple[float, int, str]], str | None]:
         """扫描整库，返回 (条目列表, 错误原因)。
 
@@ -4792,7 +4823,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             result = self._run_hdc(
                 ["shell", self._media_scan_command(root, fast=fast)],
                 identifier=device.identifier,
-                timeout=30,
+                timeout=timeout,
             )
         except RuntimeError as exc:
             return [], str(exc) or "HDC 扫描命令执行失败"
@@ -4875,6 +4906,48 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
                 )
         # 快路径失败但慢路径成功时按成功处理；只有两条路径都失败才报错。
         self.last_scan_error = None
+        return self._direct_media_items(device, rows), True
+
+    def list_media_delta(
+        self, previous_revision: str, revision: str, previous_items: list[MediaItem],
+    ) -> list[MediaItem] | None:
+        """只重读新增或更新的单个相册。无法从最近 100 项补齐删除的空位时退回全量。"""
+        with self.hdc_lock:
+            before = self._album_revisions.get(previous_revision)
+            after = self._album_revisions.get(revision)
+            if not before or not after or before.keys() - after.keys():
+                return None
+            changed = [path for path, stamp in after.items() if before.get(path) != stamp]
+            if len(changed) != 1 or {item.id for item in previous_items} != self.records.keys():
+                return None
+            album = changed[0]
+            device = self._authorized_device()
+            retained = []
+            replaced = set()
+            for item in previous_items:
+                record = self.records[item.id]
+                if record.transfer_mode != "direct" or record.identifier != device.identifier:
+                    return None
+                if record.remote_path.startswith(album + "/"):
+                    replaced.add(record.remote_path)
+                else:
+                    retained.append((record.source_modified_at, record.source_size, record.remote_path))
+            # 增量只是优化，限制慢相册的额外耗时，仍给完整查询留出时间。
+            rows, error = self._scan_media_entries(device, album, fast=True, timeout=5)
+            if error or not rows or any(
+                size <= 0 or not path.startswith(album + "/") for _, size, path in rows
+            ):
+                return None
+            paths = {path for _, _, path in rows}
+            if len(paths) != len(rows) or not replaced.issubset(paths):
+                return None
+            # 与整库读取使用相同的顺序、记录和缩略图缓存。新内容排在同秒旧记录之前。
+            combined = sorted(rows + retained, key=lambda row: row[0], reverse=True)
+            return self._direct_media_items(device, combined)
+
+    def _direct_media_items(
+        self, device: HarmonyDevice, rows: list[tuple[float, int, str]],
+    ) -> list[MediaItem]:
         items: list[MediaItem] = []
         records: dict[str, HarmonyMediaRecord] = {}
         for modified_at, size, remote_path in rows:
@@ -4922,7 +4995,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         self.records = {item.id: records[item.id] for item in items}
         self.known_metadata.clear()
         self.thumbnail_attempted_ids.intersection_update(self.records)
-        return items, True
+        return items
 
     @staticmethod
     def _parse_mediatool_output(output: str) -> list[tuple[str, str, str]]:
@@ -5118,6 +5191,8 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
                 self.known_metadata.clear()
                 self.thumbnail_attempted_ids.clear()
                 self.media_root = None
+                self._album_revisions.clear()
+                self._initial_root_probe_done = False
                 self.api_version = None
                 self.device_info_loaded = False
                 self.device_identity = device.identifier
@@ -5535,6 +5610,8 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         self.known_metadata.clear()
         self.thumbnail_attempted_ids.clear()
         self.media_root = None
+        self._album_revisions.clear()
+        self._initial_root_probe_done = False
         self.api_version = None
         self.device_info_loaded = False
         self.last_device_scan_at = 0.0
@@ -5875,7 +5952,11 @@ class AutoMediaProvider(MediaProvider):
 
             self._connected_devices = descriptors
             if self._active_key is None and descriptors:
-                self._active_key = descriptors[0].key
+                # HDC 可能优先列出旧的 Offline 记录。还没有用户选择时直接使用在线设备。
+                self._active_key = next(
+                    (device.key for device in descriptors if device.key not in unavailable_keys),
+                    descriptors[0].key,
+                )
                 self.active = self.providers[self._active_key]
             elif self._active_key in connected_keys:
                 self.active = self.providers.get(self._active_key)

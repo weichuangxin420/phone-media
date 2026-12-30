@@ -1,4 +1,4 @@
-"""未投屏 HarmonyOS 剪贴板粘贴（harmony.clipboard.paste）离线单测。
+"""未投屏 HarmonyOS 剪贴板粘贴与截屏离线单测。
 
 不连接真实手机：替换 sidecar 的 MirrorManager、设备快照、HDC 路径发现与 subprocess.run，
 验证独立单线程执行池、首选 testhelper 剪贴板整段秒贴及 rc=0 报错门控、老固件与精确 "--"
@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import unittest
@@ -59,6 +60,90 @@ class _FakeMirror:
 
 def _completed(args: list[str], returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(args=args, returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+class HarmonyScreenCaptureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.preview_dir = Path(temp.name)
+        self.enterContext(mock.patch.object(sidecar, "PREVIEW_DIR", self.preview_dir))
+        self.snapshot = self.enterContext(mock.patch.object(sidecar, "_devices_snapshot", return_value=HARMONY_SNAPSHOT))
+        self.enterContext(mock.patch.object(sidecar, "_resolve_harmony_hdc_path", return_value=FAKE_HDC))
+        self.run = self.enterContext(mock.patch.object(sidecar.subprocess, "run"))
+
+    def capture(self) -> dict:
+        return sidecar.handle_device_capture_screen({"deviceKey": HARMONY_KEY})
+
+    def assert_cleaned(self) -> None:
+        commands = [call.args[0] for call in self.run.call_args_list]
+        for command in commands:
+            self.assertEqual(command[:3], [str(FAKE_HDC), "-t", HARMONY_ID])
+        self.assertIn("uitest screenCap -p", commands[0][4])
+        path = commands[0][4].split("screenCap -p ")[1].split()[0]
+        self.assertRegex(path, r"^/data/local/tmp/pmd-screen-[0-9a-f]{24}\.png$")
+        self.assertEqual(commands[-1][3:], ["shell", f"rm -f {path} && echo {sidecar._HARMONY_REMOTE_REMOVED_MARKER}"])
+        self.assertEqual(list(self.preview_dir.iterdir()), [])
+
+    def test_reject_offline_unauthorized_or_switched_before_capture(self) -> None:
+        for detail in ("HDC Offline", "等待 USB 调试授权", "HDC Unknown"):
+            device = dict(HARMONY_SNAPSHOT["devices"][0], detail=detail)
+            self.snapshot.return_value = dict(HARMONY_SNAPSHOT, devices=[device])
+            with self.assertRaises(RuntimeError):
+                self.capture()
+        self.snapshot.return_value = dict(HARMONY_SNAPSHOT, activeKey=None)
+        with self.assertRaisesRegex(RuntimeError, "切换"):
+            self.capture()
+        self.run.assert_not_called()
+
+    def test_no_transfer_if_command_failed_or_size_invalid(self) -> None:
+        for output in (
+            "[Fail]" + HARMONY_ID + "\n__PMD_SCREEN_SIZE__=32",
+            "uitest: not found", "ScreenCap saved", "__PMD_SCREEN_SIZE__=0",
+            f"__PMD_SCREEN_SIZE__={sidecar.MAX_SCREENSHOT_BYTES + 1}",
+        ):
+            self.run.reset_mock()
+            self.run.side_effect = [_completed([], stdout=output), _completed([], stdout=sidecar._HARMONY_REMOTE_REMOVED_MARKER)]
+            with self.assertRaises(RuntimeError) as failure:
+                self.capture()
+            self.assertNotIn(HARMONY_ID, str(failure.exception))
+            self.assertEqual(self.run.call_count, 2)
+            self.assert_cleaned()
+
+    def test_partial_corrupt_or_timed_out_transfer_releases_both_files(self) -> None:
+        for case in ("partial", "corrupt", "timeout", "fail"):
+            def run(command, **kwargs):
+                if command[3] == "file":
+                    self.assertEqual(command[4], "recv")
+                    Path(command[6]).write_bytes(b"bad" if case == "partial" else b"not png")
+                    if case == "timeout":
+                        raise subprocess.TimeoutExpired(command, 10)
+                    return _completed(command, stdout="[Fail]" if case == "fail" else "")
+                if command[4].startswith("rm -f"):
+                    return _completed(command, stdout=sidecar._HARMONY_REMOTE_REMOVED_MARKER)
+                return _completed(command, stdout="__PMD_SCREEN_SIZE__=7")
+
+            self.run.reset_mock()
+            self.run.side_effect = run
+            with self.assertRaises(RuntimeError):
+                self.capture()
+            self.assert_cleaned()
+
+    def test_discard_after_device_switch_even_if_key_is_restored(self) -> None:
+        png = (REPO_ROOT / "assets" / "app-icon.png").read_bytes()
+
+        def run(command, **kwargs):
+            if command[3] == "file":
+                Path(command[6]).write_bytes(png)
+            elif command[4].startswith("rm -f"):
+                return _completed(command, stdout=sidecar._HARMONY_REMOTE_REMOVED_MARKER)
+            return _completed(command, stdout=f"__PMD_SCREEN_SIZE__={len(png)}")
+
+        self.run.side_effect = run
+        with mock.patch.object(sidecar, "_media_device_epoch", side_effect=[1, 3]):
+            with self.assertRaisesRegex(RuntimeError, "切换"):
+                self.capture()
+        self.assert_cleaned()
 
 
 class HarmonyClipboardPasteTests(unittest.TestCase):

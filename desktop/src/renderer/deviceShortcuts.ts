@@ -4,9 +4,15 @@
  * 截屏到电脑、Cmd/Ctrl+V 把电脑纯文本粘贴到手机与投屏窗口保持一致；
  * 焦点在输入框/可编辑区域时保留原生编辑行为，弹层、投屏中与按键重复不触发。
  */
+import type { DeviceKind } from "../shared/contract.ts";
 import { matchesScreenshotShortcut, type ShortcutKeys } from "./settings/screenshotShortcut.ts";
 
 export type DeviceQuickShortcut = "screenshot" | "paste";
+
+/** 主窗口手动截屏和粘贴支持相同的设备类型，在线和授权状态由主进程复核。 */
+export function supportsDeviceQuickShortcuts(kind: DeviceKind): boolean {
+  return kind === "android" || kind === "iphone" || kind === "wpd" || kind === "harmony";
+}
 
 export interface DeviceQuickShortcutInput extends ShortcutKeys {
   screenshotShortcut: string | null;

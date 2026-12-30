@@ -397,8 +397,8 @@ export function SettingsPage({
                 <span className="settings-label-text">媒体刷新间隔</span>
                 <span className="settings-help">
                   {preferences.autoMediaRefresh
-                    ? "设备状态每 2 秒检测；自动档会按空闲时长放慢，预览更松弛。"
-                    : "设备状态每 2 秒检测；预览时媒体刷新不低于 7 秒。"}
+                    ? "空闲时逐步放慢刷新。检测到鸿蒙相册变化时会提前刷新。"
+                    : "按所选间隔刷新媒体，打开预览不影响刷新。"}
                 </span>
               </div>
               <div className="settings-segmented" role="group" aria-label="媒体刷新间隔">

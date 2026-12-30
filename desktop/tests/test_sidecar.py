@@ -533,6 +533,39 @@ class SidecarMediaListCacheTests(unittest.TestCase):
         return FakeProvider()
 
 
+    def test_harmony_probe_wakes_only_on_change_and_delta_preserves_full_scan_time(self) -> None:
+        provider = self._provider()
+        provider.active_device_key = lambda: "harmony:active"
+        provider.device_connected = lambda: True
+        provider.active = SimpleNamespace(
+            poll_media_revision=mock.Mock(side_effect=lambda: provider.revision),
+            list_media_delta=mock.Mock(return_value=self._items(3)),
+        )
+        sidecar._PROVIDER = provider
+        first = sidecar.handle_media_list({})
+        full_at = sidecar._MEDIA_CACHE["fullAt"]
+        self.assertNotIn("mediaChanged", sidecar.handle_devices_refresh({}))
+        provider.active.poll_media_revision.assert_not_called()
+        probe = {"probeMedia": True}
+        self.assertNotIn("mediaChanged", sidecar.handle_devices_refresh(probe))
+        provider.revision = "rev-2"
+        self.assertTrue(sidecar.handle_devices_refresh(probe)["mediaChanged"])
+        second = sidecar.handle_media_list({})
+        self.assertEqual(len(second["items"]), 3)
+        self.assertEqual(second["scannedAt"], first["scannedAt"])
+        self.assertEqual(sidecar._MEDIA_CACHE["fullAt"], full_at)
+        self.assertEqual(provider.list_calls, 1)
+        self.assertNotIn("mediaChanged", sidecar.handle_devices_refresh(probe))
+        # 兜底核对不能再次走增量；后台读到差异后，即使指纹相同也要通知一次。
+        sidecar._MEDIA_CACHE["fullAt"] -= 16.0
+        sidecar.handle_media_list({})
+        self.assertTrue(self._wait_until(lambda: not sidecar._MEDIA_RECONCILE_ACTIVE))
+        self.assertEqual(provider.list_calls, 2)
+        self.assertEqual(provider.active.list_media_delta.call_count, 1)
+        self.assertTrue(sidecar.handle_devices_refresh(probe)["mediaChanged"])
+        self.assertEqual(sidecar.handle_media_list({})["items"], first["items"])
+        self.assertNotIn("mediaChanged", sidecar.handle_devices_refresh(probe))
+
     def test_wpd_first_page_and_screenshots_share_the_complete_cache(self) -> None:
         provider = self._provider(revision=None)
         sidecar._PROVIDER = provider

@@ -37,7 +37,7 @@ const METHOD_TIMEOUTS: Readonly<Record<string, number>> = {
   [SIDECAR_METHODS.mediaReleasePreview]: 10_000,
   // 视频原文件要先从手机下载（上限 150MB），给足 AFC/ADB 传输时间。
   [SIDECAR_METHODS.mediaCopySource]: 180_000,
-  // 截图内部 adb 超时 20 秒，再加编码/写临时文件余量。
+  // Android adb / 鸿蒙 HDC 截屏预算 20 秒，另留编码、文件校验和清理时间。
   [SIDECAR_METHODS.deviceCaptureScreen]: 30_000,
   // 截图已先写入剪贴板；相册步骤包含 adb push、媒体扫描与 MediaStore 确认。
   [SIDECAR_METHODS.deviceCaptureScreenSaveGallery]: 45_000,

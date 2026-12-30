@@ -107,7 +107,7 @@ class HarmonyMediaRevisionTests(unittest.TestCase):
         script = call["arguments"][1]
         self.assertIn(f"stat -c '%Y %n' {MEDIA_ROOT}/*/", script)
         self.assertIn("2>/dev/null", script)
-        self.assertIn("| sort", script)
+        self.assertIn("| sort -rn | head", script, "目录较多时要保留最新相册")
         self.assertIn(
             f"| head -n {app.HarmonyMediaProvider.MEDIA_REVISION_MAX_DIRECTORIES}",
             script,
@@ -151,6 +151,28 @@ class HarmonyMediaRevisionTests(unittest.TestCase):
 
         self.assertIsNotNone(first)
         self.assertEqual(first, second)
+
+    def test_poll_skips_unready_devices_and_bounds_revision_history(self) -> None:
+        self._install_hdc(f"1792982612 {MEDIA_ROOT}/截图/\n")
+        self.assertIsNone(self.provider.poll_media_revision())
+        self.assertEqual(self.calls, [])
+        self.provider.connection_state = "connected"
+        for second in range(10):
+            self._install_hdc(f"{1792982612 + second} {MEDIA_ROOT}/截图/\n")
+            self.assertIsNotNone(self.provider.poll_media_revision())
+        self.assertTrue(all(call["timeout"] == 1 for call in self.calls))
+        self.assertLessEqual(len(self.provider._album_revisions), 4)
+        self.provider.reset_device_state()
+        self.assertFalse(self.provider._album_revisions)
+
+    def test_incomplete_or_invalid_directories_never_trigger_delta(self) -> None:
+        self.provider._authorized_device = self._device
+        for output in (
+            "123 /outside/\n", f"123 {MEDIA_ROOT}/相机/子目录/\n",
+            "".join(f"{2000 - n} {MEDIA_ROOT}/{n}/\n" for n in range(32)),
+        ):
+            self._install_hdc(output)
+            self.assertNotIn(self.provider.media_revision(), self.provider._album_revisions)
 
     def test_returns_none_on_empty_or_failed_output(self) -> None:
         self._install_hdc("")
@@ -232,6 +254,16 @@ class HarmonyMediaRevisionTests(unittest.TestCase):
         provider._run_hdc = boom  # type: ignore[method-assign]
         provider._authorized_device = boom  # type: ignore[method-assign]
         self.assertIsNone(provider.media_revision())
+
+    def test_cold_probe_only_once_without_direct_media_library(self) -> None:
+        self.provider.media_root = None
+        self.provider.connection_state = "connected"
+        self.provider._authorized_device = self._device
+        self._install_hdc("")
+        self.assertIsNone(self.provider.media_revision())
+        self.assertIsNone(self.provider.media_revision())
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0]["timeout"], 1)
 
     def test_auto_provider_delegates_to_active_harmony_provider(self) -> None:
         auto = app.AutoMediaProvider()

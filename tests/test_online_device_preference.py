@@ -60,6 +60,15 @@ class OnlineDevicePreferenceTests(unittest.TestCase):
     def _threshold(self) -> int:
         return app.AutoMediaProvider.ACTIVE_UNAVAILABLE_SWITCH_ROUNDS
 
+    def test_first_discovery_skips_stale_offline_harmony_record(self) -> None:
+        self.harmony_devices = [
+            app.HarmonyDevice("old", "offline", "旧设备"),
+            app.HarmonyDevice(FAKE_HARMONY, "connected", "ALT-AL10"),
+        ]
+        self.provider._discover_devices()
+        self.assertEqual(self.provider.active_device_key(), HARMONY_KEY)
+        self.assertEqual(self.provider.active_device_identifier(), FAKE_HARMONY)
+
     def test_offline_harmony_switches_to_online_iphone(self) -> None:
         self._set_harmony("connected")
         self.provider._discover_devices()

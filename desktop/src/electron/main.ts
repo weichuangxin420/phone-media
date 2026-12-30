@@ -959,9 +959,9 @@ async function handlePasteToIosWithoutMirror(deviceKey: string): Promise<void> {
 }
 /** 串行化未投屏 HarmonyOS 手动粘贴，避免并发输入打乱焦点内容顺序。 */
 let harmonyClipboardManualChain: Promise<void> = Promise.resolve();
-/** 校验未投屏 HarmonyOS 粘贴目标当前仍在线、已授权且处于就绪态。 */
-function assertHarmonyDeviceReadyForPaste(deviceKey: string): void {
-  if (activeMirrorContext !== null || mirrorStartedAt !== null) throw new Error("投屏期间请在投屏窗口粘贴文字。");
+/** 校验未投屏 HarmonyOS 手动操作的目标当前仍在线、已授权且处于就绪态。 */
+function assertHarmonyDeviceReady(deviceKey: string, action: "粘贴文字" | "截图"): void {
+  if (activeMirrorContext !== null || mirrorStartedAt !== null) throw new Error(`投屏期间请在投屏窗口${action}。`);
   const snapshot = lastDevicesSnapshot;
   if (snapshot === null || snapshot.activeKey !== deviceKey) throw new Error("设备已切换，请重新选择手机。");
   const device = snapshot.devices.find((item) => item.key === deviceKey);
@@ -984,9 +984,9 @@ async function handlePasteToHarmonyWithoutMirror(deviceKey: string): Promise<voi
   const text = await readSystemClipboardText();
   if (text === null || !text) throw new Error("电脑剪贴板没有可粘贴的纯文本。");
   checkedClipboardText(text);
-  assertHarmonyDeviceReadyForPaste(deviceKey);
+  assertHarmonyDeviceReady(deviceKey, "粘贴文字");
   const run = harmonyClipboardManualChain.then(async () => {
-    assertHarmonyDeviceReadyForPaste(deviceKey);
+    assertHarmonyDeviceReady(deviceKey, "粘贴文字");
     await requireSidecar().request(
       SIDECAR_METHODS.harmonyClipboardPaste,
       { deviceKey, text },
@@ -1058,6 +1058,7 @@ let logUploadInFlight = false;
 let updateDownloadInFlight: Promise<UpdateDownloadResult> | null = null;
 let videoCopyInFlight = false;
 let screenCaptureInFlight = false;
+let deviceSelectionEpoch = 0;
 /** APK 或鸿蒙安装包是否处于进行中（由 sidecar 事件驱动，进程中断时兜底为失败）。 */
 let apkInstallActive = false;
 let apkInstallKind: "android" | "harmony" = "android";
@@ -1850,7 +1851,12 @@ function normalizeDevicesSnapshot(raw: unknown): DevicesSnapshot {
       ? record.activeKey
       : null;
   const diagnostics = normalizeAdbDiagnostics(record.diagnostics);
-  return diagnostics ? { devices, activeKey, diagnostics } : { devices, activeKey };
+  const snapshot: DevicesSnapshot = { devices, activeKey };
+  if (diagnostics) snapshot.diagnostics = diagnostics;
+  if (record.mediaChanged === true && devices.some((device) => device.key === activeKey && device.kind === "harmony")) {
+    snapshot.mediaChanged = true;
+  }
+  return snapshot;
 }
 
 function normalizeMediaItem(raw: unknown): MediaItemInfo {
@@ -3809,13 +3815,14 @@ async function stopAutomationBeforeExit(): Promise<void> {
 
 // ---------- IPC 处理 ----------
 
-async function handleListDevices(): Promise<DevicesSnapshot> {
-  const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.devicesRefresh);
+async function handleListDevices(probeMedia = false): Promise<DevicesSnapshot> {
+  const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.devicesRefresh, { probeMedia });
   return rememberDevicesSnapshot(normalizeDevicesSnapshot(raw));
 }
 
 async function handleSelectDevice(deviceKey: unknown): Promise<DevicesSnapshot> {
   const key = expectNonEmptyString(deviceKey, "设备参数不正确。", MAX_ID_LENGTH);
+  deviceSelectionEpoch += 1;
   // 切设备后后台会话必须换到新设备；先停掉旧会话，新会话由设备快照触发重建。
   stopClipboardWatch();
   stopIosClipboardSession();
@@ -4768,7 +4775,7 @@ async function handleCopyMirrorFrame(request: unknown): Promise<CopyResult> {
   return copyPngDataUrlToClipboard(dataUrl, "投屏截图");
 }
 
-// ---------- 视频复制 / Android 截图 / APK 安装 ----------
+// ---------- 视频复制 / 手机截图 / APK 安装 ----------
 
 interface CliResult {
   stdout: string;
@@ -5107,6 +5114,8 @@ function captureGalleryErrorText(error: unknown): string {
 async function saveCapturedScreenToGallery(deviceKey: string, kind: DeviceKind | undefined, isIosTarget: boolean, token: string): Promise<CaptureGalleryResult> {
     if (isIosTarget)
         return { saved: false, error: "iPhone 不支持写入手机相册。" };
+    if (kind === "harmony")
+        return { saved: false, error: "鸿蒙设备暂不支持写入手机相册。" };
     if (kind !== "android")
         return { saved: false, error: "当前设备不支持将截图存入手机相册。" };
     try {
@@ -5119,7 +5128,7 @@ async function saveCapturedScreenToGallery(deviceKey: string, kind: DeviceKind |
         return { saved: false, error: captureGalleryErrorText(error) };
     }
 }
-/** 复制当前 Android / iPhone 屏幕：sidecar 真实截图 -> 主进程写图片剪贴板；可选把同一 PNG 存入手机相册。 */
+/** 复制当前手机屏幕，只有 Android 支持再把同一 PNG 存入手机相册。 */
 async function handleCaptureScreen(requestValue: unknown): Promise<CaptureScreenResult> {
     const record = expectRecord(requestValue, "截图参数不正确。");
     const deviceKey = expectNonEmptyString(record.deviceKey, "截图参数不正确。", MAX_ID_LENGTH);
@@ -5129,8 +5138,11 @@ async function handleCaptureScreen(requestValue: unknown): Promise<CaptureScreen
     if (screenCaptureInFlight)
         throw new Error("正在获取屏幕截图，请稍候。");
     screenCaptureInFlight = true;
+    const selectionEpoch = deviceSelectionEpoch;
     try {
         const targetDevice = await ensureActiveDeviceForKey(deviceKey, "设备已切换，请重新截图。");
+        if (targetDevice?.kind === "harmony")
+            assertHarmonyDeviceReady(deviceKey, "截图");
         const isIosTarget = targetDevice !== null && (targetDevice.kind === "iphone" || targetDevice.kind === "wpd");
         const raw = isIosTarget
             ? await requireSidecar().request(SIDECAR_METHODS.iosScreenshotCapture, { deviceKey }, 35_000)
@@ -5171,6 +5183,11 @@ async function handleCaptureScreen(requestValue: unknown): Promise<CaptureScreen
             }
             if (!isPngImageBytes(fileBytes))
                 throw new Error("截图解码失败，请重试。");
+            // 传输和读取期间可能切换设备，写入系统剪贴板前再次核对。
+            if (deviceSelectionEpoch !== selectionEpoch || lastDevicesSnapshot?.activeKey !== deviceKey)
+                throw new Error("设备已切换，请重新截图。");
+            if (targetDevice?.kind === "harmony")
+                assertHarmonyDeviceReady(deviceKey, "截图");
             const pngBlob = new Blob([new Uint8Array(fileBytes)], { type: "image/png" });
             await clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
             if (saveToGallery)
@@ -5697,7 +5714,8 @@ function registerIpcHandlers() {
       assertMirrorWindowSender(event);
       return handleMirrorIosMcpPolicy(request);
     });
-    handleIpc(IPC.listDevices, () => invokeWithChineseError("读取设备列表失败，请稍后重试。", handleListDevices));
+    handleIpc(IPC.listDevices, (_event, probeMedia) =>
+      invokeWithChineseError("读取设备列表失败，请稍后重试。", () => handleListDevices(probeMedia === true)));
     handleIpc(IPC.selectDevice, (_event, deviceKey) => invokeWithChineseError("切换设备失败，请稍后重试。", () => handleSelectDevice(deviceKey)));
     handleIpc(IPC.setIphoneChannel, (_event, channel) => invokeWithChineseError("切换 iPhone 连接通道失败，请稍后重试。", () => handleSetIphoneChannel(channel)));
     handleIpc(IPC.listMedia, (_event, request) =>

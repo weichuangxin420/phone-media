@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { deviceQuickShortcut, isEditableShortcutTarget, type DeviceQuickShortcutInput } from "../src/renderer/deviceShortcuts.ts";
+import { deviceQuickShortcut, isEditableShortcutTarget, supportsDeviceQuickShortcuts, type DeviceQuickShortcutInput } from "../src/renderer/deviceShortcuts.ts";
 import {
   formatScreenshotShortcut,
   shortcutError,
@@ -23,6 +23,13 @@ const BASE: DeviceQuickShortcutInput = {
   editableTarget: false,
   mirrorActive: false,
 };
+
+test("主窗口允许鸿蒙、Android 和两种 iPhone 通道使用截屏与粘贴", () => {
+  for (const kind of ["harmony", "android", "iphone", "wpd"] as const) {
+    assert.equal(supportsDeviceQuickShortcuts(kind), true);
+  }
+  assert.equal(supportsDeviceQuickShortcuts("unsupported"), false);
+});
 
 test("默认仅 F3 触发，改键或停用后原按键不再截屏", () => {
   assert.equal(deviceQuickShortcut({ ...BASE, key: "F3" }), "screenshot");
@@ -135,7 +142,8 @@ test("iPhone 未投屏 Cmd+V 走主进程读剪贴板与 ios.clipboard 常驻会
   assert.match(contractSource, /iosClipboardPaste: "ios\.clipboard\.paste"/);
   assert.match(contractSource, /iosClipboardStop: "ios\.clipboard\.stop"/);
   assert.doesNotMatch(appSource, /iPhone 需先开启投屏后才能粘贴文字。/);
-  assert.match(appSource, /device\.kind !== "android"\s*&& device\.kind !== "iphone"\s*&& device\.kind !== "wpd"\s*&& device\.kind !== "harmony"/);
+  const pasteBody = appSource.slice(appSource.indexOf("const pasteClipboardShortcut"), appSource.indexOf("const copySelected ="));
+  assert.match(pasteBody, /!supportsDeviceQuickShortcuts\(device\.kind\)/);
 
   const handlerStart = mainSource.indexOf("async function handlePasteClipboardToDevice");
   const handler = mainSource.slice(handlerStart, mainSource.indexOf("function validateApkPath", handlerStart));
@@ -175,7 +183,7 @@ test("HarmonyOS 未投屏 Cmd+V 走主进程读剪贴板与 harmony.clipboard.pa
   assert.match(handler, /await handlePasteToHarmonyWithoutMirror\(deviceKey\);/);
   assert.match(handler, /粘贴文字到手机目前仅支持 Android、iPhone 与 HarmonyOS 设备。/);
 
-  const helperStart = mainSource.indexOf("function assertHarmonyDeviceReadyForPaste");
+  const helperStart = mainSource.indexOf("function assertHarmonyDeviceReady(");
   const helperBody = mainSource.slice(helperStart, mainSource.indexOf("async function handlePasteToHarmonyWithoutMirror", helperStart));
   assert.match(helperBody, /hdc usb 调试已连接/);
   assert.match(helperBody, /device\.kind !== "harmony"/);
@@ -185,10 +193,23 @@ test("HarmonyOS 未投屏 Cmd+V 走主进程读剪贴板与 harmony.clipboard.pa
   assert.match(harmonyBody, /readSystemClipboardText\(\)/);
   assert.match(harmonyBody, /checkedClipboardText\(text\)/);
   assert.doesNotMatch(harmonyBody, /record\.text/);
-  assert.match(harmonyBody, /assertHarmonyDeviceReadyForPaste\(deviceKey\);[\s\S]*?harmonyClipboardManualChain\.then\(async \(\) => \{\s*assertHarmonyDeviceReadyForPaste\(deviceKey\);/);
+  assert.match(harmonyBody, /assertHarmonyDeviceReady\(deviceKey, "粘贴文字"\);[\s\S]*?harmonyClipboardManualChain\.then\(async \(\) => \{\s*assertHarmonyDeviceReady\(deviceKey, "粘贴文字"\);/);
   assert.match(harmonyBody, /SIDECAR_METHODS\.harmonyClipboardPaste/);
   assert.match(harmonyBody, /\{ deviceKey, text \},\s*50_000/);
   assert.match(appSource, /粘贴文字到手机目前仅支持 Android、iPhone 与 HarmonyOS 设备。/);
+});
+
+test("鸿蒙截图在请求前和写剪贴板前核对设备，不走相册写入", () => {
+  const handler = mainSource.slice(mainSource.indexOf("async function handleCaptureScreen("), mainSource.indexOf("async function handlePasteClipboardToDevice("));
+  const guard = 'assertHarmonyDeviceReady(deviceKey, "截图")';
+  assert.match(handler, /targetDevice\?\.kind === "harmony"/);
+  assert.ok(handler.indexOf(guard) >= 0 && handler.indexOf(guard) < handler.indexOf("SIDECAR_METHODS.deviceCaptureScreen"));
+  assert.ok(handler.lastIndexOf(guard) > handler.indexOf("fsPromises.readFile("));
+  assert.ok(handler.lastIndexOf(guard) < handler.indexOf("await clipboard.write("));
+  assert.match(handler, /deviceSelectionEpoch !== selectionEpoch \|\| lastDevicesSnapshot\?\.activeKey !== deviceKey/);
+  const gallery = mainSource.slice(mainSource.indexOf("async function saveCapturedScreenToGallery("), mainSource.indexOf("async function handleCaptureScreen("));
+  assert.match(gallery, /if \(kind === "harmony"\)\s*return \{ saved: false/);
+  assert.match(gallery, /if \(kind !== "android"\)\s*return \{ saved: false/);
 });
 
 test("未投屏 F3 主进程对 iPhone 走常驻会话截图并复用剪贴板写入与令牌释放", () => {
@@ -205,7 +226,7 @@ test("未投屏 F3 主进程对 iPhone 走常驻会话截图并复用剪贴板�
 });
 
 test("主窗口快捷键接线：仅未投屏非输入非模态时触发 F3/Cmd+V", () => {
-  assert.match(appSource, /import \{ deviceQuickShortcut, isEditableShortcutTarget \} from "\.\/deviceShortcuts"/);
+  assert.match(appSource, /import \{ deviceQuickShortcut, isEditableShortcutTarget, supportsDeviceQuickShortcuts \} from "\.\/deviceShortcuts"/);
   assert.match(appSource, /overlayOpen: settingsOpen \|\| qrToolOpen \|\| iosInstallTarget !== null \|\| previewRef\.current !== null/);
   assert.match(appSource, /mirrorActive: mirrorOnRef\.current/);
   assert.match(appSource, /screenshotShortcut: preferences\.screenshotShortcut/);
@@ -214,7 +235,8 @@ test("主窗口快捷键接线：仅未投屏非输入非模态时触发 F3/Cmd+
   const f3Start = appSource.indexOf("const captureScreenShortcut = useCallback");
   const f3Body = appSource.slice(f3Start, appSource.indexOf("const pasteClipboardShortcut", f3Start));
   assert.match(f3Body, /window\.desktop\.captureScreen\(\{\s*deviceKey,\s*saveToGallery: preferences\.screenshotToGallery,\s*\}\)/);
-  assert.match(appSource, /device\.kind !== "android"\s*&& device\.kind !== "iphone"\s*&& device\.kind !== "wpd"\s*&& device\.kind !== "harmony"/);
+  assert.match(f3Body, /!supportsDeviceQuickShortcuts\(device\.kind\)/);
+  assert.doesNotMatch(f3Body, /仅支持 Android 与 iPhone/);
   assert.doesNotMatch(appSource, /iPhone 需先开启投屏后才能使用 F3 截屏/);
   assert.match(appSource, /window\.desktop\.pasteClipboardToDevice\(\{ deviceKey \}\)/);
   assert.match(appSource, /import \{ captureScreenFeedback \} from "\.\/captureFeedback"/);

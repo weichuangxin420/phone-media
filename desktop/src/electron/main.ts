@@ -957,6 +957,38 @@ async function handlePasteToIosWithoutMirror(deviceKey: string): Promise<void> {
   iosClipboardManualChain = run.then(() => undefined, () => undefined);
   await run;
 }
+/** 串行化未投屏 HarmonyOS 手动粘贴，避免并发输入打乱焦点内容顺序。 */
+let harmonyClipboardManualChain: Promise<void> = Promise.resolve();
+/** 未投屏 HarmonyOS 手动粘贴：只由主进程读系统剪贴板纯文本并交给 sidecar 注入。 */
+async function handlePasteToHarmonyWithoutMirror(deviceKey: string): Promise<void> {
+  const text = await readSystemClipboardText();
+  if (text === null || !text) throw new Error("电脑剪贴板没有可粘贴的纯文本。");
+  checkedClipboardText(text);
+  if (activeMirrorContext !== null || mirrorStartedAt !== null) throw new Error("投屏期间请在投屏窗口粘贴文字。");
+  const snapshot = lastDevicesSnapshot;
+  if (snapshot === null || snapshot.activeKey !== deviceKey) throw new Error("设备已切换，请重新选择手机。");
+  const device = snapshot.devices.find((item) => item.key === deviceKey);
+  if (device === undefined) throw new Error("该设备已经断开，请刷新设备列表。");
+  if (
+    device.detail.includes("未授权")
+    || device.detail.includes("等待 USB 调试授权")
+    || device.detail.includes("离线")
+    || /offline|unauthorized/i.test(device.detail)
+  ) {
+    throw new Error("鸿蒙设备未授权或离线，无法粘贴文字。");
+  }
+  const run = harmonyClipboardManualChain.then(async () => {
+    if (activeMirrorContext !== null || mirrorStartedAt !== null) throw new Error("投屏期间请在投屏窗口粘贴文字。");
+    if (lastDevicesSnapshot?.activeKey !== deviceKey) throw new Error("设备已切换，请重新选择手机。");
+    await requireSidecar().request(
+      SIDECAR_METHODS.harmonyClipboardPaste,
+      { deviceKey, text },
+      30_000,
+    );
+  });
+  harmonyClipboardManualChain = run.then(() => undefined, () => undefined);
+  await run;
+}
 /** 已按哪组画面尺寸调整过投屏窗口；避免每次状态轮询都跟用户手动缩放打架。 */
 let mirrorWindowStreamKey: string | null = null;
 /**
@@ -5143,7 +5175,7 @@ async function handleCaptureScreen(requestValue: unknown): Promise<CaptureScreen
         screenCaptureInFlight = false;
     }
 }
-/** 未开启投屏时，把电脑剪贴板纯文本粘贴到当前 Android / iPhone 手机（经控制-only 会话）。 */
+/** 未开启投屏时，把电脑剪贴板纯文本粘贴到当前 Android / iPhone / HarmonyOS 手机。 */
 async function handlePasteClipboardToDevice(requestValue: unknown): Promise<void> {
     const record = expectRecord(requestValue, "粘贴参数不正确。");
     const deviceKey = expectNonEmptyString(record.deviceKey, "粘贴参数不正确。", MAX_ID_LENGTH);
@@ -5161,8 +5193,12 @@ async function handlePasteClipboardToDevice(requestValue: unknown): Promise<void
         await handlePasteToIosWithoutMirror(deviceKey);
         return;
     }
+    if (device.kind === "harmony") {
+        await handlePasteToHarmonyWithoutMirror(deviceKey);
+        return;
+    }
     if (device.kind !== "android") {
-        throw new Error("粘贴文字到手机目前仅支持 Android 与 iPhone 设备。");
+        throw new Error("粘贴文字到手机目前仅支持 Android、iPhone 与 HarmonyOS 设备。");
     }
     if (desiredClipboardWatchDevice() !== deviceKey) {
         if (device.detail.includes("未授权") || device.detail.includes("离线"))

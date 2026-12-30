@@ -1,0 +1,271 @@
+"""未投屏 HarmonyOS 剪贴板粘贴（harmony.clipboard.paste）离线单测。
+
+不连接真实手机：替换 sidecar 的 MirrorManager、设备快照、HDC 路径发现与 subprocess.run，
+验证 UTF-8 临时文件传输、trap 与异常远端清理、"help" 拆段、输入校验、错误翻译及脱敏日志。
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CONTRACT_PATH = REPO_ROOT / "desktop" / "src" / "shared" / "contract.ts"
+sys.path.insert(0, str(REPO_ROOT / "desktop" / "python"))
+
+import sidecar  # noqa: E402
+from mirror_control import MirrorControlError  # noqa: E402
+
+HARMONY_KEY = "harmony:SECRET-HOS-1"
+HARMONY_ID = "SECRET-HOS-SERIAL-123456"
+FAKE_HDC = Path("/opt/fake-sdk/toolchains/hdc")
+
+HARMONY_SNAPSHOT = {
+    "activeKey": HARMONY_KEY,
+    "devices": [
+        {
+            "key": HARMONY_KEY,
+            "kind": "harmony",
+            "identifier": HARMONY_ID,
+            "detail": "HarmonyOS · HDC USB 调试已连接",
+            "name": "HUAWEI Mate",
+        },
+    ],
+}
+
+
+class _FakeMirror:
+    def __init__(self, active: bool = False) -> None:
+        self._active = active
+
+    def status(self) -> dict:
+        return {"active": self._active}
+
+
+def _completed(args: list[str], returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=args, returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+class HarmonyClipboardPasteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.logs: list[str] = []
+
+    def _run_with_fakes(
+        self,
+        params: dict,
+        *,
+        snapshot: dict | None = None,
+        mirror_active: bool = False,
+        hdc_path: Path | None = FAKE_HDC,
+        run_side_effect=None,
+    ):
+        captured: list[dict] = []
+
+        def fake_run(cmd, **kwargs):
+            record: dict = {"cmd": list(cmd), "kwargs": dict(kwargs)}
+            if len(cmd) >= 6 and cmd[3] == "file" and cmd[4] == "send":
+                local_file = Path(cmd[5])
+                record["local_exists"] = local_file.exists()
+                if local_file.exists():
+                    record["payload"] = local_file.read_bytes()
+            captured.append(record)
+            if run_side_effect is not None:
+                return run_side_effect(cmd, record, len(captured))
+            if len(cmd) >= 5 and cmd[3] == "file" and cmd[4] == "send":
+                return _completed(cmd, 0, "FileTransfer finish")
+            return _completed(cmd, 0, "No Error")
+
+        snap = HARMONY_SNAPSHOT if snapshot is None else snapshot
+        with (
+            mock.patch.object(sidecar, "_MIRROR", _FakeMirror(active=mirror_active)),
+            mock.patch.object(sidecar, "_devices_snapshot", return_value=snap),
+            mock.patch.object(sidecar, "_resolve_harmony_hdc_path", return_value=hdc_path)
+            if hdc_path is not None
+            else mock.patch.object(
+                sidecar,
+                "_resolve_harmony_hdc_path",
+                side_effect=RuntimeError("未找到 HDC，请安装 DevEco Studio/HarmonyOS SDK，或设置 PHONE_MEDIA_HDC。"),
+            ),
+            mock.patch.object(sidecar.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(sidecar, "_log", side_effect=self.logs.append),
+        ):
+            result = sidecar.handle_harmony_clipboard_paste(params)
+        return result, captured
+
+    def test_contract_and_sidecar_registration(self) -> None:
+        contract = CONTRACT_PATH.read_text(encoding="utf-8")
+        self.assertIn('harmonyClipboardPaste: "harmony.clipboard.paste"', contract)
+        self.assertIn("harmony.clipboard.paste", sidecar.HANDLERS)
+        self.assertIs(sidecar.HANDLERS["harmony.clipboard.paste"], sidecar.handle_harmony_clipboard_paste)
+        self.assertIn("harmony.clipboard.paste", sidecar._CONTROL_METHODS)
+
+    def test_paste_utf8_special_multiline_and_redacted_log(self) -> None:
+        secret_text = "你好 鸿蒙 'single' \"double\" $HOME `id` ; & |\r\n第二行\n"
+        result, captured = self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": secret_text})
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(len(captured), 2)
+
+        send_call, shell_call = captured
+        self.assertEqual(send_call["cmd"][:5], [str(FAKE_HDC), "-t", HARMONY_ID, "file", "send"])
+        self.assertTrue(send_call["local_exists"])
+        self.assertEqual(send_call["payload"], secret_text.encode("utf-8"))
+        self.assertIs(send_call["kwargs"]["stdin"], subprocess.DEVNULL)
+        local_temp_path = send_call["cmd"][5]
+        remote_path = send_call["cmd"][6]
+        self.assertFalse(os.path.exists(local_temp_path))
+        self.assertRegex(remote_path, r"^/data/local/tmp/pmd-paste-[0-9a-f]{12}\.txt$")
+
+        self.assertEqual(shell_call["cmd"][:4], [str(FAKE_HDC), "-t", HARMONY_ID, "shell"])
+        shell_cmd = shell_call["cmd"][4]
+        self.assertIn(f"trap 'rm -f {remote_path}' EXIT;", shell_cmd)
+        self.assertIn(f"t=$(cat {remote_path}; printf x);", shell_cmd)
+        self.assertIn(f"rm -f {remote_path};", shell_cmd)
+        self.assertIn('t=${t%x}; uitest uiInput text "$t"', shell_cmd)
+
+        self.assertEqual(len(self.logs), 1)
+        log_line = self.logs[0]
+        self.assertIn(f"bytes={len(secret_text.encode('utf-8'))}", log_line)
+        self.assertIn("chunks=1", log_line)
+        self.assertNotIn("你好", log_line)
+        self.assertNotIn("$HOME", log_line)
+        self.assertNotIn(HARMONY_ID, log_line)
+
+    def test_help_keyword_is_split_while_other_variants_stay_single(self) -> None:
+        self.assertEqual(sidecar._harmony_paste_chunks("help"), ("he", "lp"))
+        for single in ("please help me", "HELP", "--help", " help "):
+            self.assertEqual(sidecar._harmony_paste_chunks(single), (single,))
+
+        result, captured = self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": "help"})
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(len(captured), 4)
+        self.assertEqual(captured[0]["payload"], b"he")
+        self.assertEqual(captured[2]["payload"], b"lp")
+        self.assertIn("chunks=2", self.logs[0])
+        self.assertNotIn("help", self.logs[0])
+
+    def test_validation_guards(self) -> None:
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": ""})
+        self.assertEqual(str(ctx.exception), "电脑剪贴板没有可粘贴的纯文本。")
+
+        for bad_text in (None, 123, "a\x00b", "x" * (64 * 1024 + 1)):
+            with self.assertRaises(MirrorControlError):
+                self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": bad_text})
+
+        with self.assertRaisesRegex(RuntimeError, "投屏期间"):
+            self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": "ok"}, mirror_active=True)
+
+        with self.assertRaisesRegex(RuntimeError, "设备已切换"):
+            self._run_with_fakes(
+                {"deviceKey": HARMONY_KEY, "text": "ok"},
+                snapshot={"activeKey": "harmony:other", "devices": HARMONY_SNAPSHOT["devices"]},
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "已经断开"):
+            self._run_with_fakes(
+                {"deviceKey": HARMONY_KEY, "text": "ok"},
+                snapshot={"activeKey": HARMONY_KEY, "devices": []},
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "不是 HarmonyOS"):
+            self._run_with_fakes(
+                {"deviceKey": "android:a1", "text": "ok"},
+                snapshot={
+                    "activeKey": "android:a1",
+                    "devices": [{"key": "android:a1", "kind": "android", "identifier": "a1", "detail": "在线"}],
+                },
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "离线"):
+            self._run_with_fakes(
+                {"deviceKey": HARMONY_KEY, "text": "ok"},
+                snapshot={
+                    "activeKey": HARMONY_KEY,
+                    "devices": [
+                        {
+                            "key": HARMONY_KEY,
+                            "kind": "harmony",
+                            "identifier": HARMONY_ID,
+                            "detail": "HarmonyOS · HDC Offline",
+                        }
+                    ],
+                },
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "授权"):
+            self._run_with_fakes(
+                {"deviceKey": HARMONY_KEY, "text": "ok"},
+                snapshot={
+                    "activeKey": HARMONY_KEY,
+                    "devices": [
+                        {
+                            "key": HARMONY_KEY,
+                            "kind": "harmony",
+                            "identifier": HARMONY_ID,
+                            "detail": "HarmonyOS · 等待 USB 调试授权",
+                        }
+                    ],
+                },
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "未找到 HDC"):
+            self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": "ok"}, hdc_path=None)
+
+    def test_error_mapping_and_cleanup(self) -> None:
+        cases = [
+            ("file send fail", "send", 1, "[Fail] Target not found", "", "未连接或已离线"),
+            ("usage output", "shell", 0, "USAGE : \nhelp", "", "向鸿蒙设备粘贴文字失败"),
+            ("pasteboard fail", "shell", 0, "Set pasteBoard data failed.", "", "写入鸿蒙设备剪贴板失败"),
+            ("accessibility", "shell", 1, "Connect to AccessibilityUITestAbility failed", "", "界面输入服务暂不可用"),
+            ("missing uitest", "shell", 127, "", "uitest: not found", "缺少 uitest 工具"),
+        ]
+        for label, stage, rc, stdout, stderr, expected in cases:
+            with self.subTest(label=label):
+                seen_local: list[str] = []
+                seen_remote: list[str] = []
+
+                def side_effect(cmd, _rec, idx, _stage=stage, _rc=rc, _out=stdout, _err=stderr):
+                    if idx == 1:
+                        seen_local.append(cmd[5])
+                        seen_remote.append(cmd[6])
+                        if _stage == "send":
+                            return _completed(cmd, _rc, _out, _err)
+                        return _completed(cmd, 0, "FileTransfer finish")
+                    if idx == 2 and _stage == "shell":
+                        return _completed(cmd, _rc, _out, _err)
+                    return _completed(cmd, 0, "")
+
+                with self.assertRaisesRegex(RuntimeError, expected) as ctx:
+                    self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": "secret"}, run_side_effect=side_effect)
+                self.assertNotIn(HARMONY_ID, str(ctx.exception))
+                self.assertNotIn("secret", str(ctx.exception))
+                self.assertFalse(os.path.exists(seen_local[0]))
+
+    def test_shell_timeout_triggers_remote_cleanup(self) -> None:
+        captured_cmds: list[list[str]] = []
+        remote_paths: list[str] = []
+        local_paths: list[str] = []
+
+        def side_effect(cmd, _rec, idx):
+            captured_cmds.append(list(cmd))
+            if idx == 1:
+                local_paths.append(cmd[5])
+                remote_paths.append(cmd[6])
+                return _completed(cmd, 0, "FileTransfer finish")
+            if idx == 2:
+                raise subprocess.TimeoutExpired(cmd, 25.0)
+            return _completed(cmd, 0, "")
+
+        with self.assertRaisesRegex(RuntimeError, "HDC 操作超时"):
+            self._run_with_fakes({"deviceKey": HARMONY_KEY, "text": "abc"}, run_side_effect=side_effect)
+
+        self.assertEqual(len(captured_cmds), 3)
+        self.assertFalse(os.path.exists(local_paths[0]))
+        self.assertEqual(captured_cmds[2][3:], ["shell", f"rm -f {remote_paths[0]}"])
+
+
+if __name__ == "__main__":
+    unittest.main()

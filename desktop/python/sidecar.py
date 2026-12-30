@@ -214,6 +214,7 @@ _CONTROL_METHODS = frozenset(
         "ios.clipboard.paste",
         "ios.clipboard.stop",
         "ios.screenshot.capture",
+        "harmony.clipboard.paste",
         "mcp.configure",
         "mcp.cancel",
         "mcp.ios-policy",
@@ -437,6 +438,7 @@ _IOS_CLIPBOARD_LOCK = threading.Lock()
 # stop/切设备/投屏开始时递增：即使会话尚在 wait_settled、尚未装回缓存，也会被作废并回收。
 _IOS_CLIPBOARD_EPOCH = 0
 _IOS_CLIPBOARD_PASTE_LOCK = threading.Lock()
+_HARMONY_CLIPBOARD_PASTE_LOCK = threading.Lock()
 _IOS_SCREENSHOT_LOCK = threading.Lock()
 # 串行化「检查缓存 → 建连 → 装回缓存」整段，防止两个并发 ensure 同时起两个 CoreDevice 进程；
 # stop/切设备/投屏回收只取 _IOS_CLIPBOARD_LOCK，不会被本锁阻塞（靠 epoch 作废在飞建连）。
@@ -5737,6 +5739,247 @@ def handle_ios_screenshot_capture(params: dict) -> dict:
     }
 
 
+def _resolve_harmony_hdc_path(device_key: str) -> Path:
+    """解析可用的 HDC 可执行文件路径；优先复用当前 Provider 已发现的路径。"""
+    try:
+        provider = _provider()
+    except Exception:
+        provider = None
+    candidates: list[object] = []
+    if provider is not None:
+        providers_map = getattr(provider, "providers", None)
+        if isinstance(providers_map, dict):
+            candidates.append(providers_map.get(device_key))
+        candidates.append(getattr(provider, "harmony_scanner", None))
+        candidates.append(provider)
+    for candidate in candidates:
+        hdc_path = getattr(candidate, "hdc_path", None)
+        if isinstance(hdc_path, Path):
+            return hdc_path
+        if isinstance(hdc_path, str) and hdc_path:
+            return Path(hdc_path)
+    app_module = _load_app()
+    found = app_module.HarmonyMediaProvider._find_hdc()
+    if found is None:
+        raise RuntimeError(
+            "未找到 HDC，请安装 DevEco Studio/HarmonyOS SDK，或设置 PHONE_MEDIA_HDC。"
+        )
+    return Path(found)
+
+
+def _harmony_clipboard_target(params: dict) -> tuple[str, str]:
+    """校验未投屏 HarmonyOS 粘贴目标并返回 (deviceKey, HDC identifier)。"""
+    key = params.get("deviceKey")
+    if not isinstance(key, str) or not key:
+        raise RuntimeError("设备参数不正确。")
+    if _MIRROR.status().get("active"):
+        raise RuntimeError("投屏期间请在投屏窗口粘贴文字。")
+    snapshot = _devices_snapshot()
+    if snapshot.get("activeKey") != key:
+        raise RuntimeError("设备已切换，请重新选择手机。")
+    device = next((item for item in snapshot["devices"] if item.get("key") == key), None)
+    if device is None:
+        raise RuntimeError("该设备已经断开，请刷新设备列表。")
+    kind = str(device.get("kind") or "")
+    if kind != "harmony":
+        raise RuntimeError("当前设备不是 HarmonyOS 设备。")
+    detail = str(device.get("detail") or "")
+    if "未授权" in detail or "等待 USB 调试授权" in detail or "unauthorized" in detail.lower():
+        raise RuntimeError("请解锁鸿蒙设备，并在开发者选项中允许 USB 调试授权。")
+    if "离线" in detail or "Offline" in detail or "offline" in detail.lower():
+        raise RuntimeError("鸿蒙设备当前离线，请重新连接后重试。")
+    identifier = str(device.get("identifier") or "")
+    if not identifier:
+        raise RuntimeError("无法识别当前 HarmonyOS 设备。")
+    return key, identifier
+
+
+def _run_harmony_hdc(
+    hdc_path: Path,
+    identifier: str,
+    args: list[str],
+    *,
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    command = [str(hdc_path), "-t", identifier, *args]
+    creationflags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if sys.platform == "win32"
+        else 0
+    )
+    try:
+        return subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            creationflags=creationflags,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("HDC 操作超时，请保持鸿蒙设备解锁并重新连接。") from None
+    except FileNotFoundError:
+        raise RuntimeError(
+            "未找到 HDC，请安装 DevEco Studio/HarmonyOS SDK，或设置 PHONE_MEDIA_HDC。"
+        ) from None
+    except OSError:
+        raise RuntimeError("无法启动 HDC，请检查 HDC 安装环境后重试。") from None
+
+
+def _hdc_command_failed(combined: str) -> bool:
+    lowered = combined.lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "[fail]",
+            "connect server failed",
+            "target not found",
+            "not match target",
+            "transfer fail",
+            "file send fail",
+            "no space",
+        )
+    )
+
+
+def _format_harmony_paste_error(combined: str) -> str:
+    """将常见 HDC / uitest 报错映射为中文提示，不泄露原始设备号、临时路径或剪贴板文字。"""
+    lowered = combined.lower()
+    if any(marker in lowered for marker in ("unauthorized", "permission denied", "未授权")):
+        return "请解锁鸿蒙设备，并在开发者选项中允许 USB 调试授权。"
+    if any(
+        marker in lowered
+        for marker in (
+            "target not found",
+            "not match target",
+            "offline",
+            "connect server failed",
+            "disconnected",
+        )
+    ):
+        return "鸿蒙设备未连接或已离线，请重新连接后重试。"
+    if "no space" in lowered:
+        return "鸿蒙设备存储空间不足，无法粘贴文字。"
+    if "set pasteboard data failed" in lowered:
+        return "写入鸿蒙设备剪贴板失败，请保持手机解锁并处于可输入界面后重试。"
+    if "accessibilityuitestability" in lowered or "connect to accessibility" in lowered:
+        return "鸿蒙界面输入服务暂不可用，请保持手机解锁并稍后重试。"
+    if "uitest: not found" in lowered or "inaccessible or not found" in lowered:
+        return "当前鸿蒙设备缺少 uitest 工具，无法粘贴文字。"
+    return "向鸿蒙设备粘贴文字失败，请确保手机已解锁并点中输入框后重试。"
+
+
+def _harmony_paste_chunks(text: str) -> tuple[str, ...]:
+    """规避实测鸿蒙 uitest uiInput text 将精确参数 "help" 解释为帮助命令的固件行为。"""
+    if text == "help":
+        return ("he", "lp")
+    return (text,)
+
+
+def _harmony_paste_chunk(
+    hdc_path: Path,
+    identifier: str,
+    chunk: str,
+    *,
+    timeout: float = 25.0,
+) -> None:
+    remote_path = f"/data/local/tmp/pmd-paste-{secrets.token_hex(6)}.txt"
+    local_path: str | None = None
+    remote_sent = False
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix="pmd-harmony-paste-",
+            suffix=".txt",
+            delete=False,
+        ) as temp_file:
+            local_path = temp_file.name
+            temp_file.write(chunk.encode("utf-8"))
+        # 先关闭本地文件句柄再交给 hdc file send，避免 Windows 共享锁报错。
+        send_res = _run_harmony_hdc(
+            hdc_path,
+            identifier,
+            ["file", "send", local_path, remote_path],
+            timeout=10.0,
+        )
+        send_combined = f"{send_res.stdout}\n{send_res.stderr}"
+        if send_res.returncode != 0 or _hdc_command_failed(send_combined):
+            raise RuntimeError(_format_harmony_paste_error(send_combined))
+        remote_sent = True
+        shell_cmd = (
+            f"trap 'rm -f {remote_path}' EXIT; "
+            f"t=$(cat {remote_path}; printf x); "
+            f"rm -f {remote_path}; "
+            't=${t%x}; '
+            'uitest uiInput text "$t"'
+        )
+        run_res = _run_harmony_hdc(
+            hdc_path,
+            identifier,
+            ["shell", shell_cmd],
+            timeout=timeout,
+        )
+        run_combined = f"{run_res.stdout}\n{run_res.stderr}"
+        run_lower = run_combined.lower()
+        if (
+            run_res.returncode != 0
+            or "[fail]" in run_lower
+            or "no error" not in run_lower
+        ):
+            raise RuntimeError(_format_harmony_paste_error(run_combined))
+        remote_sent = False
+    finally:
+        if local_path is not None:
+            try:
+                os.unlink(local_path)
+            except OSError:
+                pass
+        if remote_sent:
+            try:
+                _run_harmony_hdc(
+                    hdc_path,
+                    identifier,
+                    ["shell", f"rm -f {remote_path}"],
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
+
+
+def handle_harmony_clipboard_paste(params: dict) -> dict:
+    """未投屏 HarmonyOS 手动粘贴：经 hdc file send + uitest uiInput text 注入当前焦点输入框。"""
+    text = params.get("text")
+    data = text_bytes(text)
+    if not data:
+        raise RuntimeError("电脑剪贴板没有可粘贴的纯文本。")
+    key, identifier = _harmony_clipboard_target(params)
+    hdc_path = _resolve_harmony_hdc_path(key)
+    chunks = _harmony_paste_chunks(text)
+    started_at = time.perf_counter()
+    with _HARMONY_CLIPBOARD_PASTE_LOCK:
+        # 真正写手机前再次核验目标未切换、未断开、未进入投屏。
+        current_key, current_identifier = _harmony_clipboard_target(params)
+        if current_key != key or current_identifier != identifier:
+            raise RuntimeError("设备已切换，请重新选择手机。")
+        for chunk in chunks:
+            _harmony_paste_chunk(hdc_path, identifier, chunk)
+        # 等待期间切设备/断开：不把成功记到新状态。
+        _harmony_clipboard_target(params)
+    _log(
+        "harmony.clipboard paste bytes=%d chunks=%d ms=%.1f device=%s"
+        % (
+            len(data),
+            len(chunks),
+            (time.perf_counter() - started_at) * 1000.0,
+            _device_tag(key),
+        )
+    )
+    return {"ok": True}
+
+
 def handle_shutdown(params: dict) -> dict:
     _connection_log("sidecar shutdown begin")
     _STOP.set()
@@ -5810,6 +6053,7 @@ HANDLERS = {
     "ios.clipboard.paste": handle_ios_clipboard_paste,
     "ios.clipboard.stop": handle_ios_clipboard_stop,
     "ios.screenshot.capture": handle_ios_screenshot_capture,
+    "harmony.clipboard.paste": handle_harmony_clipboard_paste,
     "shutdown": handle_shutdown,
 }
 

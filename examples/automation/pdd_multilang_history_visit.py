@@ -3,8 +3,11 @@
 
 效果：
 - 按目标列表顺序依次切换国家/地区与语言，打开各语言「历史浏览」日期分组下方的第一个商品。
-- 未指定目标（--targets / PDD_MULTILANG_TARGETS）时，默认沿用：
-  中文 → 老挝（ภาษาไทย）→ 蒙古（Монгол）。
+- 未指定目标（--targets / PDD_MULTILANG_TARGETS）时，默认顺序：
+  中文 → 英语 → 马来语 → 日语 → 俄语 → 泰语 → 蒙古语 → 老挝语。
+  单个语言自动套用对应默认国家（马来语→马来西亚、日语→日本、俄语→哈萨克斯坦、
+  泰语→泰国、蒙古语→蒙古、老挝语→老挝）；中文与英语不切换国家。
+  泰语（ภาษาไทย）与老挝语（ภาษาลาว）是两个不同选项。
 - 仅当目标列表中包含「中文」时才会访问中文历史浏览；否则中文只作为跳板使用。
 
 步进方式：
@@ -63,7 +66,9 @@ EXIT_OK = 0
 EXIT_RUNTIME_ERROR = 1
 EXIT_INPUT_ERROR = 2
 
-DEFAULT_TARGETS_RAW = "中文, 老挝:ภาษาไทย, 蒙古:Монгол"
+# 默认顺序：中 → 英 → 马来语 → 日语 → 俄语 → 泰语 → 蒙古语 → 老挝语。
+# 单个语言别名由 DEFAULT_COUNTRY_FOR_LANGUAGE 自动补全默认国家/地区。
+DEFAULT_TARGETS_RAW = "中文, 英语, 马来语, 日语, 俄语, 泰语, 蒙古语, 老挝语"
 TARGETS_ENV_NAME = "PDD_MULTILANG_TARGETS"
 
 BOUNDS_PATTERN = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
@@ -178,9 +183,9 @@ PAGE_NAMES: dict[str, str] = {
 
 # 语言/国家别名表：输入支持中文名、ISO 代码或 App 原文。
 LANGUAGE_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
-    "zh": ("中文", "简体中文", "zh", "zh-cn", "zh_cn", "chinese", "中文(简体)"),
+    "zh": ("中文", "中", "简体中文", "zh", "zh-cn", "zh_cn", "chinese", "中文(简体)"),
     "zh_tw": ("繁体中文", "繁體中文", "繁體", "zh-tw", "zh_tw", "zh-hk", "zh_hk"),
-    "en": ("english", "英语", "英文", "en", "en-us", "en_us"),
+    "en": ("english", "英语", "英文", "英", "en", "en-us", "en_us"),
     "th": ("ภาษาไทย", "泰语", "泰文", "th", "thai"),
     "lo": ("ภาษาลาว", "老挝语", "老挝文", "lo", "lao"),
     "mn": ("монгол", "蒙古语", "蒙语", "蒙古文", "mn", "mongolian"),
@@ -390,7 +395,7 @@ def _is_language_only_text(language_text: str, aliases: Sequence[str]) -> bool:
 
 
 def parse_targets(raw: str | None) -> list[TargetSpec]:
-    """解析目标国家/语言列表；留空时返回默认 3 项（中文、老挝:ภาษาไทย、蒙古:Монгол）。"""
+    """解析目标国家/语言列表；留空时返回默认 8 项（中、英、马来、日、俄、泰、蒙、老）。"""
 
     text = DEFAULT_TARGETS_RAW if raw is None or not raw.strip() else raw
     entries = [clean_text(part) for part in TARGET_SPLIT_PATTERN.split(text)]
@@ -488,7 +493,8 @@ def resolve_targets(cli_targets: str | None, env: Mapping[str, str] | None = Non
     env_raw = environment.get(TARGETS_ENV_NAME)
     if env_raw is not None and env_raw.strip():
         return parse_targets(env_raw), f"环境变量 {TARGETS_ENV_NAME}"
-    return parse_targets(DEFAULT_TARGETS_RAW), "默认列表（中文 → 老挝:ภาษาไทย → 蒙古:Монгол）"
+    defaults = parse_targets(DEFAULT_TARGETS_RAW)
+    return defaults, "默认列表（" + " → ".join(target.raw for target in defaults) + "）"
 
 
 class NextStepper:

@@ -223,7 +223,7 @@ export function ScriptPanel({
                 className="script-option-input script-option-textarea"
                 value={multilangTargets}
                 onChange={handleMultilangTargetsChange}
-                placeholder="如：哈萨克斯坦:俄语, 蒙古:蒙古语（留空默认中文/老挝/蒙古）"
+                placeholder="如：哈萨克斯坦:俄语, 蒙古:蒙古语（留空默认中→英→马来→日→俄→泰→蒙→老）"
                 rows={3}
                 maxLength={MULTILANG_TARGETS_MAX_LENGTH}
                 disabled={!canEditInputs}

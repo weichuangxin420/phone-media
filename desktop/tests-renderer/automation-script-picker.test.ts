@@ -154,6 +154,7 @@ test("控制台为拼多多 OCR 脚本提供 goodsId 与 OCR 目标输入并精�
   assert.match(mainSource, /runParams\.multilangTargets = multilangTargets;/);
   assert.match(hook, /if \(scriptSupportsMultilangTargetsInput\(path\)\) \{[\s\S]*?request\.multilangTargets = trimmedTargets;/);
   assert.match(scriptPanel, /目标国家\/语言/);
+  assert.match(scriptPanel, /placeholder="[^"]*留空默认中→英→马来→日→俄→泰→蒙→老[^"]*"/);
   assert.match(scriptPanel, /maxLength=\{MULTILANG_TARGETS_MAX_LENGTH\}/);
   for (const source of [consoleWindow, automationPanel]) {
     assert.match(source, /multilangTargets=\{session\.multilangTargets\}/);

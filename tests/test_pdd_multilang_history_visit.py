@@ -240,6 +240,24 @@ class PageClassificationTests(unittest.TestCase):
         self.assertEqual(pdd.region_row_center(chinese, "country"), (618, 379))
         self.assertEqual(pdd.region_row_center(chinese, "language"), (618, 559))
 
+    def test_region_page_reads_malay_japanese_and_lao_language_labels(self):
+        cases = [
+            ("马来西亚", "Bahasa Melayu", "ms"),
+            ("日本", "日本語", "ja"),
+            ("老挝", "ภาษาลาว", "lo"),
+        ]
+        for country, language, expected in cases:
+            screen = pdd.parse_screen(
+                _hierarchy(
+                    _node("OK", bounds="[37,979][1162,1128]"),
+                    _node(f"国家/地区{country}", bounds="[37,288][1200,471]"),
+                    _node(f"语言{language}", bounds="[37,468][1200,651]"),
+                )
+            )
+            self.assertEqual(screen.state, "region", language)
+            values = pdd.read_region_values(screen)
+            self.assertEqual(values.language, expected, language)
+
     def test_product_page_hero_title(self):
         title = "【小米】盒子5 智能网络电视机顶盒"
         xml = _hierarchy(
@@ -291,8 +309,19 @@ class EntrypointTests(unittest.TestCase):
 class ArbitraryTargetsAndOcrTests(unittest.TestCase):
     def test_parse_targets_default_and_custom_formats(self):
         defaults = pdd.parse_targets(None)
-        self.assertEqual([t.language_code for t in defaults], ["zh", "th", "mn"])
-        self.assertEqual([t.country for t in defaults], [None, "老挝", "蒙古"])
+        self.assertEqual([t.language_code for t in defaults], ["zh", "en", "ms", "ja", "ru", "th", "mn", "lo"])
+        self.assertEqual([t.country for t in defaults], [None, None, "马来西亚", "日本", "哈萨克斯坦", "泰国", "蒙古", "老挝"])
+        self.assertEqual([t.language for t in defaults], ["中文", "English", "Bahasa Melayu", "日本語", "Русский", "ภาษาไทย", "Монгол", "ภาษาลาว"])
+        self.assertEqual([t.display_name for t in defaults], [
+            "中文",
+            "English",
+            "马来西亚 / 马来语（Bahasa Melayu）",
+            "日本 / 日语（日本語）",
+            "哈萨克斯坦 / 俄语（Русский）",
+            "泰国 / 泰语（ภาษาไทย）",
+            "蒙古 / 蒙古语（Монгол）",
+            "老挝 / 老挝语（ภาษาลาว）",
+        ])
 
         custom = pdd.parse_targets("哈萨克斯坦:Русский，越南/Tiếng Việt\n日本：日语; English、新加坡")
         self.assertEqual(len(custom), 5)
@@ -304,6 +333,29 @@ class ArbitraryTargetsAndOcrTests(unittest.TestCase):
 
         aliases = pdd.parse_targets("蒙古语, 中文, 哈萨克语")
         self.assertEqual([(t.country, t.language) for t in aliases], [("蒙古", "Монгол"), (None, "中文"), ("哈萨克斯坦", "Қазақша")])
+
+    def test_parse_targets_supports_shorthand_eight_language_order(self):
+        short = pdd.parse_targets("中、英、马来语、日语、俄语、泰语、蒙古语、老挝语")
+        defaults = pdd.parse_targets(None)
+        self.assertEqual([t.language_code for t in short], [t.language_code for t in defaults])
+        self.assertEqual([t.country for t in short], [t.country for t in defaults])
+        self.assertEqual([t.language_code for t in short], ["zh", "en", "ms", "ja", "ru", "th", "mn", "lo"])
+
+    def test_resolve_targets_default_order_and_precedence(self):
+        targets, source = pdd.resolve_targets(None, {})
+        self.assertEqual(
+            [t.language_code for t in targets],
+            ["zh", "en", "ms", "ja", "ru", "th", "mn", "lo"],
+        )
+        self.assertEqual(source, "默认列表（中文 → 英语 → 马来语 → 日语 → 俄语 → 泰语 → 蒙古语 → 老挝语）")
+
+        env_targets, env_source = pdd.resolve_targets(None, {"PDD_MULTILANG_TARGETS": "日语, 中文"})
+        self.assertEqual([t.language_code for t in env_targets], ["ja", "zh"])
+        self.assertEqual(env_source, "环境变量 PDD_MULTILANG_TARGETS")
+
+        cli_targets, cli_source = pdd.resolve_targets("泰语, 英语", {"PDD_MULTILANG_TARGETS": "日语"})
+        self.assertEqual([t.language_code for t in cli_targets], ["th", "en"])
+        self.assertEqual(cli_source, "命令行参数 --targets")
 
     def test_parse_targets_rejects_invalid_pairs(self):
         for bad in (":日语", "日本:", "日本/"):
@@ -558,6 +610,50 @@ class ArbitraryTargetsAndOcrTests(unittest.TestCase):
                 runner.select_language_for_target(target)
         adb.keyevent.assert_called_once_with("KEYCODE_BACK")
 
+    def test_select_language_probes_fourth_row_for_lao_under_laos(self):
+        region_zh = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("国家/地区老挝", bounds="[37,288][1200,471]"),
+                _node("语言中文", bounds="[37,468][1200,651]"),
+            )
+        )
+        region_th = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("ประเทศ/ภูมิภาคลาว", bounds="[37,288][1200,471]"),
+                _node("ภาษาไทย", bounds="[37,468][1200,651]"),
+            )
+        )
+        region_lo = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("ประเทศ/ภูมิภาคลาว", bounds="[37,288][1200,471]"),
+                _node("ภาษาลาว", bounds="[37,468][1200,651]"),
+            )
+        )
+        lang_sheet = [
+            pdd.OcrItem("中文", 1.0, 40, 1661, 100, 54),
+            pdd.OcrItem("English", 1.0, 40, 1806, 160, 55),
+        ]
+        adb = mock.Mock()
+        runner = pdd.MultilangRunner(adb, pdd.NextStepper(env={}, stdin=io.StringIO(""), stdout=io.StringIO()), ocr_helper="/fake/pmd-ocr")
+        runner.width, runner.height = 1200, 2670
+        target = pdd.parse_targets("老挝语")[0]
+        with (
+            mock.patch.object(runner, "_open_picker_sheet") as open_mock,
+            mock.patch.object(runner, "_dump_screen", side_effect=[region_zh, region_th, region_lo]),
+            mock.patch.object(runner, "_ocr_current_sheet", return_value=lang_sheet),
+            mock.patch.object(pdd.time, "sleep"),
+        ):
+            values = runner.select_language_for_target(target)
+        self.assertIn("ภาษาลาว", values.language_text)
+        self.assertEqual((target.country, target.language_code), ("老挝", "lo"))
+        self.assertEqual(open_mock.call_count, 2)
+        # 第 3 行是 ภาษาไทย（泰语），第 4 行才是 ภาษาลาว（老挝语）
+        adb.tap.assert_any_call(600, 1978)
+        adb.tap.assert_any_call(600, 2123)
+
     def test_select_country_scrolls_up_when_down_reaches_end(self):
         region_ru = pdd.parse_screen(
             _hierarchy(
@@ -621,6 +717,26 @@ class ArbitraryTargetsAndOcrTests(unittest.TestCase):
             on_profile = runner._switch_to_target(target, profile_zh)
         self.assertFalse(on_profile)
         confirm_mock.assert_not_called()
+
+    def test_runner_default_order_visits_all_eight_languages(self):
+        runner = pdd.MultilangRunner(
+            mock.Mock(),
+            pdd.NextStepper(env={}, stdin=io.StringIO(""), stdout=io.StringIO()),
+            ocr_helper="/fake/pmd-ocr",
+        )
+        visited: list[str] = []
+        with (
+            mock.patch.object(runner, "go_profile", return_value=object()),
+            mock.patch.object(runner, "_switch_to_target", return_value=False),
+            mock.patch.object(
+                runner,
+                "_visit_history_first_product",
+                side_effect=lambda target, start_on_profile: (visited.append(target.language_code), f"商品-{target.language_code}")[1],
+            ),
+        ):
+            results = runner.run()
+        self.assertEqual(visited, ["zh", "en", "ms", "ja", "ru", "th", "mn", "lo"])
+        self.assertEqual(list(results), ["中文", "英语", "马来语", "日语", "俄语", "泰语", "蒙古语", "老挝语"])
 
     def test_runner_preserves_duplicate_targets_in_results(self):
         targets = pdd.parse_targets("中文, 中文")

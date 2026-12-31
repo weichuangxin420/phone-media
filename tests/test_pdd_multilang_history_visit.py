@@ -244,7 +244,7 @@ class PageClassificationTests(unittest.TestCase):
         cases = [
             ("马来西亚", "Bahasa Melayu", "ms"),
             ("日本", "日本語", "ja"),
-            ("老挝", "ภาษาลาว", "lo"),
+            ("老挝", "ພາສາລາວ", "lo"),
         ]
         for country, language, expected in cases:
             screen = pdd.parse_screen(
@@ -279,7 +279,9 @@ class PageClassificationTests(unittest.TestCase):
         self.assertEqual(pdd.COUNTRY_OPTION_Y_RATIO["laos"], 0.7022)
         self.assertEqual(pdd.COUNTRY_OPTION_Y_RATIO["mongolia"], 0.8052)
         self.assertIn("ภาษาไทย", pdd.LANGUAGE_LABEL_TOKENS["th"])
+        self.assertNotIn("ພາສາລາວ", pdd.LANGUAGE_LABEL_TOKENS["th"])
         self.assertNotIn("ภาษาลาว", pdd.LANGUAGE_LABEL_TOKENS["th"])
+        self.assertEqual(pdd.LANGUAGE_LABEL_TOKENS["lo"], "ພາສາລາວ")
         self.assertIn("Монгол", pdd.LANGUAGE_LABEL_TOKENS["mn"])
 
 
@@ -303,7 +305,9 @@ class EntrypointTests(unittest.TestCase):
         self.assertIn("PHONE_MEDIA_AUTOMATION_CONTROL", source)
         self.assertIn("NEXT_SIGNAL_MARKER", source)
         self.assertIn("等待下一步", source)
-        self.assertGreaterEqual(source.count(".stepper.wait("), 10)
+        # 精简后只保留每个目标跳转到商详前的一次"下一步"等待。
+        self.assertEqual(source.count(".stepper.wait("), 1)
+        self.assertIn('self.stepper.wait(f"打开历史浏览第一个商品（{target.display_name}）")', source)
 
 
 class ArbitraryTargetsAndOcrTests(unittest.TestCase):
@@ -311,7 +315,7 @@ class ArbitraryTargetsAndOcrTests(unittest.TestCase):
         defaults = pdd.parse_targets(None)
         self.assertEqual([t.language_code for t in defaults], ["zh", "en", "ms", "ja", "ru", "th", "mn", "lo"])
         self.assertEqual([t.country for t in defaults], [None, None, "马来西亚", "日本", "哈萨克斯坦", "泰国", "蒙古", "老挝"])
-        self.assertEqual([t.language for t in defaults], ["中文", "English", "Bahasa Melayu", "日本語", "Русский", "ภาษาไทย", "Монгол", "ภาษาลาว"])
+        self.assertEqual([t.language for t in defaults], ["中文", "English", "Bahasa Melayu", "日本語", "Русский", "ภาษาไทย", "Монгол", "ພາສາລາວ"])
         self.assertEqual([t.display_name for t in defaults], [
             "中文",
             "English",
@@ -320,7 +324,7 @@ class ArbitraryTargetsAndOcrTests(unittest.TestCase):
             "哈萨克斯坦 / 俄语（Русский）",
             "泰国 / 泰语（ภาษาไทย）",
             "蒙古 / 蒙古语（Монгол）",
-            "老挝 / 老挝语（ภาษาลาว）",
+            "老挝 / 老挝语（ພາສາລາວ）",
         ])
 
         custom = pdd.parse_targets("哈萨克斯坦:Русский，越南/Tiếng Việt\n日本：日语; English、新加坡")
@@ -443,7 +447,8 @@ class ArbitraryTargetsAndOcrTests(unittest.TestCase):
                 _node("语言中文", bounds="[37,468][1200,651]"),
             )
         )
-        screens = [region_zh, region_zh, region_kz]
+        # 初始读取 + 点击后回读；弹层复用缓存坐标不再多读一次。
+        screens = [region_zh, region_kz]
         ocr_pages = [
             [pdd.OcrItem("中国香港", 1.0, 40, 1100, 180, 50)],
             [pdd.OcrItem("哈萨克斯坦", 1.0, 40, 1960, 240, 54)],
@@ -487,7 +492,7 @@ class ArbitraryTargetsAndOcrTests(unittest.TestCase):
         runner.width, runner.height = 1200, 2670
         target = pdd.parse_targets("哈萨克斯坦:Русский")[0]
         with (
-            mock.patch.object(runner, "_dump_screen", side_effect=[region_zh, region_zh, region_ru]),
+            mock.patch.object(runner, "_dump_screen", side_effect=[region_zh, region_ru]),
             mock.patch.object(runner, "_ocr_current_sheet", return_value=lang_sheet),
             mock.patch.object(pdd.time, "sleep"),
         ):
@@ -629,7 +634,7 @@ class ArbitraryTargetsAndOcrTests(unittest.TestCase):
             _hierarchy(
                 _node("确定", bounds="[37,979][1162,1128]"),
                 _node("ประเทศ/ภูมิภาคลาว", bounds="[37,288][1200,471]"),
-                _node("ภาษาลาว", bounds="[37,468][1200,651]"),
+                _node("ພາສາລາວ", bounds="[37,468][1200,651]"),
             )
         )
         lang_sheet = [
@@ -647,10 +652,10 @@ class ArbitraryTargetsAndOcrTests(unittest.TestCase):
             mock.patch.object(pdd.time, "sleep"),
         ):
             values = runner.select_language_for_target(target)
-        self.assertIn("ภาษาลาว", values.language_text)
+        self.assertIn("ພາສາລາວ", values.language_text)
         self.assertEqual((target.country, target.language_code), ("老挝", "lo"))
         self.assertEqual(open_mock.call_count, 2)
-        # 第 3 行是 ภาษาไทย（泰语），第 4 行才是 ภาษาลาว（老挝语）
+        # 第 3 行是 ภาษาไทย（泰语），第 4 行才是 ພາສາລາວ（老挝语，老挝文）
         adb.tap.assert_any_call(600, 1978)
         adb.tap.assert_any_call(600, 2123)
 
@@ -677,7 +682,7 @@ class ArbitraryTargetsAndOcrTests(unittest.TestCase):
         runner.width, runner.height = 1200, 2670
         target = pdd.parse_targets("老挝:ภาษาไทย")[0]
         with (
-            mock.patch.object(runner, "_dump_screen", side_effect=[region_ru, region_ru, region_la]),
+            mock.patch.object(runner, "_dump_screen", side_effect=[region_ru, region_la]),
             mock.patch.object(runner, "_ocr_current_sheet", side_effect=[end_page, end_page, end_page, mid_page, found_page]),
             mock.patch.object(pdd.time, "sleep"),
         ):
@@ -697,21 +702,19 @@ class ArbitraryTargetsAndOcrTests(unittest.TestCase):
                 _node("个人中心", bounds="[960,2500][1200,2650]", clickable=True),
             )
         )
-        region_ready = pdd.RegionValues(
-            country_text="国家/地区蒙古",
-            language_text="语言Монгол",
-            country="蒙古",
-            language="Монгол",
-            confirm_label="确定",
-            has_confirm_geometry=True,
+        region_ready = pdd.parse_screen(
+            _hierarchy(
+                _node("确定", bounds="[37,979][1162,1128]"),
+                _node("国家/地区蒙古", bounds="[37,288][1200,471]"),
+                _node("语言Монгол", bounds="[37,468][1200,651]"),
+            )
         )
         adb = mock.Mock()
         runner = pdd.MultilangRunner(adb, pdd.NextStepper(env={}, stdin=io.StringIO(""), stdout=io.StringIO()), ocr_helper="/fake/pmd-ocr")
         target = pdd.parse_targets("蒙古:Монгол")[0]
         with (
             mock.patch.object(runner, "open_settings"),
-            mock.patch.object(runner, "open_region"),
-            mock.patch.object(runner, "_read_region", return_value=region_ready),
+            mock.patch.object(runner, "open_region", return_value=region_ready),
             mock.patch.object(runner, "confirm_region_and_wait") as confirm_mock,
         ):
             on_profile = runner._switch_to_target(target, profile_zh)

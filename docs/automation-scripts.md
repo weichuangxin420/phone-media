@@ -7,7 +7,7 @@
 相关文件：
 
 - 示例脚本 1：[examples/automation/pdd_goods_ocr_search.py](../examples/automation/pdd_goods_ocr_search.py)（按 goodsId 逐个搜索商品链接并 OCR 匹配文案；仅支持真实 Android，使用 adb、`uiautomator dump`、macOS 的 `pmd-ocr` helper 与应用自带的只读控制剪贴板组件粘贴链接（不切换输入法）；脚本逻辑用 Python 标准库，Windows 未验证）
-- 示例脚本 2：[examples/automation/pdd_multilang_history_visit.py](../examples/automation/pdd_multilang_history_visit.py)（支持任意国家/地区与语言，中文作跳板，按顺序访问历史浏览第一个商品；留空默认中文 → 英语 → 马来语 → 日语 → 俄语 → 泰语 → 蒙古语 → 老挝语（单个语言自动映射对应默认国家）；仅支持真实 Android，使用 adb / `uiautomator dump` 与 macOS `pmd-ocr` helper，纯 Python 标准库；Windows OCR 未验证）
+- 示例脚本 2：[examples/automation/pdd_multilang_history_visit.py](../examples/automation/pdd_multilang_history_visit.py)（支持任意国家/地区与语言，中文作跳板，按顺序访问历史浏览第一个商品；留空默认中文 → 英语 → 马来语 → 日语 → 俄语 → 泰语 → 蒙古语 → 老挝语（单个语言自动映射对应默认国家）；仅支持真实 Android，使用 adb / `uiautomator dump` 与 macOS `pmd-ocr` helper，纯 Python 标准库；2026-12-31 起每个目标只在跳转到商详前等待一次「下一步」（8 个默认目标共 8 次），桌面端可按 →（右方向键）推进；Windows OCR 未验证）
 - 拼多多示例配置：[examples/automation/pdd_goods_ocr_search.config.json](../examples/automation/pdd_goods_ocr_search.config.json)
 - 示例说明：[examples/automation/README.md](../examples/automation/README.md)
 - 实现模块：`automation_backend.py`（脚本校验、环境变量与子进程执行，不含界面代码）；桌面端预设目录列表与启动路径校验在 `desktop/src/shared/automation-scripts.ts`（主进程 IPC `automationListScripts`）
@@ -23,7 +23,7 @@
 7. “停止”会终止脚本进程（macOS / Linux 下连同脚本所在的进程组，Windows 的差异见“输出、日志上限与停止行为”）；关闭控制台窗口时如果脚本仍在运行，会先询问是否停止（投屏共窗模式下关闭投屏窗口同样会先询问，确认后先停止脚本再关闭窗口），退出应用时会强制停止。
 8. 脚本输出只显示在控制台窗口，不写入应用的内存诊断日志（`memory.jsonl`）。与自动化脚本相关的事件只记录平台、脚本后缀、成功/停止、退出码、耗时和子进程 PID，不记录脚本输出和设备 ID。
 
-「下一步」信号（2026-12-26）：桌面端控制台新增 `awaitingNext` 状态与「下一步」按钮。脚本按约定打印 `等待下一步：…` 与控制标记 `@@PMD_NEXT@@` 后阻塞读取 stdin；后端拦截该标记（不进入日志或事件）并上报等待状态，用户每点一次「下一步」，后端向脚本 stdin 写入一行 `next`，脚本执行一个用户步骤。页面加载、OCR 重试、页面跳转等步骤内部的条件轮询仍自动等待。协议细节见下文「下一步信号协议」；Tk 控制台没有按钮，检测到等待时自动发送继续信号。
+「下一步」信号（2026-12-26）：桌面端控制台新增 `awaitingNext` 状态与「下一步」按钮。脚本按约定打印 `等待下一步：…` 与控制标记 `@@PMD_NEXT@@` 后阻塞读取 stdin；后端拦截该标记（不进入日志或事件）并上报等待状态，用户每点一次「下一步」，后端向脚本 stdin 写入一行 `next`，脚本执行一个用户步骤。页面加载、OCR 重试、页面跳转等步骤内部的条件轮询仍自动等待。桌面端等待时还可在控制台窗口按 →（右方向键）发送继续信号（投屏内嵌面板与独立控制台均支持，按钮显示 → 提示）。协议细节见下文「下一步信号协议」；Tk 控制台没有按钮，检测到等待时自动发送继续信号。
 
 投屏共窗模式的行为边界：打开投屏时，只有从未运行过脚本（`idle`）的独立控制台会并入投屏窗口并初始展开；运行中或已有结束结果（`succeeded`/`failed`/`stopped`）的独立控制台不会强制关闭，避免丢失日志与结果。收起面板不中断脚本；全屏时面板是右侧覆盖抽屉；面板内 `Esc` 只收起面板，不发送 Android 返回键。实验功能开关只控制入口显隐，关闭不会关闭已展开的面板或已打开的控制台，也不会中断脚本。
 
@@ -120,9 +120,9 @@ else:
 - **注入**：`automation_backend.build_script_command` 固定注入 `PHONE_MEDIA_AUTOMATION_CONTROL=1`（`extra_env` 不可覆盖）；`AutomationScriptRunner` 用 UTF-8 文本管道作为脚本 stdin。
 - **脚本约定**：每个用户步骤前打印一行 `等待下一步：<说明>`，再打印一行精确的 `@@PMD_NEXT@@`（`NEXT_SIGNAL_MARKER`），然后阻塞读取一行 stdin；收到 `next` 才执行该步骤。页面加载、界面跳转、OCR 重试等属于步骤内部的条件轮询，保留自动等待，不使用固定延时推进用户步骤。
 - **后端**：读取输出时按去掉 CR/LF 后的整行精确匹配 marker；marker 不进入待取输出缓冲、控制台日志或事件，marker 前后的普通行照常输出。`AutomationScriptRunner.awaiting_next` 表示是否在等待；`signal_next()` 只在运行中且等待时向 stdin 写入 `next\n` 并 flush，成功清除等待并返回 True；写入失败时清除等待并返回 False。运行结束、停止或脚本退出会复位 `awaiting_next` 并关闭 stdin；重复等待会再次置 true。
-- **桌面端**：`AutomationState.awaitingNext: boolean`（旧 sidecar 缺省 false）；sidecar 方法 `automation.next`，IPC `pmd:automation-next`（`DesktopBridge.signalAutomationNext()`）。只有 `status=running`、`awaitingNext=true` 且没有其它操作进行中时「下一步」按钮可点；等待时状态栏显示「等待下一步 · 已运行 N 秒」（warning 色）。独立控制台窗口与投屏共窗 420px 面板都是「运行 / 下一步 / 停止」三个按钮；发送中「下一步」显示「正在继续…」并禁用。非等待状态调用返回「当前没有等待继续的自动化脚本。」；写入失败返回「向脚本发送继续信号失败，请重新运行脚本。」。渲染层用状态事件版本防护忽略发送期间到达的旧快照，避免快速进入下一次等待时界面回退。
+- **桌面端**：`AutomationState.awaitingNext: boolean`（旧 sidecar 缺省 false）；sidecar 方法 `automation.next`，IPC `pmd:automation-next`（`DesktopBridge.signalAutomationNext()`）。只有 `status=running`、`awaitingNext=true` 且没有其它操作进行中时「下一步」按钮可点；等待时状态栏显示「等待下一步 · 已运行 N 秒」（warning 色）。独立控制台窗口与投屏共窗 420px 面板都是「运行 / 下一步 / 停止」三个按钮；发送中「下一步」显示「正在继续…」并禁用。非等待状态调用返回「当前没有等待继续的自动化脚本。」；写入失败返回「向脚本发送继续信号失败，请重新运行脚本。」。渲染层用状态事件版本防护忽略发送期间到达的旧快照，避免快速进入下一次等待时界面回退。等待时可直接按 →（右方向键）触发同一个 `signalNext()`：内嵌面板与独立控制台共用纯函数 `automationNextShortcut()`，仅在 `running && awaitingNext && busy === null`、无输入焦点（禁用的输入控件除外）、设置页/关闭确认框未打开、非按键连发且无修饰键时触发；否则保留方向键默认行为，按钮 title 与等待时的 kbd 标记显示 →。
 - **Tk 与手动运行**：Tk 控制台（`app.py`）没有「下一步」按钮，轮询发现 `awaiting_next` 时自动调用 `signal_next()` 继续。手动终端运行示例脚本时，未注入 `PHONE_MEDIA_AUTOMATION_CONTROL` 时 TTY 按 Enter 继续、非交互 stdin 自动继续；也可以自行设置该变量并逐行向 stdin 写 `next` 模拟控制台。
-- **测试**：`tests/test_automation_backend.py`（marker 拦截且不入日志、awaiting_next / signal_next、结束/停止复位、stdin 关闭、注入变量不可覆盖）、`desktop/tests/test_sidecar_automation.py`（`automation.next` 状态校验与真实等待子进程推进）、`desktop/tests-renderer/automation-script-picker.test.ts`（「下一步」按钮禁用条件、状态文案与两个宿主的接线）。
+- **测试**：`tests/test_automation_backend.py`（marker 拦截且不入日志、awaiting_next / signal_next、结束/停止复位、stdin 关闭、注入变量不可覆盖）、`desktop/tests/test_sidecar_automation.py`（`automation.next` 状态校验与真实等待子进程推进）、`desktop/tests-renderer/automation-script-picker.test.ts`（「下一步」按钮禁用条件、状态文案、→ 快捷键纯函数/输入框守卫以及两个宿主的接线）。
 
 ## 自定义虚拟环境与第三方库
 
@@ -236,25 +236,32 @@ py -3 -m venv .venv
 
 [examples/automation/pdd_multilang_history_visit.py](../examples/automation/pdd_multilang_history_visit.py) 在真实 Android 手机的拼多多 App 中，支持切换任意国家/地区与语言（以**中文**作为跳板），并严格按目标列表顺序打开各语言「历史浏览」日期分组下方的第一个商品。仅当列表包含「中文」时访问中文历史浏览；未填写目标时默认沿用 `中文, 英语, 马来语, 日语, 俄语, 泰语, 蒙古语, 老挝语`。
 
-默认 8 项按顺序执行：中文 → 英语（`English`）→ 马来语（马来西亚 / `Bahasa Melayu`）→ 日语（日本 / `日本語`）→ 俄语（哈萨克斯坦 / `Русский`）→ 泰语（泰国 / `ภาษาไทย`）→ 蒙古语（蒙古 / `Монгол`）→ 老挝语（老挝 / `ภาษาลาว`）；中文与英语不切换国家。
+默认 8 项按顺序执行：中文 → 英语（`English`）→ 马来语（马来西亚 / `Bahasa Melayu`）→ 日语（日本 / `日本語`）→ 俄语（哈萨克斯坦 / `Русский`）→ 泰语（泰国 / `ภาษาไทย`）→ 蒙古语（蒙古 / `Монгол`）→ 老挝语（老挝 / `ພາສາລາວ`）；中文与英语不切换国家。
 
 - 输入格式与优先级：支持逗号（中英文）、分号、顿号、换行分隔，可写 `国家:语言` / `国家/语言`（如 `哈萨克斯坦:Русский, 蒙古:Монгол`、`越南:Tiếng Việt`）、单个语言别名（`俄语`、`哈萨克语`、`English`、`中文` 等）或单个中文国家名（自动选非中/英本地语言）。优先级：`--targets` > 环境变量 `PDD_MULTILANG_TARGETS` > 默认 8 项（顺序见上）；桌面端控制台选中脚本后显示「目标国家/语言」输入框（经 `PDD_MULTILANG_TARGETS` 注入，上限 2000 字符，协议保持 21）。
 - 页面识别与选择器定位：几何结构（底部最右 tab、顶部右侧设置、设置页第 6 行、地区页两行与宽确认按钮、历史浏览快捷栏第 4 列）+ 已知字典兜底，避免对全量翻译的依赖；同时排除首页搜索栏/`拍照搜索`与大卡片以免误判为个人中心。在中文界面打开国家弹层后通过 `pmd-ocr` 滚动精确匹配中文国家名（避免「中国」误中港澳台、「蒙古」误中内蒙古）；语言弹层优先 OCR 命中，遇到 Apple Vision（`zh-Hans`/`en-US`）未覆盖的小语种（俄语/哈萨克语/泰语/老挝语/蒙古语等），基于 OCR 实测的 `中文`/`English` 行距动态探测第 3 行及后续行并回读地区页 XML 原文精准确认。
 - 「历史浏览第一个商品」= 历史浏览页面中日期分组下方的第一条商品行，点击其图片区域；不是页面顶部的横向推荐卡片。
-- 仅 Android，需要真实设备、可用的 adb、`uiautomator dump`、macOS `pmd-ocr` helper 与已登录的拼多多。所有用户步骤通过 `NextStepper` 等待「下一步」信号；页面加载、滚动与 OCR 内部过程自动完成。
+- 仅 Android，需要真实设备、可用的 adb、`uiautomator dump`、macOS `pmd-ocr` helper 与已登录的拼多多。2026-12-31 精简后，每个目标只在跳转商详前通过 `NextStepper` 等待一次「下一步」：「打开历史浏览第一个商品（<目标>）」；进入个人中心、切回中文跳板、选择国家/语言、打开历史浏览均在阶段内自动完成。为提速，复用刚读取的个人中心/设置/地区页/历史页结构减少重复 dump，移除历史点击后的重复商品页等待，缩短固定 sleep 与重试，并对确认按钮复用缓存地区页；必要的页面切换确认、国家 OCR 滚动、语言探测与地区页 XML 回读仍保留。桌面端等待时可按 →（右方向键）推进下一步。
 - 退出码：`0` 完成；`1` 设备 / adb / OCR / 界面操作错误；`2` 参数或平台错误；`130` 中断。
 - 限制：当前只在 1200×2670 的小米 14 / Android 16 上验证；部分国家可选语言由拼多多服务端决定（实测 `韩国` 仅提供 `中文`/`English`）；Windows OCR、iPhone 与其它 Android 机型未验证。
-- 自动化测试：`tests/test_pdd_multilang_history_visit.py` **38 项**（含 `parse_targets`、默认 8 项顺序与默认国家映射、`resolve_targets` 优先级、完整 8 阶段运行顺序、繁简中文隔离、未知语言几何导航、首页防误判、OCR 精确匹配与动态行距探测、老挝国家第 4 行 `ภาษาลาว` 探测、跳过中文历史等；不访问设备）。
+- 自动化测试：`tests/test_pdd_multilang_history_visit.py` **38 项**（含 `parse_targets`、默认 8 项顺序与默认国家映射、`resolve_targets` 优先级、完整 8 阶段运行顺序、繁简中文隔离、未知语言几何导航、首页防误判、OCR 精确匹配与动态行距探测、老挝国家第 4 行 `ພາສາລາວ` 探测、跳过中文历史等；不访问设备）。
 
 **真实设备验证（2026-12-29，Xiaomi 14 / Android 16，1200×2670）**：
 
 - 命令行 E2E（`--targets "哈萨克斯坦:Русский, 蒙古:Монгол"`，从俄语界面启动，使用安装版 `pmd-ocr`）：跳过中文历史，直接经中文跳板选中 `哈萨克斯坦` / `Русский`（动态行距第 3 行 `y=1978`）并打开俄语历史第一条商品；随后从俄语商详页切回中文跳板 → OCR 第 2 页命中 `蒙古` → 选中 `Монгол` 并打开蒙语历史第一条商品，终态退出码 0（耗时 2 分 35 秒，共 21 次等待信号）。
 - 隔离安装版控制台 CDP 验证：选中 `pdd_multilang_history_visit.py` 仅显示「目标国家/语言」文本框（占位符含 `哈萨克斯坦:俄语, 蒙古:蒙古语`），切回 `pdd_goods_ocr_search.py` 显示「商品 goodsId」「OCR 目标」；输入 `"中文"` 点击「运行」确认 `目标来源：环境变量 PDD_MULTILANG_TARGETS`、逐次点击「下一步」生效、无 `@@PMD_NEXT@@` 泄漏、0 console error/exception（收尾 `"中文"` 商详页因手机预发环境返回「网络不太顺畅」而退出码 1，已退回中文历史页）。
 
-**默认顺序调整（2026-12-31，仅离线验证）**：
+**默认顺序调整（2026-12-31，先离线后真机验证）**：
 
 - 默认目标改为 8 项，`parse_targets` 自动得到对应国家与语言：中文 / 英语 / 马来西亚:马来语 / 日本:日语 / 哈萨克斯坦:俄语 / 泰国:泰语 / 蒙古:蒙古语 / 老挝:老挝语；`resolve_targets` 默认来源文本由解析结果生成，避免与服务端列表漂移。
-- 离线验证：`tests/test_pdd_multilang_history_visit.py` **38 项通过**，覆盖中/英简称解析、默认顺序、默认国家映射、环境变量/命令行优先级、默认 8 阶段运行顺序及老挝语第 4 行 `ภาษาลาว` 探测。当时没有真实 Android 手机连接，**未真机验证**新的默认顺序和马来语/日语/老挝语界面切换。
+- 离线验证：`tests/test_pdd_multilang_history_visit.py` **38 项通过**，覆盖中/英简称解析、默认顺序、默认国家映射、环境变量/命令行优先级、默认 8 阶段运行顺序及老挝语第 4 行 `ພາສາລາວ` 探测。当时没有真实 Android 手机连接，**未真机验证**新的默认顺序和马来语/日语/老挝语界面切换。
+
+**提速、→ 快捷键与真机验证（2026-12-31，Xiaomi 14 / Android 16，1200×2670）**：
+
+- 脚本改为每个目标只在跳转商详前等待 1 次「下一步」（默认 8 项 8 次），并复用刚读取的页面结构、弹层坐标与确认页缓存，删除历史/商品重复等待，缩短固定 sleep 与 dump 重试；页面切换校验、OCR 与地区页回读保留。控制台内嵌面板与独立控制台等待时均可按 →（右方向键）推进，按钮显示「下一步 →」。
+- 命令行走完整默认 8 项（旧版每阶段 2 个等待）：前 7 项依次通过，第 8 项老挝语在探测第 3–5 行时看到真实选项 `ພາສາລາວ`，因旧 token `ภาษาลาว` 不匹配而退出（总 377.9 秒）。修正 token/别名后，老挝语单项真机 **41.8 秒通过（1 次下一步，退出码 0）**。
+- 最终安装版投屏内嵌面板经 CDP 发送真实 ArrowRight（未点按钮）完成默认 8 项中前 6 项（中文→英语→马来语→日语→俄语→泰语），6 次等待的 title 与 kbd 均显示 →，空闲时 → 不触发；第 7 项开始时手机被用户切到抖音（`com.ss.android.ugc.aweme`），拼多多不在前台导致打开设置超时退出码 1，不是功能故障，未再占用用户手机重试。
+- 结论：8 种语言均已分别/顺序真机跑通，但最终版本一次连续默认 8 项整轮未完成（6/8 后用户接管手机）；独立控制台 → 为单测/静态接线覆盖。证据见 `desktop/artifacts/manual-test/multilang-speed-next-20261231/report.md`（ignored）。
 
 **历史默认三阶段验证（2026-12-26，Xiaomi 14 / Android 16，1200×2670）**：
 
@@ -296,7 +303,7 @@ py -3 -m venv .venv
 | 验证项 | 状态 | 说明 |
 | --- | --- | --- |
 | 示例脚本 PDD 商品搜索 + OCR（真实 Android / 隔离安装版控制台） | 已通过（2026-12-21；2026-12-26「下一步」步进控制台真机通过） | 真实 Xiaomi 14 / Android 16：命中即停、未命中返回搜索页继续、全部未命中退出码 3、非法输入退出码 2；默认配置 3 个示例 ID 全未命中，`PDD_GOODS_OCR_CONFIG` 覆盖配置首条命中；Windows 及其它机型未验证。2026-12-25 只保留本脚本、精简控制台并新增 OCR 目标输入。2026-12-26 隔离安装版控制台：2 个「下一步」门控各点一次，首次 OCR 命中「快速发货」，退出码 0、耗时 35 秒、console error 0 |
-| 示例脚本 pdd_multilang_history_visit.py（任意国家/语言，真实 Android / 隔离安装版控制台） | 已通过既有场景（2026-12-26 历史默认三阶段；2026-12-29 任意国家/语言 E2E + CDP 控件验证）；2026-12-31 默认 8 项顺序仅离线通过 | 真实 Xiaomi 14 / Android 16（1200×2670）：2026-12-29 `--targets "哈萨克斯坦:Русский, 蒙古:Монгол"`（不访问中文历史，仅中文作跳板）退出码 0 / 2 分 35 秒 / 21 次等待；隔离安装版 CDP 验证「目标国家/语言」输入框切换显隐、`PDD_MULTILANG_TARGETS` 注入与「下一步」步进（0 console error，收尾 `"中文"` 商详遇预发网络报错）。2026-12-26 默认三阶段通过；Windows OCR、iPhone、其它机型未验证 |
+| 示例脚本 pdd_multilang_history_visit.py（任意国家/语言，真实 Android / 隔离安装版控制台） | 已通过既有场景（2026-12-26 历史默认三阶段；2026-12-29 任意国家/语言 E2E + CDP 控件验证）；2026-12-31 提速与 → 快捷键已在真实 Xiaomi 14 验证前 6 项默认目标 + 老挝语单项，最终整轮 8/8 因用户接管手机未完成 | 真实 Xiaomi 14 / Android 16（1200×2670）：2026-12-29 `--targets "哈萨克斯坦:Русский, 蒙古:Монгол"`（不访问中文历史，仅中文作跳板）退出码 0 / 2 分 35 秒 / 21 次等待；隔离安装版 CDP 验证「目标国家/语言」输入框切换显隐、`PDD_MULTILANG_TARGETS` 注入与「下一步」步进（0 console error，收尾 `"中文"` 商详遇预发网络报错）。2026-12-26 默认三阶段通过；2026-12-31 最终安装版投屏内嵌面板用 → 完成 中文→英语→马来语→日语→俄语→泰语（6 次等待均由 → 推进），第 7 项时手机被用户切到抖音退出；命令行跑完前 7 项并暴露老挝语实为 `ພາສາລາວ`，修正后老挝语单项 41.8 秒通过；每目标仅跳转商详前 1 次等待。Windows OCR、iPhone、其它机型未验证 |
 | 环境变量缺失 / 平台值非法 | 已通过（2026-10-23） | 返回退出码 2 并输出中文错误，不执行设备命令 |
 | 应用内运行、环境变量注入、流式输出、退出码、重复运行 | 已通过（2026-10-23，真实 Android，历史脚本） | 当时的 `verify_real_device.py` 42 项检查全通过；脚本已于 2026-12-25 删除，输出与独立 adb 对照一致 |
 | 停止语义（根进程 + 子进程进程组清理） | 已通过（2026-10-23，macOS） | 运行中点“停止”后状态为“已停止”，根进程与子进程均退出、无残留；Windows 停止语义未验证 |

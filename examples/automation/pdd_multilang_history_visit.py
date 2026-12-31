@@ -7,15 +7,17 @@
   中文 → 英语 → 马来语 → 日语 → 俄语 → 泰语 → 蒙古语 → 老挝语。
   单个语言自动套用对应默认国家（马来语→马来西亚、日语→日本、俄语→哈萨克斯坦、
   泰语→泰国、蒙古语→蒙古、老挝语→老挝）；中文与英语不切换国家。
-  泰语（ภาษาไทย）与老挝语（ภาษาลาว）是两个不同选项。
+  泰语（ภาษาไทย）与老挝语（ພາສາລາວ）是两个不同选项（App 老挝语选项为老挝文）。
 - 仅当目标列表中包含「中文」时才会访问中文历史浏览；否则中文只作为跳板使用。
 
 步进方式：
 - 在 Phone Media 自动化控制台运行时，后端会注入 PHONE_MEDIA_AUTOMATION_CONTROL=1。
-  每个步骤开始前脚本打印「等待下一步：…」和一行控制标记 @@PMD_NEXT@@，然后从 stdin
-  等待控制台「下一步」按钮写入的 next；用户每点一次按钮执行一步。
+  每个目标只在「点击历史浏览第一个商品/跳转到商详」前打印「等待下一步：…」和控制标记 @@PMD_NEXT@@，
+  等待控制台「下一步」按钮或快捷键（→ / 右方向键）写入的 next；切换国家/语言、
+  进入个人中心、打开历史浏览等其他过程全部自动完成。
 - 直接在终端运行时：TTY 下按 Enter 继续；非交互 stdin（重定向/CI）自动继续。
-- 页面加载、国家列表滚动、OCR 定位等内部过程自动完成。
+- 为保持速度，已去掉重复页面校验与等待；仅保留必要的页面切换确认、国家/语言弹层 OCR
+  和回读地区页确认。
 
 说明：
 - 拼多多国家/地区与语言选择弹层没有 uiautomator 无障碍节点，本脚本复用本机 OCR helper
@@ -135,7 +137,7 @@ LANGUAGE_LABEL_TOKENS: dict[str, str] = {
     "en": "English",
     "th": "ภาษาไทย",
     "mn": "Монгол",
-    "lo": "ภาษาลาว",
+    "lo": "ພາສາລາວ",
     "ru": "Русский",
     "kk": "Қазақша",
     "vi": "Tiếng Việt",
@@ -160,7 +162,7 @@ LANGUAGE_NAMES: dict[str, str] = {
     "en": "English",
     "th": "泰语（ภาษาไทย）",
     "mn": "蒙古语（Монгол）",
-    "lo": "老挝语（ภาษาลาว）",
+    "lo": "老挝语（ພາສາລາວ）",
     "ru": "俄语（Русский）",
     "kk": "哈萨克语（Қазақша）",
     "vi": "越南语（Tiếng Việt）",
@@ -187,7 +189,7 @@ LANGUAGE_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
     "zh_tw": ("繁体中文", "繁體中文", "繁體", "zh-tw", "zh_tw", "zh-hk", "zh_hk"),
     "en": ("english", "英语", "英文", "英", "en", "en-us", "en_us"),
     "th": ("ภาษาไทย", "泰语", "泰文", "th", "thai"),
-    "lo": ("ภาษาลาว", "老挝语", "老挝文", "lo", "lao"),
+    "lo": ("ພາສາລາວ", "ภาษาลาว", "老挝语", "老挝文", "lo", "lao"),
     "mn": ("монгол", "蒙古语", "蒙语", "蒙古文", "mn", "mongolian"),
     "ru": ("русский", "俄语", "俄文", "ru", "russian"),
     "kk": ("қазақша", "қазақ тілі", "哈萨克语", "哈萨克文", "kk", "kazakh"),
@@ -203,7 +205,7 @@ LANGUAGE_MATCH_TOKENS: dict[str, tuple[str, ...]] = {
     "zh_tw": ("繁體中文", "繁体中文", "繁體"),
     "en": ("English",),
     "th": ("ภาษาไทย",),
-    "lo": ("ภาษาลาว",),
+    "lo": ("ພາສາລາວ", "ภาษาลาว"),
     "mn": ("Монгол",),
     "ru": ("Русский",),
     "kk": ("Қазақша", "Қазақ тілі"),
@@ -1459,10 +1461,10 @@ class AdbClient:
             )
 
     def dump_ui(self) -> str:
-        """读取当前界面 XML；失败时重试，避免短暂动画导致误判。"""
+        """读取当前界面 XML；失败时只重试一次，避免额外等待拖慢流程。"""
 
         last_error = "无输出"
-        for attempt in range(3):
+        for attempt in range(2):
             dump = self._run(["shell", "uiautomator", "dump", "/sdcard/window.xml"], timeout=20, check=False)
             output = (dump.stdout or "").strip()
             if dump.returncode != 0 or "dumped to" not in output:
@@ -1473,8 +1475,8 @@ class AdbClient:
                 if cat.returncode == 0 and "<hierarchy" in xml:
                     return xml
                 last_error = "读取界面 XML 失败或内容不完整"
-            if attempt < 2:
-                time.sleep(0.4)
+            if attempt == 0:
+                time.sleep(0.25)
         raise AutomationError(f"读取手机界面结构失败（uiautomator dump）：{last_error}")
 
     def screencap_png(self, dest: Path, *, timeout: float = ADB_TIMEOUT) -> Path:
@@ -1580,12 +1582,14 @@ class MultilangRunner:
         self.ocr_helper = ocr_helper
         self.width = 0
         self.height = 0
+        self._last_screen: UiScreen | None = None
 
     # ---------- 底层界面读取、OCR 与点击 ----------
 
     def _dump_screen(self) -> UiScreen:
         xml = self.adb.dump_ui()
         screen = parse_screen(xml)
+        self._last_screen = screen
         if self.width == 0 or self.height == 0:
             self.width = screen.width
             self.height = screen.height
@@ -1629,7 +1633,7 @@ class MultilangRunner:
                     return screen
             if time.monotonic() >= deadline:
                 break
-            time.sleep(0.35)
+            time.sleep(0.2)
         suffix = f"；最后一次读取错误：{last_error}" if last_error else ""
         raise AutomationError(f"{description}超时（当前界面：{PAGE_NAMES.get(last_state, last_state)}）{suffix}。")
 
@@ -1650,7 +1654,7 @@ class MultilangRunner:
             try:
                 screen = self._dump_screen()
             except AutomationError:
-                time.sleep(0.4)
+                time.sleep(0.2)
                 continue
             if screen.package and screen.package != PDD_PACKAGE:
                 if launches >= 2:
@@ -1660,7 +1664,7 @@ class MultilangRunner:
                 print("  拼多多不在前台，正在启动拼多多…", flush=True)
                 self._launch_pdd()
                 launches += 1
-                time.sleep(1.2)
+                time.sleep(0.8)
                 continue
             last_state = screen.state
             if last_state == "profile":
@@ -1669,16 +1673,17 @@ class MultilangRunner:
                 target = _find_profile_tab(screen)
                 if target is not None:
                     self._tap_center(target)
-                    time.sleep(0.8)
+                    time.sleep(0.3)
                     continue
             self.adb.keyevent("KEYCODE_BACK")
-            time.sleep(0.8)
+            time.sleep(0.3)
         raise AutomationError(f"未能进入拼多多个人中心（当前界面：{PAGE_NAMES.get(last_state, last_state)}）。")
 
     # ---------- 页面操作 ----------
 
-    def open_settings(self, lang: str | None) -> UiScreen:
-        screen = self._dump_screen()
+    def open_settings(self, lang: str | None, *, screen: UiScreen | None = None) -> UiScreen:
+        if screen is None:
+            screen = self._dump_screen()
         if screen.state != "profile":
             raise AutomationError("当前不在个人中心，无法打开设置。")
         element = find_profile_settings_button(screen, lang)
@@ -1687,8 +1692,9 @@ class MultilangRunner:
         self._tap_center(element)
         return self._wait_for_state("settings", timeout=6.0, description="打开设置页")
 
-    def open_region(self, lang: str | None) -> UiScreen:
-        screen = self._dump_screen()
+    def open_region(self, lang: str | None, *, screen: UiScreen | None = None) -> UiScreen:
+        if screen is None:
+            screen = self._dump_screen()
         if screen.state != "settings":
             raise AutomationError("当前不在设置页，无法进入国家与地区/语言/币种页面。")
         element = find_settings_region_entry(screen, lang)
@@ -1701,22 +1707,27 @@ class MultilangRunner:
         screen = self._dump_screen()
         if screen.state != "region":
             raise AutomationError(f"当前不在国家/地区/语言页（当前界面：{PAGE_NAMES.get(screen.state, screen.state)}）。")
+        self._last_screen = screen
         return read_region_values(screen)
 
     def _open_picker_sheet(self, which: str) -> None:
-        screen = self._dump_screen()
+        # 调用方刚读取过地区页，直接复用缓存坐标，省掉一次约 2 秒的界面读取。
+        screen = self._last_screen
+        if screen is None or screen.state != "region":
+            screen = self._dump_screen()
         if screen.state != "region":
             raise AutomationError(f"当前不在国家/地区/语言页（当前界面：{PAGE_NAMES.get(screen.state, screen.state)}）。")
         row_x, row_y = region_row_center(screen, which)
         self.adb.tap(row_x, row_y)
-        time.sleep(0.95)
+        time.sleep(0.4)
 
-    def select_country_in_chinese(self, target: TargetSpec) -> RegionValues:
+    def select_country_in_chinese(self, target: TargetSpec, *, values: RegionValues | None = None) -> RegionValues:
         """在中文界面的国家弹层中滚动并借助 OCR 精确点击目标国家。"""
 
         if not target.country:
-            return self._read_region()
-        values = self._read_region()
+            return values if values is not None else self._read_region()
+        if values is None:
+            values = self._read_region()
         if _text_matches_aliases(values.country_text, target.country_aliases):
             print(f"  国家/地区已是「{target.country}」，无需重新选择。", flush=True)
             return values
@@ -1738,7 +1749,7 @@ class MultilangRunner:
                         flush=True,
                     )
                     self.adb.tap(hit.cx, hit.cy)
-                    time.sleep(0.8)
+                    time.sleep(0.35)
                     values = self._read_region()
                     if _text_matches_aliases(values.country_text, target.country_aliases):
                         return values
@@ -1760,15 +1771,15 @@ class MultilangRunner:
                     end_y,
                     500,
                 )
-                time.sleep(0.75)
+                time.sleep(0.45)
         self.adb.keyevent("KEYCODE_BACK")
-        time.sleep(0.4)
+        time.sleep(0.25)
         raise AutomationError(f"在拼多多国家/地区列表中未找到「{target.country}」。")
 
     def _select_chinese_language_sheet(self) -> RegionValues:
         """从任意语言的语言弹层切回「中文」（OCR 优先，固定比例兜底）。"""
 
-        for attempt in range(3):
+        for attempt in range(2):
             self._open_picker_sheet("language")
             tap_x = self.width // 2
             tap_y = self._scaled_y(LANGUAGE_OPTION_Y_RATIO["zh"])
@@ -1778,20 +1789,21 @@ class MultilangRunner:
                 if hit is not None:
                     tap_x, tap_y = hit.cx, hit.cy
             self.adb.tap(tap_x, tap_y)
-            time.sleep(0.75)
+            time.sleep(0.35)
             values = self._read_region()
             if _text_matches_aliases(values.language_text, ("中文",)):
                 return values
             print(
-                f"  选择中文未生效（当前：{shorten(values.language_text, 60) or '未识别'}），重试 {attempt + 1}/3…",
+                f"  选择中文未生效（当前：{shorten(values.language_text, 60) or '未识别'}），重试 {attempt + 1}/2…",
                 flush=True,
             )
         raise AutomationError("无法在语言选择器中选择「中文」。")
 
-    def select_language_for_target(self, target: TargetSpec) -> RegionValues:
+    def select_language_for_target(self, target: TargetSpec, *, values: RegionValues | None = None) -> RegionValues:
         """在当前国家下选择目标语言：OCR 直接命中优先，否则按动态行距探测并回读 XML。"""
 
-        values = self._read_region()
+        if values is None:
+            values = self._read_region()
         if target.language is not None and _is_language_only_text(values.language_text, target.language_aliases):
             print(f"  语言已是「{shorten(_strip_region_prefix(values.language_text), 40)}」，无需重新选择。", flush=True)
             return values
@@ -1807,7 +1819,7 @@ class MultilangRunner:
                 )
                 self.adb.tap(direct_hit.cx, direct_hit.cy)
                 sheet_open = False
-                time.sleep(0.75)
+                time.sleep(0.35)
                 values = self._read_region()
                 if _is_language_only_text(values.language_text, target.language_aliases):
                     return values
@@ -1842,7 +1854,7 @@ class MultilangRunner:
             print(f"  探测语言弹层第 {row_idx + 1} 行 (y={probe_y})…", flush=True)
             self.adb.tap(self.width // 2, probe_y)
             sheet_open = False
-            time.sleep(0.75)
+            time.sleep(0.35)
             values = self._read_region()
             current_label = _strip_region_prefix(values.language_text)
             if current_label and current_label not in observed:
@@ -1862,7 +1874,7 @@ class MultilangRunner:
 
         if sheet_open:
             self.adb.keyevent("KEYCODE_BACK")
-            time.sleep(0.4)
+            time.sleep(0.25)
 
         found_text = " / ".join(observed) if observed else "无"
         country_hint = f"国家「{target.country}」下" if target.country else "当前国家下"
@@ -1871,8 +1883,10 @@ class MultilangRunner:
 
     def confirm_region_and_wait(self, target: TargetSpec, *, expect_chinese: bool = False) -> UiScreen:
         expected_name = "中文" if expect_chinese else target.display_name
-        for _attempt in range(2):
-            screen = self._dump_screen()
+        for attempt in range(2):
+            screen = self._last_screen if attempt == 0 else None
+            if screen is None or screen.state != "region":
+                screen = self._dump_screen()
             confirm = find_region_confirm(screen)
             if confirm is None:
                 raise AutomationError("未找到国家与地区页的「确定/OK」按钮。")
@@ -1881,7 +1895,7 @@ class MultilangRunner:
             last_state = "region"
             last_error = ""
             while time.monotonic() < deadline:
-                time.sleep(0.5)
+                time.sleep(0.2)
                 try:
                     candidate = self._dump_screen()
                 except AutomationError as exc:
@@ -1909,8 +1923,9 @@ class MultilangRunner:
 
     # ---------- 历史浏览第一个商品 ----------
 
-    def _open_history_from_profile(self, lang: str | None) -> UiScreen:
-        screen = self._dump_screen()
+    def _open_history_from_profile(self, lang: str | None, *, screen: UiScreen | None = None) -> UiScreen:
+        if screen is None:
+            screen = self._dump_screen()
         if screen.state != "profile":
             raise AutomationError("当前不在个人中心，无法打开历史浏览。")
         element = find_profile_history_entry(screen, lang)
@@ -1919,8 +1934,9 @@ class MultilangRunner:
         self._tap_center(element)
         return self._wait_for_state("history", timeout=7.0, description="打开历史浏览页")
 
-    def _click_first_history_product(self, language_label: str) -> UiScreen:
-        screen = self._wait_for_state("history", timeout=6.0, description="等待历史浏览页")
+    def _click_first_history_product(self, language_label: str, *, screen: UiScreen | None = None) -> UiScreen:
+        if screen is None or screen.state != "history":
+            screen = self._wait_for_state("history", timeout=6.0, description="等待历史浏览页")
         row = first_history_row(screen)
         if row is None or row.bounds is None:
             raise AutomationError("历史浏览页未找到日期分组下的第一条商品（页面结构可能已变化）。")
@@ -1950,7 +1966,6 @@ class MultilangRunner:
     def _wait_for_product_after_tap(self, timeout: float) -> UiScreen | None:
         deadline = time.monotonic() + max(0.3, timeout)
         while True:
-            time.sleep(0.35)
             try:
                 screen = self._dump_screen()
             except AutomationError:
@@ -1959,23 +1974,21 @@ class MultilangRunner:
                 return screen
             if time.monotonic() >= deadline:
                 return None
+            time.sleep(0.2)
 
     def _visit_history_first_product(self, target: TargetSpec, *, start_on_profile: bool) -> str:
         lang = target.language_code
+        profile_screen: UiScreen | None = None
         if not start_on_profile:
-            tab_hint = PROFILE_TAB_LABELS.get(lang or "", "最右个人中心")
-            self.stepper.wait(f"进入个人中心（{tab_hint}）")
-            screen = self.go_profile()
-            if target.is_chinese and not is_chinese_ui(screen):
-                raise AutomationError(f"进入个人中心后界面语言不是预期的中文（当前：{language_display(detect_ui_language(screen))}）。")
+            profile_screen = self.go_profile()
+            if target.is_chinese and not is_chinese_ui(profile_screen):
+                raise AutomationError(f"进入个人中心后界面语言不是预期的中文（当前：{language_display(detect_ui_language(profile_screen))}）。")
             print(f"  已进入个人中心（{target.display_name}）。", flush=True)
-        history_label = HISTORY_ENTRY_LABELS.get(lang or "", "历史浏览图标位")
-        self.stepper.wait(f"打开「{history_label}」（历史浏览）")
-        self._open_history_from_profile(lang)
+        history_screen = self._open_history_from_profile(lang, screen=profile_screen)
         print("  历史浏览页已打开。", flush=True)
+        # 每个目标仅在跳转到商品详情前等待一次「下一步」，其余页面切换自动完成。
         self.stepper.wait(f"打开历史浏览第一个商品（{target.display_name}）")
-        self._click_first_history_product(target.display_name)
-        product = self._wait_for_state("product", timeout=3.0, description="确认商品详情页")
+        product = self._click_first_history_product(target.display_name, screen=history_screen)
         hero = find_product_hero(product)
         if hero is None:
             raise AutomationError("无法读取当前商品详情页的商品标题。")
@@ -1988,18 +2001,11 @@ class MultilangRunner:
             return
         current_lang = detect_ui_language(profile_screen)
         print(f"  当前界面为{language_display(current_lang)}，先切回中文跳板…", flush=True)
-        self.stepper.wait("打开「设置」（切回中文跳板）")
-        self.open_settings(current_lang)
-        self.stepper.wait("点击「国家与地区/语言/币种」（切回中文跳板）")
-        self.open_region(current_lang)
-        values = self._read_region()
+        settings_screen = self.open_settings(current_lang, screen=profile_screen)
+        region_screen = self.open_region(current_lang, screen=settings_screen)
+        values = read_region_values(region_screen)
         if not _text_matches_aliases(values.language_text, ("中文",)):
-            self.stepper.wait("选择语言「中文」")
             self._select_chinese_language_sheet()
-        screen = self._dump_screen()
-        confirm = find_region_confirm(screen)
-        confirm_label = clean_text(confirm.text) or clean_text(confirm.desc) if confirm is not None else "确定"
-        self.stepper.wait(f"点击「{confirm_label}」并等待切回中文界面")
         dummy = TargetSpec(
             raw="中文",
             country=None,
@@ -2025,14 +2031,10 @@ class MultilangRunner:
         # 非中文目标或需要指定国家：先确保在中文界面，避免外语国家列表无法滚动或 OCR 无法识别。
         if not is_chinese_ui(profile_screen):
             self._ensure_chinese_ui_from_profile(profile_screen)
-            self.stepper.wait("进入中文个人中心并打开「设置」")
             profile_screen = self.go_profile()
-        else:
-            self.stepper.wait("打开「设置」")
-        self.open_settings("zh")
-        self.stepper.wait("点击「国家与地区/语言/币种」")
-        self.open_region("zh")
-        values = self._read_region()
+        settings_screen = self.open_settings("zh", screen=profile_screen)
+        region_screen = self.open_region("zh", screen=settings_screen)
+        values = read_region_values(region_screen)
         print(
             f"  当前地区页：国家/地区={shorten(values.country_text, 50) or '未识别'}；语言={shorten(values.language_text, 50) or '未识别'}",
             flush=True,
@@ -2040,17 +2042,14 @@ class MultilangRunner:
         changed = False
         if target.country and not _text_matches_aliases(values.country_text, target.country_aliases):
             changed = True
-            self.stepper.wait(f"选择国家/地区「{target.country}」（OCR 滚动定位）")
-            values = self.select_country_in_chinese(target)
+            values = self.select_country_in_chinese(target, values=values)
             print(f"  已选择国家/地区：{shorten(_strip_region_prefix(values.country_text), 40)}", flush=True)
         if target.language is None or not _is_language_only_text(values.language_text, target.language_aliases):
             changed = True
-            want_label = target.language or "本地语言"
-            self.stepper.wait(f"选择语言「{want_label}」")
-            values = self.select_language_for_target(target)
+            values = self.select_language_for_target(target, values=values)
             if target.country and not _text_matches_aliases(values.country_text, target.country_aliases):
                 print(f"  选择语言后国家/地区变化，重新选择「{target.country}」…", flush=True)
-                values = self.select_country_in_chinese(target)
+                values = self.select_country_in_chinese(target, values=values)
         if not changed:
             print(f"  国家/地区与语言已是 {target.display_name}，跳过重复确认。", flush=True)
             return False
@@ -2058,9 +2057,6 @@ class MultilangRunner:
             f"  地区页已就绪：{shorten(_strip_region_prefix(values.country_text), 40)} / {shorten(_strip_region_prefix(values.language_text), 40)}",
             flush=True,
         )
-        confirm = find_region_confirm(self._dump_screen())
-        confirm_label = clean_text(confirm.text) or clean_text(confirm.desc) if confirm is not None else "确定"
-        self.stepper.wait(f"点击「{confirm_label}」并等待切换到 {target.display_name}")
         self.confirm_region_and_wait(target, expect_chinese=target.is_chinese)
         print(f"  已切换到 {target.display_name} 界面。", flush=True)
         return False
@@ -2074,7 +2070,6 @@ class MultilangRunner:
         for index, target in enumerate(self.targets, start=1):
             print("", flush=True)
             print(f"== 阶段 {index}/{total}：{target.display_name} — 访问历史浏览第一个商品 ==", flush=True)
-            self.stepper.wait(f"进入个人中心（准备切换到 {target.display_name}）")
             profile = self.go_profile()
             on_profile = self._switch_to_target(target, profile)
             title = self._visit_history_first_product(target, start_on_profile=on_profile)
@@ -2119,7 +2114,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "拼多多任意国家/语言历史浏览：按列表顺序以中文作跳板切换目标国家/语言，"
-            "依次打开各语言历史浏览的第一个商品；每一步等待控制台「下一步」信号。"
+            "依次打开各语言历史浏览的第一个商品；仅跳转到商品详情前等待控制台「下一步」信号，其余自动完成。"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -2144,7 +2139,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     print("== 拼多多多语言历史浏览（任意国家/语言 · 中文跳板）==", flush=True)
     print("说明：仅当目标包含中文时访问中文历史；否则中文仅用作国家/语言切换跳板。", flush=True)
-    print("步进：每个步骤前等待控制台「下一步」按钮信号。", flush=True)
+    print("步进：仅在跳转到商品详情前（打开历史浏览第一个商品前）等待「下一步」信号（控制台可按 → 推进）。", flush=True)
     try:
         platform_name = (os.environ.get("PHONE_DEVICE_PLATFORM") or "").strip().lower()
         if platform_name and platform_name != "android":

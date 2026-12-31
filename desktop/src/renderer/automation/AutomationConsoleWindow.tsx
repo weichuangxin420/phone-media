@@ -7,10 +7,13 @@ import { ScriptPanel } from "./components/ScriptPanel";
 import { LogPanel } from "./components/LogPanel";
 import { ConsoleFooter } from "./components/ConsoleFooter";
 import { ConfirmCloseDialog } from "./components/ConfirmCloseDialog";
+import { automationNextShortcutForEvent } from "./shortcuts";
 
 export function AutomationConsoleWindow() {
   const session = useAutomationSession();
-  const { closeRequested, cancelClose, requestClose, runScript, confirmClose } = session;
+  const { closeRequested, cancelClose, requestClose, runScript, confirmClose, signalNext } = session;
+  const canNext =
+    session.state?.status === "running" && session.state.awaitingNext === true && session.busy === null;
 
   useEffect(() => {
     document.title = "自动化脚本 · Phone Media";
@@ -30,6 +33,11 @@ export function AutomationConsoleWindow() {
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (!event.defaultPrevented && automationNextShortcutForEvent(event, { blocked: closeRequested, canNext })) {
+        event.preventDefault();
+        void signalNext();
+        return;
+      }
       if (event.key === "Escape") {
         if (closeRequested) {
           cancelClose();
@@ -46,7 +54,7 @@ export function AutomationConsoleWindow() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [closeRequested, cancelClose, requestClose, runScript]);
+  }, [canNext, closeRequested, cancelClose, requestClose, runScript, signalNext]);
 
   const running = session.state?.status === "running" || session.state?.status === "stopping";
 

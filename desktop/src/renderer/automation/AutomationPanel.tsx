@@ -8,6 +8,7 @@ import { useEffect, useState } from "react";
 import { CloseIcon } from "../mirror/MirrorIcons";
 import { useAutomationSession } from "./hooks/useAutomationSession";
 import { ScriptPanel } from "./components/ScriptPanel";
+import { automationNextShortcutForEvent } from "./shortcuts";
 import { LogPanel } from "./components/LogPanel";
 import { ConsoleFooter } from "./components/ConsoleFooter";
 import { ConfirmCloseDialog } from "./components/ConfirmCloseDialog";
@@ -37,6 +38,8 @@ export function AutomationPanel({
   const running = session.state?.status === "running" || session.state?.status === "stopping";
   const status = describeStatus(session.state, now);
   const device = session.state?.device ?? null;
+  const canNext =
+    session.state?.status === "running" && session.state.awaitingNext === true && session.busy === null;
 
   useEffect(() => {
     if (session.state?.status !== "running") return;
@@ -57,6 +60,11 @@ export function AutomationPanel({
     if (!visible || !shortcutsEnabled) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
+      if (automationNextShortcutForEvent(event, { blocked: session.closeRequested, canNext })) {
+        event.preventDefault();
+        void session.signalNext();
+        return;
+      }
       if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
         if (session.closeRequested) return;
         event.preventDefault();
@@ -71,7 +79,7 @@ export function AutomationPanel({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, session.closeRequested, session.runScript, shortcutsEnabled, visible]);
+  }, [canNext, onClose, session.closeRequested, session.runScript, session.signalNext, shortcutsEnabled, visible]);
 
   return (
     <>

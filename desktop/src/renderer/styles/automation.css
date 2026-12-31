@@ -612,6 +612,22 @@ textarea.script-option-input {
   opacity: 0.4;
 }
 
+.console-shortcut-hint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  margin-left: 4px;
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1;
+  opacity: 0.78;
+}
+
 .console-stop-button {
   color: var(--text-2);
 }

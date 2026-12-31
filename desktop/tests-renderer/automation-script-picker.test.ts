@@ -10,6 +10,10 @@ import {
   scriptSupportsGoodsInput,
   scriptSupportsMultilangTargetsInput,
 } from "../src/renderer/automation/format.ts";
+import {
+  automationNextShortcutForEvent,
+  isAutomationEditableTarget,
+} from "../src/renderer/automation/shortcuts.ts";
 import type { AutomationState } from "../src/shared/contract.ts";
 
 const read = (relative: string): string =>
@@ -316,4 +320,57 @@ test("scriptDisplayName：内置脚本映射为中文，其余脚本安全原样
     hook,
     /const displayScriptName =\s*rawScriptName === null \|\| rawScriptName\.length === 0 \? "" : scriptDisplayName\(rawScriptName\);/,
   );
+});
+
+test("下一步快捷键：→ 只在等待下一步且无输入焦点/修饰键/连发时触发", () => {
+  const base = {
+    key: "ArrowRight",
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    repeat: false,
+    isComposing: false,
+    target: null,
+  };
+  const ready = { blocked: false, canNext: true };
+  assert.equal(automationNextShortcutForEvent(base, ready), true);
+  assert.equal(automationNextShortcutForEvent({ ...base, key: "Enter" }, ready), false);
+  assert.equal(automationNextShortcutForEvent(base, { ...ready, canNext: false }), false);
+  assert.equal(automationNextShortcutForEvent(base, { ...ready, blocked: true }), false);
+  for (const key of ["ctrlKey", "metaKey", "altKey", "shiftKey", "repeat", "isComposing"] as const) {
+    assert.equal(automationNextShortcutForEvent({ ...base, [key]: true }, ready), false, key);
+  }
+  assert.equal(automationNextShortcutForEvent({ ...base, target: { tagName: "TEXTAREA" } }, ready), false);
+  assert.equal(automationNextShortcutForEvent({ ...base, target: { tagName: "INPUT", isContentEditable: false } }, ready), false);
+  // 运行时输入框被禁用但仍可能保留焦点，→ 仍可推进。
+  assert.equal(automationNextShortcutForEvent({ ...base, target: { tagName: "TEXTAREA", disabled: true } }, ready), true);
+  assert.equal(automationNextShortcutForEvent({ ...base, target: { tagName: "BUTTON" } }, ready), true);
+  assert.equal(isAutomationEditableTarget({ tagName: "INPUT" }), true);
+  assert.equal(isAutomationEditableTarget({ tagName: "INPUT", disabled: true }), false);
+  assert.equal(isAutomationEditableTarget({ tagName: "DIV", isContentEditable: true }), true);
+  assert.equal(isAutomationEditableTarget({ tagName: "BUTTON" }), false);
+  assert.equal(isAutomationEditableTarget(null), false);
+});
+
+test("下一步快捷键：内嵌面板与独立控制台共用 →，按钮与 tooltip 显示提示", () => {
+  assert.match(automationPanel, /import \{ automationNextShortcutForEvent \} from "\.\/shortcuts";/);
+  assert.match(
+    automationPanel,
+    /const canNext =\s*session\.state\?\.status === "running" && session\.state\.awaitingNext === true && session\.busy === null;/
+  );
+  assert.match(
+    automationPanel,
+    /automationNextShortcutForEvent\(event, \{ blocked: session\.closeRequested, canNext \}\)[\s\S]*?event\.preventDefault\(\);[\s\S]*?void session\.signalNext\(\);/
+  );
+  assert.match(
+    consoleWindow,
+    /automationNextShortcutForEvent\(event, \{ blocked: closeRequested, canNext \}\)[\s\S]*?event\.preventDefault\(\);[\s\S]*?void signalNext\(\);/
+  );
+  assert.match(consoleWindow, /const \{ closeRequested, cancelClose, requestClose, runScript, confirmClose, signalNext \} = session;/);
+  assert.match(scriptPanel, /import \{ AUTOMATION_NEXT_SHORTCUT_LABEL \} from "\.\.\/shortcuts";/);
+  assert.match(scriptPanel, /title=\{`通知等待中的脚本继续下一步（快捷键：\$\{AUTOMATION_NEXT_SHORTCUT_LABEL\}）`\}/);
+  assert.match(scriptPanel, /aria-keyshortcuts="ArrowRight"/);
+  assert.match(scriptPanel, /\{canNext \? \(\s*<kbd className="console-shortcut-hint" aria-hidden="true">\s*\{AUTOMATION_NEXT_SHORTCUT_LABEL\}\s*<\/kbd>\s*\) : null\}/);
+  assert.match(automationCss, /\.console-shortcut-hint \{[^}]*border: 1px solid currentColor;[^}]*border-radius: 4px;/s);
 });

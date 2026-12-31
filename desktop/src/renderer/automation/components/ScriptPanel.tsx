@@ -12,6 +12,7 @@ import {
   scriptSupportsMultilangTargetsInput,
 } from "../format";
 import { NextGlyph, PlayGlyph, StopGlyph, WarningGlyph } from "./AutomationGlyphs";
+import { AUTOMATION_NEXT_SHORTCUT_LABEL } from "../shortcuts";
 
 interface ScriptPanelProps {
   scriptPath: string | null;
@@ -244,10 +245,16 @@ export function ScriptPanel({
           className="button console-next-button"
           onClick={onNext}
           disabled={!canNext}
-          title="通知等待中的脚本继续下一步"
+          title={`通知等待中的脚本继续下一步（快捷键：${AUTOMATION_NEXT_SHORTCUT_LABEL}）`}
+          aria-keyshortcuts="ArrowRight"
         >
           <NextGlyph />
           {nextLabel}
+          {canNext ? (
+            <kbd className="console-shortcut-hint" aria-hidden="true">
+              {AUTOMATION_NEXT_SHORTCUT_LABEL}
+            </kbd>
+          ) : null}
         </button>
         <button type="button" className="button console-stop-button" onClick={onStop} disabled={!canStop}>
           <StopGlyph />

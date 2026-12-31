@@ -741,7 +741,7 @@ export function SettingsPage({
                 <span className="settings-label-text">截图同时存入手机相册</span>
                 <span className="settings-help">
                   用快捷键或投屏窗口按钮截屏时，除了复制到电脑剪贴板，也保存到 Android 手机相册。
-                  iPhone 暂不支持写入相册。
+                  iPhone 和鸿蒙设备暂不支持写入相册。
                 </span>
               </div>
               <button

@@ -1866,6 +1866,8 @@ function normalizeMediaItem(raw: unknown): MediaItemInfo {
     filename: optionalString(record.filename, 512),
     kind: toMediaKind(record.kind),
     createdAt: optionalString(record.createdAt, 64),
+    ...(typeof record.sourceModifiedAt === "number" && Number.isFinite(record.sourceModifiedAt)
+      ? { sourceModifiedAt: record.sourceModifiedAt } : {}),
     size: toNonNegativeCount(record.size),
     width: toOptionalPositiveNumber(record.width),
     height: toOptionalPositiveNumber(record.height),
@@ -3816,13 +3818,17 @@ async function stopAutomationBeforeExit(): Promise<void> {
 // ---------- IPC 处理 ----------
 
 async function handleListDevices(probeMedia = false): Promise<DevicesSnapshot> {
+  const epoch = deviceSelectionEpoch;
   const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.devicesRefresh, { probeMedia });
-  return rememberDevicesSnapshot(normalizeDevicesSnapshot(raw));
+  const snapshot = normalizeDevicesSnapshot(raw);
+  // 探测期间可能切换设备。旧响应不能重启上一台手机的剪贴板会话。
+  if (epoch !== deviceSelectionEpoch) return lastDevicesSnapshot ?? snapshot;
+  return rememberDevicesSnapshot(snapshot);
 }
 
 async function handleSelectDevice(deviceKey: unknown): Promise<DevicesSnapshot> {
   const key = expectNonEmptyString(deviceKey, "设备参数不正确。", MAX_ID_LENGTH);
-  deviceSelectionEpoch += 1;
+  const epoch = ++deviceSelectionEpoch;
   // 切设备后后台会话必须换到新设备；先停掉旧会话，新会话由设备快照触发重建。
   stopClipboardWatch();
   stopIosClipboardSession();
@@ -3831,7 +3837,11 @@ async function handleSelectDevice(deviceKey: unknown): Promise<DevicesSnapshot> 
     await stopMirrorSession();
   }
   const raw = await requireSidecar().request<unknown>(SIDECAR_METHODS.devicesSelect, { key });
-  return rememberDevicesSnapshot(normalizeDevicesSnapshot(raw));
+  const snapshot = normalizeDevicesSnapshot(raw);
+  if (epoch !== deviceSelectionEpoch) return lastDevicesSnapshot ?? snapshot;
+  // 同时作废在选择请求发出后、选择确认前开始的轮询。
+  deviceSelectionEpoch += 1;
+  return rememberDevicesSnapshot(snapshot);
 }
 
 async function handleSetIphoneChannel(channel: unknown): Promise<void> {
@@ -5139,14 +5149,18 @@ async function handleCaptureScreen(requestValue: unknown): Promise<CaptureScreen
         throw new Error("正在获取屏幕截图，请稍候。");
     screenCaptureInFlight = true;
     const selectionEpoch = deviceSelectionEpoch;
+    const expiresAtMs = Date.now() + 20_000;
     try {
         const targetDevice = await ensureActiveDeviceForKey(deviceKey, "设备已切换，请重新截图。");
+        if (selectionEpoch !== deviceSelectionEpoch || quitting)
+            throw new Error("截图已取消。");
         if (targetDevice?.kind === "harmony")
             assertHarmonyDeviceReady(deviceKey, "截图");
         const isIosTarget = targetDevice !== null && (targetDevice.kind === "iphone" || targetDevice.kind === "wpd");
         const raw = isIosTarget
             ? await requireSidecar().request(SIDECAR_METHODS.iosScreenshotCapture, { deviceKey }, 35_000)
-            : await requireSidecar().request(SIDECAR_METHODS.deviceCaptureScreen, { deviceKey });
+            : await requireSidecar().request(SIDECAR_METHODS.deviceCaptureScreen,
+                targetDevice?.kind === "harmony" ? { deviceKey, expiresAtMs } : { deviceKey });
         let capture;
         try {
             capture = normalizeScreenCaptureResult(raw);
@@ -5184,6 +5198,7 @@ async function handleCaptureScreen(requestValue: unknown): Promise<CaptureScreen
             if (!isPngImageBytes(fileBytes))
                 throw new Error("截图解码失败，请重试。");
             // 传输和读取期间可能切换设备，写入系统剪贴板前再次核对。
+            if (quitting) throw new Error("截图已取消。");
             if (deviceSelectionEpoch !== selectionEpoch || lastDevicesSnapshot?.activeKey !== deviceKey)
                 throw new Error("设备已切换，请重新截图。");
             if (targetDevice?.kind === "harmony")

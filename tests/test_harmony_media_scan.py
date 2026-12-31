@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import subprocess
 import tempfile
 import unittest
@@ -35,8 +36,7 @@ class HarmonyMediaScanTests(unittest.TestCase):
     - `find -print0 | xargs -0 stat -c '%Y|%s|%n'`：约 6.6 秒；
     - `find -printf '%T@|%s|%p\n'`：约 4.5 秒（省掉每个文件一个 stat 进程）。
     -printf 是 GNU/busybox 扩展，不是所有机型的 find 都支持，因此快路径拿不到
-    任何条目时必须回退到 stat 管道；两条路径的 mtime 都归一化成整秒，保证
-    缩略图缓存（用 mtime 做键）在切换路径后不会整库失效。
+    任何条目时必须回退到 stat 管道。快路径保留小数秒，用于排序和缩略图失效。
     """
 
     def setUp(self) -> None:
@@ -80,7 +80,7 @@ class HarmonyMediaScanTests(unittest.TestCase):
         fast = self.provider._media_scan_command(MEDIA_ROOT, fast=True)
         self.assertIn(f"find {MEDIA_ROOT} -type f", fast)
         self.assertIn("-printf '%T@|%s|%p\\n'", fast)
-        self.assertIn("sort -t '|' -k1,1nr", fast)
+        self.assertIn("LC_ALL=C sort -t '|' -k1,1nr -k2,2nr -k3", fast)
         self.assertIn(
             f"head -n {app.HarmonyMediaProvider.MEDIA_SCAN_LIMIT}",
             fast,
@@ -130,9 +130,9 @@ class HarmonyMediaScanTests(unittest.TestCase):
         self.assertEqual(self._scan_scripts(), [
             self.provider._media_scan_command(MEDIA_ROOT, fast=True)
         ])
-        # 小数秒归一化为整秒：与 stat 路径一致，缩略图缓存不会整库失效。
+        # 文件版本保留小数秒，与从文件名提取的拍摄时间无关。
         self.assertEqual(items[0].filename, "screenshot_20261026_144532_com.x.jpg")
-        self.assertEqual(items[0].modified_at, 1792997132.0)
+        self.assertEqual(items[0].modified_at, 1792997132.666789055)
         self.assertEqual(items[0].size, 951251)
         self.assertEqual(items[1].kind, "video")
         # 记录写回后，指纹/缩略图/复制都依赖 remote_path。
@@ -178,6 +178,74 @@ class HarmonyMediaScanTests(unittest.TestCase):
         self._install_hdc(lambda _: _completed("[Fail]"))
         self.assertIsNone(self.provider.list_media_delta("old", "new", previous))
         self.assertEqual(list(self.provider.records), [previous[0].id])
+
+    def test_delta_matches_full_scan_for_subseconds_ties_and_candidate_cutoff(self) -> None:
+        shots, camera = f"{MEDIA_ROOT}/截图", f"{MEDIA_ROOT}/相机"
+        p = self.provider
+        p._authorized_device = self._device
+        p._album_revisions = {"old": {camera: "1", shots: "2"}, "new": {camera: "1", shots: "3"}}
+        now = 1792997000
+        cases = [
+            [(now - 1.1, 10, f"{camera}/c.png"), (now - 1.9, 10, f"{shots}/a.png")],
+            [(now - 1, 20, f"{camera}/c.png"), (now - 1, 10, f"{shots}/a.png")],
+            # 第 400 行的文件名时间靠前，加入新图后仍应被挤出全局候选集合。
+            [(now - 1 - i, 12, f"{camera}/c{i}.jpg") for i in range(399)]
+            + [(now - 405, 10, f"{camera}/IMG_20261230_210759.jpg")],
+        ]
+        for rows in cases:
+            previous = p._direct_media_items(self._device(), rows)
+            added = (now, 11, f"{shots}/new.png")
+            fresh = [added] + rows
+            output = "\n".join(f"{ts}|{size}|{path}" for ts, size, path in fresh if path.startswith(shots))
+            self._install_hdc(lambda _: _ok(output))
+            delta = p.list_media_delta("old", "new", previous)
+            self.assertIsNotNone(delta)
+            self.assertLessEqual(len(p._direct_rows), 400)
+            full = p._direct_media_items(self._device(), fresh[:400])
+            self.assertEqual(delta, full)
+            self.assertEqual(full[0].filename, "new.png")
+            self.assertEqual(full[1].filename, "c.png" if len(rows) == 2 else "c0.jpg")
+        p.reset_device_state()
+        self.assertEqual(p._direct_rows, [])
+
+    def test_delta_reloads_overwritten_file_even_if_name_and_size_are_unchanged(self) -> None:
+        shots = f"{MEDIA_ROOT}/截图"
+        name = f"{shots}/screenshot_20261230_210800.png"
+        p = self.provider
+        p._authorized_device = self._device
+        p._album_revisions = {"old": {shots: "1"}, "new": {shots: "2"}}
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        p.thumbnail_directory = Path(temp) / "thumb"
+        p.preview_directory = Path(temp) / "preview"
+        data = (Path(__file__).resolve().parents[1] / "assets/app-icon.png").read_bytes()
+        original = p._direct_media_items(self._device(), [(1792997000.1, len(data), name)])
+        pulls = []
+        def pull(item, destination, **kwargs):
+            pulls.append(item.modified_at)
+            destination.write_bytes(data)
+            return destination
+        p._pull_to = pull
+        self.assertTrue(p.ensure_thumbnails(original))
+        self._install_hdc(lambda _: _ok(f"1792997000.1005|{len(data)}|{name}"))
+        updated = p.list_media_delta("old", "new", original)
+        self.assertEqual(original[0].id, updated[0].id)
+        self.assertEqual(original[0].created_at, updated[0].created_at)
+        self.assertNotIn(original[0].id, p.thumbnail_attempted_ids)
+        self.assertTrue(p.ensure_thumbnails(updated))
+        self.assertTrue(p.ensure_thumbnails(updated))
+        self.assertEqual(pulls, [1792997000.1, 1792997000.1005])
+
+    def test_delta_falls_back_when_candidate_cutoff_moves_backward(self) -> None:
+        shots, camera = f"{MEDIA_ROOT}/截图", f"{MEDIA_ROOT}/相机"
+        p = self.provider
+        p._authorized_device = self._device
+        p._album_revisions = {"old": {camera: "1", shots: "2"}, "new": {camera: "1", shots: "3"}}
+        rows = [(1792997000 - i, 10, f"{camera}/{i}.jpg") for i in range(399)]
+        rows.append((1792996601, 10, f"{shots}/last.png"))
+        previous = p._direct_media_items(self._device(), rows)
+        self._install_hdc(lambda _: _ok(f"1792996000|10|{shots}/last.png"))
+        self.assertIsNone(p.list_media_delta("old", "new", previous))
+        self.assertEqual(p._direct_rows, rows)
 
     def test_falls_back_to_stat_pipeline_when_printf_fails(self) -> None:
         def handler(script: str):

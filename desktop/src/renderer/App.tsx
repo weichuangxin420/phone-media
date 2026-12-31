@@ -328,6 +328,7 @@ function sameMediaItems(current: readonly MediaItemInfo[], next: readonly MediaI
       previous.filename !== candidate.filename ||
       previous.kind !== candidate.kind ||
       previous.createdAt !== candidate.createdAt ||
+      previous.sourceModifiedAt !== candidate.sourceModifiedAt ||
       previous.size !== candidate.size ||
       previous.width !== candidate.width ||
       previous.height !== candidate.height ||

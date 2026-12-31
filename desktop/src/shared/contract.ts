@@ -159,7 +159,7 @@ export const SIDECAR_METHODS = {
   mediaReleasePreview: "media.release-preview",
   /** 取视频原文件路径（带预览令牌）；体积超限时 sidecar 在下载前拒绝。 */
   mediaCopySource: "media.copy-source",
-  /** Android / HarmonyOS 当前屏幕截图，返回有界 PNG 临时文件和预览令牌。 */
+  /** Android / HarmonyOS 截图。鸿蒙由主进程附加 expiresAtMs，返回有界 PNG 和预览令牌。 */
   deviceCaptureScreen: "device.capture-screen",
   /** 把 device.capture-screen 刚生成的同一张 PNG 存入 Android 手机相册；由主进程在写剪贴板后调用。 */
   deviceCaptureScreenSaveGallery: "device.capture-screen.save-gallery",
@@ -263,6 +263,8 @@ export interface MediaItemInfo {
   kind: MediaKind;
   /** ISO 8601 本地时间，例如 2026-10-23T11:52:34。 */
   createdAt: string;
+  /** 鸿蒙媒体源文件修改时间（秒，可能含小数），用于同名文件覆盖后的缓存失效。 */
+  sourceModifiedAt?: number;
   /** 字节数；未知时为 0。 */
   size: number;
   width: number | null;

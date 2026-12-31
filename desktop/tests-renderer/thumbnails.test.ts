@@ -29,6 +29,12 @@ test("同 id 但大小或创建时间变化时缓存键失效", () => {
   );
 });
 
+test("同名同尺寸的鸿蒙截图被覆盖后，修改时间的小数秒使缓存失效", () => {
+  const original = { ...base, sourceModifiedAt: 1792997000.1 };
+  const changed = { ...original, sourceModifiedAt: 1792997000.1005 };
+  assert.notEqual(thumbnailCacheKey(original), thumbnailCacheKey(changed));
+});
+
 test("同 id 但文件名、宽高或时长变化时缓存键失效", () => {
   assert.notEqual(thumbnailCacheKey(base), thumbnailCacheKey({ ...base, filename: "IMG_0002.JPG" }));
   assert.notEqual(thumbnailCacheKey(base), thumbnailCacheKey({ ...base, width: 1920 }));

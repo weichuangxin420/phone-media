@@ -73,7 +73,7 @@ test("相册开关不绑定固定按键，文案注明 iPhone 限制", () => {
   assert.match(section, /role="switch"/);
   assert.match(section, /aria-checked=\{preferences\.screenshotToGallery\}/);
   assert.match(section, /onChange\(\{ screenshotToGallery: !preferences\.screenshotToGallery \}\)/);
-  assert.match(section, /iPhone 暂不支持写入相册/);
+  assert.match(section, /iPhone 和鸿蒙设备暂不支持写入相册/);
   assert.match(settingsSource, /\{preferences\.screenshotToGallery \? "已开启" : "已关闭"\}/);
 });
 

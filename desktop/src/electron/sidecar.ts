@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { SIDECAR_METHODS, type SidecarEventFrame } from "../shared/contract";
+import { isPreviewToken } from "./preview-protocol";
 import { splitStderrLines } from "./stderr-lines";
 
 /** 各 sidecar 方法的超时时间（毫秒），未列出的方法使用默认值。 */
@@ -53,7 +54,8 @@ const METHOD_TIMEOUTS: Readonly<Record<string, number>> = {
   // 首次 iPhone 采集：helper 允许 60 秒授权等待 + 设备发现 + 20 秒首帧。
   // 外层 RPC 不能在默认 30 秒先放弃等待，留下仍在启动的后台会话。
   [SIDECAR_METHODS.mirrorStart]: 100_000,
-  [SIDECAR_METHODS.shutdown]: 15_000,
+  // 退出时可能要等待在途截屏的单步 HDC 和远端清理（最多 17 秒）。
+  [SIDECAR_METHODS.shutdown]: 20_000,
 };
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -225,6 +227,7 @@ export class SidecarClient {
 
   private child: ChildProcess | null = null;
   private readonly pending = new Map<number, PendingRequest>();
+  private readonly expiredCaptures = new Set<number>();
   private nextRequestId = 1;
   private stdoutBuffer = "";
   private restartTimer: NodeJS.Timeout | null = null;
@@ -332,6 +335,13 @@ export class SidecarClient {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!this.pending.delete(requestId)) return;
+        if (method === SIDECAR_METHODS.deviceCaptureScreen || method === SIDECAR_METHODS.iosScreenshotCapture) {
+          // 只为已超时的截屏回收令牌，正常请求的重复响应不能释放还在用的 PNG。
+          if (this.expiredCaptures.size >= 32) {
+            this.expiredCaptures.delete(this.expiredCaptures.values().next().value!);
+          }
+          this.expiredCaptures.add(requestId);
+        }
         this.writeDiagnostic(
           "请求超时 method=" + method + " timeoutMs=" + String(timeoutMs) + "。",
         );
@@ -448,6 +458,12 @@ export class SidecarClient {
     }
     const pending = this.pending.get(requestId);
     if (!pending) {
+      if (this.expiredCaptures.delete(requestId) && !this.shuttingDown && isRecord(frame.result)
+          && isPreviewToken(frame.result.token)) {
+        void this.request(SIDECAR_METHODS.mediaReleasePreview, { token: frame.result.token })
+          .catch(() => this.writeDiagnostic("迟到截图的临时文件释放失败。"));
+        return;
+      }
       this.writeDiagnostic("sidecar 返回了迟到或重复的响应帧，已忽略。");
       return;
     }
@@ -502,6 +518,7 @@ export class SidecarClient {
     if (child !== null && this.child !== child) return;
     this.child = null;
     this.stdoutBuffer = "";
+    this.expiredCaptures.clear();
     this.rejectAllPending("与设备服务的连接已中断，请稍后重试。");
     if (this.shuttingDown || this.disposed) {
       this.writeDiagnostic("sidecar 进程已退出（" + detail + "）。");

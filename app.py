@@ -3884,7 +3884,9 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         self.thumbnail_attempted_ids: set[str] = set()
         self.device_identity: str | None = target_identifier
         # 最近几轮探测的目录状态，仅用于对比完整列表的扫描前指纹和当前指纹。
-        self._album_revisions: dict[str, dict[str, int]] = {}
+        self._album_revisions: dict[str, dict[str, str]] = {}
+        # 只保存最近一次直接扫描的有界候选行，不缓存图片字节。
+        self._direct_rows: list[tuple[float, int, str]] = []
         self._initial_root_probe_done = False
         self.media_root: str | None = None
         self.api_version: int | None = None
@@ -4593,7 +4595,8 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         if root and "\n" not in root:
             # 先按 mtime 降序再截断。相册超过上限时，新截图也能进入指纹。
             script = (
-                f"stat -c '%Y %n' {shlex.quote(root)}/*/ 2>/dev/null "
+                "date +PMD_NOW=%s; "
+                f"stat -c '%Y:%s %n' {shlex.quote(root)}/*/ 2>/dev/null "
                 f"| sort -rn | head -n {self.MEDIA_REVISION_MAX_DIRECTORIES}"
             )
         else:
@@ -4615,22 +4618,34 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         fingerprint = result.stdout.strip()
         if result.returncode != 0 or self._hdc_reported_failure(result) or not fingerprint:
             return None
+        lines = fingerprint.splitlines()
+        if root and lines[0].startswith("PMD_NOW="):
+            # media_fuse 目录 mtime 只有整秒，部分固件的目录大小也不随张数变化。
+            # 用手机时钟标记最近两秒的目录，离开该时间段时再读一次，覆盖同秒连拍。
+            now = int(lines.pop(0).removeprefix("PMD_NOW="))
+            if not lines:
+                return None
+            for i, line in enumerate(lines):
+                stamp, _, path = line.partition(" ")
+                seconds = stamp.partition(":")[0]
+                if seconds.isdecimal() and abs(now - int(seconds)) <= 1:
+                    lines[i] = f"{stamp}:recent {path}"
+            fingerprint = "\n".join(lines)
         revision = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
         # 只将完整、可核对的一级目录集合用于增量读取。截断或异常时仍可用指纹触发全量。
-        lines = fingerprint.splitlines()
         if root and len(lines) < self.MEDIA_REVISION_MAX_DIRECTORIES:
-            albums: dict[str, int] = {}
+            albums: dict[str, str] = {}
             for line in lines:
                 stamp, _, path = line.partition(" ")
                 folder = path.rstrip("/")
                 if (
-                    not stamp.isdecimal() or not path.endswith("/")
+                    not re.fullmatch(r"[0-9]+(?::[0-9]+)?(?::recent)?", stamp) or not path.endswith("/")
                     or PurePosixPath(folder).parent.as_posix() != root
                     or PurePosixPath(folder).name in ("", ".", "..")
                     or folder in albums
                 ):
                     return revision
-                albums[folder] = int(stamp)
+                albums[folder] = stamp
             self._album_revisions[revision] = albums
             if len(self._album_revisions) > 4:
                 self._album_revisions.pop(next(iter(self._album_revisions)))
@@ -4765,7 +4780,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
                 f"find {quoted_root} -type f -printf '%T@|%s|%p\\n' "
                 "> \"$tmp\" 2>/dev/null; find_rc=$?; sort_rc=0; head_rc=0; "
                 "if [ \"$find_rc\" -eq 0 ]; then "
-                "sort -t '|' -k1,1nr \"$tmp\" > \"$sorted\" 2>/dev/null; "
+                "LC_ALL=C sort -t '|' -k1,1nr -k2,2nr -k3 \"$tmp\" > \"$sorted\" 2>/dev/null; "
                 "sort_rc=$?; "
                 "if [ \"$sort_rc\" -eq 0 ]; then "
                 f"{head} \"$sorted\"; head_rc=$?; "
@@ -4790,7 +4805,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             "xargs_rc=$?; "
             "fi; "
             "if [ \"$rows_rc\" -eq 0 ] && [ \"$xargs_rc\" -eq 0 ]; then "
-            "sort -t '|' -k1,1nr \"$rows\" > \"$sorted\" 2>/dev/null; "
+            "LC_ALL=C sort -t '|' -k1,1nr -k2,2nr -k3 \"$rows\" > \"$sorted\" 2>/dev/null; "
             "sort_rc=$?; "
             "if [ \"$sort_rc\" -eq 0 ]; then "
             f"{head} \"$sorted\"; head_rc=$?; "
@@ -4850,11 +4865,10 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             if len(parts) != 3:
                 continue
             try:
-                # -printf '%T@' 带小数秒，这里归一化成整秒，保证与 stat 路径完全
-                # 一致：缩略图磁盘缓存的键是 item_id（不是 mtime），但 mtime 参与
-                # 缓存有效性校验（差异 > 0.001 秒即判失效），格式变化会让整库
-                # 缩略图被重建，因此必须归一化。
-                modified_at = float(int(float(parts[0])))
+                # 保留 find 的小数秒，避免连拍排序和同名覆盖的文件版本丢失。
+                modified_at = float(parts[0])
+                if not math.isfinite(modified_at):
+                    continue
                 size = max(0, int(parts[1]))
             except ValueError:
                 continue
@@ -4908,10 +4922,15 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         self.last_scan_error = None
         return self._direct_media_items(device, rows), True
 
+    @staticmethod
+    def _media_scan_order(row: tuple[float, int, str]) -> tuple[float, int, str]:
+        # 与手机端 sort 一致，不能让待更新相册中的同秒记录无条件插到最前面。
+        return -row[0], -row[1], row[2]
+
     def list_media_delta(
         self, previous_revision: str, revision: str, previous_items: list[MediaItem],
     ) -> list[MediaItem] | None:
-        """只重读新增或更新的单个相册。无法从最近 100 项补齐删除的空位时退回全量。"""
+        """重读单个相册，用整库扫描的候选集合合并，无法补齐边界时退回全量。"""
         with self.hdc_lock:
             before = self._album_revisions.get(previous_revision)
             after = self._album_revisions.get(revision)
@@ -4922,16 +4941,13 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
                 return None
             album = changed[0]
             device = self._authorized_device()
-            retained = []
-            replaced = set()
-            for item in previous_items:
-                record = self.records[item.id]
-                if record.transfer_mode != "direct" or record.identifier != device.identifier:
-                    return None
-                if record.remote_path.startswith(album + "/"):
-                    replaced.add(record.remote_path)
-                else:
-                    retained.append((record.source_modified_at, record.source_size, record.remote_path))
+            if not self._direct_rows or any(
+                record.transfer_mode != "direct" or record.identifier != device.identifier
+                for record in self.records.values()
+            ):
+                return None
+            replaced = {path for _, _, path in self._direct_rows if path.startswith(album + "/")}
+            retained = [row for row in self._direct_rows if row[2] not in replaced]
             # 增量只是优化，限制慢相册的额外耗时，仍给完整查询留出时间。
             rows, error = self._scan_media_entries(device, album, fast=True, timeout=5)
             if error or not rows or any(
@@ -4941,13 +4957,25 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             paths = {path for _, _, path in rows}
             if len(paths) != len(rows) or not replaced.issubset(paths):
                 return None
-            # 与整库读取使用相同的顺序、记录和缩略图缓存。新内容排在同秒旧记录之前。
-            combined = sorted(rows + retained, key=lambda row: row[0], reverse=True)
+            combined = sorted(rows + retained, key=self._media_scan_order)[: self.MEDIA_SCAN_LIMIT]
+            if len(self._direct_rows) == self.MEDIA_SCAN_LIMIT and (
+                len(combined) < self.MEDIA_SCAN_LIMIT
+                or self._media_scan_order(combined[-1]) > self._media_scan_order(self._direct_rows[-1])
+            ):
+                # 原边界向后移动，未缓存的其它相册文件可能需要补进候选集。
+                return None
             return self._direct_media_items(device, combined)
+
+    def _replace_records(self, records: dict[str, HarmonyMediaRecord]) -> None:
+        # 仅保留相同源文件版本的尝试标记。同一个路径覆盖后必须允许重新生成缩略图。
+        unchanged = {key for key, record in records.items() if self.records.get(key) == record}
+        self.thumbnail_attempted_ids.intersection_update(unchanged)
+        self.records = records
 
     def _direct_media_items(
         self, device: HarmonyDevice, rows: list[tuple[float, int, str]],
     ) -> list[MediaItem]:
+        rows = sorted(rows, key=self._media_scan_order)[: self.MEDIA_SCAN_LIMIT]
         items: list[MediaItem] = []
         records: dict[str, HarmonyMediaRecord] = {}
         for modified_at, size, remote_path in rows:
@@ -4955,7 +4983,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             kind = self._media_kind(filename)
             if kind is None:
                 continue
-            timestamp = self._infer_media_timestamp(remote_path, modified_at)
+            timestamp = self._infer_media_timestamp(remote_path, int(modified_at))
             stable_id = hashlib.sha256(remote_path.encode("utf-8")).hexdigest()[:24]
             item_id = f"harmony:{device.identifier}:{stable_id}"
             thumbnail_path = self._thumbnail_cache_path_values(
@@ -4992,9 +5020,9 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             )
         items.sort(key=lambda item: item.created_at, reverse=True)
         items = items[: self.MEDIA_LIMIT]
-        self.records = {item.id: records[item.id] for item in items}
+        self._direct_rows = rows
+        self._replace_records({item.id: records[item.id] for item in items})
         self.known_metadata.clear()
-        self.thumbnail_attempted_ids.intersection_update(self.records)
         return items
 
     @staticmethod
@@ -5131,7 +5159,8 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
                 source_size=size,
                 source_modified_at=modified_at,
             )
-        self.records = records
+        self._direct_rows.clear()
+        self._replace_records(records)
         active_metadata_keys = {
             record.uri or record.remote_path for record in records.values()
         }
@@ -5140,7 +5169,6 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             for key, value in self.known_metadata.items()
             if key in active_metadata_keys
         }
-        self.thumbnail_attempted_ids.intersection_update(records)
         return items, True
 
     def _read_device_property(
@@ -5192,6 +5220,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
                 self.thumbnail_attempted_ids.clear()
                 self.media_root = None
                 self._album_revisions.clear()
+                self._direct_rows.clear()
                 self._initial_root_probe_done = False
                 self.api_version = None
                 self.device_info_loaded = False
@@ -5311,7 +5340,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
             return False
         if (
             source_modified_at >= 946684800
-            and abs(cached_modified_at - source_modified_at) > 0.001
+            and cached_modified_at != source_modified_at
         ):
             return False
         if media_file and cached_source_size > 0 and actual_content_size != cached_source_size:
@@ -5611,6 +5640,7 @@ class HarmonyMediaProvider(BoundedDiskCacheMediaProvider):
         self.thumbnail_attempted_ids.clear()
         self.media_root = None
         self._album_revisions.clear()
+        self._direct_rows.clear()
         self._initial_root_probe_done = False
         self.api_version = None
         self.device_info_loaded = False

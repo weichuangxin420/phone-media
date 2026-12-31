@@ -32,8 +32,7 @@ class HarmonyMediaRevisionTests(unittest.TestCase):
     - 媒体库根目录的 mtime 每次 stat 都等于「当前时间」（9 次采样每秒 +1 秒），
       纳入指纹会让它每次都变、缓存永不命中，因此根目录必须排除；glob 写法的
       `<root>/*/` 只匹配子目录，结构上就不会带上根目录。
-    - 相册子目录的 mtime 稳定（连续 5 次探测哈希完全一致），「截图」「屏幕录制」
-      的目录 mtime 等于该目录最新文件 mtime，新增截图/录屏会立即改变指纹。
+    - 相册子目录的 mtime 空闲时稳定，但精度可能只有整秒。近期变化的目录还需复核。
     - 一级 glob（7 个目录）一次 stat 约 0.09–0.15 秒，与只 stat 一个目录相当；
       二级 glob `<root>/*/*/` 会让手机端 shell 反查每个子目录项，实测 3.1–5.1
       秒（慢约 30 倍），因此只做一级，二级相册变化交给 15 秒兜底。
@@ -77,7 +76,7 @@ class HarmonyMediaRevisionTests(unittest.TestCase):
 
     @staticmethod
     def _stat_targets(script: str) -> list[str]:
-        quoted = script.split("stat -c '%Y %n' ", 1)[1].rsplit(" 2>/dev/null", 1)[0]
+        quoted = script.split("stat -c '", 1)[1].split("' ", 1)[1].rsplit(" 2>/dev/null", 1)[0]
         # 含中文等非 ASCII 字符的路径会被 shlex.quote 包上单引号。
         return [
             token[1:-1] if token.startswith("'") and token.endswith("'") else token
@@ -105,7 +104,8 @@ class HarmonyMediaRevisionTests(unittest.TestCase):
         )
         self.assertEqual(call["arguments"][0], "shell")
         script = call["arguments"][1]
-        self.assertIn(f"stat -c '%Y %n' {MEDIA_ROOT}/*/", script)
+        self.assertIn("date +PMD_NOW=%s", script)
+        self.assertIn(f"stat -c '%Y:%s %n' {MEDIA_ROOT}/*/", script)
         self.assertIn("2>/dev/null", script)
         self.assertIn("| sort -rn | head", script, "目录较多时要保留最新相册")
         self.assertIn(
@@ -164,6 +164,27 @@ class HarmonyMediaRevisionTests(unittest.TestCase):
         self.assertLessEqual(len(self.provider._album_revisions), 4)
         self.provider.reset_device_state()
         self.assertFalse(self.provider._album_revisions)
+
+    def test_same_second_burst_rechecked_once_then_stable(self) -> None:
+        provider = self.provider
+        provider.connection_state = "connected"
+        provider._authorized_device = self._device
+        def read(now, size=42):
+            self._install_hdc(f"PMD_NOW={now}\n1000:{size} {MEDIA_ROOT}/截图/\n800:10 {MEDIA_ROOT}/相机/\n")
+            return provider.poll_media_revision()
+
+        first = read(1000)
+        self.assertIsNotNone(first)
+        self.assertEqual(first, read(1001))
+        self.assertNotEqual(first, read(1001, 43), "目录大小改变时不必等到下一秒")
+        settled = read(1002)
+        self.assertNotEqual(first, settled, "同一秒写入两张图、目录大小不变时仍要复核")
+        before = provider._album_revisions[first]
+        after = provider._album_revisions[settled]
+        self.assertEqual([k for k in after if before[k] != after[k]], [f"{MEDIA_ROOT}/截图"])
+        self.assertEqual(settled, read(1100), "时间本身不能让空闲设备反复扫描")
+        self._install_hdc("PMD_NOW=1101\n")
+        self.assertIsNone(provider.poll_media_revision())
 
     def test_incomplete_or_invalid_directories_never_trigger_delta(self) -> None:
         self.provider._authorized_device = self._device

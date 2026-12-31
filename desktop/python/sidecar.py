@@ -195,6 +195,10 @@ _HARMONY_CLIPBOARD_EXECUTOR = ThreadPoolExecutor(
     thread_name_prefix="pmd-harmony-clip",
 )
 _HARMONY_CLIPBOARD_EXECUTOR_METHODS = frozenset({"harmony.clipboard.paste"})
+# 截屏不能排在整库扫描和三个缩略图下载后面，也不能占用切设备/退出的控制池。
+_HARMONY_SCREEN_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pmd-harmony-shot")
+_HARMONY_SCREEN_LOCK = threading.Lock()
+_HARMONY_SCREEN_BUDGET = 20.0
 _CONTROL_METHODS = frozenset(
     {
         "devices.select",
@@ -240,7 +244,7 @@ def _shutdown_executors() -> None:
         if _EXECUTORS_SHUTDOWN:
             return
         _EXECUTORS_SHUTDOWN = True
-    for executor in (_HARMONY_CLIPBOARD_EXECUTOR, _MCP_EXECUTOR, _MIRROR_EXECUTOR, _CONTROL_EXECUTOR, _EXECUTOR):
+    for executor in (_HARMONY_SCREEN_EXECUTOR, _HARMONY_CLIPBOARD_EXECUTOR, _MCP_EXECUTOR, _MIRROR_EXECUTOR, _CONTROL_EXECUTOR, _EXECUTOR):
         try:
             executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
@@ -1397,7 +1401,7 @@ def _media_kind(item) -> str:
 
 def _media_payload(item) -> dict:
     created_at = getattr(item, "created_at", None)
-    return {
+    payload = {
         "id": str(item.id),
         "filename": str(item.filename),
         "kind": _media_kind(item),
@@ -1407,6 +1411,11 @@ def _media_payload(item) -> dict:
         "height": getattr(item, "height", None),
         "duration": getattr(item, "duration", None),
     }
+    # 鸿蒙文件名里的拍摄时间不会随覆盖更新，单独透传源文件版本。
+    modified = getattr(item, "modified_at", None)
+    if str(item.id).startswith("harmony:") and modified is not None:
+        payload["sourceModifiedAt"] = modified
+    return payload
 
 
 def _device_payload(device) -> dict:
@@ -1788,11 +1797,14 @@ def handle_devices_refresh(params: dict) -> dict:
     active_key = snapshot.get("activeKey")
     if params.get("probeMedia") is True and isinstance(active_key, str) and active_key.startswith("harmony:"):
         # 设备轮询比空闲时的列表轮询更频繁。只传变化信号，不暴露相册名或路径。
+        probe_epoch = _media_device_epoch()
         cached = _media_cache_lookup_device(active_key)
         poll = getattr(getattr(provider, "active", None), "poll_media_revision", None)
         if cached and callable(poll) and not _media_rebuild_active():
             revision = poll()
-            if (revision and revision != cached.get("revision")) or cached.get("pendingChange"):
+            if provider.active_device_key() != active_key or _media_device_epoch() != probe_epoch:
+                snapshot = _devices_snapshot()
+            elif (revision and revision != cached.get("revision")) or cached.get("pendingChange"):
                 snapshot["mediaChanged"] = True
     snapshot_ms = (time.monotonic() - snapshot_started) * 1000
     elapsed_ms = (time.monotonic() - started) * 1000
@@ -2628,6 +2640,12 @@ def handle_media_release_preview(params: dict) -> dict:
     if entry is not None:
         _release_preview_entry(entry)
     return {"ok": True}
+
+
+def _is_screen_preview(params: dict) -> bool:
+    token = params.get("token")
+    with _PREVIEWS_LOCK:
+        return isinstance(token, str) and _PREVIEWS.get(token, {}).get("kind") == "screen_capture"
 
 
 # ---------- 视频复制 / Android 截图 / APK 安装 ----------
@@ -5912,20 +5930,40 @@ def _remaining_harmony_timeout(
     return min(cap, remaining)
 
 
-def _receive_harmony_screen(hdc_path: Path, identifier: str, target: Path) -> int:
+def _harmony_screen_deadline(params: dict) -> float:
+    """将主进程发起时的截止时间转换一次，之后排队和 HDC 全部使用单调时钟。"""
+    remaining = _HARMONY_SCREEN_BUDGET
+    expires = params.get("expiresAtMs")
+    if expires is not None:
+        if type(expires) is not int or not 0 < expires < 2**53:
+            raise RuntimeError("截图参数不正确。")
+        remaining = min(remaining, expires / 1000 - time.time())
+    return time.monotonic() + remaining
+
+
+def _check_harmony_screen(deadline: float) -> None:
+    if _STOP.is_set():
+        raise RuntimeError("设备服务正在退出，已取消截图。")
+    if time.monotonic() >= deadline:
+        raise RuntimeError("鸿蒙截屏请求已超时，请重新截图。")
+
+
+def _receive_harmony_screen(hdc_path: Path, identifier: str, target: Path, deadline: float) -> int:
     """用临时文件传 PNG，避开 HDC 文本通道。远端路径不含用户输入或本地令牌。"""
-    deadline = time.monotonic() + 20.0
     remote = f"/data/local/tmp/pmd-screen-{secrets.token_hex(12)}.png"
     # HDC 的退出码可能是 0；仅在截屏和取大小都成功时输出标记，超限不下载。
     command = (
         f"umask 077; uitest screenCap -p {remote} && "
         f"n=$(wc -c < {remote}) && echo __PMD_SCREEN_SIZE__=$n"
     )
+    _check_harmony_screen(deadline)
+    shot_timeout = _remaining_harmony_timeout(deadline, 12.0)
     try:
         shot = _run_harmony_hdc(
             hdc_path, identifier, ["shell", command],
-            timeout=_remaining_harmony_timeout(deadline, 12.0),
+            timeout=shot_timeout,
         )
+        _check_harmony_screen(deadline)
         output = f"{shot.stdout}\n{shot.stderr}"
         match = re.search(r"(?m)^__PMD_SCREEN_SIZE__=[ \t]*(\d{1,16})[ \t]*\r?$", shot.stdout)
         if shot.returncode != 0 or _hdc_command_failed(output) or not match:
@@ -5963,6 +6001,20 @@ def _receive_harmony_screen(hdc_path: Path, identifier: str, target: Path) -> in
 
 
 def _capture_harmony_screen(params: dict) -> dict:
+    # 仅由分发器写入内部单调时间，直接调用时也按相同的预算执行。
+    deadline = params.get("_screenDeadline")
+    if deadline is None:
+        deadline = _harmony_screen_deadline(params)
+    _check_harmony_screen(deadline)
+    if not _HARMONY_SCREEN_LOCK.acquire(blocking=False):
+        raise RuntimeError("正在获取屏幕截图，请稍候。")
+    try:
+        return _capture_harmony_screen_locked(params, deadline)
+    finally:
+        _HARMONY_SCREEN_LOCK.release()
+
+
+def _capture_harmony_screen_locked(params: dict, deadline: float) -> dict:
     started = time.monotonic()
     epoch = _media_device_epoch()
     key, identifier = _harmony_clipboard_target(params, action_label="截图")
@@ -5972,7 +6024,8 @@ def _capture_harmony_screen(params: dict) -> dict:
     try:
         PREVIEW_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         _restrict_preview_mode(PREVIEW_DIR, 0o700)
-        size = _receive_harmony_screen(hdc_path, identifier, target)
+        size = _receive_harmony_screen(hdc_path, identifier, target, deadline)
+        _check_harmony_screen(deadline)
         _restrict_preview_mode(target, 0o600)
         # 复用已有 PNG 签名、像素上限和 CRC 校验，保留原始分辨率，不重编码。
         with target.open("rb") as stream:
@@ -5980,6 +6033,7 @@ def _capture_harmony_screen(params: dict) -> dict:
         current = _harmony_clipboard_target(params, action_label="截图")
         if current != (key, identifier) or _media_device_epoch() != epoch:
             raise RuntimeError("设备已切换，请重新截图。")
+        _check_harmony_screen(deadline)
         result = _register_screen_capture(key, target, width, height, size)
         registered = True
         _log(
@@ -6272,9 +6326,19 @@ def handle_harmony_clipboard_paste(params: dict) -> dict:
     return {"ok": True}
 
 
+def _stop_harmony_capture_for_shutdown() -> None:
+    # 先阻止新命令。已发出的单步 HDC 有 12 秒上限，另留 3 秒在原设备删除临时文件。
+    # os._exit 不执行其他线程的 finally，必须在清理本机预览和回复 shutdown 前等待。
+    _STOP.set()
+    if _HARMONY_SCREEN_LOCK.acquire(timeout=17.0):
+        _HARMONY_SCREEN_LOCK.release()
+    else:
+        _log("harmony.screenshot shutdown wait timed out")
+
+
 def handle_shutdown(params: dict) -> dict:
     _connection_log("sidecar shutdown begin")
-    _STOP.set()
+    _stop_harmony_capture_for_shutdown()
     _stop_mirror_for_shutdown()
     _stop_automation_for_shutdown()
     _stop_apk_for_shutdown()
@@ -6380,7 +6444,21 @@ def _dispatch_line(line: str) -> None:
         _fail(request_id, "未知方法：" + method, "unknown_method")
         return
     _debug("submit " + method + " #" + str(request_id))
-    if method in _MIRROR_EXECUTOR_METHODS:
+    if (
+        method == "device.capture-screen"
+        and isinstance(params.get("deviceKey"), str)
+        and params["deviceKey"].startswith("harmony:")
+    ):
+        try:
+            params["_screenDeadline"] = _harmony_screen_deadline(params)
+        except RuntimeError as exc:
+            _fail(request_id, str(exc))
+            return
+        executor = _HARMONY_SCREEN_EXECUTOR
+    elif method == "media.release-preview" and _is_screen_preview(params):
+        # 截屏令牌只需删除本地文件。媒体池繁忙时，不能让剪贴板成功还要等待 10 秒。
+        executor = _CONTROL_EXECUTOR
+    elif method in _MIRROR_EXECUTOR_METHODS:
         executor = _MIRROR_EXECUTOR
     elif method in _MCP_EXECUTOR_METHODS:
         executor = _MCP_EXECUTOR
@@ -6469,11 +6547,11 @@ def _handle_termination_signal(signum, frame) -> None:  # noqa: ANN001
 
     _log("received signal " + str(signum) + ", stopping automation")
     _connection_log("sidecar signal signum=" + str(signum))
+    _stop_harmony_capture_for_shutdown()
     _stop_mirror_for_shutdown()
     _stop_automation_for_shutdown()
     _stop_apk_for_shutdown()
     _stop_ios_app_for_shutdown()
-    _STOP.set()
     _shutdown_executors()
     os._exit(0)
 
@@ -6547,11 +6625,11 @@ def main() -> None:
         + str(getattr(sys.stdin, "buffer", None) and sys.stdin.buffer.closed)
     )
     _connection_log("sidecar stdin closed, exiting")
+    _stop_harmony_capture_for_shutdown()
     _stop_mirror_for_shutdown()
     _stop_automation_for_shutdown()
     _stop_apk_for_shutdown()
     _stop_ios_app_for_shutdown()
-    _STOP.set()
     _shutdown_executors()
     os._exit(0)
 

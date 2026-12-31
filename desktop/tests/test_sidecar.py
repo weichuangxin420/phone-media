@@ -566,6 +566,30 @@ class SidecarMediaListCacheTests(unittest.TestCase):
         self.assertEqual(sidecar.handle_media_list({})["items"], first["items"])
         self.assertNotIn("mediaChanged", sidecar.handle_devices_refresh(probe))
 
+    def test_harmony_probe_discards_snapshot_when_device_switches(self) -> None:
+        provider = self._provider()
+        provider.key = "harmony:first"
+        provider.active_device_key = lambda: provider.key
+        provider.device_connected = lambda: True
+        def change_during_probe():
+            provider.key = "android:second"
+            return "rev-2"
+        provider.active = SimpleNamespace(poll_media_revision=change_during_probe)
+        sidecar._PROVIDER = provider
+        sidecar.handle_media_list({})
+        snapshot = sidecar.handle_devices_refresh({"probeMedia": True})
+        self.assertEqual(snapshot["activeKey"], "android:second")
+        self.assertNotIn("mediaChanged", snapshot)
+
+    def test_harmony_modified_time_is_independent_of_filename_and_size(self) -> None:
+        item = self._items(1)[0]
+        item.modified_at = 1700000000.1
+        self.assertNotIn("sourceModifiedAt", sidecar._media_payload(item))
+        item.id = "harmony:test:photo"
+        first = sidecar._media_payload(item)
+        item.modified_at += 0.0005
+        self.assertNotEqual(first["sourceModifiedAt"], sidecar._media_payload(item)["sourceModifiedAt"])
+
     def test_wpd_first_page_and_screenshots_share_the_complete_cache(self) -> None:
         provider = self._provider(revision=None)
         sidecar._PROVIDER = provider
@@ -1407,6 +1431,8 @@ class SidecarControlChannelTests(unittest.TestCase):
             mock.patch.object(sidecar, "_EXECUTOR", media),
             mock.patch.object(sidecar, "_MIRROR_EXECUTOR", mirror_pool),
             mock.patch.object(sidecar, "_MCP_EXECUTOR", mcp_pool),
+            mock.patch.object(sidecar, "_HARMONY_SCREEN_EXECUTOR") as screen_pool,
+            mock.patch.object(sidecar, "_HARMONY_CLIPBOARD_EXECUTOR") as paste_pool,
             mock.patch.object(sidecar, "_EXECUTORS_SHUTDOWN", False),
         ):
             sidecar._shutdown_executors()
@@ -1415,6 +1441,8 @@ class SidecarControlChannelTests(unittest.TestCase):
         media.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
         mirror_pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
         mcp_pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+        screen_pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+        paste_pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
 
     def test_mcp_capture_and_interaction_do_not_block_control_executor(self) -> None:
         control = mock.Mock()

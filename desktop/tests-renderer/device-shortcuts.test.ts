@@ -207,9 +207,30 @@ test("鸿蒙截图在请求前和写剪贴板前核对设备，不走相册写�
   assert.ok(handler.lastIndexOf(guard) > handler.indexOf("fsPromises.readFile("));
   assert.ok(handler.lastIndexOf(guard) < handler.indexOf("await clipboard.write("));
   assert.match(handler, /deviceSelectionEpoch !== selectionEpoch \|\| lastDevicesSnapshot\?\.activeKey !== deviceKey/);
+  assert.match(handler, /const expiresAtMs = Date\.now\(\) \+ 20_000/);
+  assert.match(handler, /targetDevice\?\.kind === "harmony" \? \{ deviceKey, expiresAtMs \}/);
   const gallery = mainSource.slice(mainSource.indexOf("async function saveCapturedScreenToGallery("), mainSource.indexOf("async function handleCaptureScreen("));
   assert.match(gallery, /if \(kind === "harmony"\)\s*return \{ saved: false/);
   assert.match(gallery, /if \(kind !== "android"\)\s*return \{ saved: false/);
+});
+
+test("设备轮询和手动切换都在写入主进程设备缓存前检查请求代次", () => {
+  const start = mainSource.indexOf("async function handleListDevices(");
+  const select = mainSource.indexOf("async function handleSelectDevice(");
+  const end = mainSource.indexOf("async function handleSetIphoneChannel(");
+  for (const handler of [mainSource.slice(start, select), mainSource.slice(select, end)]) {
+    const guard = handler.indexOf("if (epoch !== deviceSelectionEpoch)");
+    assert.ok(guard > handler.indexOf("await requireSidecar().request"));
+    assert.ok(guard < handler.indexOf("return rememberDevicesSnapshot("));
+  }
+  assert.match(mainSource.slice(select, end), /\+\+deviceSelectionEpoch[\s\S]*?devicesSelect[\s\S]*?deviceSelectionEpoch \+= 1/);
+});
+
+test("仅对已超时截屏的迟到响应释放预览令牌", () => {
+  const client = readFileSync(new URL("../src/electron/sidecar.ts", import.meta.url), "utf8");
+  assert.match(client, /expiredCaptures\.add\(requestId\)/);
+  assert.match(client, /expiredCaptures\.delete\(requestId\)[\s\S]*?isPreviewToken\(frame\.result\.token\)[\s\S]*?mediaReleasePreview/);
+  assert.match(client, /expiredCaptures\.clear\(\)/);
 });
 
 test("未投屏 F3 主进程对 iPhone 走常驻会话截图并复用剪贴板写入与令牌释放", () => {

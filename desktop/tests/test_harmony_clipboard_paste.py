@@ -7,13 +7,16 @@ shell 建连失败 / 超时远端清理、非阻塞锁、总超时预算、输�
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -67,6 +70,7 @@ class HarmonyScreenCaptureTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.preview_dir = Path(temp.name)
+        self.stop = self.enterContext(mock.patch.object(sidecar, "_STOP", threading.Event()))
         self.enterContext(mock.patch.object(sidecar, "PREVIEW_DIR", self.preview_dir))
         self.snapshot = self.enterContext(mock.patch.object(sidecar, "_devices_snapshot", return_value=HARMONY_SNAPSHOT))
         self.enterContext(mock.patch.object(sidecar, "_resolve_harmony_hdc_path", return_value=FAKE_HDC))
@@ -95,6 +99,70 @@ class HarmonyScreenCaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "切换"):
             self.capture()
         self.run.assert_not_called()
+
+    def test_dispatch_uses_separate_pool_and_counts_waiting_time(self) -> None:
+        params = {"deviceKey": HARMONY_KEY, "_screenDeadline": 99999, "expiresAtMs": 105000}
+        with (
+            mock.patch.object(sidecar, "_HARMONY_SCREEN_EXECUTOR") as shots,
+            mock.patch.object(sidecar, "_EXECUTOR") as media,
+            mock.patch.object(sidecar.time, "time", return_value=100),
+            mock.patch.object(sidecar.time, "monotonic", return_value=200) as clock,
+        ):
+            sidecar._dispatch_line(json.dumps({"id": 1, "method": "device.capture-screen", "params": params}))
+            media.submit.assert_not_called()
+            shots.submit.assert_called_once()
+            handler, request, method, queued = shots.submit.call_args.args
+            self.assertEqual(queued["_screenDeadline"], 205)
+            clock.return_value = 206
+            with mock.patch.object(sidecar, "_fail") as failed:
+                handler(request, method, queued)
+            self.assertIn("超时", failed.call_args.args[1])
+            self.run.assert_not_called()
+            self.snapshot.assert_not_called()
+
+    def test_expired_or_stopped_capture_never_executes_hdc(self) -> None:
+        for expires in (0, "invalid", True, int(time.time() * 1000) - 1):
+            with self.assertRaises(RuntimeError):
+                sidecar.handle_device_capture_screen({"deviceKey": HARMONY_KEY, "expiresAtMs": expires})
+        self.stop.set()
+        with self.assertRaisesRegex(RuntimeError, "退出"):
+            self.capture()
+        self.run.assert_not_called()
+
+    def test_shutdown_waits_for_cleanup_and_does_not_publish_late_preview(self) -> None:
+        png = (REPO_ROOT / "assets/app-icon.png").read_bytes()
+        for stage in ("capture", "recv"):
+            self.run.reset_mock()
+            self.stop.clear()
+            started = threading.Event()
+            resume = threading.Event()
+            cleaned = threading.Event()
+            def run(command, **kwargs):
+                if command[4].startswith("rm -f"):
+                    cleaned.set()
+                    return _completed(command, stdout=sidecar._HARMONY_REMOTE_REMOVED_MARKER)
+                if (stage == "recv") == (command[3] == "file"):
+                    started.set()
+                    self.assertTrue(resume.wait(3))
+                if command[3] == "file":
+                    Path(command[6]).write_bytes(png)
+                return _completed(command, stdout=f"__PMD_SCREEN_SIZE__={len(png)}")
+            self.run.side_effect = run
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                capture = workers.submit(self.capture)
+                self.assertTrue(started.wait(2))
+                stop = workers.submit(sidecar._stop_harmony_capture_for_shutdown)
+                try:
+                    self.assertTrue(self.stop.wait(2))
+                    self.assertFalse(stop.done())
+                finally:
+                    resume.set()
+                stop.result(timeout=2)
+                self.assertTrue(cleaned.is_set())
+                with self.assertRaisesRegex(RuntimeError, "退出"):
+                    capture.result(timeout=2)
+            self.assertEqual(self.run.call_count, 2 if stage == "capture" else 3)
+            self.assert_cleaned()
 
     def test_no_transfer_if_command_failed_or_size_invalid(self) -> None:
         for output in (

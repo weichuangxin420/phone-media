@@ -5914,8 +5914,7 @@ _HARMONY_PASTE_TOTAL_TIMEOUT_SECONDS = 40.0
 _HARMONY_CLEANUP_TIMEOUT_SECONDS = 3.0
 _HARMONY_NO_TESTHELPER_MARKER = "__PMD_NO_TESTHELPER__"
 _HARMONY_REMOTE_REMOVED_MARKER = "__PMD_REMOTE_REMOVED__"
-_HARMONY_PASTEBOARD_OK_MARKER = "__PMD_PASTEBOARD_OK__"
-_HARMONY_KEYEVENT_START_MARKER = "__PMD_KEYEVENT_START__"
+_HARMONY_TESTHELPER_RC_PREFIX = "__PMD_TESTHELPER_RC__="
 
 
 def _remaining_harmony_timeout(
@@ -6167,22 +6166,22 @@ def _harmony_run_with_remote_text(
                 pass
 
 
-def _split_harmony_pasteboard_stdout(stdout: str) -> tuple[str, str]:
-    """剔除清理标记并按 keyEvent 起点拆分 testhelper 与 uitest 输出。"""
-    before_lines: list[str] = []
-    after_lines: list[str] = []
-    in_keyevent = False
+def _parse_harmony_testhelper_stdout(stdout: str) -> tuple[str, int | None]:
+    """剔除清理与退出码标记，拆分直连 PTY 的 testhelper 输出与远端退出码。"""
+    output_lines: list[str] = []
+    testhelper_rc: int | None = None
     for line in (stdout or "").splitlines():
         if line == _HARMONY_REMOTE_REMOVED_MARKER:
             continue
-        if not in_keyevent and line == _HARMONY_KEYEVENT_START_MARKER:
-            in_keyevent = True
+        if line.startswith(_HARMONY_TESTHELPER_RC_PREFIX):
+            raw_rc = line[len(_HARMONY_TESTHELPER_RC_PREFIX):].strip()
+            try:
+                testhelper_rc = int(raw_rc)
+            except ValueError:
+                testhelper_rc = None
             continue
-        if in_keyevent:
-            after_lines.append(line)
-        else:
-            before_lines.append(line)
-    return "\n".join(before_lines), "\n".join(after_lines)
+        output_lines.append(line)
+    return "\n".join(output_lines), testhelper_rc
 
 
 def _harmony_paste_via_pasteboard(
@@ -6193,24 +6192,18 @@ def _harmony_paste_via_pasteboard(
     timeout: float = 15.0,
     deadline: float | None = None,
 ) -> None:
-    """首选路径：经 testhelper set-pastedata 写剪贴板再触发 Ctrl+V（2072+2038）整段秒贴。"""
+    """首选路径：两步独立直连 PTY 的 hdc shell（写剪贴板确认成功后再发 Ctrl+V 2072+2038）。"""
     # 真机实测 testhelper set-pastedata 会将精确 "--" 吞成空串且仍报告成功，直接走回退路径。
     if text == "--":
         raise _HarmonyPasteboardUnsupported()
+    if deadline is None:
+        deadline = time.monotonic() + max(timeout + 10.0, _HARMONY_PASTE_TOTAL_TIMEOUT_SECONDS)
+    # 实测 HarmonyOS /bin/testhelper 在管道 $(...) 或文件重定向下退出时不 flush stdio，
+    # 导致输出全丢；因此禁止捕获其 stdout，改为直连 PTY 并显式打印远端退出码标记。
     command_body = (
         "if command -v testhelper >/dev/null 2>&1; then "
-        'out=$(testhelper set-pastedata "$t" 2>&1); '
-        "rc=$?; "
-        'printf "%s\\n" "$out"; '
-        'if [ "$rc" -eq 0 ]; then '
-        'case "$out" in '
-        '*"Pasteboard text set successfully"*|*"pasteboard text set successfully"*) '
-        f"printf '%s\\n' {_HARMONY_PASTEBOARD_OK_MARKER}; "
-        f"printf '%s\\n' {_HARMONY_KEYEVENT_START_MARKER}; "
-        "uitest uiInput keyEvent 2072 2038; "
-        ";; "
-        "esac; "
-        "fi; "
+        'testhelper set-pastedata "$t"; '
+        f"printf '%s%d\\n' {_HARMONY_TESTHELPER_RC_PREFIX} \"$?\"; "
         f"else printf '%s\\n' {_HARMONY_NO_TESTHELPER_MARKER}; fi"
     )
     run_res = _harmony_run_with_remote_text(
@@ -6221,32 +6214,44 @@ def _harmony_paste_via_pasteboard(
         timeout=timeout,
         deadline=deadline,
     )
-    pasteboard_stdout, keyevent_stdout = _split_harmony_pasteboard_stdout(run_res.stdout)
-    pasteboard_lines = set(pasteboard_stdout.splitlines())
-    pasteboard_set = _HARMONY_PASTEBOARD_OK_MARKER in pasteboard_lines
+    pasteboard_stdout, testhelper_rc = _parse_harmony_testhelper_stdout(run_res.stdout)
+    step1_combined = f"{pasteboard_stdout}\n{run_res.stderr}"
+    step1_lower = step1_combined.lower()
+    step1_lines = set(pasteboard_stdout.splitlines())
+    pasteboard_set = (
+        run_res.returncode == 0
+        and testhelper_rc == 0
+        and not _hdc_command_failed(step1_combined)
+        and "pasteboard text set successfully" in pasteboard_stdout.lower()
+    )
     if not pasteboard_set:
-        before_combined = f"{pasteboard_stdout}\n{run_res.stderr}"
-        before_lower = before_combined.lower()
         if (
-            _HARMONY_NO_TESTHELPER_MARKER in pasteboard_lines
-            or _HARMONY_NO_TESTHELPER_MARKER.lower() in before_lower
-            or "testhelper: not found" in before_lower
-            or "testhelper: inaccessible or not found" in before_lower
-            or "pasteboard is not supported" in before_lower
-            or "pasteboard feature is not supported" in before_lower
-            or "operation is not supported" in before_lower
+            _HARMONY_NO_TESTHELPER_MARKER in step1_lines
+            or _HARMONY_NO_TESTHELPER_MARKER.lower() in step1_lower
+            or "testhelper: not found" in step1_lower
+            or "testhelper: inaccessible or not found" in step1_lower
+            or "pasteboard is not supported" in step1_lower
+            or "pasteboard feature is not supported" in step1_lower
+            or "operation is not supported" in step1_lower
         ):
             raise _HarmonyPasteboardUnsupported()
-        raise RuntimeError(_format_harmony_paste_error(before_combined, stage="pasteboard"))
-    keyevent_combined = f"{keyevent_stdout}\n{run_res.stderr}"
-    keyevent_lower = keyevent_combined.lower()
+        raise RuntimeError(_format_harmony_paste_error(step1_combined, stage="pasteboard"))
+    key_timeout = _remaining_harmony_timeout(deadline, timeout)
+    key_res = _run_harmony_hdc(
+        hdc_path,
+        identifier,
+        ["shell", "uitest uiInput keyEvent 2072 2038"],
+        timeout=key_timeout,
+    )
+    key_combined = f"{key_res.stdout}\n{key_res.stderr}"
+    key_lower = key_combined.lower()
     if (
-        run_res.returncode != 0
-        or "[fail]" in keyevent_lower
-        or _hdc_command_failed(keyevent_combined)
-        or "no error" not in keyevent_stdout.lower()
+        key_res.returncode != 0
+        or "[fail]" in key_lower
+        or _hdc_command_failed(key_combined)
+        or "no error" not in (key_res.stdout or "").lower()
     ):
-        raise RuntimeError(_format_harmony_paste_error(keyevent_combined, stage="uitest"))
+        raise RuntimeError(_format_harmony_paste_error(key_combined, stage="uitest"))
 
 
 def _harmony_paste_chunk(
@@ -6311,6 +6316,12 @@ def handle_harmony_clipboard_paste(params: dict) -> dict:
                 _harmony_paste_chunk(hdc_path, identifier, chunk, deadline=deadline)
         # 等待期间切设备/断开：不把成功记到新状态。
         _harmony_clipboard_target(params)
+    except Exception as exc:
+        _log(
+            "harmony.clipboard paste failed mode=%s class=%s ms=%.1f device=%s"
+            % (mode, type(exc).__name__, (time.perf_counter() - started_at) * 1000.0, _device_tag(key))
+        )
+        raise
     finally:
         _HARMONY_CLIPBOARD_PASTE_LOCK.release()
     _log(
